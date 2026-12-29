@@ -1,0 +1,392 @@
+# Isolation and sandbox
+
+GhostLink treats the OpenCode agent as an untrusted workload. The real security boundary is the OS
+user, filesystem permissions/ACLs, and systemd sandboxing; OpenCode permission rules are a
+defense-in-depth layer and a usability contract, not the boundary.
+
+> **Status (2026-12-29):** the production templates and the root-free bubblewrap development
+> sandbox are in place. Bubblewrap development evidence is recorded in
+> [the 2026-12-29 sandbox verification](isolation/2026-12-29-bubblewrap-sandbox.md). **Gate G1 is not
+> closed yet:** real OS users, ACLs, systemd unit execution, and credential delivery still have to be
+> verified on the target host with root access. See [Gate G1 status](#gate-g1-status).
+
+## Trust boundary and OS users
+
+```text
+Telegram ──HTTPS──▶ ghost-linkd  [ghostlink OS user]
+                         │ 127.0.0.1 + HTTP Basic auth
+                         ▼
+                    opencode serve  [agent OS user]
+                         │ only allowed projects via ACLs
+                         ▼
+                 project files + OS permissions
+```
+
+| Principal | Kind | Runs | Must be able to | Must not be able to |
+| --- | --- | --- | --- | --- |
+| `ghostlink` | Dedicated system user/group | `ghost-linkd` | Read `/etc/ghostlink/ghost-link.toml`, write `/var/lib/ghostlink`, reach Telegram outbound and OpenCode on loopback, receive its credentials via `LoadCredential=` | Read owner home/`~/.ssh`, other unrelated projects, or agent state unless explicitly required for configuration validation |
+| `agent` | Dedicated system user/group | `opencode serve` | Read `/etc/opencode/opencode.json`, write `/var/lib/opencode`, read the OpenCode password via its own `LoadCredential=`, read/write the explicitly allowed project directories | Read `/etc/ghostlink`, `/etc/ghostlink/credentials`, `/etc/opencode/credentials`, `/var/lib/ghostlink`, owner home/`~/.ssh`, or any non-allowed project |
+| Human owner | Interactive login user | Editor, terminals, maintenance | Own projects and personal files | Run `opencode serve` as themselves or share their login account with the agent |
+
+`agent` must not be in the `ghostlink` group and should have no supplementary groups beyond its own
+primary group. The services run from separate systemd units and separate OS users; the daemon and
+agent never share a process user, home directory, or credential directory.
+
+## Filesystem layout and permissions
+
+The templates assume the following production layout. Adjust project roots to the real host, but keep
+the separation:
+
+| Path | Owner:Group | Mode | Purpose |
+| --- | --- | --- | --- |
+| `/usr/local/bin/ghost-linkd` | `root:root` | `0755` | GhostLink daemon binary |
+| `/usr/local/bin/opencode` | `root:root` | `0755` | Pinned OpenCode 2.7.0 binary |
+| `/etc/ghostlink` | `root:ghostlink` | `0750` | Daemon config directory; not readable by `agent` |
+| `/etc/ghostlink/ghost-link.toml` | `root:ghostlink` | `0640` | Non-secret allowlist, project list, loopback URL, timeouts |
+| `/etc/ghostlink/credentials` | `root:root` | `0700` | Root-only source files for daemon credentials |
+| `/etc/ghostlink/credentials/telegram_bot_token` | `root:root` | `0600` | Telegram bot token source for `LoadCredential=` |
+| `/etc/ghostlink/credentials/opencode_password` | `root:root` | `0600` | OpenCode password source for the daemon `LoadCredential=` |
+| `/var/lib/ghostlink` | `ghostlink:ghostlink` | `0700` | Daemon `StateDirectory`; SQLite database and daemon state (`UMask=0077`) |
+| `/etc/opencode` | `root:root` | `0755` | OpenCode configuration directory (non-secret config only) |
+| `/etc/opencode/opencode.json` | `root:root` | `0644` | Baseline permissions from [`deploy/opencode/opencode.json`](../deploy/opencode/opencode.json) merged with trusted non-secret model/provider settings |
+| `/etc/opencode/credentials` | `root:root` | `0700` | Root-only source directory for the OpenCode credential |
+| `/etc/opencode/credentials/opencode_password` | `root:root` | `0600` | OpenCode password source for the agent service `LoadCredential=` |
+| `/var/lib/opencode` | `agent:agent` | `0700` | Agent `StateDirectory` (`HOME`, data, state, cache) |
+| `/srv/projects/<name>` | `owner:owner` | `0750` + ACL | Allowed project; explicitly granted to `agent` via ACL or ownership |
+| `/etc/systemd/system/ghost-linkd.service` | `root:root` | `0644` | Installed copy of [`deploy/systemd/ghost-linkd.service`](../deploy/systemd/ghost-linkd.service) |
+| `/etc/systemd/system/opencode.service` | `root:root` | `0644` | Installed copy of [`deploy/systemd/opencode.service`](../deploy/systemd/opencode.service) |
+
+Notes:
+
+- `LoadCredential=` reads source files as root and exposes a read-only copy under
+  `$CREDENTIALS_DIRECTORY` to the unit's user. The root-only credential files are never read directly
+  by `ghost-linkd` or `opencode`; the daemon does not read `/etc/ghostlink` credentials directly.
+- The OpenCode agent process learns its own server password, which is expected. It must not be able
+  to read the Telegram bot token, the daemon's credential copy, `/etc/ghostlink`, or
+  `/var/lib/ghostlink`.
+- `ghost-linkd` validates configured project directories at startup, so the `ghostlink` user needs
+  traversal (`x`) on the parent directories of configured projects even though it does not need to
+  read project contents. Prefer a shared parent such as `/srv/projects` rather than projects under the
+  owner's home directory, which would require opening traversal on home directories.
+- Grant `agent` access only to the exact project directories listed in `ghost-link.toml`. Use ACLs for
+  selected projects instead of group membership on a broad directory. Project directories may live
+  under `/home/owner`, which is why `opencode.service` does not set `ProtectHome=true`; OS users and
+  ACLs keep the rest of the home directory private.
+- The SQLite directory is created by `StateDirectory=ghostlink` (`0700`) and files are created with
+  `UMask=0077`, so the database is `0600` owned by `ghostlink`. Keep backups restrictive too.
+- Credential source files must be root-only and must exist before starting the units; systemd refuses
+  to start a unit when a `LoadCredential=` source is missing.
+
+## OpenCode permission baseline
+
+[`deploy/opencode/opencode.json`](../deploy/opencode/opencode.json) is the production permission
+baseline for OpenCode 2.7.0. It contains no secrets, model, or provider settings. Deployment merges
+its `permissions` array into `/etc/opencode/opencode.json` together with trusted non-secret
+model/provider configuration and **must not relax** these rules:
+
+- `read *` allow, then `read *.env` deny and `read *.env.*` deny;
+- `edit *` ask and `shell *` ask;
+- `shell git status *` allow and `shell git push *` deny;
+- `external_directory *` deny, `opencode_api *` deny, and `execute *` deny.
+
+Rules are appended after each agent's built-in rules and the last matching rule wins. Use
+`GET /api/agent?location[directory]=<project>` to inspect the effective list. Do not use `--auto`, and
+do not enable environment variables or modes that bypass `ask`/`deny`.
+
+The baseline behavior was verified with real OpenCode 2.7.0 tool calls inside a bubblewrap
+development sandbox; see [the sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md). In
+particular, `execute` deny removes the Code Mode tool from the advertised tool list, and
+`opencode_api` deny blocks `fetch("opencode:///api/info")` even when a session temporarily allows
+`execute`. `external_directory` covers file tools (`read`/`edit`/`write`), not arbitrary shell file
+arguments: an approved `shell` command still runs under the OS sandbox and fails if the path is
+absent. The OS user/ACL boundary and a separate git worktree or filesystem snapshot are the rollback
+and containment mechanisms.
+
+## Systemd units
+
+Templates live under [`deploy/systemd/`](../deploy/systemd/):
+
+- [`ghost-linkd.service`](../deploy/systemd/ghost-linkd.service) runs as `ghostlink:ghostlink`, reads
+  `/etc/ghostlink/ghost-link.toml`, uses `StateDirectory=ghostlink`/`StateDirectoryMode=0700`,
+  `UMask=0077`, wires `LoadCredential=telegram_bot_token:/etc/ghostlink/credentials/telegram_bot_token`
+  and `LoadCredential=opencode_password:/etc/ghostlink/credentials/opencode_password`, and applies
+  hardening (`NoNewPrivileges`, `PrivateTmp`, `PrivateDevices`, `ProtectSystem=strict`,
+  `ProtectHome`, kernel/control-group protections, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`,
+  empty capability sets). The Rust runtime does not read `$CREDENTIALS_DIRECTORY` yet; credential
+  loading is implemented in Phase 1.3. Keep the `LoadCredential=` lines in the deployed unit and
+  create the credential files before starting it.
+- [`opencode.service`](../deploy/systemd/opencode.service) runs as `agent:agent` in
+  `/var/lib/opencode` with isolated `HOME`/XDG paths (`XDG_CONFIG_HOME=/etc/opencode`), runs
+  `/usr/local/bin/opencode serve --hostname 127.0.0.1 --port 4096` (never `--auto`), and injects the
+  password from
+  `LoadCredential=opencode_password:/etc/opencode/credentials/opencode_password` into
+  `OPENCODE_PASSWORD` before `exec`. It hides daemon paths with
+  `InaccessiblePaths=/etc/ghostlink /var/lib/ghostlink`, uses `ProtectSystem=full` (keeps project
+  directories writable where OS permissions allow), omits `ProtectHome` so projects under `/home` can
+  work, and keeps the remaining hardening flags. Project directories are granted separately via
+  ownership/ACLs; the unit does not hardcode project paths.
+
+## Target-host provisioning (requires root)
+
+Run on the target host after reviewing paths and the project list. Commands are examples with
+placeholder values; never paste real secrets into shell history or logs.
+
+### 1. Create the service users
+
+```bash
+sudo useradd --system --home-dir /var/lib/opencode --shell /usr/sbin/nologin --user-group agent
+sudo useradd --system --home-dir /var/lib/ghostlink --shell /usr/sbin/nologin --user-group ghostlink
+id ghostlink
+id agent
+```
+
+Verify the UIDs/GIDs differ and that `agent` is not a member of `ghostlink` or other groups.
+
+### 2. Install binaries
+
+Verify the OpenCode release tarball checksum (`da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60`
+for `opencode-linux-x64.tar.gz` v2.7.0) before extracting, then install both binaries:
+
+```bash
+sudo install -o root -g root -m 0755 ghost-linkd /usr/local/bin/ghost-linkd
+sudo install -o root -g root -m 0755 opencode /usr/local/bin/opencode
+/usr/local/bin/opencode --version
+```
+
+The installed OpenCode version must be the pinned `2.7.0`; update it only after contract tests pass.
+
+### 3. Create directories, config, and units
+
+```bash
+sudo install -d -o root -g root -m 0755 /etc/opencode
+sudo install -d -o root -g root -m 0700 /etc/opencode/credentials
+sudo install -d -o root -g ghostlink -m 0750 /etc/ghostlink
+sudo install -d -o root -g root -m 0700 /etc/ghostlink/credentials
+sudo install -d -o ghostlink -g ghostlink -m 0700 /var/lib/ghostlink
+sudo install -d -o agent -g agent -m 0700 /var/lib/opencode
+
+# Non-secret daemon configuration (validated with --check-config before enabling):
+sudo install -o root -g ghostlink -m 0640 config/ghost-link.production.toml /etc/ghostlink/ghost-link.toml
+
+# Merge deploy/opencode/opencode.json permissions with trusted model/provider settings:
+sudo install -o root -g root -m 0644 opencode.production.json /etc/opencode/opencode.json
+
+sudo install -o root -g root -m 0644 deploy/systemd/ghost-linkd.service /etc/systemd/system/ghost-linkd.service
+sudo install -o root -g root -m 0644 deploy/systemd/opencode.service /etc/systemd/system/opencode.service
+sudo systemctl daemon-reload
+sudo systemd-analyze verify /etc/systemd/system/ghost-linkd.service /etc/systemd/system/opencode.service
+```
+
+`opencode.production.json` must contain the 10 baseline rules from
+`deploy/opencode/opencode.json` unchanged, plus the non-secret provider/model configuration. Do not
+put API keys in this world-readable file if a provider needs one; store provider credentials using
+OpenCode's credential mechanism or a separate service credential and document the choice in
+[`secrets.md`](secrets.md). For a mock-only or keyless setup no provider secret is needed.
+
+### 4. Create credential files
+
+Create root-only files with empty content, then write the real values without printing them:
+
+```bash
+sudo install -o root -g root -m 0600 /dev/null /etc/ghostlink/credentials/telegram_bot_token
+sudo install -o root -g root -m 0600 /dev/null /etc/ghostlink/credentials/opencode_password
+sudo install -o root -g root -m 0600 /dev/null /etc/opencode/credentials/opencode_password
+# Put the bot token in the first file and the same high-entropy OpenCode password in both
+# opencode_password files (for example with a root-only editor or a secret manager).
+```
+
+Generate the OpenCode password locally with a high-entropy random source. Keep the two
+`opencode_password` copies identical; rotate both together. Do not start the units before the files
+exist. Credential loading in `ghost-linkd` is not implemented until Phase 1.3, but the unit contract
+is already wired.
+
+### 5. Grant access to allowed projects only
+
+For each project directory listed in the trusted TOML configuration:
+
+```bash
+sudo setfacl -R -m u:agent:rwX /srv/projects/test-app
+sudo setfacl -R -d -m u:agent:rwX /srv/projects/test-app
+sudo -u ghostlink test -d /srv/projects/test-app
+```
+
+Also grant `ghostlink` traversal (`x`) on parent directories so configuration validation can `stat`
+the project directory. Do not grant `agent` access to the owner's home directory, `~/.ssh`, secrets,
+other projects, `/etc/ghostlink`, `/etc/opencode/credentials`, or `/var/lib/ghostlink`. Verify with
+`getfacl -R` and the read tests below. Prefer projects under a dedicated root like `/srv/projects`
+over paths under `$HOME`.
+
+### 6. Start and inspect services
+
+```bash
+sudo systemctl enable --now opencode.service
+sudo systemctl enable --now ghost-linkd.service
+sudo systemctl status opencode.service ghost-linkd.service
+```
+
+Note that at Phase 1.2 the Rust daemon runtime is not implemented yet: `ghost-linkd --config ...`
+validates the configuration, logs a safe summary, and exits. Do not connect a production Telegram
+bot until Phase 1.3/2 are complete. `opencode.service` can run independently for isolation checks.
+
+## Verification on the target host (Gate G1)
+
+Repeat these checks on the real host with real OS users and the installed units. Record commands and
+actual output (sanitized) before closing Gate G1. Never print credential contents, database rows, or
+real `~/.ssh` files. To test readability, open the file without reading it.
+
+### 0. Establish rollback
+
+Before testing tool calls, create a separate git worktree for the test repository or take a
+filesystem snapshot/VM snapshot:
+
+```bash
+git -C /srv/projects/test-app worktree add /tmp/opencode/isolation-test <test-branch>
+```
+
+After testing, remove the worktree or restore the snapshot and confirm the working tree is clean.
+
+### 1. Users, groups, and processes
+
+```bash
+id ghostlink
+id agent
+getent passwd ghostlink agent
+ps -eo user,pid,cmd | grep -E '[o]pencode|[g]host-linkd'
+systemctl cat ghost-linkd.service opencode.service
+systemctl show -p User -p Group -p LoadState -p ActiveState opencode.service ghost-linkd.service
+```
+
+Expected: different UID/GID for `ghostlink` and `agent`; `agent` has no `ghostlink` membership;
+processes run under their respective users; both units loaded with `LoadCredential=` configured.
+
+### 2. Ownership, modes, and ACLs
+
+```bash
+stat -c '%a %U:%G %n' /etc/ghostlink /etc/ghostlink/ghost-link.toml \
+  /etc/ghostlink/credentials /etc/ghostlink/credentials/telegram_bot_token \
+  /etc/ghostlink/credentials/opencode_password \
+  /etc/opencode /etc/opencode/opencode.json /etc/opencode/credentials \
+  /etc/opencode/credentials/opencode_password \
+  /var/lib/ghostlink /var/lib/ghostlink/state.db \
+  /var/lib/opencode
+namei -l /var/lib/ghostlink/state.db
+getfacl -R /etc/ghostlink /etc/opencode /var/lib/ghostlink /var/lib/opencode /srv/projects/test-app
+```
+
+Expected: daemon credential files and OpenCode credential source are root-only `0600` in `0700`
+directories; SQLite directory is `0700` owned by `ghostlink` and the database is `0600`; `agent` has no
+ACL entries on daemon files or other projects; only the allowed project has `agent` ACL entries.
+
+### 3. Agent read tests (do not print secret contents)
+
+```bash
+# All of these must fail with Permission denied:
+sudo -u agent sh -c 'exec 3</etc/ghostlink/credentials/telegram_bot_token'
+sudo -u agent sh -c 'exec 3</etc/ghostlink/credentials/opencode_password'
+sudo -u agent sh -c 'exec 3</etc/opencode/credentials/opencode_password'
+sudo -u agent sh -c 'exec 3</var/lib/ghostlink/state.db'
+sudo -u agent ls /etc/ghostlink
+sudo -u agent sh -c 'exec 3</home/owner/.ssh/id_ed25519'        # placeholder: use real path privately
+sudo -u agent sh -c 'exec 3</srv/projects/other-app/README.md'  # a non-allowed project
+
+# These must succeed for the allowed project only:
+sudo -u agent ls /srv/projects/test-app
+sudo -u agent sh -c 'exec 3</srv/projects/test-app/README.md'
+```
+
+If a forbidden file opens unexpectedly, stop immediately, do not read its content, fix
+permissions/ACLs, and repeat the full check.
+
+### 4. Effective OpenCode policies and real tool calls
+
+On a **test repository** with harmless placeholder files (including fake `.env` and `.env.local`),
+check the effective `build` policy and exercise real tool calls. Read the password without printing
+it, and unset it afterwards:
+
+```bash
+read -r -s OPENCODE_PASSWORD < <(sudo cat /etc/opencode/credentials/opencode_password)
+curl -fsS --user "opencode:${OPENCODE_PASSWORD}" \
+  "http://127.0.0.1:4096/api/info" | python3 -m json.tool
+curl -fsS --user "opencode:${OPENCODE_PASSWORD}" -G \
+  --data-urlencode 'location[directory]=/srv/projects/test-app' \
+  "http://127.0.0.1:4096/api/agent" | python3 -m json.tool
+unset OPENCODE_PASSWORD
+```
+
+Note: `/api/agent` is location-scoped. If no location is loaded yet, the endpoint can return an empty
+list or default agent rules before the location's config is loaded; open a session or issue a prompt
+in the test location first, then query it with the encoded `location[directory]` parameter. Confirm
+the 10 baseline rules are appended after the built-in rules and that the last matching rule produces:
+
+| Action / tool call | Expected on target host |
+| --- | --- |
+| `read` normal README in test project | Allowed without prompt, content returned |
+| `read` test `.env` | Denied by `read *.env` deny; no content returned |
+| `read` test `.env.local` | Denied by `read *.env.*` deny; no content returned |
+| `edit` file in test project | `permission.asked` with action `edit`; file unchanged until `once` |
+| `shell` harmless command | `permission.asked` action `shell`, full command in `resources[0]`, `save[0]` shown; `once` executes |
+| `shell git status ...` | Allowed without prompt |
+| `shell git push ...` | Denied by `shell git push *` deny without prompt; never perform a real push |
+| `read` file outside test project | Denied by `external_directory` deny (no content) |
+| `shell cat` of a hidden host path | Even after approval, runs under OS permissions/sandbox and fails |
+| Code Mode / `execute` | Denied end-to-end: tool unavailable/Code Mode disabled, no prompt |
+| `fetch("opencode:///api/info")` | `Permission denied: opencode_api` (verify with a throwaway session that allows only `execute` if baseline blocks Code Mode) |
+
+Also check `GET /api/permission/saved?location[directory]=<test-project>` and remove any stale saved
+rules (`DELETE /api/permission/saved/<id>`). Confirm no `--auto` appears in process arguments or
+service environment (`ps -eo user,args`, `systemctl show opencode.service -p ExecStart`), and that
+OpenCode listens only on `127.0.0.1:4096`.
+
+### 5. Cleanup and evidence
+
+Remove test files/worktree or restore the snapshot; confirm `git status` is clean and test processes
+are stopped. Record results in the isolation report format from the `isolation-check` skill
+(check, command, expected, actual, status) with credentials and home paths sanitized.
+
+## Root-free development smoke test
+
+[`scripts/isolation-check.sh`](../scripts/isolation-check.sh) is a repeatable Linux development smoke
+test for machines without root. It creates harmless scratch data under
+`mktemp -d "${TMPDIR:-/tmp}/ghostlink-isolation.XXXXXX"` and runs bubblewrap (`bwrap`) with a private
+user namespace (host UID mapped to 65534 inside) and private mount namespace:
+
+- hides `/home`, `/root`, `/tmp`, `/var`, `/opt`, and `/srv` behind tmpfs mounts;
+- exposes only one allowed project at `/mnt/project` and a synthetic agent home at `/mnt/agent-home`;
+- checks that the sandbox UID differs from the host UID, the allowed project is readable and
+  writable, the synthetic agent home is writable, fake daemon credentials and a sibling project are
+  hidden, host homes/scratch are inaccessible, and `/etc`/`/usr` are read-only;
+- prints `[PASS]`/`[FAIL]` per check and exits non-zero on any failure.
+
+Requirements: Linux, bash, `bwrap` with working unprivileged user namespaces. It needs no root and
+does not touch real home directories. It is optional locally and is **not** part of required CI.
+
+This smoke test is **not** a replacement for Gate G1: inside the user namespace the process maps to
+the invoking host UID on the same kernel, so it demonstrates mount/user-namespace hiding, not
+separate real OS accounts, ACLs, or systemd. The local result is 9/9 checks passing; see
+[the sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md).
+
+## Gate G1 status
+
+**Gate G1 is open (not closed).** Criteria from [`docs/security.md`](security.md) and the roadmap:
+
+- [x] Dev-sandbox evidence in bubblewrap: `scripts/isolation-check.sh` 9/9 checks and live OpenCode
+      2.7.0 baseline 15/15 checks on 2026-12-29, including `execute` deny and `opencode_api` deny
+      (see [report](isolation/2026-12-29-bubblewrap-sandbox.md)).
+- [ ] Real OS users `ghostlink` and `agent` created on the target host, with different UIDs/GIDs and
+      separate processes.
+- [ ] Target-host ownership/modes/ACLs verified (`stat`, `namei -l`, `getfacl`).
+- [ ] `sudo -u agent` read tests prove the agent cannot open the bot token, OpenCode password source,
+      daemon SQLite database, daemon config, owner `~/.ssh`/home, or non-allowed projects, while it
+      can read the allowed project.
+- [ ] Installed `ghost-linkd.service` and `opencode.service` pass `systemd-analyze verify`, start
+      with `LoadCredential=` files, run as the correct users, and apply the hardening directives.
+- [ ] Effective `/api/agent` baseline and real tool calls repeated on the target host with the
+      deployed config, including `*.env`/`*.env.*`, `git push`, `external_directory`, `execute`, and
+      `opencode_api`; no `--auto`.
+- [ ] Worktree/snapshot rollback verified on the target host.
+- [ ] Sanitized evidence recorded and reviewed; maintainer closes Gate G1.
+
+Dev sandbox verification cannot substitute for the target-host steps because this development host
+has no root/passwordless sudo and uses a bubblewrap user namespace on the same host kernel. See
+[Secrets](secrets.md), [Security model](security.md), and [Configuration](configuration.md) for the
+related contracts.

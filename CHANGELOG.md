@@ -51,6 +51,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   redaction, and fail-fast behavior; latest compatible `clap`, `serde`, `toml`, `thiserror`, `url`,
   `tracing`, and `tracing-subscriber` dependencies with `tempfile` as a dev-dependency; example
   `config/ghost-link.example.toml` and `docs/configuration.md`.
+- Phase 1.2 sandbox templates and dev-sandbox verification: `deploy/opencode/opencode.json` (OpenCode
+  2.7.0 baseline permissions including `*.env` and `*.env.*` read deny, `ask` on edit/shell,
+  `git status *` allow, `git push *` deny, `external_directory`/`opencode_api`/`execute` deny; no
+  secrets or provider config); `deploy/systemd/ghost-linkd.service` (`ghostlink` user, config,
+  `StateDirectory`, `LoadCredential=` wiring for daemon secrets, hardening; runtime credential
+  loading remains Phase 1.3); `deploy/systemd/opencode.service` (`agent` user, isolated HOME/XDG,
+  `/usr/local/bin/opencode serve --hostname 127.0.0.1 --port 4096` without `--auto`, password via
+  `LoadCredential=`, `InaccessiblePaths` for daemon paths, hardening); root-free
+  `scripts/isolation-check.sh` bubblewrap dev smoke test; `docs/isolation.md` production isolation
+  and provisioning/verification guide; `docs/isolation/2026-12-29-bubblewrap-sandbox.md` report
+  (bubblewrap smoke test 9/9 and live OpenCode 2.7.0 baseline 15/15, including `execute` deny
+  end-to-end and `opencode_api` deny). Gate G1 remains open pending target-host OS-user/ACL/systemd
+  verification and credentials.
 
 ### Changed
 
@@ -75,3 +88,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Updated `README.md`, `docs/README.md`, `docs/secrets.md`, `docs/roadmap.md`, `.env.example`,
   `scripts/check-repo.sh`, `STATE.md`, and `NEXT.md` for the Phase 1.1 configuration and logging
   completion; Phase 1.2 (agent sandbox and isolation checks) is next.
+- Updated the OpenCode permission baseline in `docs/security.md` with `*.env.*` deny and dev-sandbox
+  verification notes; aligned `docs/secrets.md` credential paths with the `credentials/`
+  subdirectories and systemd unit templates; updated `docs/roadmap.md`, `README.md`,
+  `docs/README.md`, `CONTRIBUTING.md`, `scripts/check-repo.sh`, `STATE.md`, `NEXT.md` for Phase 1.2;
+  Phase 1.2 dev sandbox is complete, while target-host OS-user/ACL/systemd verification and Gate G1
+  remain pending, and Phase 2.1 is the next code step.

@@ -65,33 +65,47 @@ gitleaks git --config .gitleaks.toml --redact --verbose .
 
 ## Production delivery with systemd
 
-Store credential files outside the repository, for example:
+Store credential files outside the repository in root-only credential directories, separate from the
+non-secret configuration:
 
 ```text
-/etc/ghostlink/                  root:root  0700
-├── telegram_bot_token           root:root  0600
-└── opencode_password            root:root  0600
+/etc/ghostlink/                           root:ghostlink  0750
+├── ghost-link.toml                       root:ghostlink  0640
+└── credentials/                          root:root       0700
+    ├── telegram_bot_token                root:root       0600
+    └── opencode_password                 root:root       0600
+
+/etc/opencode/                            root:root       0755
+├── opencode.json                         root:root       0644
+└── credentials/                          root:root       0700
+    └── opencode_password                 root:root       0600
 ```
 
-Reference them from the `ghost-linkd` service unit:
+Reference the daemon credentials from the `ghost-linkd` service unit template
+([`deploy/systemd/ghost-linkd.service`](../deploy/systemd/ghost-linkd.service)):
 
 ```ini
 [Service]
 User=ghostlink
 Group=ghostlink
-LoadCredential=telegram_bot_token:/etc/ghostlink/telegram_bot_token
-LoadCredential=opencode_password:/etc/ghostlink/opencode_password
+LoadCredential=telegram_bot_token:/etc/ghostlink/credentials/telegram_bot_token
+LoadCredential=opencode_password:/etc/ghostlink/credentials/opencode_password
 ```
 
 systemd reads these files as root and exposes read-only copies to the service under
-`$CREDENTIALS_DIRECTORY`, readable only by the service user. `ghost-linkd` reads
+`$CREDENTIALS_DIRECTORY`, readable only by the service user. The planned runtime reads
 `$CREDENTIALS_DIRECTORY/telegram_bot_token` and `$CREDENTIALS_DIRECTORY/opencode_password`; it does
-not read `/etc/ghostlink` directly and never logs the values.
+not read the root-only credential files directly and never logs the values. Credential loading is
+not implemented in the Rust daemon yet (Phase 1.3), so the unit template keeps the `LoadCredential=`
+lines while the files must already exist before systemd starts the unit.
 
-The OpenCode service runs as a **different** OS user and must not be able to read
-`/etc/ghostlink`, the daemon's credential directory, or the daemon's environment. Use a separate
-OpenCode password file owned by the agent user (or OpenCode's own credential mechanism) to start
-`opencode serve`.
+The OpenCode service runs as a **different** OS user and must not be able to read `/etc/ghostlink`,
+the daemon's credential directory, or the daemon's environment. The
+[`deploy/systemd/opencode.service`](../deploy/systemd/opencode.service) template wires its own
+credential source `/etc/opencode/credentials/opencode_password` into `OPENCODE_PASSWORD` through
+`LoadCredential=` and hides `/etc/ghostlink` and `/var/lib/ghostlink`; the password value must match
+the daemon's `opencode_password` credential and both copies must be rotated together. The production
+layout and provisioning commands are documented in [Isolation](isolation.md).
 
 Non-secret configuration (allowlist, project list, backend URL, timeouts) lives in the TOML file
 documented in [Configuration](configuration.md) and

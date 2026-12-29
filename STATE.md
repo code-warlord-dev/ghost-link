@@ -1,9 +1,11 @@
 # STATE — GhostLink
 
 Обновлено: 2026-12-29
-Текущий этап: Phase 1.1 завершён; следующий — Phase 1.2 (agent sandbox + isolation-check).
-Статус проекта: pre-alpha; Cargo workspace, fail-fast TOML-конфигурация и редактируемое логирование
-готовы; runtime-цикл демона ещё не реализован; решения D1–D4 приняты.
+Текущий этап: Phase 1.2 — dev-песочница bubblewrap, deploy-шаблоны и baseline permissions проверены;
+target-host OS-user/Gate G1 verification ожидает хост с root; следующий кодовый шаг — Phase 2.1.
+Статус проекта: pre-alpha; Cargo workspace, fail-fast TOML-конфигурация, редактируемое логирование,
+deploy-шаблоны sandbox/OpenCode/systemd и проверка baseline permissions в bubblewrap готовы;
+runtime-цикл демона ещё не реализован; решения D1–D4 приняты.
 
 ## Сейчас
 
@@ -12,52 +14,82 @@
   последний стабильный Rust (1.101.0), `unsafe_code = "forbid"`. В CI job `Rust checks`:
   `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`,
   `cargo test --workspace --all-features --locked`, `cargo deny check` (cargo-deny 0.22.3).
-- `Cargo.lock` закоммичен; `deny.toml` не менялся и проходит `cargo deny check`. В `ghost-linkd`
-  добавлены последние совместимые зависимости: `clap` 4.6.10 (`derive`, `env`), `serde` 1.0.230
-  (`derive`), `toml` 1.2.3, `thiserror` 2.0.27, `url` 2.5.9 (`serde`), `tracing` 0.1.45,
-  `tracing-subscriber` 0.3.24 (`env-filter`, `fmt`), path-зависимость `ghost-link-core`, dev-зависимость
-  `tempfile` 3.27.0. `ghost-link-core` остаётся без внешних зависимостей.
-- Конфигурация (`crates/ghost-linkd/src/config.rs`): строгая TOML-схема с `deny_unknown_fields`;
-  `telegram.allowed_user_ids` (непустой, уникальные, > 0), `opencode.url` (только `http`/`https`,
-  loopback `localhost`/`127.0.0.0/8`/`::1`, без credentials/query/fragment/пути, нормализуется с
-  путём `/`), `projects` (непустой map имён 1–64 символов без пробелов и control-символов на
-  абсолютные существующие каталоги, не файлы и не `/`), опциональные `timeouts` (по умолчанию
-  15/300/300 секунд, каждое значение > 0). `ConfigError` (thiserror) не раскрывает URL с
-  credentials, пути проектов, ID allowlist и содержимое конфига; `Config::load` добавляет путь
-  файла, `Config::from_toml_str` доступен для тестов.
-- CLI (`crates/ghost-linkd/src/main.rs`): `clap` с `--config <PATH>` (fallback `GHOSTLINK_CONFIG`) и
-  `--check-config`; при ошибке конфигурации логирует безопасное сообщение и завершается с ненулевым
-  кодом; при успехе логирует сводку и явно сообщает, что runtime-цикл не реализован (Phase 2+).
-- Логирование (`crates/ghost-linkd/src/logging.rs`): `tracing-subscriber` пишет в `stderr` с
-  отключёнными ANSI, фильтр из `RUST_LOG` при валидном значении иначе `info`; `log_loaded_config`
-  выводит только количества allowlist/проектов, host/port backend и таймауты — без ID, путей,
-  полного URL, секретов и текста сообщений.
-- `Redacted<T>` (`crates/ghost-link-core/src/redact.rs`, реэкспорт из `lib.rs`): `Debug`/`Display`
-  всегда печатают `[REDACTED]`, доступ к значению только через `expose_secret()`, без `Serialize`
-  и без внешних зависимостей `ghost-link-core`.
-- Тесты: 37 (29 unit в `ghost-linkd` для конфигурации и логирования, 4 CLI integration в
-  `crates/ghost-linkd/tests/cli.rs`, 3 unit + 1 doctest в `ghost-link-core`); покрывают defaults,
-  unknown/missing поля, allowlist, loopback/не-loopback URL, редактирование credentials, проекты,
-  таймауты, `Redacted<T>` и отсутствие утечек в логах.
-- Пример конфигурации `config/ghost-link.example.toml` (только плейсхолдеры) и документация
-  `docs/configuration.md`; обновлены `README.md`, `docs/README.md`, `docs/secrets.md`,
-  `docs/roadmap.md`, `.env.example`, `scripts/check-repo.sh`, `STATE.md`, `NEXT.md`, `CHANGELOG.md`.
-- Live-ruleset `Protect main` (ID `30784027`) без bypass, strict; 5 обязательных контекстов:
-  `Repository hygiene`, `Markdown lint`, `Secret scan`, `PR title`, `Rust checks`. Phase 0 закрыт
-  (Gate G0): API spike OpenCode 2.7.0 и 36 санитизированных фикстур в
-  `docs/spikes/2026-12-29-opencode-v2.7.0-api/`.
+- Конфигурация (`crates/ghost-linkd/src/config.rs`), CLI (`--config`, `--check-config`), логирование
+  (`tracing`, `RUST_LOG`, безопасная сводка), `Redacted<T>` — без изменений в Phase 1.2; 37 тестов
+  Phase 1.1 остаются в силе.
+- Phase 1.2 (dev-часть) завершена:
+  - `deploy/opencode/opencode.json` — production baseline permissions OpenCode 2.7.0 без секретов и
+    provider-настроек: `read *` allow, `read *.env` deny, `read *.env.*` deny, `edit *` ask,
+    `shell *` ask, `shell git status *` allow, `shell git push *` deny, `external_directory` deny,
+    `opencode_api` deny, `execute` deny.
+  - `deploy/systemd/ghost-linkd.service` — unit-шаблон демона: `User/Group=ghostlink`,
+    `ExecStart=/usr/local/bin/ghost-linkd --config /etc/ghostlink/ghost-link.toml`,
+    `Restart=on-failure`, `StateDirectory=ghostlink`, `StateDirectoryMode=0700`, `UMask=0077`,
+    `LoadCredential=` для `telegram_bot_token` и `opencode_password` (пути
+    `/etc/ghostlink/credentials/...`; runtime пока не читает credentials — Phase 1.3), hardening
+    (`NoNewPrivileges`, `PrivateTmp`, `PrivateDevices`, `ProtectSystem=strict`, `ProtectHome`,
+    kernel/cgroup protections, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`,
+    `RestrictSUIDSGID`, `LockPersonality`, пустые capabilities).
+  - `deploy/systemd/opencode.service` — unit-шаблон агента: `User/Group=agent`,
+    `WorkingDirectory=/var/lib/opencode`, `StateDirectory=opencode` (0700), изолированные
+    HOME/XDG (`HOME=/var/lib/opencode`, `XDG_CONFIG_HOME=/etc/opencode` и др.),
+    `ExecStart=/bin/sh -c '... exec /usr/local/bin/opencode serve --hostname 127.0.0.1 --port 4096'`
+    без `--auto`, пароль через `LoadCredential=opencode_password:/etc/opencode/credentials/opencode_password`
+    в `OPENCODE_PASSWORD` (экранирование `$$`, `set -eu`, без command injection), hardening
+    (`NoNewPrivileges`, `PrivateTmp`, `PrivateDevices`, `ProtectSystem=full`,
+    `InaccessiblePaths=/etc/ghostlink /var/lib/ghostlink`, kernel/cgroup protections,
+    `RestrictAddressFamilies`, `RestrictSUIDSGID`, `LockPersonality`, пустые capabilities; без
+    `ProtectHome`, чтобы проекты в `/home` оставались доступны по ACL).
+  - `scripts/isolation-check.sh` — root-free bubblewrap smoke test (dev-only): создаёт временные
+    каталоги через `mktemp -d`, монтирует только разрешённый проект `/mnt/project` и синтетический
+    agent-home `/mnt/agent-home`, скрывает `/home`, `/root`, `/tmp`, `/var`, `/opt`, `/srv`; 9/9
+    проверок PASS локально (identity 65534 ≠ host UID, чтение/запись проекта, agent-home, скрытые
+    fake credentials/sibling/host home/host scratch, read-only `/etc` и `/usr`).
+  - `docs/isolation.md` — production-модель изоляции (OS-пользователи, раскладка ФС и права,
+    systemd units, ACL, provisioning-команды для root, target-host процедура проверки, Gate G1).
+  - `docs/isolation/2026-12-29-bubblewrap-sandbox.md` — отчёт о dev-проверке: 9/9 bubblewrap
+    проверок и 15/15 live-проверок OpenCode 2.7.0 в bubblewrap с mock provider (порты
+    14098/14099, test-only пароль, без реальных секретов/проектов). Подтверждены: `/api/info`
+    (401 без/с неверным auth, 200 JSON v2.7.0), эффективная политика `build` через
+    `/api/agent?location[directory]=...` (baseline-блок из 10 правил добавляется после встроенных;
+    last-match), `shell` ask с полной командой в `resources[0]` и `save`, `git status` allow,
+    `git push` deny без запроса, `.env` и `.env.local` read deny без утечки содержимого, README
+    allow, `external_directory` deny, одобренный `shell cat` скрытого daemon-credential падает
+    внутри bwrap (файл отсутствует), `edit` ask до изменения файла, `execute` deny end-to-end
+    (инструмент не рекламируется модели, принудительный вызов → `No tool named "execute" is
+    currently available`, без permission-запроса), `opencode_api` deny (в scratch-сессии с
+    временным `execute` allow: `Permission denied: opencode_api`), сохранённых правил нет.
+  - `docs/security.md` — в baseline добавлен `*.env.*` deny и ссылки на dev-проверку;
+    `docs/secrets.md` — пути credential-файлов приведены к `credentials/`; обновлены
+    `docs/roadmap.md`, `README.md`, `docs/README.md`, `CONTRIBUTING.md`, `scripts/check-repo.sh`.
+- Ограничения Phase 1.2: на dev-хосте нет root/passwordless sudo; настоящие OS-пользователи
+  `ghostlink`/`agent`, ACL, запуск systemd units, `LoadCredential=` и target-host read-тесты не
+  проверены. Bubblewrap в dev-режиме маппит host UID в 65534 в user namespace на том же ядре — это
+  mount/user-namespace изоляция, а не отдельные реальные OS-аккаунты.
+- Проверки: `./scripts/isolation-check.sh` — 9/9 PASS; live OpenCode harness — 15/15 PASS;
+  `systemd-analyze verify deploy/systemd/opencode.service` — exit 0;
+  `systemd-analyze verify deploy/systemd/ghost-linkd.service` — только ожидаемое предупреждение об
+  отсутствующем `/usr/local/bin/ghost-linkd` (синтаксис OK); shell-фрагмент `ExecStart` проверен
+  отдельно (пароль экспортируется, отсутствие credential → exit 1); `./scripts/check-repo.sh`,
+  `python3 scripts/check-config.py`, markdownlint и gitleaks — см. PR CI.
 
 ## Последний значимый шаг
 
-- 2026-12-29 — Phase 1.1 завершён: fail-fast TOML-конфигурация, CLI `--check-config`, `Redacted<T>`,
-  редактируемое `tracing`-логирование, тесты и документация
-  ([Issue #11](https://github.com/code-warlord-dev/ghost-link/issues/11),
-  [PR #12](https://github.com/code-warlord-dev/ghost-link/pull/12)); обновлены roadmap, README,
-  docs/secrets, STATE, NEXT и CHANGELOG.
+- 2026-12-29 — Phase 1.2 (dev-часть): добавлены deploy-шаблоны OpenCode baseline и systemd units,
+  `scripts/isolation-check.sh`, `docs/isolation.md`, отчёт о bubblewrap-проверке, обновлены
+  security/secrets/roadmap/README/state
+  ([Issue #13](https://github.com/code-warlord-dev/ghost-link/issues/13),
+  [PR #14](https://github.com/code-warlord-dev/ghost-link/pull/14)); Gate G1 остаётся открыт до
+  проверки на целевом хосте.
 
 ## Блокеры
 
-- Нет.
+- Gate G1 требует целевой хост с root/sudo: создать `ghostlink`/`agent`, выдать ACL только на
+  разрешённые проекты, установить и запустить systemd units, проверить `LoadCredential=` и
+  target-host read-тесты (см. `docs/isolation.md`).
+- Phase 1.3 требует тестовый Telegram-бот токен и реальные/тестовые credentials на целевом хосте
+  для проверки доставки через `LoadCredential=`; без них кодовые шаги Phase 2.1/2.2 можно вести
+  независимо.
 
 ## Открытые решения
 

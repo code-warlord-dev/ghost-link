@@ -142,6 +142,9 @@ npx --yes markdownlint-cli2@0.25.0
 
 # Secret scan (optional locally; always runs in CI)
 gitleaks git --config .gitleaks.toml --redact --verbose .
+
+# Optional Linux-only bubblewrap isolation smoke test (not part of required CI)
+./scripts/isolation-check.sh
 ```
 
 Rust checks are mandatory as well. The workspace crates live under `crates/`

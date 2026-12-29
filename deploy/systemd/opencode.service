@@ -1,0 +1,83 @@
+# OpenCode agent server systemd unit template.
+#
+# Deployment-specific placeholders (see docs/isolation.md):
+#   - OS user/group: agent:agent
+#   - Binary:        /usr/local/bin/opencode (pinned v2.7.0 verified by SHA256)
+#   - Global config: /etc/opencode/opencode.json (root:root, mode 0644;
+#                    copy of deploy/opencode/opencode.json merged with the
+#                    trusted non-secret model/provider settings; never relax
+#                    the permission baseline)
+#   - Password file: /etc/opencode/credentials/opencode_password
+#                    (root:root, mode 0600; credentials directory 0700
+#                    root:root; read by systemd as root)
+#   - State/home:    /var/lib/opencode (owned agent:agent, mode 0700)
+#
+# Copy this file to /etc/systemd/system/opencode.service after provisioning
+# the user, binary, config, and password file. The password file must exist
+# before the unit is started. Never add --auto: edits and shell commands stay
+# behind the OpenCode permission rules and Telegram confirmations.
+#
+# Project directories are NOT granted by this unit. Grant the agent user access
+# only to the trusted project directories listed in GhostLink's TOML config via
+# filesystem ownership/ACLs (for example setfacl -R -m u:agent:rwX <project>),
+# or add explicit ReadWritePaths= lines once the target layout is known. The
+# unit deliberately does not hardcode placeholder project paths.
+
+[Unit]
+Description=OpenCode agent server for GhostLink
+Documentation=https://github.com/code-warlord-dev/ghost-link/blob/main/docs/isolation.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agent
+Group=agent
+WorkingDirectory=/var/lib/opencode
+
+# Isolated XDG/HOME layout. Configuration lives in /etc/opencode and is
+# read-only under ProtectSystem=full; data, state, and cache live in the
+# service-owned StateDirectory.
+Environment=HOME=/var/lib/opencode
+Environment=XDG_CONFIG_HOME=/etc/opencode
+Environment=XDG_DATA_HOME=/var/lib/opencode/data
+Environment=XDG_STATE_HOME=/var/lib/opencode/state
+Environment=XDG_CACHE_HOME=/var/lib/opencode/cache
+
+# systemd reads the password file as root and exposes a read-only copy under
+# $CREDENTIALS_DIRECTORY, readable only by this service. The inline shell reads
+# it into OPENCODE_PASSWORD without putting the secret on the command line.
+# "$$" defers variable expansion to /bin/sh; "set -eu" stops the service if the
+# credential file is missing instead of starting without a password.
+LoadCredential=opencode_password:/etc/opencode/credentials/opencode_password
+ExecStart=/bin/sh -c 'set -eu; OPENCODE_PASSWORD="$(cat "$${CREDENTIALS_DIRECTORY}/opencode_password")"; export OPENCODE_PASSWORD; exec /usr/local/bin/opencode serve --hostname 127.0.0.1 --port 4096'
+Restart=on-failure
+RestartSec=5
+
+# Runtime state (data, state, cache) under /var/lib/opencode, owned
+# agent:agent with mode 0700.
+StateDirectory=opencode
+StateDirectoryMode=0700
+
+# Hardening: the agent may read its own config/credential and write only where
+# OS permissions/ACLs allow. Daemon configuration, credentials, and state are
+# masked explicitly. ProtectHome is intentionally not enabled because projects
+# may live under /home; host home directories remain protected by OS users and
+# ACLs, not by this unit. ProtectSystem=full keeps /usr, /boot, and /etc
+# read-only while leaving project directories writable if permissions allow.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+InaccessiblePaths=/etc/ghostlink /var/lib/ghostlink
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

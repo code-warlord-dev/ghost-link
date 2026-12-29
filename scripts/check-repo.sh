@@ -46,14 +46,20 @@ required_files=(
   .github/workflows/ci.yml
   .github/rulesets/main.json
   .github/rulesets/release-tags.json
+  deploy/opencode/opencode.json
+  deploy/systemd/ghost-linkd.service
+  deploy/systemd/opencode.service
   docs/architecture.md
   docs/configuration.md
+  docs/isolation.md
+  docs/isolation/2026-12-29-bubblewrap-sandbox.md
   docs/roadmap.md
   docs/security.md
   docs/secrets.md
   scripts/check-config.py
   scripts/check-repo.sh
   scripts/check-pr-title.sh
+  scripts/isolation-check.sh
 )
 
 for file in "${required_files[@]}"; do

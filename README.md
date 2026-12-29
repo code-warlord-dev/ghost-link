@@ -20,8 +20,9 @@
 
 > [!NOTE]
 > **Pre-alpha.** Repository governance, security baseline, documentation, CI, fail-fast
-> configuration, and redacted logging are in place. The runtime loop is not implemented yet. See
-> [the roadmap](docs/roadmap.md) for what comes next.
+> configuration, redacted logging, and sandbox templates with bubblewrap dev-sandbox checks are in
+> place. The runtime loop is not implemented yet. See [the roadmap](docs/roadmap.md) for what comes
+> next.
 
 **GhostLink** puts a local [OpenCode](https://opencode.ai/) coding agent behind a private Telegram bot.
 The daemon runs on your laptop, talks to Telegram using **outbound-only long polling**, and exposes no
@@ -112,7 +113,7 @@ vulnerability is covered by [SECURITY.md](SECURITY.md).
 | --- | --- | --- |
 | **Bootstrap** | Repository, governance, CI baseline, security hygiene, agent workspace. | Done |
 | **0. Research & decisions** | Decisions D1–D4 accepted (ADR-0002–0005); OpenCode 2.7.0 API spike and sanitized fixtures. | Done — D1–D4 accepted; OpenCode 2.7.0 API spike and fixtures published (Gate G0 closed) |
-| **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | In progress — workspace, config, logging done; sandbox next |
+| **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | In progress — dev sandbox (bwrap) + templates done; target-host OS-user verification and secrets pending |
 | **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | Planned |
 | **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | Planned |
 | **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Planned |
@@ -130,8 +131,10 @@ criteria are in [Roadmap](docs/roadmap.md).
 assets/             Logo and visual assets
 config/             Example TOML configuration (non-secret settings)
 crates/             Rust workspace crates (core, tg, opencode, store, ghost-linkd)
-docs/               Architecture, roadmap, security, secrets, ADRs, source planning notes
-scripts/            Local checks reused by CI
+deploy/             OpenCode permission baseline and systemd unit templates
+docs/               Architecture, roadmap, security, isolation, secrets, ADRs, source notes
+docs/isolation/     Isolation verification reports (bubblewrap dev sandbox)
+scripts/            Local checks reused by CI (including isolation-check.sh)
 .githooks/          Pre-commit secret and file guard
 AGENTS.md           Orchestrator rules (Russian)
 STATE.md / NEXT.md  Current working state and next 1-3 steps (Russian)
@@ -149,6 +152,7 @@ deny.toml           cargo-deny policy for advisories, bans, licenses, and source
 | [Roadmap](docs/roadmap.md) | Phases, gates, and definition of done. |
 | [Security model](docs/security.md) | Assets, trust boundaries, threats, and invariants. |
 | [Configuration](docs/configuration.md) | TOML schema, validation rules, CLI usage, logging policy, secret separation. |
+| [Isolation](docs/isolation.md) | OS users, filesystem layout, systemd units, ACLs, target-host verification, Gate G1. |
 | [Secrets](docs/secrets.md) | How credentials are stored, delivered, rotated, and redacted. |
 | [Repository settings](docs/repository-settings.md) | Rulesets, required checks, merge policy, labels, security features. |
 | [ADRs](docs/adr/README.md) | Accepted decisions and the template for new records. |
