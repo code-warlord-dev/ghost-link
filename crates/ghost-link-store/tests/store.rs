@@ -2282,6 +2282,87 @@ fn invalidate_permission_actions_by_session_and_request_clears_only_permission_k
 }
 
 #[test]
+fn invalidate_single_permission_action_checks_kind_session_and_one_time() {
+    const PERM_A: &str = "77777777777777777777777777777771";
+    const PERM_B: &str = "77777777777777777777777777777772";
+    const BUSY: &str = "77777777777777777777777777777773";
+    let store = Store::open_in_memory().expect("open store");
+    store
+        .create_pending_action(&permission_choice_action(
+            PERM_A,
+            "ses_s1",
+            "per_target",
+            2_000,
+        ))
+        .expect("perm a");
+    store
+        .create_pending_action(&permission_choice_action(
+            PERM_B, "ses_s1", "per_keep", 2_000,
+        ))
+        .expect("perm b");
+    let mut busy = pending_action(BUSY, CHAT_ID, ALLOWED_ID, 2_000);
+    busy.session_id = Some("ses_s1".to_owned());
+    store.create_pending_action(&busy).expect("busy");
+
+    assert!(
+        store
+            .invalidate_pending_permission_action_for_session(PERM_A, "ses_other", 1_500)
+            .expect("wrong session")
+            .is_none()
+    );
+    assert!(
+        store
+            .invalidate_pending_permission_action_for_session(BUSY, "ses_s1", 1_500)
+            .expect("busy kind")
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .get_pending_action(PERM_A)
+            .expect("get")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    let invalidated = store
+        .invalidate_pending_permission_action_for_session(PERM_A, "ses_s1", 1_600)
+        .expect("invalidate")
+        .expect("consumed");
+    assert_eq!(invalidated.key, PERM_A);
+    assert_eq!(invalidated.consumed_at, Some(1_600));
+    assert!(
+        store
+            .invalidate_pending_permission_action_for_session(PERM_A, "ses_s1", 1_700)
+            .expect("second invalidate")
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .get_pending_action(PERM_B)
+            .expect("get b")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    assert_eq!(
+        store
+            .get_pending_action(BUSY)
+            .expect("get busy")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    assert!(matches!(
+        store.invalidate_pending_permission_action_for_session("   ", "ses_s1", 1_800),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.invalidate_pending_permission_action_for_session(PERM_B, "   ", 1_800),
+        Err(StoreError::InvalidInput(_))
+    ));
+}
+
+#[test]
 fn claim_expired_permission_action_consumes_session_siblings_atomically() {
     const PERM_A: &str = "99999999999999999999999999999991";
     const PERM_B: &str = "99999999999999999999999999999992";

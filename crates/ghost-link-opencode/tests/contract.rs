@@ -360,6 +360,27 @@ fn form_detail_pending_fixture_parses_form_info_with_state() {
 }
 
 #[test]
+fn form_list_items_tolerate_unknown_fields_and_optional_state() {
+    let mut without_state = fixture_json("form-created.json")["data"]["form"].clone();
+    without_state["unknown"] = json!({ "future": true });
+    without_state["fields"][0]["unknownField"] = json!("ignored");
+    without_state["fields"][0]["options"][0]["unknownOption"] = json!(123);
+    let mut with_state = fixture_json("form-detail-pending.json")["data"].clone();
+    with_state["unknown"] = json!([]);
+    let forms: Vec<FormInfo> =
+        serde_json::from_value(json!([without_state, with_state])).expect("decode form list");
+    assert_eq!(forms.len(), 2);
+    assert_eq!(forms[0].id, "frm_test_001");
+    assert_eq!(forms[0].session_id, "ses_form_1");
+    assert!(forms[0].state.is_none());
+    assert_eq!(forms[0].fields[0].options.len(), 2);
+    assert_eq!(
+        forms[1].state.as_ref().map(|state| state.status.as_str()),
+        Some("pending")
+    );
+}
+
+#[test]
 fn form_replied_and_cancelled_fixtures_decode_typed_events() {
     let replied_event: ServerEvent = parse_fixture("form-replied.json");
     assert_eq!(replied_event.kind, "form.replied");

@@ -22,9 +22,9 @@ use url::{Host, Url};
 use crate::error::OpencodeError;
 use crate::sse::EventStream;
 use crate::types::{
-    CreateSessionRequest, InterruptResult, ModelInfo, ModelRef, PINNED_OPENCODE_VERSION,
-    PermissionDecision, PromptInboxItem, PromptRequest, SavedPermission, ServerInfo, Session,
-    SessionInfo, SessionMessage,
+    CreateSessionRequest, FormInfo, InterruptResult, ModelInfo, ModelRef, PINNED_OPENCODE_VERSION,
+    PermissionDecision, PermissionRequest, PromptInboxItem, PromptRequest, SavedPermission,
+    ServerInfo, Session, SessionInfo, SessionMessage,
 };
 
 const USERNAME: &str = "opencode";
@@ -309,6 +309,76 @@ impl OpencodeClient {
         {
             return Err(OpencodeError::InvalidResponse(
                 "GET /api/session/{id}/message returned a message with an empty id".to_owned(),
+            ));
+        }
+        Ok(envelope.data)
+    }
+
+    /// Lists pending permission requests for a session with
+    /// `GET /api/session/{id}/permission`.
+    ///
+    /// Returns the `data` array of `Permission.Request` objects. Every entry
+    /// must have a non-empty request ID and match the requested session ID;
+    /// unknown optional fields are ignored. This performs exactly one HTTP
+    /// request and never retries.
+    pub async fn session_permissions(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<PermissionRequest>, OpencodeError> {
+        ensure_safe_session_id(session_id)?;
+        let url = self.endpoint_url(&["api", "session", session_id, "permission"], &[])?;
+        let result: Result<DataEnvelope<Vec<PermissionRequest>>, OpencodeError> =
+            self.send_json(self.auth(self.http.get(url))).await;
+        let envelope = result.map_err(|error| scrub_strings_from_error(error, &[session_id]))?;
+        if envelope
+            .data
+            .iter()
+            .any(|request| request.id.trim().is_empty())
+        {
+            return Err(OpencodeError::InvalidResponse(
+                "GET /api/session/{id}/permission returned a request with an empty id".to_owned(),
+            ));
+        }
+        if envelope
+            .data
+            .iter()
+            .any(|request| request.session_id != session_id)
+        {
+            return Err(OpencodeError::InvalidResponse(
+                "GET /api/session/{id}/permission returned a mismatched session id".to_owned(),
+            ));
+        }
+        Ok(envelope.data)
+    }
+
+    /// Lists pending forms for a session with `GET /api/session/{id}/form`.
+    ///
+    /// Returns the `data` array of `Form.Info` objects. Every entry must have a
+    /// safe non-empty form ID and match the requested session ID. Unknown
+    /// fields and an absent or present optional `state` are tolerated. This
+    /// performs exactly one HTTP request and never retries.
+    pub async fn session_forms(&self, session_id: &str) -> Result<Vec<FormInfo>, OpencodeError> {
+        ensure_safe_session_id(session_id)?;
+        let url = self.endpoint_url(&["api", "session", session_id, "form"], &[])?;
+        let result: Result<DataEnvelope<Vec<FormInfo>>, OpencodeError> =
+            self.send_json(self.auth(self.http.get(url))).await;
+        let envelope = result.map_err(|error| scrub_strings_from_error(error, &[session_id]))?;
+        if envelope
+            .data
+            .iter()
+            .any(|form| !is_valid_session_id(&form.id))
+        {
+            return Err(OpencodeError::InvalidResponse(
+                "GET /api/session/{id}/form returned a form with an invalid id".to_owned(),
+            ));
+        }
+        if envelope
+            .data
+            .iter()
+            .any(|form| form.session_id != session_id)
+        {
+            return Err(OpencodeError::InvalidResponse(
+                "GET /api/session/{id}/form returned a mismatched session id".to_owned(),
             ));
         }
         Ok(envelope.data)

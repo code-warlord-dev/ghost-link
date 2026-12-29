@@ -1,26 +1,26 @@
 # Roadmap
 
-> **Current stage:** **Phase 4.3a complete (2026-12-30, mock-tested) — recovery part 1: stale
-> Telegram update confirmation and >24-hour offline gap reporting.**
-> Schema v8 adds `runtime_state` (small numeric markers, including `last_poll_at`), via stepwise
-> v7→v8 migration preserving all rows. Admitted messages older than `timeouts.stale_message_secs`
-> (strictly `message.date` age; future timestamps are fresh) are never executed silently: the bot
-> shows the full original message (escaped HTML, or a `stale-message-<short>.txt` document before
-> buttons when long) with one-time TTL Send anyway / Discard buttons backed by a durable
-> `stale_message` pending action; confirmation dispatches once through the normal fresh path
-> (commands and plain text, including current busy/queue and free-text form state), discard makes no
-> backend change, and expired/wrong-user/group/replayed callbacks never execute. After a successful
-> poll following an offline gap >24 hours, the poller reports once per incident to allowlisted
-> private chats through the durable outbox (deduplicated with a per-incident key) that Telegram may
-> have dropped updates; first start, gaps <=24 hours, and failed polls do not report or update
-> `last_poll_at`. Phase 4.2 remains complete (schema v7 durable outbox with normalized 429
-> `retry_after`, bounded network/5xx backoff+jitter, startup recovery, HTML/document fallbacks, and
-> final-answer dedupe; interactive UI stays direct/ephemeral) and Phase 4.1 streaming drafts remain
-> as implemented. Remaining: **Phase 4.3.1** reconciliation of open confirmations with OpenCode
-> (pending permissions/forms on reconnect/startup, invalidation/UI recovery); Phase 4.4
-> laptop/systemd operations; native draft Stop (`can_stop` / `stopped_message_generation`, Phase
-> 3.3); and Gate G4. The target host remains on `33445d4`/schema v6 and has not been redeployed
-> with Phase 4.1–4.3a. Phase 3.4 (trusted work context and models) and its live
+> **Current stage:** **Phase 4.3 complete (2026-12-30, mock-tested) — recovery: stale Telegram
+> updates, long offline gaps, and open-confirmation reconciliation.**
+> Phase 4.3a (schema v8 `runtime_state`, strict stale `message.date` confirmation with full
+> content/document before one-time TTL Send anyway / Discard, and >24-hour offline gap notice
+> through the durable outbox once per incident) remains implemented as described below. Phase
+> 4.3.1 adds startup/SSE-reconnect reconciliation of open OpenCode confirmations: single-attempt
+> session-scoped `GET /api/session/{id}/permission` and `/form` reads for relevant safe-ID
+> sessions (active runs, local pending permission actions, active forms; deduplicated and capped
+> at 64), fail-safe per session on any read error/malformed response (keep local UI/state, static
+> logs, no automatic decisions), stale local permission actions/active forms absent server-side
+> invalidated locally with expiry tasks aborted and keyboards removed without backend
+> decision/cancel calls, server-pending entries unknown locally recovered through the normal full
+> escaped UI/document-before-buttons/TTL/fail-closed flow, and local progress/Always/siblings/
+> submitting/terminal semantics preserved with no duplicate UI or backend decisions. Phase 4.2
+> remains complete (schema v7 durable outbox with normalized 429 `retry_after`, bounded
+> network/5xx backoff+jitter, startup recovery, HTML/document fallbacks, and final-answer dedupe;
+> interactive UI stays direct/ephemeral) and Phase 4.1 streaming drafts remain as implemented.
+> Schema remains v8 (Phase 4.3.1 adds no migration). Remaining: **Phase 4.4** laptop/systemd
+> operations; native draft Stop (`can_stop` / `stopped_message_generation`, Phase 3.3); and Gate
+> G4. The target host remains on `33445d4`/schema v6 and has not been redeployed with Phase
+> 4.1–4.3.1. Phase 3.4 (trusted work context and models) and its live
 > redeploy were completed on 2026-12-29: `/projects`, `/project <name>`, `/sessions`,
 > `/resume <session-id>`, `/models`, `/model <provider/model>`, selected-project `/new` and
 > auto-create sessions, richer `/status` with project/session/model and pending counts, SQLite
@@ -29,7 +29,7 @@
 > from v3 to v6 preserving all rows, and a startup smoke with OpenCode 2.7.0 and the loopback mock
 > provider passed; see the [live redeploy report](isolation/2026-12-29-live-redeploy-3.4.md). The
 > temporary stack was stopped after the smoke, both units remain disabled at boot, and the host
-> has not yet been redeployed with Phase 4.1/4.2/4.3a (host remains `33445d4`, schema v6). Interactive
+> has not yet been redeployed with Phase 4.1/4.2/4.3a/4.3.1 (host remains `33445d4`, schema v6). Interactive
 > owner-driven live Telegram smoke (permissions/forms/context/models/streaming/outbox/stale/gap),
 > replacing the mock provider with a real trusted provider, and test credentials/rotation and
 > unit-enablement decisions remain open production-readiness items. Phase 3.3 basic cancellation
@@ -105,7 +105,7 @@
 | 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | Done — Gate G1 closed; Phase 1.3 live bot run passed (mock OpenCode provider); replace mock provider before production |
 | 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | Done — Phase 2.1–2.4 complete (dialogue, busy controls/queue/`/cancel`, formatted output/documents; mock-tested) |
 | 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | In progress — Phase 3.1 permissions, Phase 3.2 forms/questions, and Phase 3.4 trusted project/session/model context done; target-host redeploy to `33445d4` and schema v6 startup smoke passed with mock provider (temporary stack stopped; interactive smoke pending); Phase 3.3 native Stop support pending; Phase 4.1 streaming drafts and Phase 4.2 outbox done |
-| 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | In progress — Phase 4.1 streaming drafts, Phase 4.2 durable outbox, and Phase 4.3a stale confirmations + >24h gap reporting done (mock-tested, schema v8); Phase 4.3.1 confirmation reconciliation, Phase 4.4, and Gate G4 pending |
+| 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | In progress — Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale confirmations + >24h gap reporting, and Phase 4.3.1 open-confirmation reconciliation done (mock-tested, schema v8); Phase 4.4 and Gate G4 pending |
 | 5. External heartbeat | S | Optional Cloudflare Worker alert when the laptop goes silent. | Optional |
 | 6. Verification and release | M | Tests, attack scenarios, checklist, runbook, first release. | Planned |
 
@@ -504,17 +504,56 @@ including one denied permission and one cancelled run.
   before a failed first poll); stale expiry UI cleanup runs lazily on callback rejection or
   reconciliation (no background expiry task); narrow crash windows remain around stale
   action-create→keyboard-send and action-consume→dispatch (one-time safe, never duplicates);
-  non-text/blank stale messages receive the static only-text reply with no action. Remaining
-  Phase 4.3.1: on startup/reconnect reconcile open confirmations with OpenCode (pending
-  permissions/forms, invalidation/UI recovery).
+  non-text/blank stale messages receive the static only-text reply with no action.
+- **4.3.1 Open-confirmation reconciliation — done (2026-12-30, mock-tested).**
+  `ghost-link-opencode` adds `session_permissions` (`GET /api/session/{id}/permission`) and
+  `session_forms` (`GET /api/session/{id}/form`): safe session-ID validation before path creation,
+  tolerant `{data:[...]}` parsing, blank ID rejection, session-ID consistency checks, safe form
+  IDs, optional form `state` and unknown fields tolerated, sanitized session-scrubbed API errors,
+  and exactly one HTTP attempt with no retry. `ghost-link-store` adds targeted
+  `invalidate_pending_permission_action_for_session`, which atomically consumes one unconsumed
+  permission action only when key/kind/session match (isolating busy/form/stale/other-session
+  rows) with no schema migration (schema stays v8). `ghost-linkd` runs
+  `reconcile_server_confirmations` on startup and every SSE reconnect before local form/permission
+  expiry/resume and before run finalization: relevant sessions are gathered from active runs,
+  unconsumed local permission actions, and active forms (safe IDs, deterministic dedup, capped at
+  64), and both session reads are performed without holding the store mutex across awaits. If
+  either read fails or is malformed, that session fails safe — local actions/forms/UI remain
+  untouched, only static IDs/error kinds/HTTP statuses are logged, no automatic permission/form
+  decision or cancellation is sent, other sessions continue, and existing local expiry/resume
+  still runs. When reads succeed, local permission actions absent from the server pending list
+  are atomically consumed per key/session, expiry tasks aborted, and stale keyboards removed
+  best-effort with no `reply_permission` call; local active forms absent (or reporting a
+  non-`pending` state) are invalidated to cancelled with content/action cleanup and no
+  `cancel_form` call. Server-pending permissions/forms unknown locally pass through the normal
+  event handlers (active-run positive-private owner required, full escaped content or document
+  before buttons/controls, TTL actions/expiry, fail-closed delivery deny/cancel); no decision is
+  ever auto-sent. Existing local actions/forms still pending server-side keep keys, keyboards,
+  Always/sibling state, and form `current_field`/answers; request IDs already seen locally
+  (including failed replies) are never re-shown/resubmitted, and locally active/submitting/terminal
+  forms are never recreated or reset (`submitting` cleanup still runs without resubmission). An
+  SSE-connect integration test verifies reconciliation on connect/reconnect. Loopback mock/unit
+  tests cover client request paths/auth/fixtures/validation/sanitization/no retry and reconcile
+  recovery/dedup/long documents/delivery failures/local invalidation/progress preservation/Always
+  and sibling behavior/fetch and malformed errors/multi-session isolation/inactive sessions/
+  seen or terminal suppression/submitting cleanup/TTL expiry/repeated passes/no-content logs.
+  Workspace total: 467 tests plus 1 doctest (new +26: opencode +6, store +1, daemon +19 including
+  events integration and non-pending form-state handling). No new crates (`deny.toml` unchanged), no real network/secrets/host
+  changes; target host remains `33445d4`/schema v6/units disabled. Limitations: reconciliation
+  runs on startup/SSE reconnect (not a continuous poller); a failed list read leaves local
+  confirmation UI unchanged until a later successful reconciliation or TTL expiry; recovered
+  permission UI has no `Working directory:` line because the session list endpoint does not carry
+  the event location; a permission/form whose earlier reply failed remains pending in OpenCode
+  until the run ends/interrupts/expires elsewhere but is never re-shown or resubmitted
+  automatically; narrow crash windows remain around server-read→action-create/keyboard-send.
 - **4.4 Laptop operations.** systemd units with `Restart=on-failure` and `WatchdogSec`; inhibit sleep
   during an active run (`systemd-inhibit` or D-Bus logind); handle lid close, power, and network
   loss; notify on long-task completion or crash.
 
 **Gate G4 (pending):** after `kill -9`, an OpenCode restart, and laptop sleep, GhostLink returns to a
 consistent state and reports the truth without manual cleanup. Phase 4.1 streaming drafts, Phase
-4.2 durable outbox, and Phase 4.3a stale confirmation + >24h gap reporting are complete; Phase
-4.3.1 confirmation reconciliation and Phase 4.4 remain before the gate can be evaluated.
+4.2 durable outbox, Phase 4.3a stale confirmation + >24h gap reporting, and Phase 4.3.1
+open-confirmation reconciliation are complete; Phase 4.4 remains before the gate can be evaluated.
 
 ## Phase 5 — External heartbeat (optional)
 

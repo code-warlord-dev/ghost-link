@@ -1312,6 +1312,338 @@ async fn session_messages_handles_empty_malformed_and_api_errors_without_retry()
 }
 
 #[tokio::test]
+async fn session_permissions_fetches_fixture_list_with_auth_and_validates_request() {
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        200,
+        fixture_json("permission-shell-list.json"),
+    )])
+    .await;
+    let client = test_client(base_url);
+
+    let permissions = await_call(client.session_permissions("ses_perm_1"))
+        .await
+        .expect("session permissions succeed");
+    assert_eq!(permissions.len(), 1);
+    assert_eq!(permissions[0].id, "per_test_001");
+    assert_eq!(permissions[0].session_id, "ses_perm_1");
+    assert_eq!(permissions[0].action, "shell");
+    assert_eq!(
+        permissions[0].resources,
+        vec!["printf 'spike-permission-ok\\n'"]
+    );
+    assert_eq!(permissions[0].save, vec!["printf *"]);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].target, "/api/session/ses_perm_1/permission");
+    assert!(requests[0].body.is_empty());
+    assert_authorized(&requests[0]);
+}
+
+#[tokio::test]
+async fn session_permissions_rejects_malformed_or_mismatched_items_and_scrubs_errors_without_retry()
+{
+    let echoed = format!(
+        "permission list for ses_perm_1 failed with {TEST_PASSWORD} and {}",
+        encoded_auth()
+    );
+    let (base_url, server) = start_mock(vec![
+        MockResponse::json(200, json!({ "data": [] })),
+        MockResponse::json(
+            200,
+            json!({
+                "data": [{
+                    "id": "  ",
+                    "sessionID": "ses_perm_1",
+                    "action": "shell",
+                    "resources": ["ls"],
+                    "unknown": true
+                }]
+            }),
+        ),
+        MockResponse::json(
+            200,
+            json!({
+                "data": [{
+                    "id": "per_a",
+                    "sessionID": "ses_other",
+                    "action": "shell",
+                    "resources": ["ls"]
+                }]
+            }),
+        ),
+        MockResponse::json(
+            200,
+            json!({
+                "data": [{
+                    "id": "per_a",
+                    "sessionID": "ses_perm_1",
+                    "action": "shell"
+                }]
+            }),
+        ),
+        MockResponse::json(
+            500,
+            json!({
+                "_tag": "InternalError",
+                "message": echoed
+            }),
+        ),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    let empty = await_call(client.session_permissions("ses_perm_1"))
+        .await
+        .expect("empty permission list is valid");
+    assert!(empty.is_empty());
+
+    let error = await_call(client.session_permissions("ses_perm_1"))
+        .await
+        .expect_err("blank request id rejected");
+    match &error {
+        OpencodeError::InvalidResponse(message) => {
+            assert!(message.contains("empty id"), "{message}");
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+
+    let error = await_call(client.session_permissions("ses_perm_1"))
+        .await
+        .expect_err("mismatched session id rejected");
+    match &error {
+        OpencodeError::InvalidResponse(message) => {
+            assert!(message.contains("mismatched session id"), "{message}");
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+
+    let error = await_call(client.session_permissions("ses_perm_1"))
+        .await
+        .expect_err("malformed permission item rejected");
+    assert!(matches!(error, OpencodeError::InvalidResponse(_)));
+    assert_sanitized_error(&error, &[]);
+
+    let error = await_call(client.session_permissions("ses_perm_1"))
+        .await
+        .expect_err("500 mapped");
+    match &error {
+        OpencodeError::Api {
+            status,
+            tag,
+            message,
+        } => {
+            assert_eq!(*status, 500);
+            assert_eq!(tag.as_deref(), Some("InternalError"));
+            let message = message.as_deref().unwrap_or_default();
+            assert!(message.contains("[REDACTED]"), "{message}");
+            assert!(!message.contains(TEST_PASSWORD), "{message}");
+            assert!(!message.contains("ses_perm_1"), "{message}");
+            assert!(!message.contains(&encoded_auth()), "{message}");
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 5, "one request per call, no retries");
+    for request in &requests {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.target, "/api/session/ses_perm_1/permission");
+        assert!(request.body.is_empty());
+        assert_authorized(request);
+    }
+}
+
+#[tokio::test]
+async fn session_forms_fetches_list_with_unknown_fields_and_optional_state() {
+    let mut base_form = fixture_json("form-created.json")["data"]["form"].clone();
+    base_form["futureField"] = json!({ "nested": ["ignored"] });
+    let mut second_form = fixture_json("form-detail-pending.json")["data"].clone();
+    second_form["unknownTopLevel"] = json!([1, 2, 3]);
+    let (base_url, server) = start_mock(vec![
+        MockResponse::json(200, json!({ "data": [base_form, second_form] })),
+        MockResponse::json(200, json!({ "data": [] })),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    let forms = await_call(client.session_forms("ses_form_1"))
+        .await
+        .expect("session forms succeed");
+    assert_eq!(forms.len(), 2);
+    assert_eq!(forms[0].id, "frm_test_001");
+    assert_eq!(forms[0].session_id, "ses_form_1");
+    assert_eq!(forms[0].title, "Questions");
+    assert!(forms[0].state.is_none());
+    assert_eq!(forms[0].fields[0].key, "q0");
+    assert_eq!(forms[1].id, "frm_test_001");
+    assert_eq!(
+        forms[1].state.as_ref().map(|state| state.status.as_str()),
+        Some("pending")
+    );
+
+    let empty = await_call(client.session_forms("ses_form_1"))
+        .await
+        .expect("empty form list is valid");
+    assert!(empty.is_empty());
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.target, "/api/session/ses_form_1/form");
+        assert!(request.body.is_empty());
+        assert_authorized(request);
+    }
+}
+
+#[tokio::test]
+async fn session_forms_rejects_unsafe_or_mismatched_items_and_scrubs_errors_without_retry() {
+    let echoed = format!(
+        "form list for ses_form_1 failed with {TEST_PASSWORD} and {}",
+        encoded_auth()
+    );
+    let (base_url, server) = start_mock(vec![
+        MockResponse::json(
+            200,
+            json!({
+                "data": [{
+                    "id": "../frm_bad",
+                    "sessionID": "ses_form_1",
+                    "title": "Bad",
+                    "fields": []
+                }]
+            }),
+        ),
+        MockResponse::json(
+            200,
+            json!({
+                "data": [{
+                    "id": "frm_other",
+                    "sessionID": "ses_other",
+                    "title": "Other",
+                    "fields": []
+                }]
+            }),
+        ),
+        MockResponse::json(
+            200,
+            json!({
+                "data": [{
+                    "id": "frm_test_001",
+                    "sessionID": "ses_form_1"
+                }]
+            }),
+        ),
+        MockResponse::json(200, json!({ "data": {} })),
+        MockResponse::json(
+            500,
+            json!({
+                "_tag": "InternalError",
+                "message": echoed
+            }),
+        ),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    let error = await_call(client.session_forms("ses_form_1"))
+        .await
+        .expect_err("unsafe form id rejected");
+    match &error {
+        OpencodeError::InvalidResponse(message) => {
+            assert!(message.contains("invalid id"), "{message}");
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+
+    let error = await_call(client.session_forms("ses_form_1"))
+        .await
+        .expect_err("mismatched session id rejected");
+    match &error {
+        OpencodeError::InvalidResponse(message) => {
+            assert!(message.contains("mismatched session id"), "{message}");
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+
+    let error = await_call(client.session_forms("ses_form_1"))
+        .await
+        .expect_err("malformed form item rejected");
+    assert!(matches!(error, OpencodeError::InvalidResponse(_)));
+    assert_sanitized_error(&error, &[]);
+
+    let error = await_call(client.session_forms("ses_form_1"))
+        .await
+        .expect_err("malformed form envelope rejected");
+    assert!(matches!(error, OpencodeError::InvalidResponse(_)));
+    assert_sanitized_error(&error, &[]);
+
+    let error = await_call(client.session_forms("ses_form_1"))
+        .await
+        .expect_err("500 mapped");
+    match &error {
+        OpencodeError::Api {
+            status,
+            tag,
+            message,
+        } => {
+            assert_eq!(*status, 500);
+            assert_eq!(tag.as_deref(), Some("InternalError"));
+            let message = message.as_deref().unwrap_or_default();
+            assert!(message.contains("[REDACTED]"), "{message}");
+            assert!(!message.contains(TEST_PASSWORD), "{message}");
+            assert!(!message.contains("ses_form_1"), "{message}");
+            assert!(!message.contains(&encoded_auth()), "{message}");
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 5, "one request per call, no retries");
+    for request in &requests {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.target, "/api/session/ses_form_1/form");
+        assert!(request.body.is_empty());
+        assert_authorized(request);
+    }
+}
+
+#[tokio::test]
+async fn session_confirmation_list_transport_failures_are_single_attempt_and_sanitized() {
+    for method in ["permissions", "forms"] {
+        let (base_url, server) = start_closing_mock().await;
+        let client = test_client(base_url);
+        let error = if method == "permissions" {
+            await_call(client.session_permissions("ses_perm_1"))
+                .await
+                .expect_err("closed connection is a transport error")
+        } else {
+            await_call(client.session_forms("ses_form_1"))
+                .await
+                .expect_err("closed connection is a transport error")
+        };
+        assert!(matches!(error, OpencodeError::Transport(_)));
+        assert_sanitized_error(&error, &[]);
+        let second_connections = tokio::time::timeout(CALL_TIMEOUT, server)
+            .await
+            .expect("closing mock timed out")
+            .expect("closing mock task panicked");
+        assert_eq!(
+            second_connections, 0,
+            "{method} must not retry automatically"
+        );
+    }
+}
+
+#[tokio::test]
 async fn active_sessions_parses_idle_and_running_maps_with_basic_auth() {
     let restart = fixture_json("restart-reconcile.json");
     let (base_url, server) = start_mock(vec![

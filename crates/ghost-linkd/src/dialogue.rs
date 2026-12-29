@@ -16,7 +16,7 @@
 //! `.await`, so the Telegram polling loop, outbox worker, and OpenCode event
 //! loop can run concurrently on the same runtime without blocking each other.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -73,6 +73,9 @@ pub const RESPONSE_DOCUMENT_CAPTION: &str =
     "Response is too long for a message; attached as a file.";
 /// Telegram parse mode used for formatted assistant answer chunks and permission UI.
 pub const FORMATTED_PARSE_MODE: &str = "HTML";
+/// Maximum number of sessions queried per reconciliation pass when checking
+/// open OpenCode permissions and forms.
+pub const MAX_RECONCILE_CONFIRMATION_SESSIONS: usize = 64;
 /// Safe HTML message budget in UTF-16 code units for permission descriptions.
 pub const PERMISSION_SAFE_MESSAGE_UTF16_UNITS: usize = 3500;
 /// Safe HTML message budget in UTF-16 code units for form descriptions.
@@ -2500,6 +2503,196 @@ impl Dialogue {
         Ok(())
     }
 
+    async fn reconcile_server_confirmations(self: &Arc<Self>) -> Result<(), RuntimeError> {
+        let sessions = {
+            let store = lock_store(&self.store);
+            let mut sessions = BTreeSet::new();
+            for run in store.active_runs()? {
+                sessions.insert(run.session_id);
+            }
+            for action in store.list_unconsumed_permission_actions()? {
+                if let Some(session_id) = action.session_id {
+                    sessions.insert(session_id);
+                }
+            }
+            for form in store.list_active_forms()? {
+                sessions.insert(form.session_id);
+            }
+            sessions
+        };
+        let mut sessions: Vec<String> = sessions.into_iter().collect();
+        if sessions.len() > MAX_RECONCILE_CONFIRMATION_SESSIONS {
+            let skipped = sessions.len() - MAX_RECONCILE_CONFIRMATION_SESSIONS;
+            sessions.truncate(MAX_RECONCILE_CONFIRMATION_SESSIONS);
+            tracing::warn!(
+                skipped,
+                "confirmation reconciliation session limit reached; skipping remaining sessions"
+            );
+        }
+        for session_id in sessions {
+            if !is_valid_session_id(&session_id) {
+                tracing::warn!("confirmation reconciliation skipped invalid session id");
+                continue;
+            }
+            let permissions = self.opencode.session_permissions(&session_id).await;
+            let forms = self.opencode.session_forms(&session_id).await;
+            let (permissions, forms) = match (permissions, forms) {
+                (Ok(permissions), Ok(forms)) => (permissions, forms),
+                (permissions, forms) => {
+                    let permission_error = permissions.as_ref().err();
+                    let form_error = forms.as_ref().err();
+                    tracing::warn!(
+                        session_id = %session_id,
+                        permission_error = permission_error
+                            .map(opencode_error_kind)
+                            .unwrap_or("none"),
+                        permission_status = permission_error.and_then(opencode_error_http_status),
+                        form_error = form_error.map(opencode_error_kind).unwrap_or("none"),
+                        form_status = form_error.and_then(opencode_error_http_status),
+                        "OpenCode confirmation query failed; keeping existing local confirmation state"
+                    );
+                    continue;
+                }
+            };
+            self.reconcile_session_permissions(&session_id, permissions)
+                .await?;
+            self.reconcile_session_forms(&session_id, forms).await?;
+        }
+        Ok(())
+    }
+
+    async fn reconcile_session_permissions(
+        self: &Arc<Self>,
+        session_id: &str,
+        server_permissions: Vec<PermissionRequest>,
+    ) -> Result<(), RuntimeError> {
+        let now = self.now();
+        let server_ids: HashSet<String> = server_permissions
+            .iter()
+            .map(|request| request.id.clone())
+            .collect();
+        let local_actions = {
+            let store = lock_store(&self.store);
+            store
+                .list_unconsumed_permission_actions()?
+                .into_iter()
+                .filter(|action| action.session_id.as_deref() == Some(session_id))
+                .collect::<Vec<_>>()
+        };
+        let stale_keys: Vec<String> = local_actions
+            .iter()
+            .filter(|action| {
+                action
+                    .permission
+                    .as_ref()
+                    .is_some_and(|permission| !server_ids.contains(&permission.request_id))
+            })
+            .map(|action| action.key.clone())
+            .collect();
+        let mut invalidated = Vec::new();
+        for key in stale_keys {
+            let consumed = {
+                let store = lock_store(&self.store);
+                store.invalidate_pending_permission_action_for_session(&key, session_id, now)?
+            };
+            if let Some(action) = consumed {
+                invalidated.push(action);
+            }
+        }
+        if !invalidated.is_empty() {
+            self.abort_expiry_tasks_for_actions(&invalidated);
+            self.clear_keyboards_for_actions(&invalidated).await;
+            tracing::info!(
+                session_id = %session_id,
+                invalidated = invalidated.len(),
+                "stale local permission actions cleared after server reconciliation"
+            );
+        }
+        let preserved_request_ids: HashSet<String> = local_actions
+            .iter()
+            .filter_map(|action| action.permission.as_ref())
+            .filter(|permission| server_ids.contains(&permission.request_id))
+            .map(|permission| permission.request_id.clone())
+            .collect();
+        let mut handled_server_ids = HashSet::new();
+        for request in server_permissions {
+            if !handled_server_ids.insert(request.id.clone()) {
+                continue;
+            }
+            if preserved_request_ids.contains(&request.id) {
+                continue;
+            }
+            self.handle_permission_request(request, None).await?;
+        }
+        Ok(())
+    }
+
+    async fn reconcile_session_forms(
+        self: &Arc<Self>,
+        session_id: &str,
+        server_forms: Vec<FormInfo>,
+    ) -> Result<(), RuntimeError> {
+        let now = self.now();
+        let pending_forms: Vec<FormInfo> = server_forms
+            .into_iter()
+            .filter(form_info_is_pending)
+            .collect();
+        let server_ids: HashSet<String> =
+            pending_forms.iter().map(|form| form.id.clone()).collect();
+        let local_active = {
+            let store = lock_store(&self.store);
+            store
+                .list_active_forms()?
+                .into_iter()
+                .filter(|form| form.session_id == session_id)
+                .collect::<Vec<_>>()
+        };
+        let mut invalidated_forms = 0usize;
+        let mut invalidated_actions = 0usize;
+        for form in &local_active {
+            if server_ids.contains(&form.form_id) {
+                continue;
+            }
+            let invalidation = {
+                let store = lock_store(&self.store);
+                store.invalidate_pending_form_for_event(&form.form_id, session_id, false, now)?
+            };
+            if let Some(invalidation) = invalidation {
+                invalidated_forms += 1;
+                invalidated_actions += invalidation.actions.len();
+                self.finish_form_invalidation(invalidation).await;
+            }
+        }
+        if invalidated_forms > 0 {
+            tracing::info!(
+                session_id = %session_id,
+                forms = invalidated_forms,
+                actions = invalidated_actions,
+                "stale local forms cleared after server reconciliation"
+            );
+        }
+        let mut handled_server_ids = HashSet::new();
+        for info in pending_forms {
+            if !handled_server_ids.insert(info.id.clone()) {
+                continue;
+            }
+            let existing = {
+                let store = lock_store(&self.store);
+                store.get_pending_form(&info.id)?
+            };
+            if existing.is_some() {
+                tracing::debug!(
+                    session_id = %session_id,
+                    form_id = %info.id,
+                    "server pending form already known locally; preserving local state"
+                );
+                continue;
+            }
+            self.handle_form_info(info).await?;
+        }
+        Ok(())
+    }
+
     async fn reconcile_permission_actions(self: &Arc<Self>) -> Result<(), RuntimeError> {
         let actions = lock_store(&self.store).list_unconsumed_permission_actions()?;
         for action in actions {
@@ -2533,11 +2726,22 @@ impl Dialogue {
                 return Ok(());
             }
         };
+        let directory = event
+            .location
+            .as_ref()
+            .and_then(|location| location.get("directory"))
+            .and_then(Value::as_str)
+            .filter(|directory| !directory.trim().is_empty());
+        self.handle_permission_request(request, directory).await
+    }
+
+    async fn handle_permission_request(
+        self: &Arc<Self>,
+        request: PermissionRequest,
+        directory: Option<&str>,
+    ) -> Result<(), RuntimeError> {
         if request.id.trim().is_empty() || request.session_id.trim().is_empty() {
-            tracing::warn!(
-                kind = %event.kind,
-                "ignored permission.asked event with empty identifiers"
-            );
+            tracing::warn!("ignored permission request with empty identifiers");
             return Ok(());
         }
         let active_run = { lock_store(&self.store).active_run(&request.session_id)? };
@@ -2568,16 +2772,10 @@ impl Dialogue {
         if lock_store(&self.store).permission_request_seen(&request.id)? {
             tracing::debug!(
                 session_id = %request.session_id,
-                "duplicate permission.asked event ignored"
+                "permission request already seen locally; ignoring duplicate"
             );
             return Ok(());
         }
-        let directory = event
-            .location
-            .as_ref()
-            .and_then(|location| location.get("directory"))
-            .and_then(Value::as_str)
-            .filter(|directory| !directory.trim().is_empty());
         let rendered = render_permission_request_message(&request, directory);
         let long = permission_message_too_long(&rendered);
         let key = Uuid::new_v4().simple().to_string();
@@ -3539,11 +3737,12 @@ impl Dialogue {
                 return Ok(());
             }
         };
+        self.handle_form_info(info).await
+    }
+
+    async fn handle_form_info(self: &Arc<Self>, info: FormInfo) -> Result<(), RuntimeError> {
         if info.id.trim().is_empty() || info.session_id.trim().is_empty() {
-            tracing::warn!(
-                kind = %event.kind,
-                "ignored form.created event with empty identifiers"
-            );
+            tracing::warn!("ignored form request with empty identifiers");
             return Ok(());
         }
         let active_run = { lock_store(&self.store).active_run(&info.session_id)? };
@@ -3591,15 +3790,16 @@ impl Dialogue {
                 tracing::debug!(
                     session_id = %info.session_id,
                     form_id = %info.id,
-                    "duplicate form.created event ignored"
+                    "duplicate form request ignored"
                 );
                 return Ok(());
             }
             Err(StoreError::InvalidInput(reason)) => {
                 tracing::warn!(
-                    kind = %event.kind,
+                    session_id = %info.session_id,
+                    form_id = %info.id,
                     reason,
-                    "ignored invalid form.created event"
+                    "ignored invalid form request"
                 );
                 return Ok(());
             }
@@ -4312,6 +4512,7 @@ impl Dialogue {
 
     async fn reconcile_inner(self: &Arc<Self>) -> Result<(), RuntimeError> {
         self.reconcile_stale_message_actions().await?;
+        self.reconcile_server_confirmations().await?;
         self.reconcile_form_actions().await?;
         self.reconcile_permission_actions().await?;
         let active_runs = lock_store(&self.store).active_runs()?;
@@ -4947,6 +5148,32 @@ impl FormCancelApiOutcome {
 struct RenderedFormMessage {
     plain: String,
     html: String,
+}
+
+fn form_info_is_pending(info: &FormInfo) -> bool {
+    match &info.state {
+        Some(state) => state.status == "pending",
+        None => true,
+    }
+}
+
+fn opencode_error_kind(error: &OpencodeError) -> &'static str {
+    match error {
+        OpencodeError::InvalidBaseUrl => "invalid_base_url",
+        OpencodeError::InvalidTimeout => "invalid_timeout",
+        OpencodeError::InvalidRequest(_) => "invalid_request",
+        OpencodeError::Transport(_) => "transport",
+        OpencodeError::Api { .. } => "api",
+        OpencodeError::InvalidResponse(_) => "invalid_response",
+        OpencodeError::VersionMismatch { .. } => "version_mismatch",
+    }
+}
+
+fn opencode_error_http_status(error: &OpencodeError) -> Option<u16> {
+    match error {
+        OpencodeError::Api { status, .. } => Some(*status),
+        _ => None,
+    }
 }
 
 fn pending_form_fields(info: &FormInfo) -> Vec<PendingFormField> {

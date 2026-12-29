@@ -96,6 +96,14 @@ async fn rejects_empty_identifiers_before_network_calls() {
             .await
             .expect_err("empty session id"),
         client
+            .session_permissions("")
+            .await
+            .expect_err("empty session id"),
+        client
+            .session_forms("")
+            .await
+            .expect_err("empty session id"),
+        client
             .reply_permission("", "per_test_001", PermissionDecision::Once)
             .await
             .expect_err("empty session id"),
@@ -168,10 +176,42 @@ async fn rejects_invalid_session_ids_paths_and_limits_before_network_calls() {
             other => panic!("unexpected error variant: {other:?}"),
         }
         assert!(!format!("{error} {error:?}").contains(TEST_PASSWORD));
+        for error in [
+            client
+                .session_permissions(value)
+                .await
+                .expect_err("unsafe session id rejected"),
+            client
+                .session_forms(value)
+                .await
+                .expect_err("unsafe session id rejected"),
+        ] {
+            match &error {
+                OpencodeError::InvalidRequest(message) => {
+                    assert!(
+                        message.contains("session_id"),
+                        "unexpected message: {message}"
+                    );
+                    if !value.is_empty() {
+                        assert!(!message.contains(value));
+                    }
+                }
+                other => panic!("unexpected error variant: {other:?}"),
+            }
+            assert!(!format!("{error} {error:?}").contains(TEST_PASSWORD));
+        }
     }
     let too_long = "a".repeat(129);
     assert!(matches!(
         client.get_session(&too_long).await,
+        Err(OpencodeError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        client.session_permissions(&too_long).await,
+        Err(OpencodeError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        client.session_forms(&too_long).await,
         Err(OpencodeError::InvalidRequest(_))
     ));
 

@@ -9,6 +9,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Phase 4.3.1 open-confirmation reconciliation (2026-12-30): `ghost-link-opencode` adds
+  `session_permissions` (`GET /api/session/{id}/permission`) and `session_forms`
+  (`GET /api/session/{id}/form`) with safe session-ID validation before path creation,
+  single-attempt Basic-auth requests, tolerant `{data:[...]}` parsing, non-empty ID/session-ID
+  consistency checks, safe form IDs, optional form `state`/unknown-field tolerance, and sanitized
+  session-scrubbed errors. `ghost-link-store` adds targeted
+  `invalidate_pending_permission_action_for_session` (atomic key/session/kind-checked consume
+  isolating busy/form/stale/other-session rows) with no schema change (schema stays v8).
+  `ghost-linkd` extends startup/SSE-reconnect reconciliation to collect relevant sessions (active
+  runs, unconsumed local permission actions, active forms; safe IDs, deduplicated, capped at 64),
+  fetch pending permissions and forms without holding the store mutex across awaits, and fail
+  safe per session on any transport/API/malformed response (local actions/forms/UI kept untouched,
+  static ID/error-kind/HTTP-status logs only, no automatic permission/form decision or cancel,
+  other sessions continue, local expiry/resume still runs). When both reads succeed, local
+  permission actions absent server-side are atomically consumed per key/session with expiry tasks
+  aborted and stale keyboards removed best-effort without `reply_permission`; local active forms
+  absent or reporting a non-`pending` state are invalidated to cancelled with content/action
+  cleanup and no `cancel_form`. Server-pending permissions/forms unknown locally pass through the
+  normal handlers (active-run positive-private owner, full escaped content/document-before-
+  buttons/controls, TTL actions/expiry, fail-closed delivery deny/cancel, no auto decisions);
+  locally active confirmations still pending server-side keep keys/keyboards/Always/sibling state
+  and form progress, seen/consumed permissions and active/submitting/terminal forms are never
+  recreated, reset, or resubmitted, and repeated passes create no duplicate UI. Workspace total
+  467 tests plus 1 doctest (new +26: opencode +6 client list/fixture/validation/mock tests, store
+  +1 targeted invalidation test, daemon +19 reconcile/SSE-connect tests covering recovery/dedup/
+  long documents/failures/invalidation/progress/Always+siblings/fetch+malformed/multi-session/
+  inactive/seen+terminal/submitting/TTL/no-content logs); no new crates (`deny.toml` unchanged),
+  no real network/secrets/host changes; target host remains `33445d4`/schema v6/units disabled.
+  Limitations: reconciliation runs only at startup/SSE reconnect; failed reads leave local
+  confirmation UI until a later successful pass or TTL expiry; recovered permission UI omits the
+  event `Working directory:` line because the session list endpoint does not carry it; a
+  confirmation whose earlier reply failed remains pending in OpenCode until the run ends/
+  interrupts/expires elsewhere but is never re-shown or resubmitted automatically; narrow crash
+  windows remain around server-read→action-create/keyboard-send.
 - Phase 4.3a recovery part 1: stale Telegram update confirmation and >24-hour offline gap
   reporting (2026-12-30): `ghost-link-core::ingress` adds `CallbackAction::StaleMessageConfirm`
   (`sa:<key>`) and `CallbackAction::StaleMessageDiscard` (`sd:<key>`) with strict parser/64-byte/
@@ -58,8 +92,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (not before a failed first poll); stale expiry UI cleanup is lazy/reconcile-only; narrow
   crash windows remain around stale action-create→keyboard-send and consume→dispatch (one-time
   safe, no duplicates); stale messages without usable text get the static only-text reply and no
-  action. Phase 4.3.1 open-confirmation reconciliation with OpenCode, Phase 4.4 laptop/systemd
-  operations, native draft Stop, and Gate G4 remain pending.
+  action. Phase 4.4 laptop/systemd operations, native draft Stop, and Gate G4 remain pending.
 - Phase 4.2 durable Telegram delivery outbox (2026-12-30):
   `ghost-link-tg` exposes `MAX_RETRY_AFTER_SECS = 86_400` and `TelegramError::retry_after()` and
   parses `parameters.retry_after` only for HTTP/error code 429 as a positive JSON integer clamped

@@ -20,13 +20,15 @@
 > (`sendMessageDraft` private chats only) with short sanitized tool-call status lines, and Phase
 > 4.2 durable Telegram outbox delivery for replies, notices, and final answers with `retry_after`
 > handling on HTTP 429, bounded retry backoff for network/5xx failures, startup recovery, and
-> payload scrubbing, and Phase 4.3a stale-message confirmation (`Send anyway` / `Discard`, full
+> payload scrubbing, Phase 4.3a stale-message confirmation (`Send anyway` / `Discard`, full
 > content before buttons, one-time TTL pending actions, long-content documents) plus >24-hour
-> offline gap reporting through the outbox with durable `runtime_state` polling markers
-> (mock-tested). Native draft Stop remains pending. `ghost-link-core`
+> offline gap reporting through the outbox with durable `runtime_state` polling markers, and
+> Phase 4.3.1 open-confirmation reconciliation with OpenCode (startup/SSE-reconnect reads of
+> pending permissions/forms, server-pending UI recovery, stale local confirmation cleanup,
+> fail-safe reads; mock-tested). Native draft Stop remains pending. `ghost-link-core`
 > has the pure run state machine and callback/command ingress rules, and the
-> `ghost-link-opencode` HTTP/SSE adapter with session/model read and model-selection methods is
-> fixture/mock-tested. Phase 0 is
+> `ghost-link-opencode` HTTP/SSE adapter with session/model read, pending permission/form read,
+> and model-selection methods is fixture/mock-tested. Phase 0 is
 > complete (Gate G0 closed 2026-12-29): all Phase 0 planning decisions D1–D4 are accepted and
 > recorded in [the ADR index](adr/README.md):
 > [ADR-0002](adr/0002-toolchain-and-dependency-policy.md) (D4),
@@ -201,6 +203,22 @@ once, remove keyboards, and notify the chat that the request expired and was den
 for persisted permission actions and finalizing a run clears its permission UI. Forms are handled
 by the flow in §5.3.
 
+Phase 4.3.1 reconciles open confirmations on daemon startup and every SSE reconnect (details in
+§5.10). For each relevant safe-ID session (active runs, unconsumed local permission actions, or
+active local forms; deduplicated and bounded to 64 sessions per pass), the daemon reads
+`GET /api/session/{id}/permission` once with no retry. If that read and the matching form read
+both succeed, locally unconsumed permission actions whose request IDs are absent from the server
+pending list are atomically consumed per session/kind, their expiry tasks are aborted, and their
+stale keyboards are removed best-effort without any `reply_permission` call. Server-pending
+request IDs unknown locally go through the same normal confirmation flow as `permission.asked`
+(active-run owner/positive private chat required, escaped full action/resources/save/metadata,
+document before buttons when long, TTL actions, expiry tasks, fail-closed reject on delivery
+failure). Request IDs already seen locally (including consumed actions whose reply failed) are
+never re-shown or resubmitted automatically. Locally active requests still reported pending
+server-side keep their existing action, keyboard, and expiry; no duplicate UI or decision is
+created. If either read fails or is malformed, the session fails safe: local actions/UI stay
+untouched and only static IDs/kinds/statuses are logged; other sessions still reconcile.
+
 The [OpenCode 2.7.0 API spike](spikes/2026-12-29-opencode-v2.7.0-api/README.md) verified key
 permission behavior behind the baseline in
 [Security model](security.md#6-opencode-permission-baseline): `opencode_api` supports
@@ -242,6 +260,19 @@ The confirmation UI and state must reflect those effects. See
    resubmitting answers. `form.replied` and `form.cancelled` events invalidate local state and
    remove stale keyboards without any backend call. Terminal run finalization (`Done`/`Failed`/
    `Aborted`) clears session form UI/keyboards consistently with permissions.
+
+Phase 4.3.1 applies the same startup/SSE-reconnect reconciliation to forms (details in §5.10).
+`GET /api/session/{id}/form` returns the session's pending `Form.Info` entries; an absent state
+is treated as pending while a present non-`pending` state is not pending. Local active forms
+absent from the server pending set are atomically invalidated to `cancelled` (content scrubbed,
+their form actions consumed, expiry tasks aborted, stale keyboards removed best-effort) without
+any `cancel_form` call. Server-pending forms unknown locally go through the normal form-creation
+flow (active-run owner/private chat, escaped full overview/field prompt, document before
+controls, TTL action/expiry, fail-safe `cancel_form` on delivery failure). Existing active
+forms keep their stored `current_field`, answers, action key, and keyboard; locally `submitting`
+forms still go through the existing cleanup-without-resubmission path, and terminal or known
+local forms with the same ID are never recreated or re-shown. Failed or malformed server reads
+leave local forms untouched (fail-safe) and never trigger a cancel or answer.
 
 ### 5.4 Trusted projects, sessions, and models (work context)
 
@@ -297,6 +328,12 @@ The confirmation UI and state must reflect those effects. See
    validation failures get static replies and are never retried automatically. No model state is
    written to SQLite: the selection lives in the OpenCode session, so the schema stays v6 and
    `/status` reads it back via `GET /api/session/{id}`.
+9. Confirmation reconciliation (Phase 4.3.1) reuses only already-stored session mapping IDs and
+   active-run session IDs, validates every ID as a safe path segment before building
+   `/api/session/{id}/permission` or `/api/session/{id}/form` paths, and never sends project
+   paths, raw user arguments, or model data on these reads. It does not change project selection,
+   session mapping, or model selection; `/status` pending counts reflect the reconciled local
+   actions/forms.
 
 ### 5.5 Streaming drafts
 
@@ -341,7 +378,8 @@ and again on terminal finalization.
   volatile, and the experimental log does not replay under default `opencode serve`
   (`events.persist=false`), verified in the
   [Phase 0.2 spike](spikes/2026-12-29-opencode-v2.7.0-api/README.md). Reconciliation uses read
-  endpoints (active sessions, messages, pending permissions/forms).
+  endpoints (active sessions, messages, pending permissions/forms); open confirmations are
+  reconciled on every connect/reconnect and restart as described in §5.10.
 - Foreground `opencode serve` does **not** auto-resume runs after a crash (`SIGKILL` was verified);
   sessions can be left with a partial assistant message and an empty inbox. GhostLink must report
   the interrupted state and never auto-replay the prompt. Auto-resume under `--service` mode was not
@@ -480,6 +518,65 @@ and again on terminal finalization.
    before updating `last_poll_at`. Stale messages that still arrive after a gap are confirmed via
    §5.9 steps 1–4. The notice states only that the bot was offline for more than 24 hours and that
    Telegram may have dropped updates (no exact count, message content, or IDs).
+6. Open-confirmation reconciliation is detailed in §5.10; stale-message actions are independent
+   of OpenCode pending permissions/forms and remain confirmable or expiring on their own schedule.
+
+### 5.10 Recovery part 2: open-confirmation reconciliation (Phase 4.3.1)
+
+1. **Relevant sessions and reads.** `Dialogue::reconcile` runs on daemon startup and every SSE
+   (re)connect. Before local confirmation expiry/resume it collects a deterministic, deduplicated
+   set of sessions from active runs in `runs`, unconsumed local permission actions in
+   `pending_actions`, and active forms in `pending_forms`. Invalid session IDs are skipped with a
+   static warning; the set is capped at 64 sessions per pass. For each valid session the daemon
+   performs one single-attempt read of `GET /api/session/{id}/permission` and one of
+   `GET /api/session/{id}/form` through the Basic-auth, loopback-only OpenCode client; no
+   automatic retries occur and the store mutex is never held across the awaits. Both client
+   methods validate the safe session ID before building the path, parse `{data:[...]}` tolerantly,
+   reject blank/mismatched items, validate safe form IDs, and return sanitized errors.
+2. **Fail-safe reads.** A session is reconciled only when both reads succeed and parse
+   validly. If either read fails for transport, API, malformed shape/IDs, or invalid response,
+   existing local permission actions and forms/UI for that session are left untouched: nothing is
+   invalidated, recreated, approved, rejected, answered, or cancelled from missing data. The
+   daemon logs only the session ID, static error kind, and HTTP status (no content, keys, or
+   tokens) and continues with other sessions. Existing local expiry/resume reconciliation still
+   runs for the failed session.
+3. **Stale local confirmations.** When server reads succeed, locally unconsumed permission
+   actions whose request ID is not in the server pending list are atomically consumed per
+   key/session/kind (each consumed row's expiry task is aborted and its stale keyboard removed
+   best-effort; no `reply_permission` call is made). Local active forms absent from the server
+   pending set (or reporting a non-`pending` state) are atomically invalidated to `cancelled`,
+   their form actions consumed, expiry tasks aborted, and keyboards removed best-effort without
+   any `cancel_form` call. Busy-choice, stale-message, form, permission, and other-session rows
+   are isolated by the targeted store updates; later callbacks for invalidated actions answer
+   unavailable.
+4. **Missed server confirmations.** Server-pending permissions/forms unknown locally are passed
+   through the same handlers as `permission.asked` / `form.created`: only sessions with an active
+   run and a positive private owner chat are eligible; the full escaped HTML UI is rendered or
+   sent as a document before buttons/controls when long; one-time TTL actions and expiry tasks
+   are persisted; permission delivery failure denies fail-closed once with a notice, and form
+   delivery failure cancels fail-safe once with a notice. No permission or form decision is ever
+   sent automatically just because the server reports it pending. Duplicate cleanup is enforced
+   by store uniqueness, `permission_request_seen`, and `get_pending_form`: a server-pending
+   permission whose request ID was already seen locally (including a consumed action whose
+   reply failed) is not re-shown or resubmitted, and a form already known locally (active,
+   submitting, or terminal) is never recreated or reset. Server list entries with a present
+   non-`pending` form state are ignored for creation and treated as not pending.
+5. **Preserve local progress.** Locally active permission actions whose request IDs are present
+   on the server keep their existing key, buttons, Always-confirm preview, siblings, and expiry;
+   locally active forms present on the server keep their `current_field`, accumulated answers,
+   action key, and keyboard (existing reconciliation still resumes an undelivered prompt or
+   schedules expiry). Repeated reconcile passes send no duplicate UI or actions; locally
+   `submitting` forms keep their existing cleanup-without-resubmission behavior, and terminal
+   local forms are not recreated when the server still lists the same ID.
+6. **Ordering and finalization.** Reconciliation order is: stale-message expiry cleanup →
+   server-confirmation reconciliation → local form reconcile (resume/expire/submitting cleanup) →
+   local permission reconcile (schedule/expire) → outbox/run reconciliation and finalization.
+   Server-absent confirmations are therefore cleared before a local expiry could send a backend
+   decision, while expired local confirmations still present on the server (or when the server
+   read fails) expire normally. If a run later finalizes after the server confirmed no pending
+   confirmations, session UI cleanup runs on already-cleared state and only the normal single
+   terminal answer/notice is sent. A narrow crash window remains between a successful server read
+   and local action/keyboard persistence exactly as for live events.
 
 ## 6. State and persistence
 
@@ -498,7 +595,8 @@ migrations: `inbox` landed in Phase 2.1b, `chat_state` and `runs` in Phase 2.3a,
 permission request context to `pending_actions`, Phase 3.2 adds `pending_forms` plus
 `pending_actions.form_id`/indexes, Phase 3.4a adds `chat_state.project_name` (selected trusted
 project name; schema v6), Phase 4.2 adds `outbox` (schema v7), and Phase 4.3a adds
-`runtime_state` (schema v8) (v1–v7 databases migrate in place without losing existing rows):
+`runtime_state` (schema v8); Phase 4.3.1 adds no schema change (v1–v7 databases migrate in place
+without losing existing rows):
 
 | Table | Purpose |
 | --- | --- |
@@ -546,6 +644,18 @@ permission may remain pending until interrupt/expiry. If `reply_form` fails, no 
 local form state/keyboards are cleared; a form left in `submitting` by a crash is cleaned by
 reconciliation without resubmitting, while stale OpenCode state may remain until the run
 ends/cancels.
+
+Phase 4.3.1 uses the existing `pending_actions`/`pending_forms` tables without migration. Its
+store helper `invalidate_pending_permission_action_for_session` atomically consumes one
+unconsumed permission action only when the key, kind, and session match (isolating busy, form,
+stale, and other-session rows), while form invalidation reuses `invalidate_pending_form_for_event`
+with the same terminal scrub and action cleanup as settlement events. Reconciliation persists the
+same local action/form/TTL state as live events; server-pending entries recovered on startup or
+SSE reconnect become normal pending rows, and server-absent local rows are consumed/cancelled
+without backend calls. Because consumed permission request rows are retained, a request whose
+reply failed is never re-shown or resubmitted automatically on later reconciliation passes; its
+OpenCode state may remain pending until the run ends, is interrupted, or expires elsewhere. The
+reconciliation ordering and fail-safe session behavior are specified in §5.10.
 
 The database lives in a service-user-only directory (`0700` directory, `0600` database file). No
 message text is written to logs; storage of conversation content is limited to what is required to
@@ -595,6 +705,8 @@ auto-resume after a crash; `--service` auto-resume remains unverified. See
 | Form option/free-text answer | Callback keys are one-time, TTL-bounded, kind/user/chat/session/form-checked, and option indices are validated against stored options; free text is accepted only for the owner-bound active field that allows it; option-only text gets a reminder; final answers call `reply_form` once with no automatic retry. |
 | Form cancel / TTL expiry | Atomic claim consumes the form and all form actions in one transaction; `cancel_form` is sent once with no retry, stale keyboards are removed best-effort, and the chat is notified. |
 | `form.replied` / `form.cancelled` event | Invalidates local pending form state/actions for that form ID and removes stale keyboards without calling OpenCode. |
+| Startup / SSE reconnect open confirmations | Reconcile pending permissions/forms for relevant safe-ID sessions (active runs, local permission actions, active forms; deduplicated, capped at 64) via single-attempt session reads. Local unconsumed actions/active forms absent from server pending sets are invalidated/cancelled with expiry tasks aborted and keyboards removed best-effort, without `reply_permission`/`cancel_form` calls. Server-pending entries unknown locally go through the normal full escaped UI/document-before-buttons, TTL, owner/private/active-run, and fail-closed delivery flow; seen/consumed permissions and known active/submitting/terminal forms are never recreated, reset, or resubmitted; local progress and Always/sibling state are preserved on repeated passes. |
+| OpenCode pending-permission/form read failure or malformed response | Fail safe per session: existing local actions/forms and keyboards are kept untouched (no invalidation, recreation, approval, rejection, answer, or cancellation from missing data), only static session IDs/error kinds/statuses are logged, other sessions still reconcile, and existing local expiry/resume reconciliation continues. |
 | Streaming text/tool event | Active-run sessions update an in-memory preview throttled to >= 1 second with a short safe tool line and <= 4096 UTF-16 truncation; malformed/unknown/other-session/duplicate/stale events are ignored without content logs. |
 | Draft send failure | Non-fatal: logged with static error kind/code only; the run continues, pending previews are not retried until content changes, and final delivery is unaffected. |
 | Run terminal / cancel / next run / reconcile | Pending draft task is aborted and awaited so it cannot race the final normal message or next run; drafts are ephemeral and never persisted. |
@@ -608,7 +720,7 @@ auto-resume after a crash; `--service` auto-resume remains unverified. See
 | `/status` model lookup | Online with session fetches `GET /api/session/{id}` for `provider/model[#variant]`; reports `none` when no session/model is reported and `unavailable` on lookup failure, offline backend, or invalid model data, without failing the other status lines or logging model values. |
 | Crash after inbox write | Update is processed after restart if not yet dispatched; otherwise left for user decision. |
 | Crash or timeout during prompt dispatch | Run is not retried automatically; user is asked. |
-| SSE stream disconnect | Reconnect with backoff and jitter; reconcile run state through the API. |
+| SSE stream disconnect | Reconnect with backoff and jitter; reconcile run state and open permissions/forms through the API (§5.10). |
 | OpenCode server restart | Reconnect and reconcile; show real status, never invent completion. |
 | Telegram 429 or network loss | Durable outbox respects normalized `retry_after` without early retry; network loss/timeouts/5xx retry with bounded exponential backoff+jitter; rows persist in SQLite while pending. Informational responses may duplicate after an ambiguous timeout or crash after send; actions/approvals are never outboxed or retried. |
 | Outbox permanent failure | Non-retryable 4xx marks the row `failed` and scrubs payload; a final-answer failure marks the run `Failed` and enqueues one terminal notice without replaying the prompt; standalone notifications are logged with static error metadata only. |

@@ -60,7 +60,7 @@ Telegram servers ──Bot API over HTTPS──▶ ghost-linkd  [service OS user
 | **I4** | **No `--auto` for OpenCode.** Edits and shell commands use `ask`; dangerous operations are denied by rules; confirmation happens in Telegram. | Effective OpenCode rules tested with real permission events. |
 | **I5** | **One active run per session.** New text during a run offers Queue or Interrupt and send. | State-machine tests and backend call assertions. |
 | **I6** | **A prompt is never replayed automatically after a failure.** Uncertain dispatch (`dispatching`) is resolved by asking the user. | Crash/timeout recovery test; no second prompt call without confirmation. |
-| **I7** | **Confirmation buttons are one-time, bound to `from.id`, and expire by TTL.** A user cannot confirm what was not shown in full. | Callback tests: wrong user, double click, expired key, full command/Always rule, document delivery before buttons. |
+| **I7** | **Confirmation buttons are one-time, bound to `from.id`, and expire by TTL.** A user cannot confirm what was not shown in full. | Callback tests: wrong user, double click, expired key, full command/Always rule, document delivery before buttons; startup/reconnect reconciliation tests: server-pending full UI recovery, stale local action/form cleanup without backend decisions, fail-safe list-query errors, and no duplicate UI/decisions. |
 | **I8** | **Projects and models come only from trusted configuration and the project-scoped catalog.** User-supplied paths are never accepted; `/project` accepts only exact trusted `[projects]` config keys (rejecting path-like/unknown values), `/new`/auto-create use only the configured project directory, `/sessions` queries it by exact path, and `/resume` requires the fetched session's `location.directory` to match it exactly. `/models` and `/model` query only the current trusted project directory (location-scoped), `/model` accepts only strictly validated `provider/model` syntax, verifies the current session's exact trusted location, and requires an exact enabled catalog match before one `POST /api/session/{id}/model`; disabled/unknown/other-project models and raw paths/URLs are refused. | Parser/dialogue tests with `/project ../../etc`, `/project /etc`, unknown names, wrong/missing-location resume targets, schema v6 project selection, model argument validation (`/model /etc/passwd`, `/model http://...`, traversal/query/control chars), unknown/disabled/wrong-location session selection, exact query `location[directory]`, and no-backend-call assertions. |
 | **I9** | **Inbox is written before acknowledgement, and duplicate `update_id` values are ignored.** When webhooks are used (alternative branch), HTTP 200 is returned only after the inbox write. | Persistence-order and duplicate-update tests. |
 | **I10** | **Secrets are delivered by environment or systemd `LoadCredential=` and never stored in the repository or logs.** | `gitleaks`, secret scanning, log review, `docs/secrets.md` checklist. |
@@ -102,6 +102,31 @@ Additional limits:
   without creating a session. Project names, paths, session titles, and raw command arguments are
   never logged; session titles are display-sanitized (control characters collapsed, truncated), and
   OpenCode list/get errors are sanitized and not echoed to logs.
+- Open-confirmation reconciliation (Phase 4.3.1): on daemon startup and every SSE reconnect, the
+  daemon reads OpenCode pending permissions/forms only for relevant sessions derived from
+  already-stored active runs, unconsumed local permission actions, and active local forms.
+  Session IDs are validated as safe path segments before `GET /api/session/{id}/permission` and
+  `GET /api/session/{id}/form` paths are built (form IDs returned in lists must also be safe
+  segments); the session set is deduplicated, sorted deterministically, and bounded to 64
+  sessions per pass. Reads use existing loopback Basic auth, perform one attempt with no retries,
+  tolerate unknown fields/optional form state, and return sanitized token-safe errors. If either
+  read fails or is malformed, that session fails safe: existing local actions/forms/UI are kept
+  untouched and nothing is invalidated, recreated, approved, rejected, answered, or cancelled
+  from missing data; logs carry only session IDs, static error kinds, and HTTP status codes;
+  other sessions still reconcile and existing local expiry/resume continues. Only when both reads
+  succeed are local unconsumed permission actions absent from the server pending list consumed
+  per key/session/kind and local active forms absent (or reporting a non-`pending` state)
+  invalidated to cancelled, with expiry tasks aborted and stale keyboards removed best-effort and
+  **no** `reply_permission`/`cancel_form` call. Server-pending entries unknown locally pass
+  through the normal handler flow: active-run positive-private owner chat only, full escaped
+  content or document before buttons/controls, one-time TTL actions/expiry, Always preview,
+  reject sibling clearing, and fail-closed delivery deny/cancel. Reconciliation never
+  auto-approves/answers a pending confirmation. Duplicate prevention keeps existing local
+  progress/keyboards/actions intact; request IDs already seen locally (including consumed actions
+  whose reply failed) are never re-shown or resubmitted automatically, and locally
+  active/submitting/terminal forms with the same ID are never recreated or reset (`submitting`
+  cleanup still runs without resubmission). No permission/form content, callback keys, tokens,
+  or error payloads are logged; schema stays v8 with no migration.
 - Model selection and status: `/models` and `/model <provider/model>` are scoped to the current
   trusted project directory (`GET /api/model?location[directory]=<trusted path>&types=chat`, encoded
   as a query pair; never server cwd or a user path). `/model` syntax is a bounded validated
@@ -227,6 +252,7 @@ Additional limits:
 | Secret committed to Git or pasted into an issue/PR | `.gitignore`, pre-commit hook, gitleaks CI, GitHub secret scanning and push protection; private reporting | If a secret was ever pushed, treat it as compromised and rotate it. |
 | Secret appears in logs or outbound messages | I10, I11; structured logging allowlist; redaction; review of error paths; streaming drafts are ephemeral, private-chat/active-run only, capped, and never log assistant text/tool payloads; outbox worker logs only IDs/kinds/statuses/numeric API codes/static error kinds, redacts `Debug`, and scrubs terminal payloads | Debug modes must be opt-in and still redact tokens; pending outbox content remains in the 0600 SQLite file only until terminal delivery/failure. |
 | Malformed or foreign streaming event leaks content or targets another chat | Active-run session lookup plus positive private chat ID; tolerant decoders with redacted `Debug`; strict tool-name allowlist and short status-only line; malformed/unknown/other-session/duplicate events ignored without content logs; draft send failures non-fatal; final answer remains normal message | A compromised local OpenCode process can emit events for its own active sessions within the existing trust boundary. |
+| Missed volatile permission/form events, stale Telegram confirmation keyboards, or malformed confirmation list responses after restart/reconnect | Session-scoped single-attempt reads for validated safe session IDs only; fail-safe per session on any error/malformed response (keep local state, static logs, no auto decision); server-pending entries re-enter the normal owner/private/active-run full-content/document-before-buttons TTL flow; stale local actions/forms absent server-side are invalidated locally without backend decision/cancel; seen/consumed/terminal entries are never re-shown or resubmitted; bounded 64-session pass; no content/keys/tokens logged | A confirmation whose reply failed earlier may remain pending in OpenCode until the run ends/interrupts/expires; fail-safe keeps stale local UI until a later successful reconciliation or TTL expiry; recovered permission UI has no event `location.directory` line because the session list endpoint does not carry it; reconciliation runs on startup/reconnect, not as a continuous poller. |
 | Duplicate Telegram update or redelivery | I9; unique `update_id`; inbox status transitions | Telegram may redeliver on slow acknowledgement; duplicates are ignored. |
 | Crash or timeout while sending a prompt | I6; persist `dispatching`; reconcile with OpenCode; ask user | Reconciliation cannot always prove the prompt was not accepted; asking is the safe default. |
 | Stale update replayed or clicked after a long offline gap | I12 plus I7-style controls: strict `message.date` threshold before parsing/routing; full escaped content or document before buttons; one-time TTL `stale_message` action bound to from/chat/kind; `sa:`/`sd:` parser ≤64 bytes; confirm consumes before one-time fresh dispatch; discard has no backend effect; expired callbacks never execute; failures fail closed and notices are content-free | Stale keyboards may remain visible until clicked or reconcile if `editMessageReplyMarkup` fails, but consumed/expired actions still reject reuse; narrow crash windows around action creation/keyboard send or consume/dispatch are one-time safe and never duplicate execution. |
@@ -307,6 +333,12 @@ and live tool calls with test-only credentials and a mock provider; see the
   option/Cancel actions, durable multi-field answers, free-text routing for allowing fields, one
   `reply_form`/`cancel_form` per claimed form, expiry cancellation, and settlement-event cleanup;
   fail-closed delivery failures and 409 races are handled without automatic retries.
+- Startup/reconnect reconciliation (Phase 4.3.1): `GET /api/session/{id}/permission` and
+  `GET /api/session/{id}/form` list session pending requests (`{data:[...]}`). The daemon uses
+  these reads for relevant sessions as a fail-safe reconciliation pass; it does not auto-approve
+  or auto-answer, and read failures/malformed responses never invalidate local confirmations or
+  trigger backend decisions. The [architecture §5.10](architecture.md#510-recovery-part-2-open-confirmation-reconciliation-phase-431)
+  describes ordering and edge cases.
 
 Command templates are convenience, not a boundary. Do not use `--auto`. Confirm that no
 auto-approval mode or environment variable silently bypasses the rules.
