@@ -46,7 +46,7 @@ the separation:
 | `/etc/ghostlink/credentials` | `root:root` | `0700` | Root-only source files for daemon credentials |
 | `/etc/ghostlink/credentials/telegram_bot_token` | `root:root` | `0600` | Telegram bot token source for `LoadCredential=` |
 | `/etc/ghostlink/credentials/opencode_password` | `root:root` | `0600` | OpenCode password source for the daemon `LoadCredential=` |
-| `/var/lib/ghostlink` | `ghostlink:ghostlink` | `0700` | Daemon `StateDirectory`; SQLite database and daemon state (`UMask=0077`) |
+| `/var/lib/ghostlink` | `ghostlink:ghostlink` | `0700` | Daemon `StateDirectory`; SQLite database (`ghost-link.db`), lock file, and daemon state (`UMask=0077`) |
 | `/etc/opencode` | `root:root` | `0755` | OpenCode configuration directory (non-secret config only) |
 | `/etc/opencode/opencode.json` | `root:root` | `0644` | Baseline permissions from [`deploy/opencode/opencode.json`](../deploy/opencode/opencode.json) merged with trusted non-secret model/provider settings |
 | `/etc/opencode/credentials` | `root:root` | `0700` | Root-only source directory for the OpenCode credential |
@@ -60,7 +60,8 @@ Notes:
 
 - `LoadCredential=` reads source files as root and exposes a read-only copy under
   `$CREDENTIALS_DIRECTORY` to the unit's user. The root-only credential files are never read directly
-  by `ghost-linkd` or `opencode`; the daemon does not read `/etc/ghostlink` credentials directly.
+  by `ghost-linkd` or `opencode`; the daemon reads only its exposed copy
+  (`$CREDENTIALS_DIRECTORY/telegram_bot_token`; OpenCode password loading remains later).
 - The OpenCode agent process learns its own server password, which is expected. It must not be able
   to read the Telegram bot token, the daemon's credential copy, `/etc/ghostlink`, or
   `/var/lib/ghostlink`.
@@ -112,9 +113,10 @@ Templates live under [`deploy/systemd/`](../deploy/systemd/):
   and `LoadCredential=opencode_password:/etc/ghostlink/credentials/opencode_password`, and applies
   hardening (`NoNewPrivileges`, `PrivateTmp`, `PrivateDevices`, `ProtectSystem=strict`,
   `ProtectHome`, kernel/control-group protections, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`,
-  empty capability sets). The Rust runtime does not read `$CREDENTIALS_DIRECTORY` yet; credential
-  loading is implemented in Phase 1.3. Keep the `LoadCredential=` lines in the deployed unit and
-  create the credential files before starting it.
+  empty capability sets). The daemon runtime reads `$CREDENTIALS_DIRECTORY/telegram_bot_token`
+  (OpenCode password loading remains Phase 2.2/2.3). Keep the `LoadCredential=` lines in the deployed
+  unit and create the credential files before starting it; systemd refuses to start when a source is
+  missing.
 - [`opencode.service`](../deploy/systemd/opencode.service) runs as `agent:agent` in
   `/var/lib/opencode` with isolated `HOME`/XDG paths (`XDG_CONFIG_HOME=/etc/opencode`), runs
   `/usr/local/bin/opencode serve --hostname 127.0.0.1 --port 4096` (never `--auto`), and injects the
@@ -197,8 +199,8 @@ sudo install -o root -g root -m 0600 /dev/null /etc/opencode/credentials/opencod
 
 Generate the OpenCode password locally with a high-entropy random source. Keep the two
 `opencode_password` copies identical; rotate both together. Do not start the units before the files
-exist. Credential loading in `ghost-linkd` is not implemented until Phase 1.3, but the unit contract
-is already wired.
+exist. Telegram token loading in `ghost-linkd` is implemented; OpenCode password loading remains
+Phase 2.2/2.3, but the unit contract is already wired for both.
 
 ### 5. Grant access to allowed projects only
 
@@ -224,9 +226,12 @@ sudo systemctl enable --now ghost-linkd.service
 sudo systemctl status opencode.service ghost-linkd.service
 ```
 
-Note that at Phase 1.2 the Rust daemon runtime is not implemented yet: `ghost-linkd --config ...`
-validates the configuration, logs a safe summary, and exits. Do not connect a production Telegram
-bot until Phase 1.3/2 are complete. `opencode.service` can run independently for isolation checks.
+At Phase 2.1b `ghost-linkd --config ...` prepares `/var/lib/ghostlink`, acquires the single-instance
+lock, opens the SQLite inbox, loads its Telegram token, registers commands, and runs long polling;
+the OpenCode backend is not wired yet, so `/new` and plain-text prompts return stub replies. Gate G1,
+Phase 1.3, and real target-host credential delivery remain pending, so do not expose real projects
+until those checks and the OpenCode integration are complete. `opencode.service` can run
+independently for isolation checks.
 
 ## Verification on the target host (Gate G1)
 
@@ -267,9 +272,9 @@ stat -c '%a %U:%G %n' /etc/ghostlink /etc/ghostlink/ghost-link.toml \
   /etc/ghostlink/credentials/opencode_password \
   /etc/opencode /etc/opencode/opencode.json /etc/opencode/credentials \
   /etc/opencode/credentials/opencode_password \
-  /var/lib/ghostlink /var/lib/ghostlink/state.db \
+  /var/lib/ghostlink /var/lib/ghostlink/ghost-link.db \
   /var/lib/opencode
-namei -l /var/lib/ghostlink/state.db
+namei -l /var/lib/ghostlink/ghost-link.db
 getfacl -R /etc/ghostlink /etc/opencode /var/lib/ghostlink /var/lib/opencode /srv/projects/test-app
 ```
 
@@ -284,7 +289,7 @@ ACL entries on daemon files or other projects; only the allowed project has `age
 sudo -u agent sh -c 'exec 3</etc/ghostlink/credentials/telegram_bot_token'
 sudo -u agent sh -c 'exec 3</etc/ghostlink/credentials/opencode_password'
 sudo -u agent sh -c 'exec 3</etc/opencode/credentials/opencode_password'
-sudo -u agent sh -c 'exec 3</var/lib/ghostlink/state.db'
+sudo -u agent sh -c 'exec 3</var/lib/ghostlink/ghost-link.db'
 sudo -u agent ls /etc/ghostlink
 sudo -u agent sh -c 'exec 3</home/owner/.ssh/id_ed25519'        # placeholder: use real path privately
 sudo -u agent sh -c 'exec 3</srv/projects/other-app/README.md'  # a non-allowed project

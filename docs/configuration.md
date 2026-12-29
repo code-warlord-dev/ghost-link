@@ -20,12 +20,18 @@ cp config/ghost-link.example.toml config/ghost-link.local.toml
 cargo run -p ghost-linkd -- --config config/ghost-link.local.toml --check-config
 ```
 
-Start the daemon entrypoint (the Telegram/OpenCode runtime loop is not implemented yet; the command
-currently validates the configuration, logs a safe summary, and exits):
+Start the daemon:
 
 ```bash
 cargo run -p ghost-linkd -- --config config/ghost-link.local.toml
 ```
+
+Without `--check-config`, the daemon prepares the state directory (`0700`), acquires the
+single-instance lock, opens the SQLite inbox, loads the Telegram bot token, calls `deleteWebhook` and
+`setMyCommands`, and runs the long-polling loop. The OpenCode backend is not connected yet, so `/new`,
+`/status`, and plain-text prompts receive honest stub replies. `--check-config` remains side-effect
+free: it validates the configuration and logs the safe summary without touching the state directory,
+lock, token, or network.
 
 The example file itself keeps placeholder values and fails `--check-config` until its project path
 exists; copy it locally and edit it for testing.
@@ -35,11 +41,16 @@ exists; copy it locally and edit it for testing.
 | Option | Environment fallback | Description |
 | --- | --- | --- |
 | `--config <PATH>` | `GHOSTLINK_CONFIG` | Path to the TOML configuration file. Required unless the environment variable is set. |
+| `--state-dir <PATH>` | `GHOSTLINK_STATE_DIR` | State directory for the SQLite database and instance lock. When omitted, uses the first non-empty `STATE_DIRECTORY` entry (systemd `StateDirectory=ghostlink`), then `XDG_STATE_HOME/ghost-link`, then `$HOME/.local/state/ghost-link`. |
 | `--check-config` | — | Validate the configuration, log the safe summary, and exit with status 0 on success. |
 | `--help`, `--version` | — | Show usage or version information. |
 
 On any read, parse, or validation error, `ghost-linkd` logs a concise error and exits non-zero.
 Errors keep the configuration file path for context but never echo URL credentials or project paths.
+
+The resolved state directory is created if missing and restricted to `0700` on Unix; it contains
+`ghost-link.db` (SQLite inbox) and `ghost-link.lock` (single-instance lock, `0600`). Starting a
+second daemon against the same state directory fails cleanly without polling.
 
 ## Schema
 
@@ -122,5 +133,7 @@ otherwise it defaults to `info`. Debug verbosity is opt-in through `RUST_LOG`.
 
 This configuration file holds no secrets. The Telegram bot token and OpenCode password are delivered
 through the environment for local development or systemd `LoadCredential=` in production; see
-[Secrets](secrets.md). Secret loading is not implemented yet (Phase 1.3), and the current
-configuration loader only reads the non-secret TOML file.
+[Secrets](secrets.md). The daemon runtime now loads the Telegram token from
+`$CREDENTIALS_DIRECTORY/telegram_bot_token` when `CREDENTIALS_DIRECTORY` is set, falling back to
+`TELEGRAM_BOT_TOKEN` for local development. OpenCode password loading remains future work (Phase
+2.2/2.3); the configuration loader itself only reads the non-secret TOML file.

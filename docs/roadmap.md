@@ -1,10 +1,10 @@
 # Roadmap
 
-> **Current stage:** **Phase 2.1 — Telegram adapter**, in progress. Phase 2.1a (Bot API adapter and
-> ingress filter) is complete (2026-12-29): the pure admission/command parser in `ghost-link-core`
-> and the thin, token-safe Bot API client in `ghost-link-tg` are implemented and tested against a
-> local mock server. Phase 2.1b — SQLite inbox, single-instance lock, polling loop,
-> offset-after-inbox, and dispatch — is next. Phase 1.2 dev sandbox and templates are complete
+> **Current stage:** **Phase 2.2 — OpenCode HTTP/SSE adapter**, next. Phase 2.1 is complete
+> (2026-12-29): the Telegram adapter and ingress filter (2.1a) plus the SQLite inbox, single-instance
+> lock, token loading, polling loop, offset-after-inbox ordering, duplicate suppression, and basic
+> command stub replies (2.1b) are implemented and tested against a local mock Bot API; no live
+> Telegram token or network calls were used. Phase 1.2 dev sandbox and templates are complete
 > (2026-12-29): bubblewrap isolation checks, the OpenCode 2.7.0 permission baseline, deploy
 > templates, and the sanitized
 > [bubblewrap sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md) are published. Target-host
@@ -35,7 +35,7 @@
 | Bootstrap | S | Public repository, governance, CI baseline, security hygiene, agent workspace. | Done |
 | 0. Research and decisions | S | Planning decisions D1–D4 accepted as ADRs; OpenCode 2.7.0 API fixtures captured. | Done — Gate G0 closed |
 | 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | In progress — dev sandbox (bwrap) + templates done; target-host OS-user verification and secrets pending |
-| 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | In progress — Telegram adapter + ingress filter done; SQLite inbox/poller next |
+| 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | In progress — Phase 2.1 Telegram polling/inbox done (mock-tested); OpenCode adapter next |
 | 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | Planned |
 | 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Planned |
 | 5. External heartbeat | S | Optional Cloudflare Worker alert when the laptop goes silent. | Optional |
@@ -132,24 +132,26 @@ root/passwordless sudo. Criteria and target-host commands are in
 
 **Goal:** a question from the phone reaches the agent and the answer comes back safely.
 
-- **2.1 Telegram adapter — in progress; Phase 2.1a adapter + ingress filter done (2026-12-29).**
-  `ghost-link-core::ingress` provides pure admission (`admit_update`: reject missing sender,
-  non-allowlisted numeric `from.id`, and non-private chats before parsing; no message text in
-  rejection reasons) and strict parsing for `/start`, `/help`, `/new`, `/status` with an optional
-  `@botname` suffix and surrounding whitespace. `ghost-link-tg` adds a thin token-safe Bot API
-  client for `deleteWebhook`, `setMyCommands`, `getUpdates` (typed message and unsupported
-  updates; JSON `timeout`, `allowed_updates`, and optional `offset`; poll HTTP timeout
-  `timeout + 10s`), and `sendMessage`; it validates HTTPS or loopback HTTP base URLs, disables
-  redirects, preserves Telegram API `error_code`/`description`/`retry_after`, and sanitizes
-  transport/non-JSON errors so neither `Display` nor `Debug` exposes the bot token or request URL.
-  Local mock-server tests cover payloads, wire JSON, malformed updates, API errors, base URL rules,
-  and token redaction. **Remaining Phase 2.1b:** `ghost-link-store` SQLite inbox (unique
-  `update_id`, statuses), single-instance lock, polling loop (`deleteWebhook` at startup,
-  `setMyCommands`, `allowed_updates`: `message`, `callback_query`,
-  `stopped_message_generation`), write-to-inbox before offset advance, duplicate suppression,
-  command dispatch/replies, and daemon wiring. The daemon runtime loop is not wired yet and no
-  live Telegram calls were made.
-- **2.2 OpenCode adapter.** HTTP client with Basic auth, timeouts, and typed errors. Create session,
+- **2.1 Telegram adapter — done (2026-12-29).** Phase 2.1a added `ghost-link-core::ingress` pure
+  admission (`admit_update`: reject missing sender, non-allowlisted numeric `from.id`, and
+  non-private chats before parsing; no message text in rejection reasons) and strict parsing for
+  `/start`, `/help`, `/new`, `/status` with an optional `@botname` suffix and surrounding whitespace,
+  plus the token-safe `ghost-link-tg` Bot API client (`deleteWebhook`, `setMyCommands`, `getUpdates`
+  with JSON `timeout`/`allowed_updates`/optional `offset` and poll HTTP timeout `timeout + 10s`,
+  `sendMessage`, HTTPS-or-loopback-HTTP base URL validation, disabled redirects, preserved API
+  errors, sanitized transport errors, and token-redacted `Debug`). Phase 2.1b added the
+  `ghost-link-store` SQLite inbox with `PRAGMA user_version` migrations (unique `update_id`,
+  `received`/`dispatching`/`done` transitions, `0600` file mode), `fs4` single-instance lock,
+  state-directory resolution (`--state-dir`/`GHOSTLINK_STATE_DIR`, systemd `STATE_DIRECTORY`, XDG,
+  `$HOME`) with `0700` mode, Telegram token loading from `$CREDENTIALS_DIRECTORY/telegram_bot_token`
+  (fallback `TELEGRAM_BOT_TOKEN`) into `Redacted<String>`, and the `ghost-linkd` polling loop:
+  `deleteWebhook` and `setMyCommands` at startup, `allowed_updates` (`message`, `callback_query`,
+  `stopped_message_generation`), inbox write before offset advance, duplicate `update_id`
+  suppression, silent drop for unauthorized/group/unsupported updates, and basic dispatch replies
+  for `/start`, `/help`, `/new`, `/status` and plain text (honest stubs because the OpenCode backend
+  is not connected yet). Local mock Bot API tests verify request order, offset confirmation,
+  credential/lock/store behavior, and redaction; no live Telegram token or calls were made.
+- **2.2 OpenCode adapter — next.** HTTP client with Basic auth, timeouts, and typed errors. Create session,
   send prompt, subscribe to events with reconnect, backoff, and jitter. Reconcile after reconnect.
   Log unknown event types without crashing.
 - **2.3 Core.** Ports and fakes for tests; run state machine; when new text arrives during an active
