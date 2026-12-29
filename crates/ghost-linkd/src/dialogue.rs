@@ -5,12 +5,16 @@
 //! one-time TTL-bounded Queue / Interrupt-and-send callbacks for busy
 //! sessions, dispatches locally queued follow-up prompts after a run reaches
 //! a terminal state, and finalizes runs from OpenCode SSE events or
-//! reconciliation. It never logs message text, prompts, callback keys, or
-//! credentials: logs carry identifiers, statuses, and counts only.
+//! reconciliation. Informational replies, notices, and final answers are
+//! persisted in the SQLite outbox and delivered by the background outbox
+//! worker; action-bearing keyboards, permission/form UI, callback answers, and
+//! streaming drafts remain direct ephemeral Telegram calls. It never logs
+//! message text, prompts, callback keys, or credentials: logs carry
+//! identifiers, statuses, and counts only.
 //!
 //! Shared state is an `Arc<Mutex<Store>>`; the mutex is never held across an
-//! `.await`, so the Telegram polling loop and the OpenCode event loop can run
-//! concurrently on the same runtime without blocking each other.
+//! `.await`, so the Telegram polling loop, outbox worker, and OpenCode event
+//! loop can run concurrently on the same runtime without blocking each other.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -32,11 +36,11 @@ use ghost_link_opencode::{
 };
 use ghost_link_store::{
     ClaimedForm, FormCancelOutcome, FormInvalidation, FormOptionOutcome, FormTextOutcome,
-    NewPendingAction, NewPendingForm, NewQueuedPrompt, PENDING_ACTION_KIND_BUSY_CHOICE,
-    PENDING_ACTION_KIND_FORM_CHOICE, PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM,
-    PENDING_ACTION_KIND_PERMISSION_CHOICE, PendingAction, PendingForm, PendingFormField,
-    PendingFormOption, PendingPermission, QueuedPrompt, RunRecord, Store, StoreError,
-    TakePendingAction,
+    NewOutboxMessage, NewPendingAction, NewPendingForm, NewQueuedPrompt,
+    PENDING_ACTION_KIND_BUSY_CHOICE, PENDING_ACTION_KIND_FORM_CHOICE,
+    PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM, PENDING_ACTION_KIND_PERMISSION_CHOICE,
+    PendingAction, PendingForm, PendingFormField, PendingFormOption, PendingPermission,
+    QueuedPrompt, RunRecord, Store, StoreError, TakePendingAction,
 };
 use ghost_link_tg::{InlineButton, TelegramClient, TelegramError};
 use serde_json::Value;
@@ -44,9 +48,9 @@ use thiserror::Error;
 use tokio::task::AbortHandle;
 use uuid::Uuid;
 
-use crate::format::{
-    DOCUMENT_THRESHOLD_UTF16_UNITS, TELEGRAM_SAFE_MESSAGE_UTF16_UNITS, escape_html_text,
-    markdown_to_telegram_html, split_for_telegram, utf16_len,
+use crate::format::{escape_html_text, utf16_len};
+use crate::outbox::{
+    OutboxWake, build_final_answer_messages, build_run_notice_messages, unix_ms_now,
 };
 use crate::streaming::{DEFAULT_DRAFT_THROTTLE, DraftHandle};
 
@@ -341,6 +345,8 @@ pub const RUN_NO_ANSWER_NOTICE: &str = "The run finished without a text answer."
 /// final answer (for example after an OpenCode crash or restart).
 pub const RUN_ENDED_WITHOUT_FINAL_ANSWER_NOTICE: &str =
     "The run ended without a final answer. It was not retried automatically.";
+/// Notice sent when a final answer outbox delivery fails permanently.
+pub const FINAL_ANSWER_DELIVERY_FAILED_NOTICE: &str = "The final answer could not be delivered permanently. The prompt was not retried automatically.";
 
 /// Error from dialogue handling that must propagate to the polling loop.
 #[derive(Debug, Error)]
@@ -390,6 +396,9 @@ pub struct Dialogue {
     expiry_tasks: Mutex<HashMap<String, AbortHandle>>,
     draft_throttle: Duration,
     draft_streams: Mutex<HashMap<i64, DraftHandle>>,
+    outbox_wake: Arc<OutboxWake>,
+    #[cfg(test)]
+    auto_drain_outbox: bool,
 }
 
 impl Dialogue {
@@ -419,7 +428,45 @@ impl Dialogue {
             expiry_tasks: Mutex::new(HashMap::new()),
             draft_throttle: DEFAULT_DRAFT_THROTTLE,
             draft_streams: Mutex::new(HashMap::new()),
+            outbox_wake: OutboxWake::new(),
+            #[cfg(test)]
+            auto_drain_outbox: true,
         }
+    }
+
+    /// Disables the test-only automatic outbox drain so a test can exercise
+    /// asynchronous delivery, retries, restart recovery, and a background
+    /// worker explicitly.
+    #[cfg(test)]
+    pub(crate) fn with_manual_outbox(mut self) -> Self {
+        self.auto_drain_outbox = false;
+        self
+    }
+
+    #[cfg(test)]
+    async fn auto_drain_outbox(self: &Arc<Self>) {
+        if !self.auto_drain_outbox {
+            return;
+        }
+        let worker = crate::outbox::OutboxWorker::new(Arc::clone(self)).with_fixed_jitter(0.5);
+        loop {
+            match worker.process_due_at(unix_ms_now()).await {
+                Ok(report) if report.claimed > 0 => continue,
+                Ok(_) => break,
+                Err(error) => {
+                    tracing::warn!(error = %error, "test outbox auto-drain failed");
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn telegram(&self) -> &Arc<TelegramClient> {
+        &self.telegram
+    }
+
+    pub(crate) fn outbox_wake(&self) -> &Arc<OutboxWake> {
+        &self.outbox_wake
     }
 
     /// Overrides the minimum interval between streaming draft updates.
@@ -450,7 +497,7 @@ impl Dialogue {
         accepted: &AcceptedUpdate,
     ) -> Result<(), RuntimeError> {
         let chat_id = accepted.chat_id();
-        match accepted.command_parse() {
+        let result = match accepted.command_parse() {
             CommandParse::Command(Command::Start) => self.reply(chat_id, START_REPLY).await,
             CommandParse::Command(Command::Help) => self.reply(chat_id, HELP_REPLY).await,
             CommandParse::Command(Command::New) => self.handle_new(chat_id).await,
@@ -470,96 +517,63 @@ impl Dialogue {
             CommandParse::Command(Command::Cancel) => self.handle_cancel(chat_id).await,
             CommandParse::Invalid(error) => self.reply(chat_id, command_error_reply(error)).await,
             CommandParse::PlainText => self.handle_plain_text(accepted).await,
-        }
+        };
+        #[cfg(test)]
+        self.auto_drain_outbox().await;
+        result
     }
 
-    /// Sends a plain static reply or notice to Telegram, splitting long text
-    /// into chunks of at most [`TELEGRAM_MAX_MESSAGE_CHARS`] characters.
+    /// Enqueues a plain static reply or notice in the durable outbox,
+    /// splitting long text into chunks of at most
+    /// [`TELEGRAM_MAX_MESSAGE_CHARS`] characters.
     ///
     /// Agent final answers use [`Dialogue::send_assistant_answer`] instead so
-    /// they get Markdown formatting, code-fence-safe splitting, and document
-    /// delivery for very long output.
-    pub async fn send_text(&self, chat_id: i64, text: &str) -> Result<(), TelegramError> {
-        for chunk in split_message(text, TELEGRAM_MAX_MESSAGE_CHARS) {
-            self.telegram.send_message(chat_id, &chunk).await?;
-        }
+    /// they get Markdown formatting, code-fence-safe splitting, document
+    /// delivery for very long output, and run-completion tracking.
+    pub async fn send_text(&self, chat_id: i64, text: &str) -> Result<(), RuntimeError> {
+        let now_ms = unix_ms_now();
+        let messages: Vec<NewOutboxMessage> = split_message(text, TELEGRAM_MAX_MESSAGE_CHARS)
+            .into_iter()
+            .map(|chunk| NewOutboxMessage::text(chat_id, chunk, now_ms))
+            .collect();
+        self.enqueue_outbox_messages(&messages)?;
         Ok(())
     }
 
-    /// Delivers an agent final answer with safe HTML formatting and fallbacks.
+    /// Enqueues an agent final answer in the durable outbox with deterministic
+    /// per-run dedupe keys.
     ///
-    /// Answers longer than [`DOCUMENT_THRESHOLD_UTF16_UNITS`] UTF-16 code units
-    /// are sent as a Markdown document with a short caption; if the upload
-    /// fails, delivery falls back to chunked text. Other answers are split on
-    /// Markdown source with [`split_for_telegram`], converted chunk by chunk to
-    /// Telegram HTML, and sent with `parse_mode=HTML`. If Telegram rejects a
-    /// formatted chunk as unparsable HTML/entities, that chunk and all
-    /// remaining chunks are sent once as plain text without retrying HTML.
-    pub async fn send_assistant_answer(
+    /// Answers longer than the document threshold become one Markdown document
+    /// row with a Markdown fallback; shorter answers become ordered HTML/plain
+    /// chunk rows. The outbox worker handles retries, HTML plain fallback,
+    /// document-to-chunk fallback, and marking the run Done only after all
+    /// final-answer rows reach a successful terminal state.
+    async fn send_assistant_answer(
         &self,
+        run_id: i64,
         chat_id: i64,
         text: &str,
-    ) -> Result<(), TelegramError> {
-        if text.is_empty() {
+    ) -> Result<(), RuntimeError> {
+        let messages = build_final_answer_messages(run_id, chat_id, text, unix_ms_now());
+        self.enqueue_outbox_messages(&messages)?;
+        Ok(())
+    }
+
+    fn enqueue_outbox_messages(&self, messages: &[NewOutboxMessage]) -> Result<(), StoreError> {
+        if messages.is_empty() {
             return Ok(());
         }
-        if utf16_len(text) > DOCUMENT_THRESHOLD_UTF16_UNITS {
-            match self
-                .telegram
-                .send_document(
-                    chat_id,
-                    RESPONSE_DOCUMENT_FILENAME,
-                    text.as_bytes(),
-                    Some(RESPONSE_DOCUMENT_CAPTION),
-                    None,
-                )
-                .await
-            {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    tracing::warn!(
-                        chat_id,
-                        error = %error,
-                        "document delivery failed; falling back to chunked text"
-                    );
-                }
-            }
+        {
+            let store = lock_store(&self.store);
+            store.enqueue_outbox_batch(messages)?;
         }
-
-        let chunks = split_for_telegram(text, TELEGRAM_SAFE_MESSAGE_UTF16_UNITS);
-        let mut plain_mode = false;
-        for chunk in chunks {
-            if plain_mode {
-                self.telegram.send_message(chat_id, &chunk).await?;
-                continue;
-            }
-            let html = markdown_to_telegram_html(&chunk);
-            if html.is_empty() {
-                self.telegram.send_message(chat_id, &chunk).await?;
-                continue;
-            }
-            match self
-                .telegram
-                .send_formatted_message(chat_id, &html, FORMATTED_PARSE_MODE)
-                .await
-            {
-                Ok(()) => {}
-                Err(error) => {
-                    if is_html_parse_rejection(&error) {
-                        tracing::warn!(
-                            chat_id,
-                            error_code = 400,
-                            "formatted Telegram message rejected; falling back to plain text"
-                        );
-                        plain_mode = true;
-                        self.telegram.send_message(chat_id, &chunk).await?;
-                    } else {
-                        return Err(error);
-                    }
-                }
-            }
-        }
+        self.outbox_wake.notify();
         Ok(())
+    }
+
+    fn enqueue_run_notice(&self, run: &RunRecord, text: &str) -> Result<(), StoreError> {
+        let messages = build_run_notice_messages(run.id, run.chat_id, text, unix_ms_now());
+        self.enqueue_outbox_messages(&messages)
     }
 
     async fn reply(&self, chat_id: i64, text: &str) -> Result<(), RuntimeError> {
@@ -1322,6 +1336,16 @@ impl Dialogue {
     /// (best effort). Callback answer failures are logged and never fail the
     /// polling loop.
     pub async fn handle_callback(
+        self: &Arc<Self>,
+        accepted: impl std::borrow::Borrow<AcceptedCallback>,
+    ) -> Result<(), RuntimeError> {
+        let result = self.handle_callback_inner(accepted).await;
+        #[cfg(test)]
+        self.auto_drain_outbox().await;
+        result
+    }
+
+    async fn handle_callback_inner(
         self: &Arc<Self>,
         accepted: impl std::borrow::Borrow<AcceptedCallback>,
     ) -> Result<(), RuntimeError> {
@@ -3898,6 +3922,16 @@ impl Dialogue {
         self: &Arc<Self>,
         event: &ServerEvent,
     ) -> Result<(), RuntimeError> {
+        let result = self.handle_server_event_inner(event).await;
+        #[cfg(test)]
+        self.auto_drain_outbox().await;
+        result
+    }
+
+    async fn handle_server_event_inner(
+        self: &Arc<Self>,
+        event: &ServerEvent,
+    ) -> Result<(), RuntimeError> {
         if is_streaming_event_kind(&event.kind) {
             self.handle_streaming_event(event).await?;
             return Ok(());
@@ -3997,15 +4031,35 @@ impl Dialogue {
     /// helper as the SSE path may dispatch a locally queued follow-up prompt
     /// once, if one exists.
     pub async fn reconcile(self: &Arc<Self>) -> Result<(), RuntimeError> {
+        let result = self.reconcile_inner().await;
+        #[cfg(test)]
+        self.auto_drain_outbox().await;
+        result
+    }
+
+    async fn reconcile_inner(self: &Arc<Self>) -> Result<(), RuntimeError> {
         self.reconcile_form_actions().await?;
         self.reconcile_permission_actions().await?;
         let active_runs = lock_store(&self.store).active_runs()?;
         let active_run_ids: HashSet<i64> = active_runs.iter().map(|run| run.id).collect();
         self.stop_stale_streams(&active_run_ids).await;
-        let runs: Vec<RunRecord> = active_runs
-            .into_iter()
-            .filter(|run| !self.is_in_flight(&run.session_id))
-            .collect();
+        let mut runs: Vec<RunRecord> = Vec::new();
+        for run in active_runs {
+            if self.is_in_flight(&run.session_id) {
+                continue;
+            }
+            let state = {
+                let store = lock_store(&self.store);
+                store.outbox_run_state(run.id)?
+            };
+            if !state.is_empty() {
+                if !state.has_active() {
+                    self.handle_outbox_run_changed(run.id).await?;
+                }
+                continue;
+            }
+            runs.push(run);
+        }
         if runs.is_empty() {
             return Ok(());
         }
@@ -4066,26 +4120,26 @@ impl Dialogue {
                     );
                     return Ok(());
                 }
-                match self.send_assistant_answer(run.chat_id, &text).await {
+                if text.is_empty() {
+                    return self
+                        .fail_or_abort_run(run, RunStatus::Failed, RUN_NO_ANSWER_NOTICE)
+                        .await;
+                }
+                match self.send_assistant_answer(run.id, run.chat_id, &text).await {
                     Ok(()) => {
-                        let changed = self.transition_run(run.id, RunStatus::Done)?;
                         tracing::info!(
                             run_id = run.id,
                             chat_id = run.chat_id,
-                            changed,
-                            "final answer delivered"
+                            "final answer enqueued in outbox"
                         );
-                        if changed {
-                            self.clear_session_ui_actions(&run.session_id).await;
-                            self.start_next_queued_if_idle(&run.session_id).await?;
-                        }
+                        self.handle_outbox_run_changed(run.id).await?;
                     }
                     Err(error) => {
                         tracing::warn!(
                             run_id = run.id,
                             chat_id = run.chat_id,
                             error = %error,
-                            "failed to deliver final answer; leaving run active for reconciliation"
+                            "failed to enqueue final answer; leaving run active for reconciliation"
                         );
                     }
                 }
@@ -4132,15 +4186,100 @@ impl Dialogue {
             "run finalized"
         );
         self.clear_session_ui_actions(&run.session_id).await;
-        if let Err(error) = self.send_text(run.chat_id, notice).await {
+        if let Err(error) = self.enqueue_run_notice(run, notice) {
             tracing::warn!(
                 run_id = run.id,
                 chat_id = run.chat_id,
                 error = %error,
-                "failed to send run notice"
+                "failed to enqueue run notice; starting next queued prompt"
             );
+            self.start_next_queued_if_idle(&run.session_id).await?;
         }
-        self.start_next_queued_if_idle(&run.session_id).await
+        Ok(())
+    }
+
+    /// Called by the outbox worker after a final-answer or run-notice row
+    /// reaches a terminal state.
+    pub(crate) async fn on_outbox_item_finished(&self, run_id: i64) -> Result<(), RuntimeError> {
+        let run = { lock_store(&self.store).get_run(run_id)? };
+        let Some(run) = run else {
+            return Ok(());
+        };
+        if run.status.is_active() {
+            return self.handle_outbox_run_changed(run_id).await;
+        }
+        let active = {
+            let store = lock_store(&self.store);
+            store.active_outbox_count_for_run(run_id)?
+        };
+        if active == 0 {
+            self.start_next_queued_if_idle(&run.session_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Finalizes an active run from its durable final-answer outbox state.
+    ///
+    /// Does nothing while any final-answer row is pending/sending, marks the
+    /// run Done only after all rows are delivered (or superseded by delivered
+    /// fallback chunks), and marks it Failed honestly when a row permanently
+    /// failed while enqueuing one terminal run notice. Queued next prompts start
+    /// only after terminal outbox delivery/cleanup.
+    pub(crate) async fn handle_outbox_run_changed(&self, run_id: i64) -> Result<(), RuntimeError> {
+        let run = { lock_store(&self.store).get_run(run_id)? };
+        let Some(run) = run else {
+            return Ok(());
+        };
+        if !run.status.is_active() {
+            return Ok(());
+        }
+        let state = {
+            let store = lock_store(&self.store);
+            store.outbox_run_state(run_id)?
+        };
+        if state.is_empty() || state.has_active() {
+            return Ok(());
+        }
+        if state.failed > 0 {
+            self.stop_streaming(run.id).await;
+            let changed = self.transition_run(run.id, RunStatus::Failed)?;
+            if !changed {
+                return Ok(());
+            }
+            tracing::warn!(
+                run_id = run.id,
+                chat_id = run.chat_id,
+                failed_rows = state.failed,
+                "final answer delivery failed permanently; marking run failed"
+            );
+            self.clear_session_ui_actions(&run.session_id).await;
+            if let Err(error) = self.enqueue_run_notice(&run, FINAL_ANSWER_DELIVERY_FAILED_NOTICE) {
+                tracing::warn!(
+                    run_id = run.id,
+                    chat_id = run.chat_id,
+                    error = %error,
+                    "failed to enqueue final answer failure notice; starting next queued prompt"
+                );
+                self.start_next_queued_if_idle(&run.session_id).await?;
+            }
+            return Ok(());
+        }
+        if state.done > 0 {
+            self.stop_streaming(run.id).await;
+            let changed = self.transition_run(run.id, RunStatus::Done)?;
+            tracing::info!(
+                run_id = run.id,
+                chat_id = run.chat_id,
+                changed,
+                delivered_rows = state.done,
+                "final answer delivered via outbox"
+            );
+            if changed {
+                self.clear_session_ui_actions(&run.session_id).await;
+                self.start_next_queued_if_idle(&run.session_id).await?;
+            }
+        }
+        Ok(())
     }
 
     fn transition_run(&self, run_id: i64, target: RunStatus) -> Result<bool, StoreError> {
@@ -4262,7 +4401,7 @@ fn new_queued_prompt_from_record(queued: &QueuedPrompt) -> NewQueuedPrompt {
     }
 }
 
-fn is_html_parse_rejection(error: &TelegramError) -> bool {
+pub(crate) fn is_html_parse_rejection(error: &TelegramError) -> bool {
     match error {
         TelegramError::Api {
             error_code,

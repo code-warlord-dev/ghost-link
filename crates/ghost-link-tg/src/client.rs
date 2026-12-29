@@ -26,6 +26,13 @@ const MAX_DOCUMENT_BYTES: usize = 50 * 1024 * 1024;
 const MAX_DOCUMENT_CAPTION_CHARS: usize = 1024;
 /// Maximum text length accepted by `sendMessageDraft`, in UTF-16 code units.
 pub const MAX_DRAFT_TEXT_UTF16_UNITS: usize = 4096;
+/// Upper bound applied to Telegram `parameters.retry_after`, in seconds.
+///
+/// Telegram normally sends small values. Larger positive integers are clamped
+/// to this bound so a malformed or hostile response cannot park an outbox item
+/// indefinitely; zero, negative, fractional, string, or missing values are
+/// ignored and callers fall back to their own bounded backoff.
+pub const MAX_RETRY_AFTER_SECS: u64 = 86_400;
 
 /// Thin async client for the outbound Telegram Bot API methods used by GhostLink.
 ///
@@ -720,17 +727,35 @@ fn parse_api_error(object: &Map<String, Value>, status: StatusCode, token: &str)
             || format!("Telegram API returned HTTP {}", status.as_u16()),
             |description| scrub_secret(description.to_owned(), token),
         );
-    let retry_after = object
-        .get("parameters")
-        .and_then(Value::as_object)
-        .and_then(|parameters| parameters.get("retry_after"))
-        .and_then(Value::as_u64);
+    let retry_after = parse_retry_after(object, error_code, status);
 
     TelegramError::Api {
         error_code,
         description,
         retry_after,
     }
+}
+
+/// Extracts `parameters.retry_after` only for rate-limit errors.
+///
+/// Only a positive JSON integer (1..=MAX) is accepted. Positive values above
+/// [`MAX_RETRY_AFTER_SECS`] are normalized to the cap; everything else yields
+/// `None` so the caller can use bounded backoff instead.
+fn parse_retry_after(
+    object: &Map<String, Value>,
+    error_code: i64,
+    status: StatusCode,
+) -> Option<u64> {
+    if error_code != 429 && status != StatusCode::TOO_MANY_REQUESTS {
+        return None;
+    }
+    let value = object
+        .get("parameters")
+        .and_then(Value::as_object)
+        .and_then(|parameters| parameters.get("retry_after"))
+        .and_then(Value::as_i64)?;
+    let positive = u64::try_from(value).ok().filter(|seconds| *seconds > 0)?;
+    Some(positive.min(MAX_RETRY_AFTER_SECS))
 }
 
 fn parse_updates(result: &Value) -> Result<Vec<Update>, TelegramError> {

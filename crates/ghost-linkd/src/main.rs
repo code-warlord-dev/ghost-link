@@ -6,8 +6,9 @@
 //! logging, state-directory preparation, a single-instance lock, the SQLite
 //! store, Telegram and OpenCode clients, the OpenCode-aware dialogue handler,
 //! and two concurrent loops: Telegram long polling for inbound updates and an
-//! OpenCode SSE subscription with reconnect and reconciliation. Final answers
-//! and run notices are delivered through the Telegram client.
+//! OpenCode SSE subscription with reconnect and reconciliation. Informational
+//! replies, notices, and final answers are delivered through the durable
+//! SQLite outbox worker started at daemon startup.
 
 mod config;
 mod credentials;
@@ -18,6 +19,9 @@ mod events;
 mod format;
 mod lock;
 mod logging;
+mod outbox;
+#[cfg(test)]
+mod outbox_tests;
 mod poller;
 mod state_dir;
 mod streaming;
@@ -165,6 +169,8 @@ async fn run_daemon(cli: &Cli, config: &Config) -> Result<(), DaemonError> {
         .set_my_commands(&BotCommand::default_commands())
         .await?;
     tracing::info!("Telegram bot commands registered");
+
+    let _outbox_worker = Arc::new(outbox::OutboxWorker::new(Arc::clone(&dialogue))).start();
 
     let poller = poller::Poller::new(
         Arc::clone(&telegram),

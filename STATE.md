@@ -1,33 +1,99 @@
 # STATE — GhostLink
 
 Обновлено: 2026-12-30
-Текущий этап: Phase 4.1 завершён (2026-12-30): throttled ephemeral streaming drafts в Telegram
-(`sendMessageDraft` только в приватные чаты, throttle ≥1 с, changed-only/coalesced, короткая
-безопасная строка статуса инструмента, обрезка до 4096 UTF-16, отдельный положительный
-`draft_id` на run, остановка/сброс pending draft перед финальным обычным сообщением/уведомлением,
-`/cancel`, успешным interrupt, следующим queued run и reconcile; финальная доставка не изменена).
-Native Stop (Phase 3.3) остаётся pending; следующий — Phase 4.2 delivery/outbox; Gate G4 pending.
-Phase 3.4 (work context/models) и live redeploy на целевой хост выполнены 2026-12-29 (main
-`33445d4`, schema v6, startup smoke с mock provider; временный стек остановлен, units disabled;
-хост ещё не обновлён до Phase 4.1).
+Текущий этап: Phase 4.2 завершён (2026-12-30): durable Telegram outbox в SQLite schema v7 —
+`retry_after` на HTTP 429 (нормализация/границы), повторы после network loss/timeouts/5xx с
+bounded exponential backoff+jitter, восстановление pending/sending после рестарта, HTML→plain и
+document→chunks fallback, детерминированный dedupe финальных ответов; интерактивные клавиатуры/
+документы, cleanup-edit, callback answers и drafts остаются прямыми/эфемерными и не ретраятся.
+Native Stop (Phase 3.3) остаётся pending; следующий — Phase 4.3 recovery (stale updates/подтверждения,
+>24 ч gap), затем Phase 4.4 laptop/systemd ops; Gate G4 pending.
+Phase 4.1 (streaming drafts) завершён ранее 2026-12-30. Phase 3.4 (work context/models) и live
+redeploy на целевой хост выполнены 2026-12-29 (main `33445d4`, schema v6, startup smoke с mock
+provider; временный стек остановлен, units disabled; хост ещё не обновлён до Phase 4.1/4.2 и
+остаётся на схеме v6).
 Статус проекта: pre-alpha; Cargo workspace, fail-fast TOML-конфигурация, редактируемое
 логирование, deploy-шаблоны sandbox/OpenCode/systemd, проверка baseline permissions в bubblewrap,
 pure ingress/парсинг команд включая `/cancel` (`/stop`), команды work context и models
-(`/models`, `/model`), token-safe Telegram Bot API клиент (включая `sendMessageDraft`), SQLite
-schema v6 (`inbox`, `chat_state` с выбранным проектом, `runs`, `pending_actions`,
-`pending_forms`, `queued_prompts`) с пошаговыми миграциями v1→v6, single-instance lock,
-long-polling runtime, OpenCode HTTP/SSE адаптер (включая list/get sessions, model catalog, выбор
-модели и streaming-декодеры text/tool событий), busy-кнопки/очередь, formatted output/документы,
-permission confirmations (Phase 3.1), form/questions (Phase 3.2), trusted project/session context
-(Phase 3.4a), models + status model line (Phase 3.4b) и streaming drafts (Phase 4.1) готовы
-(mock-tested). Live redeploy Phase 3.4 на целевой хост выполнен 2026-12-29 (main `33445d4`,
-schema v6, startup smoke с mock provider; временный стек остановлен, units disabled; см.
-`docs/isolation/2026-12-29-live-redeploy-3.4.md`). Outbox (Phase 4.2), recovery (4.3), laptop ops
-(4.4) и native Stop ещё не выполнены; interactive owner-driven live smoke и production decisions
-остаются. Gate G1 закрыт, Phase 1 завершён (включая live-run Phase 1.3 с тестовым токеном и mock
-OpenCode); production caveats сохраняются.
+(`/models`, `/model`), token-safe Telegram Bot API клиент (включая `sendMessageDraft` и
+`retry_after` metadata), SQLite schema v7 (`inbox`, `chat_state` с выбранным проектом, `runs`,
+`pending_actions`, `pending_forms`, `queued_prompts`, `outbox`) с пошаговыми миграциями v1→v7,
+single-instance lock, long-polling runtime, OpenCode HTTP/SSE адаптер (включая list/get sessions,
+model catalog, выбор модели и streaming-декодеры text/tool событий), busy-кнопки/очередь,
+formatted output/документы через outbox, permission confirmations (Phase 3.1), form/questions
+(Phase 3.2), trusted project/session context (Phase 3.4a), models + status model line (Phase
+3.4b), streaming drafts (Phase 4.1) и durable outbox worker (Phase 4.2) готовы (mock-tested).
+Live redeploy Phase 3.4 на целевой хост выполнен 2026-12-29 (main `33445d4`, schema v6, startup
+smoke с mock provider; временный стек остановлен, units disabled; см.
+`docs/isolation/2026-12-29-live-redeploy-3.4.md`). Phase 4.2 не выкатывался на целевой хост;
+recovery (4.3), laptop ops (4.4) и native Stop ещё не выполнены; interactive owner-driven live
+smoke и production decisions остаются. Gate G1 закрыт, Phase 1 завершён (включая live-run Phase
+1.3 с тестовым токеном и mock OpenCode); production caveats сохраняются.
 
 ## Сейчас
+
+- Phase 4.2 завершён (2026-12-30, Issue #50): durable Telegram delivery outbox реализован и
+  покрыт loopback mock-тестами; финальные ответы, ответы и уведомления доставляются через SQLite
+  outbox, интерактивные действия/подтверждения не стали ретраиться.
+  - `ghost-link-tg`: `TelegramError::Api { retry_after }` и helper `TelegramError::retry_after()`;
+    `MAX_RETRY_AFTER_SECS = 86_400`; `parameters.retry_after` парсится только для HTTP/error_code
+    429, только положительный JSON integer с clamp до 86400; отсутствие/malformed/0/отрицательные/
+    дробные/строковые/не-429 значения → `None`; низкоуровневые методы остаются single-attempt,
+    token-safe/санитизированными, без авто-повтора. Loopback-тесты 429/retry_after/redaction/
+    malformed/absurd/HTTP 400 с parameters.
+  - `ghost-link-store` schema v7 (`SCHEMA_VERSION = 7`): пошаговая миграция v6→v7 сохраняет все
+    строки/таблицы; таблица `outbox`: `id`, положительный `chat_id`, `kind` (`text`/`html`/
+    `document`), BLOB `payload`/`fallback_payload`, `parse_mode`, `filename`, `caption`, `purpose`
+    (`notification`/`final_answer`/`run_notice`), `run_id`, unique `dedupe_key`, `status`
+    (`pending`/`sending`/`done`/`failed`/`superseded`), `attempts`, `next_attempt_at`/timestamps в
+    Unix ms, `sent_message_id`, статический `last_error_kind`; CHECK требует payload только для
+    pending/sending и запрещает payload/fallback в terminal; `PRAGMA secure_delete=ON`; ручной
+    redacted `Debug` (payload/fallback/filename/caption скрыты). Реализованы атомарные enqueue/
+    batch+dedupe, strict global FIFO claim (один `sending`, по возрастанию id), reschedule retry,
+    done/failed/scrub, восстановление `sending`→`pending` due now, HTML→plain конвертация текущего
+    и последующих pending chunks того же final-answer run, атомарное `superseded` документа +
+    вставка chunks, агрегаты `outbox_run_state`/`active_outbox_count_for_run`, counts, list/get,
+    валидация (размеры/UTF-8/HTML fallback/filename/dedupe/purpose/static error kind); ошибки без
+    содержимого. Terminal content очищается, сохраняется минимальная metadata/dedupe.
+  - `ghost-linkd`: один фоновый outbox worker стартует в `main` при запуске демона; просыпается
+    по enqueue notify и next due time, не держит mutex store во время сетевых await, при старте
+    восстанавливает interrupted `sending` в `pending` due now. Outboxed: текстовые ответы/заметки
+    (чанки 4096), финальные ответы (Markdown→HTML чанки ≤4000 UTF-16 с plain fallback; >12000 —
+    `ghostlink-response.md` с fallback на chunks). HTTP 429 ставит ровно `retry_after` (не раньше;
+    missing/zero/malformed → backoff); network loss/timeout/5xx — bounded exponential backoff с
+    jitter (base 1 с, cap 5 мин, `[base/2, base]`), повторы продолжаются через ≥10-минутный
+    простой; прочие non-retryable 4xx → `failed` со статическим логом. HTML 400 parse/entity/tag
+    rejection сразу конвертирует текущий и последующие чанки в plain; transient document failure
+    ретраится, permanent — атомарно superseded chunked fallback. Final-answer rows имеют
+    детерминированные dedupe-ключи `final:<run_id>:document`/`final:<run_id>:chunk:<i>`; run
+    становится `Done` только после доставки всех rows; reconcile пропускает уже поставленные в
+    очередь final answers и довершает run, если rows уже доставлены до краша; следующий queued
+    prompt стартует после terminal доставки/cleanup (final answer или run notice); permanent
+    ошибка финального ответа → run `Failed` + одно notice, prompt не переигрывается. Прямыми/
+    эфемерными без outbox-ретраев остались busy/permission/form keyboard+document, cleanup
+    `editMessageReplyMarkup`, `answerCallbackQuery`, `sendMessageDraft`; fail-closed/one-time TTL
+    семантика сохранена (информационные notice после fail-closed могут идти через outbox).
+    Логи outbox содержат только id/chat/kind/purpose/attempts/error_kind/коды, без content/token/
+    Telegram description; `/status` счётчик outbox не добавлялся.
+  - Тесты: 416 тестов + 1 doctest (core 41, opencode 74, store 44, tg 32, ghost-linkd 216 unit +
+    9 CLI); новые +23: tg +1 (429 retry_after normalization/malformed/absurd/redaction), store +6
+    (v6→v7 migration, FIFO/dedupe/multi-chat, retry/scrub/recovery, HTML fallback, document
+    supersede, validation/redacted Debug), ghost-linkd +16 (manual outbox text delivery, network
+    drop retry, 429 not-before/fallback, 10-minute 5xx retries cap 5 мин, final-answer gating/
+    queue/reconcile/dedupe, crash-finalization, multi-chunk gating, HTML plain fallback, document
+    success/transient retry/permanent fallback, non-retryable notification, restart recovery,
+    interactive exclusion, no-content log capture; плюс backoff unit tests). Реальная сеть/секреты
+    не использовались; новых внешних крейтов нет (`tokio` feature `sync` включён для Notify;
+    `deny.toml` не менялся).
+  - Ограничения Phase 4.2: строгий глобальный FIFO по id означает head-of-line blocking (один
+    retry_after/медленный чат задерживает последующие элементы; для одного владельца приемлемо);
+    fallback-chunks документа вставляются новыми id в конец очереди; при неопределённом таймауте/
+    краше после принятия Telegram информационное сообщение может продублироваться (действия —
+    никогда); узкие crash-окна остаются между terminal transition/cleanup и стартом следующего
+    queued prompt; pending/sending payload хранится в SQLite (0600) и очищается в terminal
+    (логически + `secure_delete`); native Stop (Phase 3.3), Phase 4.3 recovery и Phase 4.4
+    laptop ops остаются; live redeploy Phase 4.1/4.2 не выполнялся — целевой хост остаётся на
+    `33445d4`/schema v6, временный стек остановлен, units disabled.
 
 - Phase 4.1 завершён (2026-12-30, Issue #48): throttled Telegram streaming drafts реализованы и
   покрыты loopback mock-тестами; финальная доставка осталась прежней.
@@ -338,6 +404,12 @@ OpenCode); production caveats сохраняются.
 
 ## Последний значимый шаг
 
+- 2026-12-30 — Phase 4.2: durable Telegram delivery outbox (schema v7), `retry_after` на 429,
+  bounded exponential backoff+jitter для network loss/timeouts/5xx, startup recovery
+  interrupted `sending`, HTML→plain и document→chunks fallback, детерминированный dedupe
+  финальных ответов с `Done` только после доставки, прямой/эфемерный интерактивный путь без
+  outbox-ретраев, очистка terminal payload и redacted Debug/логи; тесты 416 + 1 doctest
+  (Issue #50).
 - 2026-12-30 — Phase 4.1: throttled ephemeral Telegram streaming drafts (`sendMessageDraft`),
   безопасные streaming-декодеры OpenCode text/tool событий, короткая строка статуса инструмента,
   throttle/coalescing/лимит 4096 UTF-16, остановка pending перед финальным обычным сообщением и
@@ -362,14 +434,19 @@ OpenCode); production caveats сохраняются.
 - Production readiness (caveats, не блокеры):
   - Live redeploy Phase 3.4 выполнен (main `33445d4`, schema v6, startup smoke с mock provider);
     временный mock-стек остановлен, постоянный daemon не запущен, `ghost-linkd.service` и
-    `opencode.service` остаются disabled at boot. Phase 4.1 (streaming drafts) на целевой хост
-    ещё не выкатывался: там остаётся сборка `33445d4`, schema v6.
-  - Interactive owner-driven live Telegram smoke permissions/forms/context/models/streaming
+    `opencode.service` остаются disabled at boot. Phase 4.1 (streaming drafts) и Phase 4.2
+    (outbox, schema v7) на целевой хост ещё не выкатывались: там остаётся сборка `33445d4`,
+    schema v6. Запланированный live redeploy должен выполнить проверенную миграцию v6→v7
+    (loopback-тест есть) и smoke нового outbox worker; без согласованного redeploy хост не
+    трогался.
+  - Interactive owner-driven live Telegram smoke permissions/forms/context/models/streaming/outbox
     (permission confirmations Once/Always/Deny/TTL/sibling clearing, forms/questions option/
     free-text/Cancel/TTL, `/projects`/`/project`/`/sessions`/`/resume`, `/models`/`/model`,
-    `/status` model line, ephemeral streaming drafts с короткой tool-строкой и финальным обычным
-    сообщением) ещё не выполнен — нужно согласованное окно Telegram или отдельный test token;
-    учитывать cold-start warm-up `/models` и 30-секундную эфемерность drafts.
+    `/status` model line, ephemeral streaming drafts с короткой tool-строкой, финальный ответ
+    через outbox и поведение при сетевом сбое/429) ещё не выполнен — нужно согласованное окно
+    Telegram или отдельный test token; учитывать cold-start warm-up `/models`, 30-секундную
+    эфемерность drafts и ограничения outbox (global FIFO, возможный дубль информационного
+    сообщения при неопределённом таймауте).
   - Заменить mock provider в `/etc/opencode/opencode.json` на реального доверенного провайдера
     с неизменным 10-rule baseline; решить судьбу/ротацию тестового бот-токена и credentials
     (секреты не печатать/не коммитить); решить, включать ли units при загрузке.

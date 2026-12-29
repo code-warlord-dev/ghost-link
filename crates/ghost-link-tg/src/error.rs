@@ -38,3 +38,13 @@ pub enum TelegramError {
     #[error("invalid Telegram request: {0}")]
     InvalidRequest(String),
 }
+
+impl TelegramError {
+    /// Returns Telegram's normalized `retry_after` value, when present.
+    pub fn retry_after(&self) -> Option<u64> {
+        match self {
+            Self::Api { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
+}

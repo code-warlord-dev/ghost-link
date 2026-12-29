@@ -29,8 +29,9 @@ use crate::dialogue::{
     CALLBACK_PERMISSION_DENIED_REPLY, CALLBACK_PERMISSION_DOCUMENT_FAILED_REPLY,
     CALLBACK_PERMISSION_FAILED_REPLY, CALLBACK_PERMISSION_ONCE_ALLOWED_REPLY,
     CALLBACK_QUEUED_REPLY, CALLBACK_UNAVAILABLE_REPLY, CANCEL_NO_ACTIVE_REPLY,
-    CANCEL_REQUESTED_REPLY, Dialogue, FORM_ALREADY_SETTLED_NOTICE, FORM_ANSWER_SUBMITTED_NOTICE,
-    FORM_CANCEL_BUTTON_TEXT, FORM_CANCEL_FAILED_NOTICE, FORM_CANCEL_MESSAGE, FORM_CANCELLED_NOTICE,
+    CANCEL_REQUESTED_REPLY, Dialogue, FINAL_ANSWER_DELIVERY_FAILED_NOTICE,
+    FORM_ALREADY_SETTLED_NOTICE, FORM_ANSWER_SUBMITTED_NOTICE, FORM_CANCEL_BUTTON_TEXT,
+    FORM_CANCEL_FAILED_NOTICE, FORM_CANCEL_MESSAGE, FORM_CANCELLED_NOTICE,
     FORM_DELIVERY_FAILED_CANCEL_MESSAGE, FORM_EXPIRED_CANCEL_MESSAGE, FORM_EXPIRED_NOTICE,
     FORM_NEXT_FIELD_FAILED_CANCELLED_NOTICE, FORM_OPTION_ONLY_REMINDER,
     FORM_REQUEST_CONTROLS_FAILED_CANCELLED_NOTICE, FORM_REQUEST_DOCUMENT_CAPTION,
@@ -62,7 +63,10 @@ use crate::dialogue::{
     classify_turn, lock_store, split_message,
 };
 use crate::format::{DOCUMENT_THRESHOLD_UTF16_UNITS, TELEGRAM_SAFE_MESSAGE_UTF16_UNITS, utf16_len};
-use crate::test_support::{MockOpencode, MockTelegram, success_messages_for_prompt, wait_for};
+use crate::test_support::{
+    MockOpencode, MockTelegram, drain_outbox, drain_outbox_at, success_messages_for_prompt,
+    wait_for,
+};
 
 const OWNER_ID: u64 = 123_456_789;
 const CHAT_ID: i64 = 123_456_789;
@@ -157,11 +161,16 @@ impl DialogueRig {
         accepted_update(update_id, OWNER_ID, CHAT_ID, text)
     }
 
+    async fn drain_outbox(&self) {
+        drain_outbox(&self.dialogue).await;
+    }
+
     async fn handle(&self, update_id: i64, text: Option<&str>) {
         self.dialogue
             .handle_update(&Self::accepted(update_id, text))
             .await
             .expect("handle update");
+        self.drain_outbox().await;
     }
 
     fn session(&self) -> Option<String> {
@@ -216,6 +225,7 @@ impl DialogueRig {
             .handle_server_event(&execution_event("session.execution.succeeded", session_id))
             .await
             .expect("success event");
+        self.drain_outbox().await;
     }
 }
 
@@ -1715,7 +1725,7 @@ async fn long_final_answer_is_split_into_telegram_safe_chunks() {
 }
 
 #[tokio::test]
-async fn final_delivery_failure_keeps_run_active_and_reconcile_retries_without_prompt() {
+async fn final_delivery_transient_failure_retries_from_outbox_without_prompt_replay() {
     let rig = DialogueRig::new().await;
     rig.handle(71, Some("hello")).await;
     let session_id = rig.session().expect("session");
@@ -1732,19 +1742,36 @@ async fn final_delivery_failure_keeps_run_active_and_reconcile_retries_without_p
     assert_eq!(rig.active_runs().len(), 1);
     assert_eq!(rig.run(1).status, RunStatus::Running);
     assert_eq!(rig.telegram.sent_messages().len(), 1);
+    let items = lock_store(&rig.store).list_outbox().expect("outbox");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].attempts, 1);
+    assert_eq!(items[0].last_error_kind.as_deref(), Some("server_error"));
+    let retry_at = items[0].next_attempt_at;
+    assert!(retry_at > 0);
 
-    rig.opencode.set_active_sessions(&[session_id.as_str()]);
-    rig.dialogue
-        .reconcile()
-        .await
-        .expect("reconcile while still active");
-    assert_eq!(rig.active_runs().len(), 1, "backend still active in mock");
+    // Must not retry before the scheduled backoff time.
+    let early = drain_outbox_at(&rig.dialogue, retry_at - 1).await;
+    assert_eq!(early.claimed, 0);
     assert_eq!(rig.telegram.sent_messages().len(), 1);
+
+    // Reconciliation while the final answer is queued must neither duplicate
+    // the row nor query/rewrite the run from OpenCode.
     rig.opencode.set_active_sessions(&[]);
     rig.dialogue
         .reconcile()
         .await
-        .expect("reconcile after completion");
+        .expect("reconcile while outbox-owned");
+    assert_eq!(rig.active_runs().len(), 1);
+    assert_eq!(rig.run(1).status, RunStatus::Running);
+    assert_eq!(
+        lock_store(&rig.store).list_outbox().expect("outbox").len(),
+        1
+    );
+    assert_eq!(rig.telegram.sent_messages().len(), 1);
+    assert_eq!(rig.messages_requests(&session_id), 1);
+
+    let due = drain_outbox_at(&rig.dialogue, retry_at).await;
+    assert_eq!(due.delivered, 1);
     assert!(rig.active_runs().is_empty());
     assert_eq!(rig.run(1).status, RunStatus::Done);
     assert_eq!(rig.opencode.prompt_requests().len(), 1);
@@ -1758,6 +1785,9 @@ async fn final_delivery_failure_keeps_run_active_and_reconcile_retries_without_p
         successful, 2,
         "one failed attempt and one successful delivery"
     );
+    let item = &lock_store(&rig.store).list_outbox().expect("outbox")[0];
+    assert_eq!(item.payload, None);
+    assert_eq!(item.attempts, 2);
 
     rig.dialogue.reconcile().await.expect("idle reconcile");
     assert_eq!(rig.telegram.sent_messages().len(), 2);
@@ -2045,7 +2075,7 @@ async fn multi_chunk_html_rejection_falls_back_for_remaining_chunks() {
 }
 
 #[tokio::test]
-async fn non_parse_400_html_error_propagates_and_keeps_run_active() {
+async fn non_parse_400_html_error_fails_permanently_without_plain_retry() {
     let rig = DialogueRig::new().await;
     rig.handle(103, Some("hello")).await;
     let session_id = rig.session().expect("session");
@@ -2055,10 +2085,22 @@ async fn non_parse_400_html_error_propagates_and_keeps_run_active() {
     rig.complete_with_answer(&session_id, "**bold**").await;
 
     let sent = rig.telegram.sent_messages();
-    assert_eq!(sent.len(), 1, "must not retry as plain text");
+    assert_eq!(
+        sent.len(),
+        2,
+        "one failed HTML attempt plus one honest failure notice"
+    );
     assert_eq!(sent[0]["parse_mode"], json!(FORMATTED_PARSE_MODE));
-    assert_eq!(rig.run(1).status, RunStatus::Running);
-    assert_eq!(rig.active_runs().len(), 1);
+    assert_eq!(sent[1]["text"], json!(FINAL_ANSWER_DELIVERY_FAILED_NOTICE));
+    assert_eq!(rig.run(1).status, RunStatus::Failed);
+    assert!(rig.active_runs().is_empty());
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    let items = lock_store(&rig.store).list_outbox().expect("outbox");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].last_error_kind.as_deref(), Some("api_bad_request"));
+    assert_eq!(items[0].payload, None);
+    assert_eq!(items[1].status, ghost_link_store::OutboxStatus::Done);
+    assert_eq!(items[1].purpose, ghost_link_store::OutboxPurpose::RunNotice);
 }
 
 #[tokio::test]
@@ -2095,7 +2137,7 @@ async fn document_upload_failure_falls_back_to_chunked_formatted_text() {
     let session_id = rig.session().expect("session");
     let answer = "x".repeat(DOCUMENT_THRESHOLD_UTF16_UNITS + 10);
     rig.telegram
-        .fail_next_document(500, "temporary document upload failure");
+        .fail_next_document(400, "Bad Request: file is too big");
 
     rig.complete_with_answer(&session_id, &answer).await;
 
@@ -3034,6 +3076,7 @@ async fn permission_expiry_auto_denies_once_and_clears_siblings_and_keyboards() 
     assert!(permission_pending(&rig, &key_b).consumed_at.is_some());
     assert_edit_removed_keyboard(&rig, CHAT_ID, message_a).await;
     assert_edit_removed_keyboard(&rig, CHAT_ID, message_b).await;
+    rig.drain_outbox().await;
     assert!(
         rig.telegram
             .sent_texts()
@@ -3112,6 +3155,7 @@ async fn always_confirmation_expiry_rejects_the_pending_request_once() {
     assert_eq!(replies[0].json(), json!({ "decision": "reject" }));
     assert!(permission_pending(&rig, &confirm_key).consumed_at.is_some());
     assert_edit_removed_keyboard(&rig, CHAT_ID, confirm_message).await;
+    rig.drain_outbox().await;
     assert!(
         rig.telegram
             .sent_texts()
@@ -3492,6 +3536,7 @@ async fn reconcile_expires_persisted_permission_actions_and_clears_siblings() {
     assert!(permission_pending(&rig, key_b).consumed_at.is_some());
     assert_edit_removed_keyboard(&rig, CHAT_ID, 501).await;
     assert_edit_removed_keyboard(&rig, CHAT_ID, 502).await;
+    rig.drain_outbox().await;
     assert!(
         rig.telegram
             .sent_texts()
@@ -4857,6 +4902,7 @@ async fn form_expiry_cancels_once_clears_state_and_rejects_late_callbacks() {
         Some(FORM_EXPIRED_CANCEL_MESSAGE)
     );
     assert_edit_removed_keyboard(&rig, CHAT_ID, message_id).await;
+    rig.drain_outbox().await;
     assert!(
         rig.telegram
             .sent_texts()
@@ -4956,6 +5002,7 @@ async fn expired_form_option_callback_cancels_once_without_answering() {
         FormStatus::Cancelled
     );
     assert_edit_removed_keyboard(&rig, CHAT_ID, 555).await;
+    rig.drain_outbox().await;
     assert!(
         rig.telegram
             .sent_texts()
@@ -5032,6 +5079,7 @@ async fn reconcile_expires_persisted_form_resumes_prompt_and_cleans_submitting_f
         FormStatus::Cancelled
     );
     assert_edit_removed_keyboard(&rig, CHAT_ID, 601).await;
+    rig.drain_outbox().await;
     assert!(
         rig.telegram
             .sent_texts()

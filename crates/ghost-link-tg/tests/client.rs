@@ -2,7 +2,9 @@ use std::future::Future;
 use std::time::Duration;
 
 use ghost_link_core::{CallbackQueryUpdate, ChatKind, MessageUpdate, Redacted};
-use ghost_link_tg::{BotCommand, InlineButton, TelegramClient, TelegramError, Update, Url};
+use ghost_link_tg::{
+    BotCommand, InlineButton, MAX_RETRY_AFTER_SECS, TelegramClient, TelegramError, Update, Url,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -1624,5 +1626,90 @@ async fn send_message_draft_rejects_false_and_sanitizes_errors_without_retry() {
     assert_eq!(requests.len(), 3);
     for request in &requests {
         assert_json_post(request, "sendMessageDraft");
+    }
+}
+
+#[tokio::test]
+async fn retry_after_is_normalized_and_malformed_values_fall_back_safely() {
+    let too_many = |parameters: Value| {
+        MockResponse::json(
+            429,
+            json!({
+                "ok": false,
+                "error_code": 429,
+                "description": "Too Many Requests: retry later",
+                "parameters": parameters
+            }),
+        )
+    };
+    let (base_url, server) = start_mock(vec![
+        too_many(json!({})),
+        too_many(json!({ "retry_after": "7" })),
+        too_many(json!({ "retry_after": -5 })),
+        too_many(json!({ "retry_after": 0 })),
+        too_many(json!({ "retry_after": 1.5 })),
+        too_many(json!({ "retry_after": 999_999_999 })),
+        too_many(json!({ "retry_after": 1 })),
+        MockResponse::json(
+            400,
+            json!({
+                "ok": false,
+                "error_code": 400,
+                "description": "Bad Request: chat not found",
+                "parameters": { "retry_after": 9 }
+            }),
+        ),
+        MockResponse::json(
+            429,
+            json!({
+                "ok": false,
+                "error_code": 429,
+                "description": "Too Many Requests: retry later",
+                "parameters": ["not", "an", "object"]
+            }),
+        ),
+    ])
+    .await;
+    let client = test_client(base_url);
+    let secret_text = "message content that must not leak";
+    let expected = [
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(MAX_RETRY_AFTER_SECS),
+        Some(1),
+        None,
+        None,
+    ];
+    for (index, expected_retry_after) in expected.into_iter().enumerate() {
+        let error = await_call(client.send_message(123_456_789, secret_text))
+            .await
+            .expect_err("rate-limited or rejected send must fail");
+        assert_eq!(
+            error.retry_after(),
+            expected_retry_after,
+            "case {index}: {error:?}"
+        );
+        match &error {
+            TelegramError::Api {
+                error_code,
+                retry_after,
+                ..
+            } => {
+                assert_eq!(*error_code, if index == 7 { 400 } else { 429 });
+                assert_eq!(*retry_after, expected_retry_after);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_error_is_sanitized(&error, &[secret_text]);
+    }
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), expected.len());
+    for request in &requests {
+        assert_json_post(request, "sendMessage");
+        assert_eq!(request.body["text"], json!(secret_text));
     }
 }

@@ -168,6 +168,7 @@ mod tests {
 
     use super::*;
     use crate::dialogue::lock_store;
+    use crate::outbox::{OutboxWorker, OutboxWorkerHandle};
     use crate::test_support::{MockOpencode, MockTelegram, success_messages_for_prompt, wait_for};
 
     const OWNER_ID: u64 = 123_456_789;
@@ -181,6 +182,7 @@ mod tests {
         opencode: MockOpencode,
         store: Arc<Mutex<Store>>,
         dialogue: Arc<Dialogue>,
+        _outbox: OutboxWorkerHandle,
     }
 
     impl EventRig {
@@ -195,11 +197,13 @@ mod tests {
                 BTreeMap::from([("ghostlink".to_owned(), PathBuf::from(PROJECT_DIR))]),
                 300,
             ));
+            let outbox = Arc::new(OutboxWorker::new(Arc::clone(&dialogue))).start();
             Self {
                 telegram,
                 opencode,
                 store,
                 dialogue,
+                _outbox: outbox,
             }
         }
 

@@ -90,7 +90,8 @@ Additional limits:
 - Trusted work context: project names come only from the `[projects]` config map; user-supplied
   filesystem paths are rejected before lookup (path-like/unknown `/project` arguments get a safe
   reply pointing to `/projects`), and only a trusted config directory is ever sent to OpenCode as
-  `location.directory`. Selected project names are stored in `chat_state` (schema v6) and bounded;
+  `location.directory`. Selected project names are stored in `chat_state` (introduced in schema
+  v6; current schema v7 adds the outbox only) and bounded;
   stale names no longer in config fall back to the sorted default and repair state. `/sessions`
   and `/resume` operate only on the current trusted project using exact configured path string
   comparison (no canonicalization); `/resume` refuses sessions with a missing or mismatched
@@ -115,8 +116,9 @@ Additional limits:
   provider/model, refers only to safe bounded identifiers, display-sanitizes/truncates names,
   caps output at 30 lines with a count/hint, and marks the current model only if the session lookup
   matches the current trusted project. Model selection is stored in OpenCode session state, not
-  SQLite (schema remains v6), so no new persistent model fields are written; `/status` reads the
-  session model (with optional validated `#variant`) or reports `none`/`unavailable`.
+  SQLite (schema v7 adds only the outbox, no model fields), so no persistent model fields are
+  written; `/status` reads the session model (with optional validated `#variant`) or reports
+  `none`/`unavailable`.
   `ModelInfo` / `ModelRef` parse tolerantly but the client validates non-empty safe bounded IDs and
   scrubs project directories and model identifiers from API errors; credentials/base URL remain
   scrubbed as before. Model catalog contents, names, IDs, and status values are never logged and
@@ -139,8 +141,30 @@ Additional limits:
   the normal `sendMessage`/document pipeline. The Telegram client validates positive private
   `chat_id`, positive `draft_id`, UTF-16 text length, strict `true` result, and single-attempt
   sanitized errors. Native draft Stop (`can_stop` / `stopped_message_generation`) remains pending.
-- Responses may duplicate after an ambiguous `sendMessage` timeout; actions and approvals must not.
-- Outbox retries respect Telegram `retry_after` on HTTP 429 and use backoff.
+- Durable Telegram outbox (schema v7): only informational replies/notices and final agent
+  answers are persisted in `outbox`; action-bearing busy/permission/form keyboards and documents,
+  `editMessageReplyMarkup` cleanup, and backend actions stay synchronous/direct with no automatic
+  retry, while callback-query answers and streaming drafts are ephemeral and never written to
+  SQLite. Strict global FIFO by row ID and a single worker preserve ordering and prevent concurrent
+  sends; startup recovery returns interrupted `sending` rows to `pending` due immediately. Telegram
+  `parameters.retry_after` is parsed only for HTTP/error code 429, accepting positive JSON
+  integers clamped to 86,400 seconds; missing, malformed, zero, negative, fractional, or non-integer
+  values yield `None` and fall back to bounded exponential backoff+jitter (base 1 s, cap 5 min,
+  retries continue across >=10-minute outages). HTTP 429 never retries earlier than `retry_after`;
+  transport drops/timeouts and 5xx retry; non-retryable 4xx mark the row failed with static error
+  metadata. HTML 400 parse/entity/tag rejection falls back to plain text for that and remaining
+  chunks; permanent final-answer document rejection atomically supersedes it with chunked fallback
+  rows; final-answer rows use deterministic `final:<run_id>:...` dedupe keys so reconciliation does
+  not duplicate queued answers, and a run becomes `Done` only after all final-answer rows are
+  accepted. Permanent final-answer failure marks the run `Failed`, enqueues one terminal notice,
+  and never replays the prompt. Outbox payloads/fallbacks/captions/filenames exist at rest only
+  while pending/sending; terminal `done`/`failed`/`superseded` transitions clear them (with
+  `PRAGMA secure_delete=ON`), retaining only minimal metadata/dedupe keys. Outbox `Debug` output
+  redacts payloads, fallbacks, filenames, and captions; logs carry IDs, kinds, statuses, attempts,
+  numeric API codes, and static error kinds only—never message/document content, token values, or
+  Telegram error descriptions. A `sendMessage` timeout or crash after Telegram accepted a send but
+  before local `done` may duplicate an informational message on retry; actions/approvals are never
+  outboxed or duplicated.
 
 ## 5. Threat scenarios and controls
 
@@ -156,12 +180,12 @@ Additional limits:
 | Agent tries to read bot token, `~/.ssh`, or other projects | Separate OS users, file modes, ACLs or container mounts, sanitized environment, `external_directory` deny, `*.env`/`*.env.*` read deny, `git push` deny | Requires `isolation-check` on the real host; container/host misconfiguration can break the boundary. |
 | Agent uses Code Mode or `opencode_api` to call the OpenCode server or widen its own access | `opencode_api` deny, `execute` deny gate, curated `opencode://` allowlist (no permission-reply or session-permission mutations), OS isolation | If the operator enables `opencode_api`, curated routes (including form replies and session prompts) remain reachable; no permission self-approval was observed. |
 | Secret committed to Git or pasted into an issue/PR | `.gitignore`, pre-commit hook, gitleaks CI, GitHub secret scanning and push protection; private reporting | If a secret was ever pushed, treat it as compromised and rotate it. |
-| Secret appears in logs or outbound messages | I10, I11; structured logging allowlist; redaction; review of error paths; streaming drafts are ephemeral, private-chat/active-run only, capped, and never log assistant text/tool payloads | Debug modes must be opt-in and still redact tokens. |
+| Secret appears in logs or outbound messages | I10, I11; structured logging allowlist; redaction; review of error paths; streaming drafts are ephemeral, private-chat/active-run only, capped, and never log assistant text/tool payloads; outbox worker logs only IDs/kinds/statuses/numeric API codes/static error kinds, redacts `Debug`, and scrubs terminal payloads | Debug modes must be opt-in and still redact tokens; pending outbox content remains in the 0600 SQLite file only until terminal delivery/failure. |
 | Malformed or foreign streaming event leaks content or targets another chat | Active-run session lookup plus positive private chat ID; tolerant decoders with redacted `Debug`; strict tool-name allowlist and short status-only line; malformed/unknown/other-session/duplicate events ignored without content logs; draft send failures non-fatal; final answer remains normal message | A compromised local OpenCode process can emit events for its own active sessions within the existing trust boundary. |
 | Duplicate Telegram update or redelivery | I9; unique `update_id`; inbox status transitions | Telegram may redeliver on slow acknowledgement; duplicates are ignored. |
 | Crash or timeout while sending a prompt | I6; persist `dispatching`; reconcile with OpenCode; ask user | Reconciliation cannot always prove the prompt was not accepted; asking is the safe default. |
 | Laptop sleeps for hours and wakes | I12; check `message.date`; report gaps over 24 hours; reconcile active runs | Telegram retention may drop older updates; the gap is reported. |
-| Telegram outage or rate limiting | Outbox with backoff, `retry_after`, idempotent actions | Responses may be delayed or duplicated; never lose an approval decision. |
+| Telegram outage or rate limiting | Durable outbox with `retry_after`, bounded backoff/jitter, startup recovery, deterministic final-answer dedupe; action-bearing UI remains direct/fail-closed and never retried; final answers finalized only after delivery | Informational responses may be delayed or duplicated after an ambiguous timeout/crash; never lose or duplicate an approval decision/action. |
 | Leaked workflow token or malicious dependency | Least-privilege `permissions: contents: read`, pinned action SHAs, Dependabot, protected `main`, no `pull_request_target` | Review dependency and workflow changes carefully. |
 | Local database or config read by another user | Service-user-only directory (`0700`), database (`0600`), config and credentials inaccessible to agent user | Backups must preserve restrictive permissions. |
 
