@@ -66,7 +66,7 @@ machine и тонкий OpenCode HTTP/SSE адаптер с read-методам�
   (`chat_state`/`runs` + миграция v1→v2) и OpenCode read-методы (`session_messages`,
   `active_sessions`); обновлены roadmap, README, architecture §6, STATE, NEXT и CHANGELOG
   ([Issue #21](https://github.com/code-warlord-dev/ghost-link/issues/21),
-  [PR #PENDING](https://github.com/code-warlord-dev/ghost-link/pull/PENDING)); демон ещё не
+  [PR #22](https://github.com/code-warlord-dev/ghost-link/pull/22)); демон ещё не
   подключён к OpenCode; Gate G1 остаётся открыт до проверки на целевом хосте.
 
 ## Блокеры
