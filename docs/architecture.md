@@ -161,13 +161,15 @@ reconcile active work and deliver outbound messages.
 
 ## 7. Transport and backend assumptions
 
-These are the recommendations from the planning notes; each is an open ADR until accepted.
+These are the recommendations from the planning notes; D1–D3 are open ADRs until accepted, while the
+language decision (D4) is accepted in [ADR-0002](adr/0002-toolchain-and-dependency-policy.md).
 
 - **Backend:** talk directly to the local OpenCode server API rather than routing through Open WebUI.
   Open WebUI remains an option only if browser chat/history is required.
 - **Transport:** long polling from the daemon. A webhook relay behind Cloudflare Tunnel is the
   documented alternative if instant "machine offline" replies at the edge become necessary.
-- **Language:** Rust for the daemon, with `core` free of I/O. TypeScript or C# remain alternatives.
+- **Language:** Rust for the daemon, with `core` free of I/O — accepted in
+  [ADR-0002](adr/0002-toolchain-and-dependency-policy.md) (latest stable Rust, edition 2024).
 - **Adopt vs build:** evaluate existing Telegram–OpenCode bots first on a test repository before
   committing to a custom implementation.
 
@@ -194,6 +196,6 @@ or a fork. That decision is recorded before code is written.
 | D1 | Adopt/fork an existing bot or build from scratch | Evaluate existing bots first on a test repository | Open |
 | D2 | Agent backend | OpenCode server API directly | Open |
 | D3 | Telegram transport | Long polling, outbound only | Open |
-| D4 | Implementation language | Rust | Open |
+| D4 | Implementation language | Rust | Accepted — [ADR-0002](adr/0002-toolchain-and-dependency-policy.md) (Rust, latest stable, edition 2024) |
 
 Each accepted decision becomes the next numbered ADR. See [`docs/adr/README.md`](adr/README.md).

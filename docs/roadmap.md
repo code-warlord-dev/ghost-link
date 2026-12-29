@@ -56,10 +56,12 @@ gaps are listed and Phases 2–3 are reframed as modifications.
 
 **Goal:** a safe skeleton before any chat feature works.
 
-- **1.1 Repository and workspace.** Cargo workspace matching the planned crates; CI runs `fmt`,
-  `clippy -D warnings`, `test`, and `cargo deny` (or `cargo audit` until `cargo-deny` is configured);
-  Cargo Dependabot enabled. TOML configuration with fail-fast validation for allowlist, project list,
-  and backend URL. `tracing` logs identifiers and statuses only — never message text or tokens.
+- **1.1 Repository and workspace.** Cargo workspace matching the planned crates on the latest stable
+  Rust and edition 2024 with the newest compatible dependencies, per
+  [ADR-0002](adr/0002-toolchain-and-dependency-policy.md); CI runs `fmt`, `clippy -D warnings`, `test`,
+  and `cargo deny` (or `cargo audit` until `cargo-deny` is configured); Cargo Dependabot enabled. TOML
+  configuration with fail-fast validation for allowlist, project list, and backend URL. `tracing` logs
+  identifiers and statuses only — never message text or tokens.
 - **1.2 Agent sandbox.** Separate OS user for `opencode serve`; access only to allowed projects via
   ACL or container bind mounts. Daemon runs as another user and cannot be read by the agent. Apply
   OpenCode permission rules with `ask` on edit/shell, `deny` on `*.env`, `git push`, and
