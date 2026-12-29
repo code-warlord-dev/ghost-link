@@ -6,9 +6,17 @@
 > project/session/model and pending counts, SQLite schema v6, exact trusted-path session
 > verification, and project-scoped model catalog/selection (mock-tested)**; Phase 3.4a added
 > trusted project/session context and Phase 3.4b added `/models`, `/model`, and the `/status` model
-> line. Phase 3.3 basic cancellation (`/cancel` / `/stop`) shipped in Phase 2.3c; native draft Stop
-> support (`can_stop` / `stopped_message_generation`) remains pending. Phase 4 (reliability) is
-> next. Phase 2 is complete: Phase 2.1–2.4 cover the
+> line. **Phase 3.4 live redeploy completed (2026-12-29):** the target host's `ghost-linkd` binary
+> and systemd units were updated to main `33445d4`, SQLite migrated in place from v3 to v6 with all
+> rows preserved, and a startup smoke with OpenCode 2.7.0 and the loopback mock provider passed
+> (health/auth, active services, command menu, clean sanitized journal, model catalog after
+> warm-up); see the [live redeploy report](isolation/2026-12-29-live-redeploy-3.4.md). The
+> temporary stack was stopped after the smoke and both units remain disabled at boot. Interactive
+> owner-driven live Telegram smoke (permissions/forms/context/models), replacing the mock provider
+> with a real trusted provider, and test credentials/rotation and unit-enablement decisions remain
+> open production-readiness items. Phase 3.3 basic cancellation (`/cancel` / `/stop`) shipped in
+> Phase 2.3c; native draft Stop support (`can_stop` / `stopped_message_generation`) remains
+> pending. Phase 4 (reliability) is next. Phase 2 is complete: Phase 2.1–2.4 cover the
 > Telegram polling runtime, SQLite inbox/queue, OpenCode HTTP/SSE adapter, `/new`, plain-text
 > prompts, `/status`, `/cancel` (`/stop`), busy-session Queue / Interrupt-and-send buttons,
 > one-time TTL pending actions, local queued prompts, reconciliation, and formatted HTML final
@@ -28,8 +36,10 @@
 > capped, sanitized model catalog for the current trusted directory, exact enabled-model selection
 > after current-session location and active-run checks, a single `POST /api/session/{id}/model`
 > with no retries, and a model line (`provider/model[#variant]`, `none`, or `unavailable`) in
-> `/status`. **Live redeploy and production readiness remain pending** (the target host still runs
-> an earlier build); Issue #33 (image attachments) remains in the backlog until prioritized.
+> `/status`. The target host now has the `33445d4` binary/units and schema v6 database after the
+> live redeploy startup smoke (temporary stack stopped; units disabled); interactive live
+> verification and production-readiness decisions remain open. Issue #33 (image attachments)
+> remains in the backlog until prioritized.
 >
 > **Phase 1 is complete (2026-12-29):** Gate G1 isolation is closed and the Phase 1.3 live bot run
 > passed with a real test bot token and a mock OpenCode provider (`/start`, `/new`, `/status`,
@@ -76,7 +86,7 @@
 | 0. Research and decisions | S | Planning decisions D1–D4 accepted as ADRs; OpenCode 2.7.0 API fixtures captured. | Done — Gate G0 closed |
 | 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | Done — Gate G1 closed; Phase 1.3 live bot run passed (mock OpenCode provider); replace mock provider before production |
 | 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | Done — Phase 2.1–2.4 complete (dialogue, busy controls/queue/`/cancel`, formatted output/documents; mock-tested) |
-| 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | In progress — Phase 3.1 permissions, Phase 3.2 forms/questions, and Phase 3.4 trusted project/session/model context done (schema v6); Phase 3.3 native Stop support pending; Phase 4 next |
+| 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | In progress — Phase 3.1 permissions, Phase 3.2 forms/questions, and Phase 3.4 trusted project/session/model context done (schema v6); target-host redeploy to `33445d4` and schema v6 startup smoke passed with mock provider (temporary stack stopped; interactive smoke pending); Phase 3.3 native Stop support pending; Phase 4 next |
 | 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Planned |
 | 5. External heartbeat | S | Optional Cloudflare Worker alert when the laptop goes silent. | Optional |
 | 6. Verification and release | M | Tests, attack scenarios, checklist, runbook, first release. | Planned |
@@ -355,6 +365,25 @@ silence; restarting the daemon does not duplicate a prompt.
   adapter requests/responses/sanitization/no-retry, `/models` listing/filtering/marker/active-run/
   empty/error/cap, `/model` success/blocks/mismatch/API errors/unknown models, and `/status` model
   states; workspace total 374 tests plus 1 doctest. `/system` and `/tools` remain out of MVP scope.
+- **3.4 live redeploy — done (2026-12-29, startup smoke with mock provider).** On the target host,
+  `ghost-linkd` was rebuilt from main `33445d4` and installed as `/usr/local/bin/ghost-linkd`
+  (`root:root` `0755`), the current `deploy/systemd/ghost-linkd.service` and
+  `deploy/systemd/opencode.service` units were installed, `systemd-analyze verify` and
+  `ghost-linkd --check-config` passed, and previous binary/config/database/units were backed up in
+  a root-only directory. SQLite migrated in place from schema v3 to v6 preserving existing rows
+  (`inbox` 16, `chat_state` 1, `runs` 6, consumed `pending_actions` 1; post-start `pending_forms` 0,
+  `queued_prompts` 0, active runs 0, `quick_check` ok). The startup smoke passed against OpenCode
+  2.7.0 (`/api/info` 401 unauthenticated / 200 with Basic auth) and the loopback mock provider:
+  services active and stable (`NRestarts=0`, `Result=success`), daemon as `ghostlink` and OpenCode
+  as `agent`, clean sanitized startup journal (0 WARN/ERROR, no secrets), expected Telegram command
+  menu, loopback-only listeners, untouched unrelated service on port 49374, and unchanged
+  permissions. Model catalog warm-up was verified: a cold OpenCode returns 0 models before any
+  session, then 10 enabled chat models (including `mockmock/mock-model`) after creating a session
+  and waiting roughly 0.5–1.2 seconds; the temporary smoke session was deleted. The temporary stack
+  was stopped afterwards and both units remain disabled at boot. Interactive owner-driven live
+  Telegram smoke of permissions/forms/context/models, real trusted provider replacement,
+  credentials/rotation, and unit enablement remain open; no full production-readiness claim. See
+  the [live redeploy report](isolation/2026-12-29-live-redeploy-3.4.md).
 
 **Gate G3:** a task such as "fix the failing test and run it" completes from the phone end-to-end,
 including one denied permission and one cancelled run.
