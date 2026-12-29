@@ -101,7 +101,7 @@ Phase 1.3 с тестовым токеном и mock OpenCode); production cavea
 
 - 2026-12-29 — Phase 3.2: OpenCode forms/questions (option buttons, multi-field durable state,
   free-text answers, Cancel/expiry `cancel_form` once, settlement events, reconcile cleanup,
-  schema v5), тесты и документация (Issue #40; PR будет добавлен после открытия).
+  schema v5), тесты и документация (Issue #40, PR #41).
 
 ## Блокеры
 
