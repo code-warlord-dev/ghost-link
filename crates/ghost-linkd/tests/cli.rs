@@ -30,24 +30,35 @@ ghostlink = "{project}"
     (dir, config_path)
 }
 
-fn run_cli(args: &[&str]) -> Output {
-    Command::new(BINARY)
+fn command(args: &[&str]) -> Command {
+    let mut command = Command::new(BINARY);
+    command
         .args(args)
         .env_remove("GHOSTLINK_CONFIG")
-        .env_remove("RUST_LOG")
-        .output()
-        .expect("run ghost-linkd")
+        .env_remove("GHOSTLINK_STATE_DIR")
+        .env_remove("STATE_DIRECTORY")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("CREDENTIALS_DIRECTORY")
+        .env_remove("TELEGRAM_BOT_TOKEN")
+        .env_remove("RUST_LOG");
+    command
+}
+
+fn run_cli(args: &[&str]) -> Output {
+    command(args).output().expect("run ghost-linkd")
 }
 
 #[test]
-fn help_documents_config_and_check_flag() {
+fn help_documents_config_state_dir_and_check_flag() {
     let output = run_cli(&["--help"]);
     assert!(output.status.success());
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("--config"), "{stdout}");
+    assert!(stdout.contains("--state-dir"), "{stdout}");
     assert!(stdout.contains("--check-config"), "{stdout}");
     assert!(stdout.contains("GHOSTLINK_CONFIG"), "{stdout}");
+    assert!(stdout.contains("GHOSTLINK_STATE_DIR"), "{stdout}");
 }
 
 #[test]
@@ -129,4 +140,122 @@ fn check_config_rejects_url_credentials_without_leaking_them() {
     assert!(!stderr.contains("not-a-real-password"), "{stderr}");
     assert!(!stderr.contains("operator:"), "{stderr}");
     assert!(!stderr.contains("http://"), "{stderr}");
+}
+
+#[test]
+fn check_config_is_side_effect_free_with_state_dir_option() {
+    let project_dir = tempdir().expect("create project tempdir");
+    let (_config_dir, config_path) = write_config(project_dir.path(), "http://127.0.0.1:4096");
+    let state_parent = tempdir().expect("create state parent tempdir");
+    let state_dir = state_parent.path().join("should-not-exist");
+
+    let output = run_cli(&[
+        "--config",
+        config_path.to_str().expect("config path is UTF-8"),
+        "--state-dir",
+        state_dir.to_str().expect("state dir path is UTF-8"),
+        "--check-config",
+    ]);
+
+    assert!(output.status.success());
+    assert!(
+        !state_dir.exists(),
+        "--check-config must not create the state directory"
+    );
+}
+
+#[test]
+fn non_check_run_creates_state_dir_and_fails_cleanly_without_token() {
+    let project_dir = tempdir().expect("create project tempdir");
+    let (_config_dir, config_path) = write_config(project_dir.path(), "http://127.0.0.1:4096");
+    let state_parent = tempdir().expect("create state parent tempdir");
+    let state_dir = state_parent.path().join("state");
+
+    let output = run_cli(&[
+        "--config",
+        config_path.to_str().expect("config path is UTF-8"),
+        "--state-dir",
+        state_dir.to_str().expect("state dir path is UTF-8"),
+    ]);
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("daemon stopped with error"), "{stderr}");
+    assert!(stderr.contains("TELEGRAM_BOT_TOKEN"), "{stderr}");
+    assert!(stderr.contains("not set or empty"), "{stderr}");
+    assert!(!stderr.contains("test-token"), "{stderr}");
+
+    assert!(state_dir.is_dir(), "state directory should be created");
+    assert!(state_dir.join("ghost-link.db").is_file());
+    assert!(state_dir.join("ghost-link.lock").is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&state_dir)
+            .expect("stat state directory")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+}
+
+#[test]
+fn second_instance_exits_cleanly_when_lock_is_held() {
+    let project_dir = tempdir().expect("create project tempdir");
+    let (_config_dir, config_path) = write_config(project_dir.path(), "http://127.0.0.1:4096");
+    let state_parent = tempdir().expect("create state parent tempdir");
+    let state_dir = state_parent.path().join("state");
+    fs::create_dir(&state_dir).expect("create state dir");
+    let lock_path = state_dir.join("ghost-link.lock");
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("open lock file");
+    fs4::FileExt::try_lock(&lock_file).expect("hold instance lock");
+
+    let output = run_cli(&[
+        "--config",
+        config_path.to_str().expect("config path is UTF-8"),
+        "--state-dir",
+        state_dir.to_str().expect("state dir path is UTF-8"),
+    ]);
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("another ghost-linkd instance is already running"),
+        "{stderr}"
+    );
+    assert!(
+        !state_dir.join("ghost-link.db").exists(),
+        "second instance must stop before opening the database"
+    );
+}
+
+#[test]
+fn state_dir_env_fallback_is_used_without_flag() {
+    let project_dir = tempdir().expect("create project tempdir");
+    let (_config_dir, config_path) = write_config(project_dir.path(), "http://127.0.0.1:4096");
+    let state_parent = tempdir().expect("create state parent tempdir");
+    let state_dir = state_parent.path().join("env-state");
+
+    let output = command(&[
+        "--config",
+        config_path.to_str().expect("config path is UTF-8"),
+    ])
+    .env("GHOSTLINK_STATE_DIR", &state_dir)
+    .output()
+    .expect("run ghost-linkd");
+
+    assert!(!output.status.success());
+    assert!(
+        state_dir.is_dir(),
+        "GHOSTLINK_STATE_DIR state directory should be created"
+    );
+    assert!(state_dir.join("ghost-link.db").is_file());
+    assert!(state_dir.join("ghost-link.lock").is_file());
 }

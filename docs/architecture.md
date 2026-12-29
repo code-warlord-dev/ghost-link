@@ -1,9 +1,10 @@
 # Architecture
 
-> **Status:** target design, pre-alpha. The Phase 1.1 Cargo workspace skeleton exists, but there is
-> no functional daemon yet. Phase 0 is complete (Gate G0 closed 2026-12-29): all Phase 0 planning
-> decisions D1–D4 are accepted and recorded in
-> [the ADR index](adr/README.md):
+> **Status:** target design, pre-alpha. The daemon runtime now has configuration, redacted logging,
+> the Telegram Bot API adapter, a SQLite inbox with migrations, a single-instance lock, and a basic
+> long-polling loop with stub command replies; OpenCode integration is still absent. Phase 0 is
+> complete (Gate G0 closed 2026-12-29): all Phase 0 planning decisions D1–D4 are accepted and
+> recorded in [the ADR index](adr/README.md):
 > [ADR-0002](adr/0002-toolchain-and-dependency-policy.md) (D4),
 > [ADR-0003](adr/0003-build-custom-rust-daemon.md) (D1),
 > [ADR-0004](adr/0004-direct-opencode-api-backend.md) (D2), and
@@ -174,7 +175,8 @@ Idle ──▶ Running ⇄ AwaitingInput ──▶ Done
              └──▶ Aborted
 ```
 
-SQLite tables (schema details land with Phase 1.1/2.2):
+SQLite tables (`inbox` is implemented in Phase 2.1b with `PRAGMA user_version` migrations; the
+remaining tables land in later phases):
 
 | Table | Purpose |
 | --- | --- |
@@ -183,6 +185,10 @@ SQLite tables (schema details land with Phase 1.1/2.2):
 | `runs` | Session, run status, Telegram status message ID, timestamps, failure reason. |
 | `pending_actions` | Short callback key, action type, backend request ID, expiry, consumed flag. |
 | `outbox` | Outbound Telegram messages, retry state, next attempt time, idempotency metadata. |
+
+In Phase 2.1b the store implements `inbox` only. Startup inbox replay, run recovery, pending action
+persistence, and the outbox are later-phase work; on a `sendMessage` failure the row stays
+`dispatching` until recovery support lands.
 
 The database lives in a service-user-only directory (`0700` directory, `0600` database file). No
 message text is written to logs; storage of conversation content is limited to what is required to

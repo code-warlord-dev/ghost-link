@@ -55,8 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   2.7.0 baseline permissions including `*.env` and `*.env.*` read deny, `ask` on edit/shell,
   `git status *` allow, `git push *` deny, `external_directory`/`opencode_api`/`execute` deny; no
   secrets or provider config); `deploy/systemd/ghost-linkd.service` (`ghostlink` user, config,
-  `StateDirectory`, `LoadCredential=` wiring for daemon secrets, hardening; runtime credential
-  loading remains Phase 1.3); `deploy/systemd/opencode.service` (`agent` user, isolated HOME/XDG,
+  `StateDirectory`, `LoadCredential=` wiring for daemon secrets, hardening; Telegram token loading
+  later landed in Phase 2.1b and OpenCode password loading remains pending);
+  `deploy/systemd/opencode.service` (`agent` user, isolated HOME/XDG,
   `/usr/local/bin/opencode serve --hostname 127.0.0.1 --port 4096` without `--auto`, password via
   `LoadCredential=`, `InaccessiblePaths` for daemon paths, hardening); root-free
   `scripts/isolation-check.sh` bubblewrap dev smoke test; `docs/isolation.md` production isolation
@@ -78,7 +79,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   14 new core ingress unit tests and 12 local mock-server integration tests in `ghost-link-tg`
   (no real Telegram calls); `deny.toml` license allowlist adds `CDLA-Permissive-2.0` for
   `webpki-root-certs` certificate data. The daemon polling loop, SQLite inbox, and single-instance
-  lock remain Phase 2.1b.
+  lock landed in Phase 2.1b.
+- Phase 2.1b SQLite inbox, single-instance lock, and Telegram polling loop (Phase 2.1 complete):
+  `ghost-link-store` rusqlite 0.44.0 inbox with `PRAGMA user_version = 1` migration, unique
+  `update_id`, `received`/`dispatching`/`done` statuses, strict transitions, duplicate
+  `INSERT OR IGNORE` handling, `0600` database mode on Unix, and redacted `Debug`; `ghost-linkd`
+  state-directory resolution (`--state-dir`/`GHOSTLINK_STATE_DIR`, systemd `STATE_DIRECTORY`, XDG,
+  `$HOME`) with `0700` mode, `ghost-link.db` and `ghost-link.lock`, `fs4` 1.1.1 single-instance
+  lock, Telegram token loading from `$CREDENTIALS_DIRECTORY/telegram_bot_token` (fallback
+  `TELEGRAM_BOT_TOKEN`) into `Redacted<String>`, and a long-polling `Poller` that calls
+  `deleteWebhook`/`setMyCommands`, writes accepted updates to the inbox before advancing the
+  offset, suppresses duplicate `update_id` values, silently drops unauthorized/group/unsupported
+  updates, and dispatches `/start`, `/help`, `/new`, `/status`, and plain text with honest stub
+  replies while the OpenCode backend is not connected. Latest compatible dependencies added:
+  `rusqlite` 0.44.0 (`bundled`), `tokio` 1.55.1, `fs4` 1.1.1, path dependencies on `ghost-link-tg`
+  and `ghost-link-store`, plus dev `serde_json`; `deny.toml` unchanged. Tests cover store
+  migrations/permissions/duplicates, lock contention/release, credential precedence/redaction,
+  state-dir resolution, and poller request ordering against a loopback mock Bot API; no live
+  Telegram token or network calls were used.
 
 ### Changed
 
@@ -112,3 +130,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Updated roadmap, README, STATE, NEXT, and CHANGELOG for Phase 2.1a: Telegram Bot API adapter and
   ingress filter are done, Phase 2.1b (SQLite inbox, single-instance lock, polling loop, dispatch)
   is next, and Gate G1 / Phase 1.3 still await target-host access.
+- Updated configuration, secrets, isolation, architecture, roadmap, README, service-unit comments,
+  STATE, NEXT, and CHANGELOG for Phase 2.1b: the daemon now runs the Telegram long-polling loop
+  with SQLite inbox and single-instance lock, loads the Telegram token from the systemd credential
+  directory or local environment, and returns stub replies until the OpenCode adapter lands in
+  Phase 2.2/2.3; Gate G1 and Phase 1.3 target-host verification remain pending.
