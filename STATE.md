@@ -1,21 +1,55 @@
 # STATE — GhostLink
 
 Обновлено: 2026-12-29
-Текущий этап: Phase 2.3 завершён (2.3a/b/c, Phase 2.3c — busy inline-кнопки, callbacks,
-одноразовые pending actions с TTL, локальная очередь и `/cancel`); следующий — Phase 2.4/3.1
-(Telegram output + permission confirmations).
+Текущий этап: Phase 2.4 завершён (2026-12-29: safe Markdown→HTML форматирование финальных
+ответов с plain fallback, UTF-16-aware splitting с сохранением code fences, `sendDocument` для
+ответов >12 000 UTF-16 единиц с chunked fallback); следующий — Phase 3.1 (permission confirmations:
+one-time TTL кнопки, полная команда/`save[0]`, `reject` очищает siblings, stale keyboard cleanup).
 Статус проекта: pre-alpha; Cargo workspace, fail-fast TOML-конфигурация, редактируемое логирование,
 deploy-шаблоны sandbox/OpenCode/systemd, проверка baseline permissions в bubblewrap, pure ingress
 filter/парсинг команд включая `/cancel` (`/stop`), token-safe Telegram Bot API клиент с inline
-keyboard и `answerCallbackQuery`, SQLite schema v3 (`inbox`, `chat_state`, `runs`,
-`pending_actions`, `queued_prompts`) с миграциями, single-instance lock, long-polling runtime,
-OpenCode HTTP/SSE адаптер и диалог с busy-кнопками, локальной очередью, `/cancel` и
-reconnect/reconcile готовы (mock-tested); streaming/rich output и permission/form confirmations
-ещё не реализованы. Gate G1 закрыт, Phase 1 завершён (включая live-run Phase 1.3 с реальным
-тестовым токеном и mock OpenCode); production caveats сохраняются.
+keyboard, `answerCallbackQuery`, formatted message и multipart `sendDocument`, SQLite schema v3
+(`inbox`, `chat_state`, `runs`, `pending_actions`, `queued_prompts`) с миграциями, single-instance
+lock, long-polling runtime, OpenCode HTTP/SSE адаптер и диалог с busy-кнопками, локальной очередью,
+`/cancel`, reconnect/reconcile и formatted output/документами готовы (mock-tested); streaming
+(draft), outbox и permission/form confirmations ещё не реализованы. Gate G1 закрыт, Phase 1
+завершён (включая live-run Phase 1.3 с реальным тестовым токеном и mock OpenCode); production
+caveats сохраняются.
 
 ## Сейчас
 
+- Phase 2.4 завершён (2026-12-29): Telegram output formatting, splitting и document delivery
+  реализованы и покрыты loopback mock-тестами.
+  - `ghost-linkd::format`: pure `markdown_to_telegram_html` (безопасный Telegram HTML subset:
+    `<b>`, `<i>`, `<code>`, `<pre><code class="language-...">`/`<pre>`, `<a href>` только
+    `http`/`https`, `<blockquote>`; экранирование текста и атрибутов, language label
+    `[A-Za-z0-9_+.#-]`, raw HTML экранируется, images → alt text, tables/footnotes generic; без
+    MarkdownV2) и `split_for_telegram(text, max_units)` (UTF-16 units, безопасный бюджет 4000,
+    приоритет blank-line/line/space/hard, scalar-safe, CRLF→LF; code fences закрываются и
+    переоткрываются с языком и overhead внутри бюджета, длинные строки/языки и unclosed fence
+    поддержаны).
+  - `ghost-link-tg`: `reqwest` feature `multipart`; `send_formatted_message(chat_id, text,
+    parse_mode)` (JSON `parse_mode`, валидация non-empty/≤32 bytes) и `send_document(chat_id,
+    filename, bytes, caption, parse_mode)` (multipart `sendDocument`, simple filename ≤255 bytes
+    без separators/control, непустой payload ≤50 MiB, caption ≤1024 chars, MIME `.md` →
+    `text/markdown`, `.txt` → `text/plain`, иначе octet-stream); ошибки token-safe.
+  - `Dialogue::send_assistant_answer`: финальные ответы агента (включая queued prompts) длиннее
+    12 000 UTF-16 единиц отправляются как `ghostlink-response.md` с caption-уведомлением; при
+    ошибке загрузки — fallback на chunked; иначе chunks ≤4000 units → HTML `parse_mode=HTML`; при
+    Telegram 400 parse/entity/tag rejection текущий и оставшиеся chunks идут plain без повтора
+    HTML; прочие ошибки пробрасываются и run остаётся активным до reconcile. Контрольные и
+    статические ответы остаются plain; контент ответов не логируется и не пишется в БД.
+  - Тесты: 290 тестов + 1 doctest (core 35, opencode 57, store 24, tg 24, ghost-linkd 141 unit +
+    9 CLI; новые: tg formatted/multipart/validation 5, format 12, dialogue delivery/fallback 8).
+    Реальная сеть/секреты не использовались; `deny.toml` не менялся; новые зависимости:
+    `pulldown-cmark` 0.13.6 (MIT) и `reqwest` feature `multipart` (+ `mime`, `mime_guess`,
+    `unicase`).
+  - Ограничения Phase 2.4: форматтер поддерживает только Telegram HTML subset (таблицы, картинки
+    и strikethrough деградируют в текст; MarkdownV2 не используется); HTML rejection fallback идёт
+    без повтора HTML, но при частичной ошибке chunked-доставки reconcile может повторить
+    информационные chunks (outbox — Phase 4); streaming drafts ещё не реализованы; live stack на
+    целевом хосте не передеплоен на Phase 2.4 (и на Phase 2.3c — остаётся сборка из main
+    `a7d4073`, Phase 2.3b), передеплой выполняет оркестратор после merge.
 - Phase 2.3c завершён (2026-12-29): busy-session controls, callback routing, local queue и
   `/cancel` (`/stop`) реализованы и покрыты loopback mock-тестами.
   - `ghost-link-tg`: `callback_query` разбирается в `Update::CallbackQuery(CallbackQueryUpdate)`
@@ -73,7 +107,7 @@ reconnect/reconcile готовы (mock-tested); streaming/rich output и permiss
     `stopped_message_generation` пока не обрабатываются; `/status` не показывает pending
     confirmations/project/model; `/project` ещё не реализован (используется первый проект из
     `[projects]`). Live stack на целевом хосте всё ещё работает на бинаре из main `a7d4073`
-    (Phase 2.3b) и не передеплоен на Phase 2.3c — передеплой выполняет оркестратор после merge.
+    (Phase 2.3b) и не передеплоен на Phase 2.3c/2.4 — передеплой выполняет оркестратор после merge.
 - Phase 1 завершён и Gate G1 закрыт (2026-12-29): целевой хост проверен (отдельные OS-пользователи
   `agent`/`ghostlink`, ACL, исправленный `opencode.service` с `XDG_CONFIG_HOME=/etc`,
   `LoadCredential=`, baseline permissions и live tool-calls, rollback/cleanup); Phase 1.3 live-run
@@ -93,17 +127,16 @@ reconnect/reconcile готовы (mock-tested); streaming/rich output и permiss
 
 ## Последний значимый шаг
 
-- 2026-12-29 — Phase 2.3c: busy inline-кнопки Queue / Interrupt-and-send, callback admission,
-  одноразовые TTL `pending_actions`, локальная очередь `queued_prompts`, `/cancel` (`/stop`),
-  schema v3 с миграциями, тесты и документация
-  ([Issue #29](https://github.com/code-warlord-dev/ghost-link/issues/29),
-  [PR #30](https://github.com/code-warlord-dev/ghost-link/pull/30)).
+- 2026-12-29 — Phase 2.4: безопасное Markdown→HTML форматирование, UTF-16-aware splitting с
+  сохранением code fences, `sendDocument` для длинных ответов с plain/chunked fallback, тесты и
+  документация ([Issue #36](https://github.com/code-warlord-dev/ghost-link/issues/36),
+  [PR #37](https://github.com/code-warlord-dev/ghost-link/pull/37)).
 
 ## Блокеры
 
 - Блокеров для разработки нет.
 - Production readiness (caveats, не блокеры): см. выше — mock provider, disabled units, судьба
-  тестовых credentials, live redeploy текущего main на целевой хост после merge Phase 2.3c.
+  тестовых credentials, live redeploy текущего main на целевой хост после merge Phase 2.4.
 
 ## Открытые решения
 

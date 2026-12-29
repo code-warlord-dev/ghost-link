@@ -45,6 +45,7 @@ struct CapturedRequest {
     target: String,
     content_type: Option<String>,
     body: Value,
+    raw_body: Vec<u8>,
 }
 
 async fn start_mock(responses: Vec<MockResponse>) -> (Url, JoinHandle<Vec<CapturedRequest>>) {
@@ -127,10 +128,14 @@ async fn read_request(stream: &mut TcpStream) -> CapturedRequest {
         assert!(read > 0, "connection closed before request body");
         buffer.extend_from_slice(&chunk[..read]);
     }
-    let body = if content_length == 0 {
+    let raw_body = buffer[header_end..total].to_vec();
+    let is_json = content_type
+        .as_deref()
+        .is_some_and(|value| value.starts_with("application/json"));
+    let body = if content_length == 0 || !is_json {
         Value::Null
     } else {
-        serde_json::from_slice(&buffer[header_end..total]).expect("JSON request body")
+        serde_json::from_slice(&raw_body).expect("JSON request body")
     };
 
     CapturedRequest {
@@ -138,6 +143,7 @@ async fn read_request(stream: &mut TcpStream) -> CapturedRequest {
         target,
         content_type,
         body,
+        raw_body,
     }
 }
 
@@ -201,6 +207,95 @@ fn assert_error_is_sanitized(error: &TelegramError, extra_secrets: &[&str]) {
             assert!(!rendered.contains(secret), "secret leaked: {rendered}");
         }
     }
+}
+
+#[derive(Debug)]
+struct MultipartPart {
+    name: String,
+    filename: Option<String>,
+    content_type: Option<String>,
+    data: Vec<u8>,
+}
+
+fn parse_multipart(request: &CapturedRequest) -> Vec<MultipartPart> {
+    let content_type = request.content_type.as_deref().expect("content type");
+    assert!(
+        content_type.starts_with("multipart/form-data"),
+        "unexpected Content-Type: {content_type}"
+    );
+    let boundary = content_type
+        .split(';')
+        .find_map(|part| part.trim().strip_prefix("boundary="))
+        .map(|value| value.trim_matches('"'))
+        .expect("multipart boundary");
+    let delimiter = format!("--{boundary}");
+    let next_delimiter = format!("\r\n--{boundary}");
+    let body = &request.raw_body;
+    let mut position = 0usize;
+    let mut parts = Vec::new();
+    loop {
+        let start = position
+            + find_bytes(&body[position..], delimiter.as_bytes())
+                .expect("multipart boundary present");
+        let after = start + delimiter.len();
+        if body[after..].starts_with(b"--") {
+            break;
+        }
+        assert!(
+            body[after..].starts_with(b"\r\n"),
+            "malformed boundary line"
+        );
+        let part_start = after + 2;
+        let headers_end =
+            part_start + find_bytes(&body[part_start..], b"\r\n\r\n").expect("part headers end");
+        let headers_text =
+            std::str::from_utf8(&body[part_start..headers_end]).expect("part headers");
+        let mut name = None;
+        let mut filename = None;
+        let mut part_content_type = None;
+        for line in headers_text.split("\r\n") {
+            let Some((header_name, header_value)) = line.split_once(':') else {
+                continue;
+            };
+            let header_value = header_value.trim();
+            if header_name.eq_ignore_ascii_case("content-disposition") {
+                for piece in header_value.split(';') {
+                    let piece = piece.trim();
+                    if let Some(value) = piece.strip_prefix("name=") {
+                        name = Some(value.trim_matches('"').to_owned());
+                    }
+                    if let Some(value) = piece.strip_prefix("filename=") {
+                        filename = Some(value.trim_matches('"').to_owned());
+                    }
+                }
+            } else if header_name.eq_ignore_ascii_case("content-type") {
+                part_content_type = Some(header_value.to_owned());
+            }
+        }
+        let data_start = headers_end + 4;
+        let data_end = data_start
+            + find_bytes(&body[data_start..], next_delimiter.as_bytes())
+                .expect("next multipart boundary");
+        parts.push(MultipartPart {
+            name: name.expect("part name"),
+            filename,
+            content_type: part_content_type,
+            data: body[data_start..data_end].to_vec(),
+        });
+        position = data_end;
+    }
+    parts
+}
+
+fn part<'a>(parts: &'a [MultipartPart], name: &str) -> &'a MultipartPart {
+    parts
+        .iter()
+        .find(|part| part.name == name)
+        .unwrap_or_else(|| panic!("missing multipart field {name}"))
+}
+
+fn part_text(parts: &[MultipartPart], name: &str) -> String {
+    String::from_utf8(part(parts, name).data.clone()).expect("UTF-8 multipart field")
 }
 
 #[tokio::test]
@@ -1024,4 +1119,229 @@ fn telegram_client_debug_redacts_token() {
     assert!(debug.contains("TelegramClient"));
     assert!(debug.contains("[REDACTED]"));
     assert!(!debug.contains(TEST_TOKEN));
+}
+
+#[tokio::test]
+async fn send_formatted_message_posts_parse_mode_and_handles_errors() {
+    let (base_url, server) = start_mock(vec![
+        MockResponse::ok(json!({ "message_id": 61 })),
+        MockResponse::json(
+            400,
+            json!({
+                "ok": false,
+                "error_code": 400,
+                "description": "Bad Request: can't parse entities: Unsupported start tag"
+            }),
+        ),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    await_call(client.send_formatted_message(123_456_789, "<b>Hi &amp; bye</b>", "HTML"))
+        .await
+        .expect("formatted sendMessage should succeed");
+
+    let error = await_call(client.send_formatted_message(123_456_789, "<b>bad", "HTML"))
+        .await
+        .expect_err("API error must be preserved");
+    assert_error_is_sanitized(&error, &[]);
+    match error {
+        TelegramError::Api {
+            error_code,
+            description,
+            ..
+        } => {
+            assert_eq!(error_code, 400);
+            assert!(description.contains("parse entities"));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 2);
+    assert_json_post(&requests[0], "sendMessage");
+    assert_eq!(
+        requests[0].body,
+        json!({
+            "chat_id": 123_456_789,
+            "text": "<b>Hi &amp; bye</b>",
+            "parse_mode": "HTML"
+        })
+    );
+}
+
+#[tokio::test]
+async fn send_formatted_message_validation_rejects_invalid_parse_mode_without_network() {
+    let (base_url, server) = start_mock(Vec::new()).await;
+    let client = test_client(base_url);
+    let too_long = "H".repeat(33);
+
+    for parse_mode in ["", "   ", "HTML\n", too_long.as_str()] {
+        let error = await_call(client.send_formatted_message(123, "hello", parse_mode))
+            .await
+            .expect_err("invalid parse_mode must be rejected");
+        assert!(matches!(error, TelegramError::InvalidRequest(_)));
+        assert_error_is_sanitized(&error, &[too_long.as_str()]);
+    }
+    assert!(finish_mock(server).await.is_empty());
+}
+
+#[tokio::test]
+async fn send_document_posts_multipart_fields_filename_bytes_caption_and_mime() {
+    let (base_url, server) = start_mock(vec![
+        MockResponse::ok(json!({ "message_id": 71 })),
+        MockResponse::ok(json!({ "message_id": 72 })),
+        MockResponse::ok(json!({ "message_id": 73 })),
+    ])
+    .await;
+    let client = test_client(base_url);
+    let markdown = "# Title\n<hello> & bye\r\n".as_bytes();
+
+    await_call(client.send_document(
+        123_456_789,
+        "ghostlink-response.md",
+        markdown,
+        Some("Response is too long for a message; attached as a file."),
+        Some("HTML"),
+    ))
+    .await
+    .expect("sendDocument markdown should succeed");
+    await_call(client.send_document(123_456_789, "notes.txt", b"plain text", None, None))
+        .await
+        .expect("sendDocument txt should succeed");
+    await_call(client.send_document(123_456_789, "archive.bin", b"\x00binary", None, None))
+        .await
+        .expect("sendDocument binary should succeed");
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.target, "/bottest-token/sendDocument");
+        let content_type = request.content_type.as_deref().unwrap_or_default();
+        assert!(content_type.starts_with("multipart/form-data; boundary="));
+    }
+
+    let first = parse_multipart(&requests[0]);
+    assert_eq!(part_text(&first, "chat_id"), "123456789");
+    let document = part(&first, "document");
+    assert_eq!(document.filename.as_deref(), Some("ghostlink-response.md"));
+    assert_eq!(document.content_type.as_deref(), Some("text/markdown"));
+    assert_eq!(document.data, markdown);
+    assert_eq!(
+        part_text(&first, "caption"),
+        "Response is too long for a message; attached as a file."
+    );
+    assert_eq!(part_text(&first, "parse_mode"), "HTML");
+
+    let second = parse_multipart(&requests[1]);
+    let document = part(&second, "document");
+    assert_eq!(document.filename.as_deref(), Some("notes.txt"));
+    assert_eq!(document.content_type.as_deref(), Some("text/plain"));
+    assert_eq!(document.data, b"plain text");
+    assert!(second.iter().all(|part| part.name != "caption"));
+    assert!(second.iter().all(|part| part.name != "parse_mode"));
+
+    let third = parse_multipart(&requests[2]);
+    let document = part(&third, "document");
+    assert_eq!(document.filename.as_deref(), Some("archive.bin"));
+    assert_eq!(
+        document.content_type.as_deref(),
+        Some("application/octet-stream")
+    );
+    assert_eq!(document.data, b"\x00binary");
+}
+
+#[tokio::test]
+async fn send_document_validation_rejects_bad_inputs_without_network() {
+    let (base_url, server) = start_mock(Vec::new()).await;
+    let client = test_client(base_url);
+    let too_long_name = format!("{}.md", "a".repeat(253));
+    let too_long_caption = "c".repeat(1025);
+
+    type DocumentCall<'a> = (&'a str, &'a [u8], Option<&'a str>, Option<&'a str>);
+    let invalid_calls: Vec<DocumentCall<'_>> = vec![
+        ("", b"data", None, None),
+        ("   ", b"data", None, None),
+        ("dir/file.md", b"data", None, None),
+        ("dir\\file.md", b"data", None, None),
+        ("../secret.md", b"data", None, None),
+        ("bad\nname.md", b"data", None, None),
+        ("bad\u{0000}name.md", b"data", None, None),
+        (" leading-space.md", b"data", None, None),
+        ("trailing-space.md ", b"data", None, None),
+        (too_long_name.as_str(), b"data", None, None),
+        ("empty.md", b"", None, None),
+        (
+            "big-caption.md",
+            b"data",
+            Some(too_long_caption.as_str()),
+            None,
+        ),
+        ("bad-mode.md", b"data", None, Some("")),
+        ("bad-mode2.md", b"data", None, Some("   ")),
+    ];
+    for (filename, bytes, caption, parse_mode) in invalid_calls {
+        let error = await_call(client.send_document(123, filename, bytes, caption, parse_mode))
+            .await
+            .expect_err("invalid document request must be rejected");
+        assert!(
+            matches!(error, TelegramError::InvalidRequest(_)),
+            "unexpected error for {filename:?}: {error:?}"
+        );
+        assert_error_is_sanitized(&error, &[too_long_caption.as_str()]);
+    }
+    assert!(finish_mock(server).await.is_empty());
+}
+
+#[tokio::test]
+async fn send_document_handles_api_errors_and_invalid_message_id_sanitized() {
+    let (base_url, server) = start_mock(vec![
+        MockResponse::json(
+            400,
+            json!({
+                "ok": false,
+                "error_code": 400,
+                "description": "Bad Request: file is too big"
+            }),
+        ),
+        MockResponse::ok(json!({ "message_id": 0 })),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    let error = await_call(client.send_document(123, "response.md", b"bytes", None, None))
+        .await
+        .expect_err("API error must be preserved");
+    assert_error_is_sanitized(&error, &[]);
+    match error {
+        TelegramError::Api {
+            error_code,
+            description,
+            ..
+        } => {
+            assert_eq!(error_code, 400);
+            assert_eq!(description, "Bad Request: file is too big");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let invalid = await_call(client.send_document(123, "response.md", b"bytes", None, None))
+        .await
+        .expect_err("non-positive message id must be invalid");
+    assert!(matches!(invalid, TelegramError::InvalidResponse(_)));
+    assert_error_is_sanitized(&invalid, &[]);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(request.target, "/bottest-token/sendDocument");
+        assert!(
+            request
+                .content_type
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("multipart/form-data")
+        );
+    }
 }

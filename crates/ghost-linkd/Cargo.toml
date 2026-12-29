@@ -17,6 +17,7 @@ ghost-link-core = { version = "0.1.0-alpha.0", path = "../ghost-link-core" }
 ghost-link-opencode = { version = "0.1.0-alpha.0", path = "../ghost-link-opencode" }
 ghost-link-store = { version = "0.1.0-alpha.0", path = "../ghost-link-store" }
 ghost-link-tg = { version = "0.1.0-alpha.0", path = "../ghost-link-tg" }
+pulldown-cmark = { version = "0.13.6", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.27"

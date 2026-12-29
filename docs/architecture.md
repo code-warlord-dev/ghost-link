@@ -5,8 +5,9 @@
 > `pending_actions`, `queued_prompts`), a single-instance lock, and concurrent Telegram long polling
 > plus OpenCode SSE subscription with reconnect/reconciliation for `/new`, plain-text prompts,
 > `/status`, `/cancel` (`/stop`), busy-session Queue / Interrupt-and-send buttons, one-time TTL
-> pending actions, local queued prompts, and final answer delivery (mock-tested); streaming, rich
-> output, and permission confirmations remain pending. `ghost-link-core` has the pure run state
+> pending actions, local queued prompts, and final answer delivery with safe Markdown→Telegram HTML,
+> plain fallback, UTF-16 splitting, and document delivery for long output (mock-tested); streaming
+> and permission confirmations remain pending. `ghost-link-core` has the pure run state
 > machine and callback/command ingress rules, and the `ghost-link-opencode` HTTP/SSE adapter with
 > read methods is fixture/mock-tested. Phase 0 is
 > complete (Gate G0 closed 2026-12-29): all Phase 0 planning decisions D1–D4 are accepted and
@@ -114,18 +115,26 @@ The crates are in place as skeletons since Phase 1.1 (root `Cargo.toml`, edition
 5. If a run is already active for the session, the user is offered **Queue** or **Interrupt and send**
    buttons; the core never starts a second concurrent run for the session.
 6. Otherwise a run is persisted as `Running` and the prompt is sent to the OpenCode session.
-7. Progress is rendered to Telegram (streaming draft where available, otherwise edited or final
-   messages). Large diffs and logs are sent as documents.
-8. On completion the run moves to `Done`, `Failed`, or `Aborted`; the final answer is sent as a normal
-   message and the chat returns to idle.
+7. Progress is rendered to Telegram (streaming drafts remain Phase 4). Large diffs, logs, and final
+   answers above the document threshold are sent as documents.
+8. On completion the run moves to `Done`, `Failed`, or `Aborted`; the final answer is delivered with
+   safe HTML formatting in budgeted chunks, or as a Markdown document for very long answers, and the
+   chat returns to idle.
 
 Phase 2.3c implements steps 1–8 for text commands and prompts, including busy-session inline
 buttons (Queue / Interrupt and send) backed by one-time TTL `pending_actions`, separate callback
 ingress admission, and a local per-session `queued_prompts` queue. Callback updates are deliberately
 not inserted into `inbox` (which stores message text); the atomic pending-action take is their
 one-time, user/chat-bound guard. `/cancel` (`/stop`) interrupts the active run and clears queued
-prompts on success. Streaming drafts, rich formatting, and documents remain Phase 2.4; final
-assistant text is sent as plain messages split at 4096 characters.
+prompts on success. Phase 2.4 implements the final-answer output pipeline: control and static replies
+remain plain; agent answers are split from Markdown source into chunks of at most 4000 UTF-16 code
+units (preferring paragraph, line, and space boundaries, and closing/reopening fenced code blocks
+across chunks), converted chunk by chunk into Telegram's supported HTML subset, and sent with
+`parse_mode=HTML`. If Telegram rejects a formatted chunk with a 400 parse/entity/tag error, that
+chunk and the remaining chunks are sent once as plain text without retrying HTML. Answers over
+12,000 UTF-16 units are sent as `ghostlink-response.md` with a short caption; if the upload fails,
+delivery falls back to chunked formatting. Streaming drafts, the outbox, and permission
+confirmations remain later work.
 
 ### 5.2 Agent permission request
 
@@ -217,8 +226,12 @@ immediately. Startup inbox replay and the outbox are later-phase work: on a `sen
 the inbox row stays `dispatching` until recovery support lands. If Telegram delivery of a final
 answer fails, the run stays active and delivery is retried by the next reconciliation; a crash
 after a final answer is sent but before the run is marked `done` can resend that informational answer
-on reconciliation (outbox/idempotency lands in Phase 4). A pending action is consumed before its
-chosen prompt is enqueued/dispatched, so a crash in that narrow window can lose the action but never
+on reconciliation (outbox/idempotency lands in Phase 4). Final-answer delivery marks the run `done`
+only after every chunk or the document has been accepted by Telegram: an HTML parse/entity rejection
+falls back to plain text for that and subsequent chunks without retrying HTML, and a failed document
+upload falls back to chunked text. Message and document content is sent only to Telegram and is never
+logged or written to SQLite by the output pipeline. A pending action is consumed before its chosen
+prompt is enqueued/dispatched, so a crash in that narrow window can lose the action but never
 duplicate execution; old inline keyboards remain visible until used or expired, but reuse is
 rejected server-side by the one-time key and TTL.
 

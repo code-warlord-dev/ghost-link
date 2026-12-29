@@ -19,12 +19,14 @@ use serde_json::{Value, json};
 use crate::dialogue::{
     BUSY_SESSION_REPLY, CALLBACK_INTERRUPTING_REPLY, CALLBACK_QUEUED_REPLY,
     CALLBACK_UNAVAILABLE_REPLY, CANCEL_NO_ACTIVE_REPLY, CANCEL_REQUESTED_REPLY, Dialogue,
-    HELP_REPLY, INTERRUPT_BUTTON_TEXT, NEW_BLOCKED_ACTIVE_RUN_REPLY, NEW_SESSION_FAILED_REPLY,
-    NEW_SESSION_REPLY, ONLY_TEXT_SUPPORTED_REPLY, PROMPT_FAILED_REPLY, PROMPT_SESSION_FAILED_REPLY,
-    QUEUE_BUTTON_TEXT, RUN_ABORTED_NOTICE, RUN_ENDED_WITHOUT_FINAL_ANSWER_NOTICE,
+    FORMATTED_PARSE_MODE, HELP_REPLY, INTERRUPT_BUTTON_TEXT, NEW_BLOCKED_ACTIVE_RUN_REPLY,
+    NEW_SESSION_FAILED_REPLY, NEW_SESSION_REPLY, ONLY_TEXT_SUPPORTED_REPLY, PROMPT_FAILED_REPLY,
+    PROMPT_SESSION_FAILED_REPLY, QUEUE_BUTTON_TEXT, RESPONSE_DOCUMENT_CAPTION,
+    RESPONSE_DOCUMENT_FILENAME, RUN_ABORTED_NOTICE, RUN_ENDED_WITHOUT_FINAL_ANSWER_NOTICE,
     RUN_FAILED_NOTICE, RUN_NO_ANSWER_NOTICE, RunOutcome, START_REPLY, classify_turn, lock_store,
     split_message,
 };
+use crate::format::{DOCUMENT_THRESHOLD_UTF16_UNITS, TELEGRAM_SAFE_MESSAGE_UTF16_UNITS, utf16_len};
 use crate::test_support::{MockOpencode, MockTelegram, success_messages_for_prompt};
 
 const OWNER_ID: u64 = 123_456_789;
@@ -111,6 +113,68 @@ impl DialogueRig {
             .create_run(chat_id, session_id, Some(prompt_id), MESSAGE_DATE)
             .expect("create active run")
     }
+
+    async fn complete_with_answer(&self, session_id: &str, answer: &str) {
+        let prompt_id = self
+            .active_run(session_id)
+            .expect("active run")
+            .prompt_message_id
+            .expect("active prompt id");
+        self.opencode
+            .set_messages(session_id, messages_with_answer(&prompt_id, answer));
+        self.dialogue
+            .handle_server_event(&execution_event("session.execution.succeeded", session_id))
+            .await
+            .expect("success event");
+    }
+}
+
+fn messages_with_answer(prompt_id: &str, answer: &str) -> Value {
+    json!([
+        { "id": "msg_idle", "type": "idle", "outcome": "succeeded" },
+        {
+            "id": "msg_a",
+            "type": "assistant",
+            "content": [{ "type": "text", "text": answer }],
+            "finish": "stop"
+        },
+        { "id": prompt_id, "type": "user", "text": "prompt" }
+    ])
+}
+
+fn assert_balanced_telegram_html(html: &str) {
+    let mut stack: Vec<String> = Vec::new();
+    let mut rest = html;
+    while let Some(position) = rest.find('<') {
+        assert!(
+            !rest[..position].contains('>'),
+            "unescaped '>' in text: {html:?}"
+        );
+        let after_open = &rest[position + 1..];
+        let end = after_open.find('>').expect("tag must close");
+        let tag = &after_open[..end];
+        if let Some(name) = tag.strip_prefix('/') {
+            let expected = stack.pop().expect("closing tag must match open tag");
+            assert_eq!(name, expected, "mismatched closing tag in {html:?}");
+        } else {
+            let name = tag
+                .split_whitespace()
+                .next()
+                .expect("tag must have name")
+                .to_owned();
+            assert!(
+                matches!(
+                    name.as_str(),
+                    "b" | "i" | "code" | "pre" | "a" | "blockquote"
+                ),
+                "unsupported tag <{name}> in {html:?}"
+            );
+            stack.push(name);
+        }
+        rest = &after_open[end + 1..];
+    }
+    assert!(!rest.contains('<') && !rest.contains('>'), "{html:?}");
+    assert!(stack.is_empty(), "unclosed tags {stack:?} in {html:?}");
 }
 
 fn accepted_update(
@@ -1497,12 +1561,19 @@ async fn long_final_answer_is_split_into_telegram_safe_chunks() {
     assert!(texts.len() >= 2, "long answer must be chunked");
     for chunk in &texts {
         assert!(
-            chunk.chars().count() <= 4096,
-            "chunk exceeds Telegram limit: {} chars",
-            chunk.chars().count()
+            utf16_len(chunk) <= TELEGRAM_SAFE_MESSAGE_UTF16_UNITS,
+            "chunk exceeds safe Telegram budget: {} units",
+            utf16_len(chunk)
         );
     }
-    assert_eq!(texts.concat(), answer);
+    let sent = rig.telegram.sent_messages();
+    assert!(
+        sent.iter()
+            .all(|message| message["parse_mode"] == json!(FORMATTED_PARSE_MODE))
+    );
+    // Markdown formatting trims the boundary space at the end of each chunk;
+    // joining with a space reconstructs the original words across messages.
+    assert_eq!(texts.join(" "), answer.trim());
     assert_eq!(rig.run(1).status, RunStatus::Done);
 }
 
@@ -1756,4 +1827,247 @@ fn split_message_handles_empty_short_exact_long_unicode_and_newlines() {
         split_message("abc", 0),
         vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]
     );
+}
+
+#[tokio::test]
+async fn final_answer_is_formatted_as_safe_telegram_html() {
+    let rig = DialogueRig::new().await;
+    rig.handle(100, Some("hello")).await;
+    let session_id = rig.session().expect("session");
+    let answer = "**Bold** and *italic* with `a < b & c`\n\n- one\n- two\n\n[docs](https://example.com/a?x=1&y=2) [bad](javascript:alert(1))";
+    rig.complete_with_answer(&session_id, answer).await;
+
+    let sent = rig.telegram.sent_messages();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["chat_id"], json!(CHAT_ID));
+    assert_eq!(sent[0]["parse_mode"], json!(FORMATTED_PARSE_MODE));
+    assert_eq!(
+        sent[0]["text"],
+        json!(
+            "<b>Bold</b> and <i>italic</i> with <code>a &lt; b &amp; c</code>\n\n• one\n• two\n\n<a href=\"https://example.com/a?x=1&amp;y=2\">docs</a> bad"
+        )
+    );
+    assert_balanced_telegram_html(sent[0]["text"].as_str().expect("text"));
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    assert!(rig.active_runs().is_empty());
+}
+
+#[tokio::test]
+async fn html_parse_rejection_falls_back_to_plain_once_without_duplicates() {
+    let rig = DialogueRig::new().await;
+    rig.handle(101, Some("hello")).await;
+    let session_id = rig.session().expect("session");
+    rig.telegram.fail_next_send(
+        400,
+        "Bad Request: can't parse entities: Unsupported start tag",
+    );
+
+    rig.complete_with_answer(&session_id, "**bold**").await;
+
+    let sent = rig.telegram.sent_messages();
+    assert_eq!(
+        sent.len(),
+        2,
+        "one rejected HTML attempt and one plain send"
+    );
+    assert_eq!(sent[0]["parse_mode"], json!(FORMATTED_PARSE_MODE));
+    assert_eq!(sent[0]["text"], json!("<b>bold</b>"));
+    assert!(sent[1].get("parse_mode").is_none());
+    assert_eq!(sent[1]["text"], json!("**bold**"));
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    assert!(rig.active_runs().is_empty());
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn multi_chunk_html_rejection_falls_back_for_remaining_chunks() {
+    let rig = DialogueRig::new().await;
+    rig.handle(102, Some("hello")).await;
+    let session_id = rig.session().expect("session");
+    let answer = format!("**bold start**\n\n{}", "tail ".repeat(900));
+    assert!(utf16_len(&answer) > TELEGRAM_SAFE_MESSAGE_UTF16_UNITS);
+    assert!(utf16_len(&answer) < DOCUMENT_THRESHOLD_UTF16_UNITS);
+    rig.telegram
+        .fail_next_send(400, "Bad Request: can't parse entities: bad tag");
+
+    rig.complete_with_answer(&session_id, &answer).await;
+
+    let sent = rig.telegram.sent_messages();
+    assert!(sent.len() >= 4, "failed HTML + several plain chunks");
+    assert_eq!(sent[0]["parse_mode"], json!(FORMATTED_PARSE_MODE));
+    assert_eq!(sent[0]["text"], json!("<b>bold start</b>"));
+    assert!(sent[1].get("parse_mode").is_none());
+    assert_eq!(sent[1]["text"], json!("**bold start**\n\n"));
+    for message in sent.iter().skip(2) {
+        assert!(message.get("parse_mode").is_none());
+        let text = message["text"].as_str().expect("text");
+        assert!(!text.contains("<b>"), "later chunk must stay plain: {text}");
+        assert!(utf16_len(text) <= TELEGRAM_SAFE_MESSAGE_UTF16_UNITS);
+    }
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+}
+
+#[tokio::test]
+async fn non_parse_400_html_error_propagates_and_keeps_run_active() {
+    let rig = DialogueRig::new().await;
+    rig.handle(103, Some("hello")).await;
+    let session_id = rig.session().expect("session");
+    rig.telegram
+        .fail_next_send(400, "Bad Request: chat not found");
+
+    rig.complete_with_answer(&session_id, "**bold**").await;
+
+    let sent = rig.telegram.sent_messages();
+    assert_eq!(sent.len(), 1, "must not retry as plain text");
+    assert_eq!(sent[0]["parse_mode"], json!(FORMATTED_PARSE_MODE));
+    assert_eq!(rig.run(1).status, RunStatus::Running);
+    assert_eq!(rig.active_runs().len(), 1);
+}
+
+#[tokio::test]
+async fn oversized_answer_is_sent_as_markdown_document_with_caption() {
+    let rig = DialogueRig::new().await;
+    rig.handle(104, Some("big")).await;
+    let session_id = rig.session().expect("session");
+    let answer = format!("# Big\n\n{}", "x".repeat(DOCUMENT_THRESHOLD_UTF16_UNITS));
+    assert!(utf16_len(&answer) > DOCUMENT_THRESHOLD_UTF16_UNITS);
+
+    rig.complete_with_answer(&session_id, &answer).await;
+
+    let documents = rig.telegram.sent_documents();
+    assert_eq!(documents.len(), 1);
+    let document = &documents[0];
+    assert_eq!(document.chat_id, CHAT_ID);
+    assert_eq!(document.filename, RESPONSE_DOCUMENT_FILENAME);
+    assert_eq!(document.content_type, "text/markdown");
+    assert_eq!(document.bytes, answer.as_bytes());
+    assert_eq!(document.caption.as_deref(), Some(RESPONSE_DOCUMENT_CAPTION));
+    assert_eq!(document.parse_mode, None);
+    assert!(
+        rig.telegram.sent_messages().is_empty(),
+        "large answer must not also be chunked"
+    );
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    assert!(rig.active_runs().is_empty());
+}
+
+#[tokio::test]
+async fn document_upload_failure_falls_back_to_chunked_formatted_text() {
+    let rig = DialogueRig::new().await;
+    rig.handle(105, Some("big fallback")).await;
+    let session_id = rig.session().expect("session");
+    let answer = "x".repeat(DOCUMENT_THRESHOLD_UTF16_UNITS + 10);
+    rig.telegram
+        .fail_next_document(500, "temporary document upload failure");
+
+    rig.complete_with_answer(&session_id, &answer).await;
+
+    let document_requests = rig
+        .telegram
+        .requests()
+        .into_iter()
+        .filter(|request| request.path() == "/bottest-token/sendDocument")
+        .count();
+    assert_eq!(document_requests, 1);
+    let sent = rig.telegram.sent_messages();
+    assert!(sent.len() >= 4, "12010 units must become at least 4 chunks");
+    let mut joined = String::new();
+    for message in &sent {
+        assert_eq!(message["chat_id"], json!(CHAT_ID));
+        assert_eq!(message["parse_mode"], json!(FORMATTED_PARSE_MODE));
+        let text = message["text"].as_str().expect("text");
+        assert!(utf16_len(text) <= TELEGRAM_SAFE_MESSAGE_UTF16_UNITS);
+        assert_balanced_telegram_html(text);
+        joined.push_str(text);
+    }
+    assert_eq!(joined, answer);
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    assert!(rig.active_runs().is_empty());
+}
+
+#[tokio::test]
+async fn multi_chunk_answer_crossing_code_fence_has_valid_complete_html() {
+    let rig = DialogueRig::new().await;
+    rig.handle(106, Some("code")).await;
+    let session_id = rig.session().expect("session");
+    let code_line = "let x = 1; ".repeat(400);
+    let answer = format!("Intro **bold**\n\n```rust\n{code_line}\n```\n\nOutro");
+    assert!(utf16_len(&answer) < DOCUMENT_THRESHOLD_UTF16_UNITS);
+
+    rig.complete_with_answer(&session_id, &answer).await;
+
+    let sent = rig.telegram.sent_messages();
+    assert!(sent.len() >= 3);
+    let mut code_openings = 0usize;
+    let mut code_text = String::new();
+    for message in &sent {
+        assert_eq!(message["parse_mode"], json!(FORMATTED_PARSE_MODE));
+        let html = message["text"].as_str().expect("text");
+        assert_balanced_telegram_html(html);
+        assert!(!html.contains("```"), "fence leaked into HTML: {html}");
+        let opening = "<pre><code class=\"language-rust\">";
+        code_openings += html.matches(opening).count();
+        let mut rest = html;
+        while let Some(start) = rest.find(opening) {
+            let after = &rest[start + opening.len()..];
+            let end = after.find("</code></pre>").expect("code block close");
+            // Hard splits inside a code line add a newline before the
+            // synthetic closing fence; remove only those added newlines.
+            code_text.push_str(&after[..end].replace('\n', ""));
+            rest = &after[end + "</code></pre>".len()..];
+        }
+    }
+    assert!(
+        code_openings >= 2,
+        "code block crossing chunks must be closed and reopened"
+    );
+    assert_eq!(
+        code_text, code_line,
+        "all code content must remain across formatted chunks"
+    );
+    assert!(sent.iter().any(|message| {
+        message["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("<b>Intro</b>") || text.contains("Intro"))
+    }),);
+    assert!(sent.iter().any(|message| {
+        message["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("Outro"))
+    }));
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+}
+
+#[tokio::test]
+async fn queued_prompt_final_answer_is_formatted_html() {
+    let rig = DialogueRig::new().await;
+    rig.handle(107, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    lock_store(&rig.store)
+        .enqueue_prompt(&NewQueuedPrompt {
+            chat_id: CHAT_ID,
+            session_id: session_id.clone(),
+            prompt_text: "queued prompt".to_owned(),
+            prompt_message_id: "msg_queued_formatted".to_owned(),
+            priority: 0,
+            created_at: MESSAGE_DATE,
+        })
+        .expect("enqueue");
+
+    rig.complete_with_answer(&session_id, "first answer").await;
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    assert_eq!(rig.run(2).status, RunStatus::Running);
+    assert_eq!(rig.opencode.prompt_requests().len(), 2);
+
+    rig.complete_with_answer(&session_id, "**queued answer**")
+        .await;
+
+    let sent = rig.telegram.sent_messages();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["parse_mode"], json!(FORMATTED_PARSE_MODE));
+    assert_eq!(sent[0]["text"], json!("first answer"));
+    assert_eq!(sent[1]["parse_mode"], json!(FORMATTED_PARSE_MODE));
+    assert_eq!(sent[1]["text"], json!("<b>queued answer</b>"));
+    assert_eq!(rig.run(2).status, RunStatus::Done);
+    assert!(rig.active_runs().is_empty());
 }

@@ -163,11 +163,29 @@ async fn write_response(stream: &mut TcpStream, status: u16, content_type: &str,
     let _ = stream.shutdown().await;
 }
 
+/// Parsed document upload captured by the mock Telegram server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MockDocument {
+    /// Target Telegram chat id.
+    pub chat_id: i64,
+    /// Uploaded filename from the multipart `Content-Disposition` header.
+    pub filename: String,
+    /// MIME type sent for the document part.
+    pub content_type: String,
+    /// Uploaded file bytes.
+    pub bytes: Vec<u8>,
+    /// Optional caption field.
+    pub caption: Option<String>,
+    /// Optional parse_mode field.
+    pub parse_mode: Option<String>,
+}
+
 struct TelegramMockState {
     requests: Vec<MockRequest>,
     updates: VecDeque<Value>,
     next_message_id: i64,
     send_errors: VecDeque<(u16, String)>,
+    document_errors: VecDeque<(u16, String)>,
     answer_callback_errors: VecDeque<(u16, String)>,
 }
 
@@ -193,6 +211,7 @@ impl MockTelegram {
             updates: VecDeque::new(),
             next_message_id: 100,
             send_errors: VecDeque::new(),
+            document_errors: VecDeque::new(),
             answer_callback_errors: VecDeque::new(),
         }));
         let task_state = Arc::clone(&state);
@@ -234,6 +253,13 @@ impl MockTelegram {
             .push_back((status, description.to_owned()));
     }
 
+    /// Makes the next `sendDocument` call return a Telegram API error.
+    pub fn fail_next_document(&self, status: u16, description: &str) {
+        lock(&self.state)
+            .document_errors
+            .push_back((status, description.to_owned()));
+    }
+
     /// Makes the next `answerCallbackQuery` call return a Telegram API error.
     pub fn fail_next_answer_callback(&self, status: u16, description: &str) {
         lock(&self.state)
@@ -260,6 +286,15 @@ impl MockTelegram {
         self.sent_messages()
             .into_iter()
             .filter_map(|body| body.get("text").and_then(Value::as_str).map(str::to_owned))
+            .collect()
+    }
+
+    /// Returns parsed multipart `sendDocument` uploads in arrival order.
+    pub fn sent_documents(&self) -> Vec<MockDocument> {
+        self.requests()
+            .into_iter()
+            .filter(|request| request.path() == "/bottest-token/sendDocument")
+            .map(|request| parse_document_request(&request))
             .collect()
     }
 
@@ -312,6 +347,26 @@ async fn handle_telegram(mut stream: TcpStream, state: Arc<Mutex<TelegramMockSta
                     }),
                 )
             }
+        } else if request.method == "POST" && path == "/bottest-token/sendDocument" {
+            if let Some((status, description)) = state.document_errors.pop_front() {
+                (
+                    status,
+                    json!({
+                        "ok": false,
+                        "error_code": status,
+                        "description": description
+                    }),
+                )
+            } else {
+                state.next_message_id += 1;
+                (
+                    200,
+                    json!({
+                        "ok": true,
+                        "result": { "message_id": state.next_message_id }
+                    }),
+                )
+            }
         } else if request.method == "POST" && path == "/bottest-token/answerCallbackQuery" {
             if let Some((status, description)) = state.answer_callback_errors.pop_front() {
                 (
@@ -336,6 +391,108 @@ async fn handle_telegram(mut stream: TcpStream, state: Arc<Mutex<TelegramMockSta
         body.to_string().as_bytes(),
     )
     .await;
+}
+
+struct MultipartField {
+    name: String,
+    filename: Option<String>,
+    content_type: Option<String>,
+    data: Vec<u8>,
+}
+
+fn parse_multipart_fields(request: &MockRequest) -> Vec<MultipartField> {
+    let content_type = request.header("content-type").expect("content-type header");
+    assert!(
+        content_type.starts_with("multipart/form-data"),
+        "unexpected Content-Type: {content_type}"
+    );
+    let boundary = content_type
+        .split(';')
+        .find_map(|part| part.trim().strip_prefix("boundary="))
+        .map(|value| value.trim_matches('"'))
+        .expect("multipart boundary");
+    let delimiter = format!("--{boundary}");
+    let next_delimiter = format!("\r\n--{boundary}");
+    let body = &request.body;
+    let mut position = 0usize;
+    let mut fields = Vec::new();
+    loop {
+        let start = position
+            + find_bytes(&body[position..], delimiter.as_bytes()).expect("multipart boundary");
+        let after = start + delimiter.len();
+        if body[after..].starts_with(b"--") {
+            break;
+        }
+        assert!(
+            body[after..].starts_with(b"\r\n"),
+            "malformed multipart boundary"
+        );
+        let part_start = after + 2;
+        let headers_end =
+            part_start + find_bytes(&body[part_start..], b"\r\n\r\n").expect("part header end");
+        let headers_text =
+            std::str::from_utf8(&body[part_start..headers_end]).expect("part headers UTF-8");
+        let mut name = None;
+        let mut filename = None;
+        let mut part_content_type = None;
+        for line in headers_text.split("\r\n") {
+            let Some((header_name, header_value)) = line.split_once(':') else {
+                continue;
+            };
+            let header_value = header_value.trim();
+            if header_name.eq_ignore_ascii_case("content-disposition") {
+                for piece in header_value.split(';') {
+                    let piece = piece.trim();
+                    if let Some(value) = piece.strip_prefix("name=") {
+                        name = Some(value.trim_matches('"').to_owned());
+                    }
+                    if let Some(value) = piece.strip_prefix("filename=") {
+                        filename = Some(value.trim_matches('"').to_owned());
+                    }
+                }
+            } else if header_name.eq_ignore_ascii_case("content-type") {
+                part_content_type = Some(header_value.to_owned());
+            }
+        }
+        let data_start = headers_end + 4;
+        let data_end = data_start
+            + find_bytes(&body[data_start..], next_delimiter.as_bytes())
+                .expect("next multipart boundary");
+        fields.push(MultipartField {
+            name: name.expect("multipart field name"),
+            filename,
+            content_type: part_content_type,
+            data: body[data_start..data_end].to_vec(),
+        });
+        position = data_end;
+    }
+    fields
+}
+
+fn parse_document_request(request: &MockRequest) -> MockDocument {
+    let fields = parse_multipart_fields(request);
+    let find = |name: &str| fields.iter().find(|field| field.name == name);
+    let chat_id = String::from_utf8(find("chat_id").expect("chat_id field").data.clone())
+        .expect("chat_id UTF-8")
+        .parse::<i64>()
+        .expect("chat_id integer");
+    let document = find("document").expect("document field");
+    let text_field = |name: &str| {
+        find(name).map(|field| {
+            String::from_utf8(field.data.clone()).unwrap_or_else(|_| panic!("{name} UTF-8"))
+        })
+    };
+    MockDocument {
+        chat_id,
+        filename: document.filename.clone().expect("document filename"),
+        content_type: document
+            .content_type
+            .clone()
+            .unwrap_or_else(|| "application/octet-stream".to_owned()),
+        bytes: document.data.clone(),
+        caption: text_field("caption"),
+        parse_mode: text_field("parse_mode"),
+    }
 }
 
 struct OpencodeMockState {
