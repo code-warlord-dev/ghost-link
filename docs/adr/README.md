@@ -9,18 +9,21 @@ dependencies, or the development process. ADRs describe **why**, not how to use 
 | ADR | Title | Status | Date |
 | --- | --- | --- | --- |
 | [0001](0001-repository-workflow.md) | Repository workflow and protected `main` | Accepted | 2026-12-29 |
+| [0002](0002-toolchain-and-dependency-policy.md) | Toolchain and dependency freshness policy (D4: Rust) | Accepted | 2026-12-29 |
 
 ## Open decisions from planning
 
-The development plan tracks four decisions that are **not yet accepted** and therefore have no ADR
-number yet. Each becomes the next numbered record (`0002` onward) once decided:
+The development plan tracks four decisions. D4 is accepted and recorded as
+[ADR-0002](0002-toolchain-and-dependency-policy.md). The three decisions below are **not yet
+accepted** and therefore have no ADR number yet. Each becomes the next numbered record (`0003`
+onward) once decided:
 
 | ID | Question | Recommendation in the plan | Status |
 | --- | --- | --- | --- |
 | D1 | Adopt/fork an existing Telegram bot or build from scratch? | Evaluate existing bots first on a test repository. | Open |
 | D2 | Agent backend: direct OpenCode server API or Open WebUI? | OpenCode server API directly. | Open |
 | D3 | Transport: long polling or a Cloudflare Worker webhook relay? | Long polling, outbound only. | Open |
-| D4 | Implementation language: Rust, TypeScript, or C#? | Rust. | Open |
+| D4 | Implementation language: Rust, TypeScript, or C#? | Rust. | Accepted — [ADR-0002](0002-toolchain-and-dependency-policy.md) (Rust, latest stable, edition 2024) |
 
 Do not implement code that depends on an open decision until the corresponding ADR is accepted.
 

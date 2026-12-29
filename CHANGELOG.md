@@ -23,3 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hook for staged secret patterns and forbidden files.
 - Agent workspace: `AGENTS.md` orchestrator rules, seven skills under `.agents/skills/`, and
   `STATE.md` / `NEXT.md` state files.
+
+### Changed
+
+- Adopted ADR-0002: D4 selects Rust with the latest stable toolchain (currently 1.101.0) and edition
+  (currently 2024), plus a freshness policy for the latest compatible dependencies and tools with
+  explicit documented compatibility exceptions.
+- Added `rust-toolchain.toml` selecting the `stable` channel with the `clippy` and `rustfmt`
+  components and the `minimal` profile.
+- Updated CI Markdown lint to Node.js 26 LTS.

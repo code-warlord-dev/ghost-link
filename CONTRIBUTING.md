@@ -10,7 +10,7 @@ be reported privately as described in [SECURITY.md](SECURITY.md), not in public 
 
 1. Read [Architecture](docs/architecture.md), [Security model](docs/security.md), and the relevant
    parts of the [Roadmap](docs/roadmap.md).
-2. Check open issues and the [ADR index](docs/adr/README.md). Decisions marked **Open** (D1–D4) must
+2. Check open issues and the [ADR index](docs/adr/README.md). Decisions marked **Open** (D1–D3) must
    be accepted before code depending on them is written.
 3. For anything larger than a typo fix, open an issue using the appropriate template and wait for
    triage/decision. Atomic tasks may use the Task template.
@@ -135,7 +135,7 @@ python3 scripts/check-config.py
 # PR title (use your actual PR title)
 ./scripts/check-pr-title.sh "feat(tg): add private-chat filter"
 
-# Markdown lint (requires Node.js 24; CI uses markdownlint-cli2 0.25.0)
+# Markdown lint (requires Node.js 26 LTS; CI uses markdownlint-cli2 0.25.0)
 npx --yes markdownlint-cli2@0.25.0
 
 # Secret scan (optional locally; always runs in CI)
@@ -150,6 +150,23 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test
 cargo deny check
 ```
+
+## Toolchain and dependency policy
+
+[ADR-0002](docs/adr/0002-toolchain-and-dependency-policy.md) binds the project to the latest stable
+toolchain and fresh dependencies:
+
+- **Rust:** latest stable Rust (currently 1.101.0) and latest stable edition (currently 2024); no MSRV
+  pinning and no nightly features in product code or CI. `rust-toolchain.toml` selects the `stable`
+  channel with the `clippy` and `rustfmt` components.
+- **Dependencies:** use the newest compatible releases when adding a dependency, commit `Cargo.lock`,
+  and keep dependencies fresh with Dependabot once the Cargo workspace exists.
+- **Tools:** latest stable or LTS releases only, never alpha or nightly. GitHub Actions stay pinned by
+  full commit SHA and are updated by Dependabot.
+- **Compatibility exceptions:** only when an upstream dependency or tool genuinely does not support
+  the latest toolchain. Document the failing version and evidence in the PR, keep the exception
+  narrow, and open a follow-up issue to remove the pin. Never downgrade silently.
+- **Security fixes take priority over freshness.**
 
 ## Definition of Done
 
