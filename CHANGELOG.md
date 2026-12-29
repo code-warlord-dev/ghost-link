@@ -9,6 +9,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Phase 3.2 OpenCode form and agent-question handling: `ghost-link-core` extends `CallbackAction`
+  with compact form callbacks `fo:<key>:<index>` (option choice, canonical 0–9999 index) and
+  `fc:<key>` (Cancel), all within the 64-byte callback-data limit with strict parsing, option-index
+  validation, and `is_form` classification. `ghost-link-store` schema v5 adds a stepwise v4→v5
+  migration preserving all existing inbox/chat-state/run/busy/permission/queue rows:
+  `pending_actions` gains `form_id` with an index and a partial unique index for one active action
+  per form, and the new `pending_forms` table stores session/chat/from bindings, title, fields JSON,
+  current field index, accumulated answers JSON, status, timestamps, and the latest prompt message
+  ID; new `form_choice` kind, redacted `Debug` for form title/fields/options/answers, and atomic
+  `create/get/list`, option/text answer advancing, single-submission claims, Cancel/expiry/fail-safe
+  claims, event invalidation, session invalidation, submission finalization, and message-ID
+  updates. `ghost-linkd` handles `form.created`, `form.replied`, and `form.cancelled` for sessions
+  with an active GhostLink run, deduplicates form IDs, renders the full form as escaped Telegram
+  HTML with all fields/descriptions/options/free-text hints, sends long forms as
+  `form-request-<short>.txt` before controls, and cancels fail-safe without answer buttons when
+  document or controls delivery fails. Option fields use `fo:` buttons plus Cancel (`fc:`), advance
+  sequentially across multi-field forms, and submit one complete `answer` map via `reply_form`;
+  free-text answers route only when the current field allows custom input or has no options, while
+  option-only text receives a reminder instead of creating a prompt or busy action. Cancel and TTL
+  expiry call `cancel_form` once with no automatic retry; `form.replied`/`form.cancelled` events
+  and run finalization clear local state/keyboards without backend replies; reconciliation resumes
+  undelivered form prompts, expires persisted forms, and cleans interrupted submissions without
+  resubmission. Free-text/form content is never logged and is cleared after settle/cancel/expiry.
+  Loopback mock tests cover schema v5 migration, callback parsing, escaped rendering, long-form
+  ordering and failures, multi-field option/text flows, option-only reminders, Cancel/expiry races,
+  reply failures, settlement events, terminal cleanup, reconciliation, and poller admission;
+  workspace total 339 tests plus 1 doctest (no real network or secrets; `deny.toml` unchanged;
+  `serde` was added as an explicit `ghost-link-store` dependency already present in the workspace
+  lockfile).
+
 - Phase 3.1 OpenCode permission confirmations: `ghost-link-core` extends `CallbackAction` with
   `po:<key>` (Once), `pa:<key>` (Always preview), `pd:<key>` (Deny), `ya:<key>` (Confirm always), and
   `yn:<key>` (Deny confirmation), all within the 64-byte callback-data limit with strict parsing and
@@ -289,6 +319,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     remain.
 
 ### Changed
+
+- Phase 3.2 documentation and state: README, roadmap, architecture, security model,
+  STATE/NEXT/CHANGELOG, and `/help` describe form/question handling (option buttons, free text,
+  multi-field durable state, Cancel, TTL expiry, settlement events, and schema v5); Phase 3.2 is
+  done, Phase 3.3 native Stop support remains pending, and Phase 3.4 work context
+  (`/projects`/`/project`, `/sessions`/`/resume`, `/models`/`/model`, richer `/status`) is next.
+  Live redeploy/production caveats and Issue #33 backlog remain open.
 
 - Phase 3.1 documentation and state: roadmap/README/STATE/NEXT/CHANGELOG updated for permission
   confirmations, schema v4, and the next Phase 3.2–3.4 forms/questions and work-context step; live

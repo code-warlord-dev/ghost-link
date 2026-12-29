@@ -1,15 +1,17 @@
 # Architecture
 
 > **Status:** target design, pre-alpha. The daemon runtime now has configuration, redacted logging,
-> the Telegram Bot API adapter, SQLite schema v4 persistence (`inbox`, `chat_state`, `runs`,
-> `pending_actions`, `queued_prompts`), a single-instance lock, and concurrent Telegram long polling
-> plus OpenCode SSE subscription with reconnect/reconciliation for `/new`, plain-text prompts,
-> `/status`, `/cancel` (`/stop`), busy-session Queue / Interrupt-and-send buttons, one-time TTL
-> pending actions, local queued prompts, final answer delivery with safe Markdown→Telegram HTML,
-> plain fallback, UTF-16 splitting, and document delivery for long output, and OpenCode permission
-> confirmations with full content/document fallback, Always-rule preview, session-wide reject
-> sibling cleanup, expiry auto-deny, and stale keyboard removal (mock-tested). Streaming,
-> forms/questions, and work context remain pending. `ghost-link-core` has the pure run state
+> the Telegram Bot API adapter, SQLite schema v5 persistence (`inbox`, `chat_state`, `runs`,
+> `pending_actions`, `pending_forms`, `queued_prompts`), a single-instance lock, and concurrent
+> Telegram long polling plus OpenCode SSE subscription with reconnect/reconciliation for `/new`,
+> plain-text prompts, `/status`, `/cancel` (`/stop`), busy-session Queue / Interrupt-and-send
+> buttons, one-time TTL pending actions, local queued prompts, final answer delivery with safe
+> Markdown→Telegram HTML, plain fallback, UTF-16 splitting, and document delivery for long output,
+> OpenCode permission confirmations with full content/document fallback, Always-rule preview,
+> session-wide reject sibling cleanup, expiry auto-deny, and stale keyboard removal, and OpenCode
+> form/question handling with escaped HTML/document fallback, option buttons, multi-field durable
+> state, free-text answers, Cancel, expiry cancellation, and settlement-event cleanup
+> (mock-tested). Streaming and work context remain pending. `ghost-link-core` has the pure run state
 > machine and callback/command ingress rules, and the `ghost-link-opencode` HTTP/SSE adapter with
 > read methods is fixture/mock-tested. Phase 0 is
 > complete (Gate G0 closed 2026-12-29): all Phase 0 planning decisions D1–D4 are accepted and
@@ -136,7 +138,8 @@ across chunks), converted chunk by chunk into Telegram's supported HTML subset, 
 chunk and the remaining chunks are sent once as plain text without retrying HTML. Answers over
 12,000 UTF-16 units are sent as `ghostlink-response.md` with a short caption; if the upload fails,
 delivery falls back to chunked formatting. Phase 3.1 implements the permission confirmation flow
-in §5.2; streaming drafts, the outbox, forms/questions, and work context remain later work.
+in §5.2 and form handling in §5.3; streaming drafts, the outbox, and work context remain later
+work.
 
 ### 5.2 Agent permission request
 
@@ -170,8 +173,8 @@ expired action and its session siblings in one store transaction, send `reply_pe
 once, remove keyboards, and notify the chat that the request expired and was denied. A
 `permission.replied` event invalidates matching local actions (all session permission actions for
 `reject`) and removes keyboards without sending another decision; reconciliation resumes expiry
-for persisted permission actions and finalizing a run clears its permission UI. Forms
-(`form.*`) are ignored until Phase 3.2.
+for persisted permission actions and finalizing a run clears its permission UI. Forms are handled
+by the flow in §5.3.
 
 The [OpenCode 2.7.0 API spike](spikes/2026-12-29-opencode-v2.7.0-api/README.md) verified key
 permission behavior behind the baseline in
@@ -184,13 +187,44 @@ arguments; the full shell command is in `resources[0]` and the "Always" pattern 
 The confirmation UI and state must reflect those effects. See
 [ADR-0004](adr/0004-direct-opencode-api-backend.md).
 
-### 5.3 Cancellation
+### 5.3 Agent questions (forms)
+
+1. OpenCode emits `form.created` with a form ID, session ID, title, and fields (each with key,
+   title, optional description, type, options, and a `custom` flag). It is handled only when the
+   session has an active GhostLink run; duplicate form IDs and forms without an active run are
+   ignored.
+2. The daemon durably stores the form and its first-field pending action in SQLite (`pending_forms`
+   plus a kind-checked `pending_actions` row of kind `form_choice`, bound to `from.id`/chat/session/
+   form and TTL `timeouts.confirmation_ttl_secs`). The full form content is rendered as escaped
+   Telegram HTML; if it exceeds the 3500 UTF-16 unit safe budget, it is sent as a
+   `form-request-<short>.txt` document before any answer controls. If the document or controls
+   cannot be delivered, no answer buttons are shown, the form is cancelled fail-safe with one
+   `cancel_form` call, and the chat is notified.
+3. Option fields show one compact `fo:<key>:<index>` button per option plus a Cancel button
+   (`fc:<key>`); free-text fields show the free-text hint and Cancel. Callbacks require ingress
+   allowlist/private-chat admission plus atomic store validation of kind, user, chat, session,
+   form, TTL, option index, and one-time consumption. A non-final answer advances the form,
+   removes the old keyboard best-effort, and sends a fresh next-field prompt/keyboard with a new
+   action; the final answer stores the complete map and calls `reply_form` once.
+4. While the current field accepts free text (`custom: true` or no options), the owner's next
+   plain-text message (not a slash command) is routed as the answer instead of becoming a prompt or
+   busy choice; option-only fields reply with a reminder and leave the action untouched. Text
+   answers are stored durably only while the form is active and cleared on submit/cancel/expiry.
+5. Cancel and TTL expiry atomically claim the form and all its actions before calling
+   `cancel_form` once (Cancel uses `Cancelled from Telegram`); no automatic retry occurs. Expiry
+   tasks mirror permissions (`AbortHandle` map); reconciliation resumes undelivered persisted
+   prompts, expires/cancels persisted forms, and cleans forms left in `submitting` without
+   resubmitting answers. `form.replied` and `form.cancelled` events invalidate local state and
+   remove stale keyboards without any backend call. Terminal run finalization (`Done`/`Failed`/
+   `Aborted`) clears session form UI/keyboards consistently with permissions.
+
+### 5.4 Cancellation
 
 `/cancel` (with `/stop` as an alias) requests interruption of the active run through OpenCode's
 interrupt endpoint. The run moves to `Aborted` only after the backend confirms or state
 reconciliation proves it stopped.
 
-### 5.4 Restart, sleep, and reconciliation
+### 5.5 Restart, sleep, and reconciliation
 
 - On startup the daemon reconciles active runs and open confirmations with the OpenCode API before
   serving new work. The event stream is not assumed to replay missed events: `/api/event` is
@@ -221,18 +255,20 @@ Idle ──▶ Running ⇄ AwaitingInput ──▶ Done
              └──▶ Aborted
 ```
 
-SQLite schema v4 is implemented in `ghost-link-store` with stepwise `PRAGMA user_version`
+SQLite schema v5 is implemented in `ghost-link-store` with stepwise `PRAGMA user_version`
 migrations: `inbox` landed in Phase 2.1b, `chat_state` and `runs` in Phase 2.3a,
-`pending_actions` plus `queued_prompts` in Phase 2.3c, and Phase 3.1 adds Telegram message IDs and
-permission request context to `pending_actions` (v1/v2/v3 databases migrate in place without losing
-existing rows). `outbox` lands in a later phase:
+`pending_actions` plus `queued_prompts` in Phase 2.3c, Phase 3.1 adds Telegram message IDs and
+permission request context to `pending_actions`, and Phase 3.2 adds `pending_forms` plus
+`pending_actions.form_id`/indexes (v1/v2/v3/v4 databases migrate in place without losing existing
+rows). `outbox` lands in a later phase:
 
 | Table | Purpose |
 | --- | --- |
 | `chat_state` | Implemented: `chat_id`, active `session_id` (nullable), `updated_at`; selected project/model land later. |
 | `inbox` | Implemented: unique `update_id`, payload reference, status (`received`, `dispatching`, `done`), timestamps. Messages only; callbacks use their one-time pending action as the guard. |
 | `runs` | Implemented: `chat_id`, `session_id`, optional client `prompt_message_id`, `status` (`running`, `awaiting_input`, `done`, `failed`, `aborted`), timestamps; a partial unique index enforces one active run per session. Telegram status message ID and failure reason land later. |
-| `pending_actions` | Implemented: short random key, `kind` (`busy_choice`, `permission_choice`, `permission_always_confirm`), `chat_id`, bound `from_id`, nullable `session_id`, locally stored `prompt_text` (empty for permission actions), Telegram `message_id`, permission `request_id`/`action`/`resources` (JSON)/`save` (JSON), timestamps, nullable `consumed_at`; `Debug` redacts key, prompt text, and permission resources/save. One-time atomic take checks user/chat/TTL/expected kind; a partial unique index allows one active permission action per request ID; expiry claims can atomically consume the expired action and its session siblings, and invalidation by request/session never touches busy-choice rows. |
+| `pending_actions` | Implemented: short random key, `kind` (`busy_choice`, `permission_choice`, `permission_always_confirm`, `form_choice`), `chat_id`, bound `from_id`, nullable `session_id`, locally stored `prompt_text` (empty for permission/form actions), Telegram `message_id`, permission `request_id`/`action`/`resources` (JSON)/`save` (JSON), nullable `form_id`, timestamps, nullable `consumed_at`; `Debug` redacts key, prompt text, and permission resources/save. One-time atomic take checks user/chat/TTL/expected kind; partial unique indexes allow one active permission action per request ID and one active form action per form ID; expiry claims and form invalidation consume actions atomically without touching busy-choice or permission rows unless explicitly targeted. |
+| `pending_forms` | Implemented: durable form context keyed by `form_id`, bound to `session_id`/`chat_id`/`from_id`, storing title, fields JSON, current field index, accumulated answers JSON, status (`active`/`submitting`/`settled`/`cancelled`), timestamps, and latest prompt `message_id`; `Debug` redacts title, fields/descriptions/options, and answers. Terminal/submitting transitions clear content; atomic option/text answer methods validate bindings and option indices, consume the current action, insert the next action, and claim a single submission; Cancel/expiry/event/session invalidation methods return consumed actions/forms for keyboard cleanup. |
 | `queued_prompts` | Implemented: local per-session queue with `chat_id`, `session_id`, `prompt_text`, reserved client `prompt_message_id`, integer `priority` (higher first), `created_at`; index `(session_id, priority DESC, id ASC)`; atomic dequeue deletes the claimed row. `Debug` redacts prompt text. |
 | `outbox` | Outbound Telegram messages, retry state, next attempt time, idempotency metadata. |
 
@@ -256,13 +292,19 @@ falls back to plain text for that and subsequent chunks without retrying HTML, a
 upload falls back to chunked text. Message and document content is sent only to Telegram and is never
 logged or written to SQLite by the output pipeline. Permission request resources/save rules are
 stored in `pending_actions` for the bounded TTL so the confirmation UI and expiry task can act; they
-are redacted in `Debug`, never logged, and cleared with the action lifecycle. A pending action is
-consumed before its chosen prompt or permission decision is dispatched, so a crash in that narrow
-window can lose the action but never duplicate it; old inline keyboards are removed best-effort
-with `editMessageReplyMarkup`, and reuse is rejected server-side by the one-time key, kind check,
-and TTL. If `reply_permission` fails, the decision is not retried; a reject-path failure still
-clears local sibling permission actions/keyboards, so an OpenCode permission may remain pending
-until interrupt/expiry.
+are redacted in `Debug`, never logged, and cleared with the action lifecycle. Form title, fields,
+options, and accumulated answers/free text are stored in `pending_forms` for the bounded TTL,
+redacted in `Debug`, never logged, and cleared when the form is submitted, cancelled, expired, or
+settled. A pending action is consumed before its chosen prompt or permission decision is
+dispatched, and `reply_form`/`cancel_form` are called at most once per claimed form state, so a
+crash in that narrow window can lose the action but never duplicate it; old inline keyboards are
+removed best-effort with `editMessageReplyMarkup`, and reuse is rejected server-side by the
+one-time key, kind check, and TTL. If `reply_permission` fails, the decision is not retried; a
+reject-path failure still clears local sibling permission actions/keyboards, so an OpenCode
+permission may remain pending until interrupt/expiry. If `reply_form` fails, no retry occurs and
+local form state/keyboards are cleared; a form left in `submitting` by a crash is cleaned by
+reconciliation without resubmitting, while stale OpenCode state may remain until the run
+ends/cancels.
 
 The database lives in a service-user-only directory (`0700` directory, `0600` database file). No
 message text is written to logs; storage of conversation content is limited to what is required to
@@ -308,7 +350,11 @@ auto-resume after a crash; `--service` auto-resume remains unverified. See
 | Permission TTL expiry | Atomic expiry claim consumes the action and its session siblings in one transaction; sends `reject` once, removes stale keyboards best-effort, notifies the chat, and never retries automatically. |
 | Permission reject / sibling clearing | Sends `reject` once; locally invalidates all other unconsumed permission actions for the session and removes their keyboards best-effort; later sibling callbacks are unavailable. |
 | `permission.replied` event | Invalidates matching local pending permission actions (all session permissions for `reject`) and removes stale keyboards without sending another decision. |
-| `/cancel` (`/stop`) | Requests OpenCode interrupt (`resume=false`), clears queued prompts on success, and marks the run `aborted` only after the interrupted event or reconciliation confirms it. |
+| Form created for long content or without active run | Full form is sent as a document before controls; forms without an active run and duplicate form IDs are ignored; document/control delivery failure shows no answer buttons, cancels fail-safe once, and notifies the chat. |
+| Form option/free-text answer | Callback keys are one-time, TTL-bounded, kind/user/chat/session/form-checked, and option indices are validated against stored options; free text is accepted only for the owner-bound active field that allows it; option-only text gets a reminder; final answers call `reply_form` once with no automatic retry. |
+| Form cancel / TTL expiry | Atomic claim consumes the form and all form actions in one transaction; `cancel_form` is sent once with no retry, stale keyboards are removed best-effort, and the chat is notified. |
+| `form.replied` / `form.cancelled` event | Invalidates local pending form state/actions for that form ID and removes stale keyboards without calling OpenCode. |
+| `/cancel` (`/stop`) | Requests OpenCode interrupt (`resume=false`), clears queued prompts on success, and marks the run `aborted` only after the interrupted event or reconciliation confirms it; terminal finalization clears pending permission and form UI. |
 | Crash after inbox write | Update is processed after restart if not yet dispatched; otherwise left for user decision. |
 | Crash or timeout during prompt dispatch | Run is not retried automatically; user is asked. |
 | SSE stream disconnect | Reconnect with backoff and jitter; reconcile run state through the API. |

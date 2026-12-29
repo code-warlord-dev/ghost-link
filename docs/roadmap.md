@@ -1,20 +1,26 @@
 # Roadmap
 
-> **Current stage:** **Phase 3.1 complete (2026-12-29) — OpenCode permission confirmations with
-> full content/document fallback, one-time TTL buttons, Always-rule preview, session-wide reject
-> sibling clearing, expiry auto-deny, stale keyboard cleanup, and SQLite schema v4 (mock-tested)**;
-> next is **Phase 3.2–3.4 — forms/questions and work context** (`/projects`, `/project`,
-> `/sessions`, `/resume`, `/models`, `/model`, richer `/status`). Phase 2 is complete: Phase
-> 2.1–2.4 cover the Telegram polling runtime, SQLite inbox/queue, OpenCode HTTP/SSE adapter,
-> `/new`, plain-text prompts, `/status`, `/cancel` (`/stop`), busy-session Queue /
-> Interrupt-and-send buttons, one-time TTL pending actions, local queued prompts, reconciliation,
-> and formatted HTML final answers with code-fence-preserving splitting and `sendDocument` delivery.
-> Phase 3.1 adds permission confirmations: `permission.asked`/`permission.replied` handling,
-> full command/resources with HTML escaping, long-content document delivery before buttons,
-> Once / Always / Deny buttons, exact `save[]` Always preview, reject clearing session siblings,
-> expiry auto-reject once, and `editMessageReplyMarkup` stale-keyboard cleanup. **Live redeploy and
-> production readiness remain pending** (the target host still runs an earlier build); Issue #33
-> (image attachments) remains in the backlog until prioritized.
+> **Current stage:** **Phase 3.2 complete (2026-12-29) — OpenCode forms/questions with escaped full
+> content or a document before controls, option buttons, multi-field durable state, free-text
+> answers, Cancel, once-only TTL expiry cancellation, settlement-event cleanup, and SQLite schema
+> v5 (mock-tested)**; next is **Phase 3.4 — work context** (`/projects`, `/project`, `/sessions`,
+> `/resume`, `/models`, `/model`, richer `/status`). Phase 3.3 basic cancellation (`/cancel` /
+> `/stop`) shipped in Phase 2.3c; native draft Stop support (`can_stop` /
+> `stopped_message_generation`) remains pending. Phase 2 is complete: Phase 2.1–2.4 cover the
+> Telegram polling runtime, SQLite inbox/queue, OpenCode HTTP/SSE adapter, `/new`, plain-text
+> prompts, `/status`, `/cancel` (`/stop`), busy-session Queue / Interrupt-and-send buttons,
+> one-time TTL pending actions, local queued prompts, reconciliation, and formatted HTML final
+> answers with code-fence-preserving splitting and `sendDocument` delivery. Phase 3.1 adds
+> permission confirmations: `permission.asked`/`permission.replied` handling, full command/resources
+> with HTML escaping, long-content document delivery before buttons, Once / Always / Deny buttons,
+> exact `save[]` Always preview, reject clearing session siblings, expiry auto-reject once, and
+> `editMessageReplyMarkup` stale-keyboard cleanup. Phase 3.2 adds form handling: `form.created`,
+> `form.replied`, and `form.cancelled` for active runs, HTML-escaped form rendering with
+> document-before-controls for long content, option callbacks + Cancel, durable multi-field pending
+> state, free-text routing with option-only reminders, one-shot `reply_form`/`cancel_form`, expiry
+> cancellation, and terminal/reconcile cleanup. **Live redeploy and production readiness remain
+> pending** (the target host still runs an earlier build); Issue #33 (image attachments) remains in
+> the backlog until prioritized.
 >
 > **Phase 1 is complete (2026-12-29):** Gate G1 isolation is closed and the Phase 1.3 live bot run
 > passed with a real test bot token and a mock OpenCode provider (`/start`, `/new`, `/status`,
@@ -61,7 +67,7 @@
 | 0. Research and decisions | S | Planning decisions D1–D4 accepted as ADRs; OpenCode 2.7.0 API fixtures captured. | Done — Gate G0 closed |
 | 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | Done — Gate G1 closed; Phase 1.3 live bot run passed (mock OpenCode provider); replace mock provider before production |
 | 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | Done — Phase 2.1–2.4 complete (dialogue, busy controls/queue/`/cancel`, formatted output/documents; mock-tested) |
-| 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | In progress — Phase 3.1 permission confirmations done (one-time TTL buttons, Always preview, reject sibling clearing, expiry auto-deny, keyboard cleanup, schema v4); Phase 3.2–3.4 forms/questions and work context next |
+| 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | In progress — Phase 3.1 permissions and Phase 3.2 forms/questions done (schema v5); Phase 3.3 native Stop support pending; Phase 3.4 work context next |
 | 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Planned |
 | 5. External heartbeat | S | Optional Cloudflare Worker alert when the laptop goes silent. | Optional |
 | 6. Verification and release | M | Tests, attack scenarios, checklist, runbook, first release. | Planned |
@@ -276,8 +282,25 @@ silence; restarting the daemon does not duplicate a prompt.
   redacted `Debug`. Loopback mock tests cover schema v4, callback data, `editMessageReplyMarkup`,
   Once/Always/Deny flows, sibling clearing, short-TTL expiry, `permission.replied`, reconcile,
   long-content documents, and failed uploads; workspace total 319 tests plus 1 doctest.
-- **3.2 Agent questions — next.** Forms with option buttons or free-text answers; cancellation
-  supported.
+- **3.2 Agent questions — done (2026-12-29, mock-tested).** Handles `form.created`,
+  `form.replied`, and `form.cancelled` for sessions with an active GhostLink run; duplicate form
+  IDs and forms without an active run are ignored safely. Full form content (title, fields,
+  descriptions, options with labels/descriptions, free-text hints) is rendered as escaped Telegram
+  HTML, or sent as `form-request-<short>.txt` before controls when over 3500 UTF-16 units; document
+  or controls delivery failure shows no answer buttons and cancels fail-safe via `cancel_form` with
+  a notice. Compact callbacks `fo:<key>:<index>` (validated option index) and `fc:<key>` map to
+  kind-checked, one-time, from/chat/session/form-bound TTL `form_choice` actions; multi-field forms
+  advance sequentially with fresh prompts/keyboards and submit one complete `answer` map via
+  `reply_form`. Free-text owner messages route to the current field only when `custom` is true or
+  options are empty; option-only text gets a reminder instead of a prompt/busy action. Cancel and
+  TTL expiry call `cancel_form` once; `form.replied`/`form.cancelled` events and terminal/cancel
+  run finalization clear local state and keyboards without backend calls; reconciliation resumes
+  undelivered prompts, expires persisted forms, and cleans interrupted submissions without
+  resubmitting. SQLite schema v5 adds `pending_forms`, `pending_actions.form_id`, redacted `Debug`,
+  and atomic claims/invalidation. Loopback mock tests cover schema v5 migration, escaped rendering,
+  long-form documents/failures, option/free-text multi-field flows, Cancel/expiry races,
+  settlement events, reconcile/restart, and poller admission; workspace total 339 tests plus 1
+  doctest.
 - **3.3 Cancellation — partially done.** Basic `/cancel` (and `/stop` alias) via OpenCode interrupt
   shipped in Phase 2.3c. Native draft Stop button support if the client supports `can_stop` and
   `stopped_message_generation` remains pending.
