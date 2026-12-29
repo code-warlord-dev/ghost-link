@@ -1,9 +1,9 @@
 # Roadmap
 
-> **Current stage:** **Phase 0 — Research and decisions** is in progress. D1–D4 are accepted
-> ([ADR-0002](adr/0002-toolchain-and-dependency-policy.md) to
-> [ADR-0005](adr/0005-telegram-long-polling-transport.md)); next is the Phase 0.2 API spike on
-> OpenCode 2.7.0.
+> **Current stage:** **Phase 0 — Research and decisions** is complete (2026-12-29): D1–D4 are
+> accepted, the [OpenCode 2.7.0 API spike](spikes/2026-12-29-opencode-v2.7.0-api/README.md) and
+> fixtures are published, and **Gate G0 is closed**. Next is **Phase 1.1: Cargo workspace + Rust
+> CI**.
 >
 > This roadmap follows the Russian development plan and turns it into phase outcomes, gates, and
 > exit criteria. Phase sizes are relative (`S`, `M`, `L`), not calendar promises.
@@ -24,8 +24,8 @@
 | Phase | Size | Outcome | Status |
 | --- | --- | --- | --- |
 | Bootstrap | S | Public repository, governance, CI baseline, security hygiene, agent workspace. | Done |
-| 0. Research and decisions | S | Planning decisions D1–D4 accepted as ADRs; OpenCode 2.7.0 API fixtures captured. | In progress — API spike next |
-| 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | Planned |
+| 0. Research and decisions | S | Planning decisions D1–D4 accepted as ADRs; OpenCode 2.7.0 API fixtures captured. | Done — Gate G0 closed |
+| 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | Next |
 | 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | Planned |
 | 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | Planned |
 | 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Planned |
@@ -42,18 +42,16 @@
   against the invariants. No live pilot was run because the gaps are structural and no test bot was
   provisioned. Decision D1: build our own Rust daemon and borrow UX ideas only — see
   [ADR-0003](adr/0003-build-custom-rust-daemon.md).
-- **0.2 OpenCode API spike — next.** Target OpenCode **2.7.0** (latest release on 2026-12-29); the
-  local CLI is 2.6.7 and must be upgraded before the spike. Exercise `GET /api/info` (validate the
-  JSON body, not just HTTP 200, because old paths can return HTML with status 200), session creation,
-  prompt submission with client ids and `delivery`/`resume`, the SSE event stream and experimental
-  durable log, permission and form responses, and interrupt. Save sanitized fixtures. Test SSE
-  disconnect and server restart, reconciling state via API. Test whether
-  `execute` (Code Mode) or `opencode_api` lets the agent self-approve permissions, and confirm
-  explicit `external_directory` deny/ask rules before any deployment; see
-  [ADR-0004](adr/0004-direct-opencode-api-backend.md) and
-  [Security model](security.md#6-opencode-permission-baseline). Confirm Telegram library support for
-  `sendMessageDraft`, `can_stop`, and `stopped_message_generation` (`frankenstein` 0.54.0 is a
-  candidate).
+- **0.2 OpenCode API spike — done (2026-12-29).** Ran an isolated live spike on the official
+  OpenCode **2.7.0** binary (SHA256
+  `da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60`) with a local mock provider and
+  no real credentials, projects, or Telegram calls. Verified Basic auth and JSON `/api/info` health,
+  session/prompt idempotency and `delivery`/`resume`, volatile SSE with no replay, default `serve`
+  experimental log no-replay, permissions `once`/`always`/`reject`, `opencode_api` allow/ask/deny
+  and no self-approval via `opencode://`, `external_directory` file-tool behavior with the shell
+  caveat, forms, interrupt, and foreground `opencode serve` not auto-resuming after `SIGKILL`.
+  36 sanitized fixtures and the report are in
+  [docs/spikes/2026-12-29-opencode-v2.7.0-api](spikes/2026-12-29-opencode-v2.7.0-api/README.md).
 - **0.3 Open WebUI only if needed — closed by D2.** Open WebUI is excluded from the architecture;
   revisit only with a new ADR if browser chat or history becomes a requirement.
 - **0.4 Record decisions — done (2026-12-29).** Accepted
@@ -62,20 +60,29 @@
   [ADR-0004](adr/0004-direct-opencode-api-backend.md) (D2), and
   [ADR-0005](adr/0005-telegram-long-polling-transport.md) (D3).
 
-**Gate G0:** accepted ADRs exist (done — ADR-0002 to ADR-0005), a real permission request has been
-observed, and sanitized API fixtures are committed (or linked) with OpenCode 2.7.0 pinned. Because D1
-chose a custom build, no candidate gaps need reframing; the remaining Gate G0 evidence comes from
-0.2, including verification of the 2.7.0 permission behavior for `execute`, `opencode_api`, and
-`external_directory`.
+**Gate G0 — closed (2026-12-29).** Evidence: accepted ADRs ADR-0002 to ADR-0005; real permission
+requests observed on isolated OpenCode 2.7.0 (shell `once`/`always`/`reject` and `opencode_api`
+`ask`); 36 sanitized fixtures committed in
+[docs/spikes/2026-12-29-opencode-v2.7.0-api/fixtures](spikes/2026-12-29-opencode-v2.7.0-api/fixtures/);
+OpenCode 2.7.0 pinned with the SHA256 above; `opencode_api` `allow`/`ask`/`deny` and no
+self-approval via `opencode://`, plus `external_directory` file-tool behavior and its shell caveat,
+were live-verified; `execute` is a Code Mode action gate documented from source and default
+behavior, with end-to-end deny listed under "Carried forward" below. The baseline is recorded in the
+[Security model](security.md#6-opencode-permission-baseline).
 
-**Exit criteria:** decisions recorded (done); API spec and SSE samples stored; 2.7.0 permission
+**Carried forward (not blocking Gate G0):** Telegram crate live check (no test bot available),
+`--service` auto-resume, pending permissions/forms across restart, `interrupt?resume=true`, `execute`
+deny end-to-end with real calls, other `opencode_api` methods/routes, saved-rule `PATCH`,
+concurrent permission replies, SSE slow-consumer overflow and rate limits, and non-x64 binaries.
+
+**Exit criteria (met):** decisions recorded; API spec and SSE samples stored; 2.7.0 permission
 findings verified and documented; build decision made (D1).
 
 ## Phase 1 — Foundation and isolation
 
 **Goal:** a safe skeleton before any chat feature works.
 
-- **1.1 Repository and workspace.** Cargo workspace matching the planned crates on the latest stable
+- **1.1 Repository and workspace — next.** Cargo workspace matching the planned crates on the latest stable
   Rust and edition 2024 with the newest compatible dependencies, per
   [ADR-0002](adr/0002-toolchain-and-dependency-policy.md); CI runs `fmt`, `clippy -D warnings`, `test`,
   and `cargo deny` (or `cargo audit` until `cargo-deny` is configured); Cargo Dependabot enabled. TOML
@@ -84,9 +91,9 @@ findings verified and documented; build decision made (D1).
 - **1.2 Agent sandbox.** Separate OS user for `opencode serve`; access only to allowed projects via
   ACL or container bind mounts. Daemon runs as another user and cannot be read by the agent. Apply
   OpenCode permission rules with `ask` on edit/shell, `deny` on `*.env`, `git push`, and
-  `external_directory`, including the mitigations for `execute` and `opencode_api` verified in Phase
-  0.2. Verify effective rules in practice. Rollback path: dedicated git worktree or filesystem
-  snapshot.
+  `external_directory`, including the mitigations for `execute` and `opencode_api` from Phase 0.2
+  (verify `execute` deny end-to-end in this phase). Verify effective rules in practice. Rollback
+  path: dedicated git worktree or filesystem snapshot.
 - **1.3 Bot and secrets.** Create the bot with @BotFather and disallow adding it to groups. Deliver
   token and OpenCode password via systemd `LoadCredential=` (see [Secrets](secrets.md)). Put the
   owner's numeric Telegram user ID in the allowlist config.

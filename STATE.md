@@ -1,54 +1,47 @@
 # STATE — GhostLink
 
 Обновлено: 2026-12-29
-Текущий этап: Phase 0.2 — API spike OpenCode v2.7.0.
+Текущий этап: Phase 0 завершён (Gate G0 закрыт); следующий — Phase 1.1: Cargo workspace + Rust CI.
 Статус проекта: pre-alpha, кода демона ещё нет; решения D1–D4 приняты.
 
 ## Сейчас
 
-- Публичный репозиторий `code-warlord-dev/ghost-link` создан; `main` защищён ruleset без bypass,
-  теги `v*` защищены от удаления и перезаписи.
-- Базовый CI включает четыре обязательные проверки: `Repository hygiene`, `Markdown lint`,
-  `Secret scan`, `PR title`.
-- Включены secret scanning, push protection, private vulnerability reporting, Dependabot alerts и
-  security updates; ветка `main` принимает изменения только через PR и squash merge.
-- Подготовлены английские публичные документы, шаблоны Issue/PR, бейджи, логотип, ADR-0001 и
-  агентское рабочее пространство с семью скиллами.
-- Начальный bootstrap-коммит был отправлен в `main` до включения защиты — это единственное
-  исключение; все последующие изменения только через ветки и PR.
-- Защита `main`, все четыре обязательные проверки и squash-only merge проверены end-to-end через
-  документационный PR; CI зелёный.
-- D4 принят: язык реализации — Rust; политика свежести toolchain и зависимостей (ADR-0002):
-  последний стабильный Rust (1.101.0), edition 2024, последние совместимые версии зависимостей и
-  инструментов; `rust-toolchain.toml` на канале `stable`; Markdown lint в CI на Node.js 26 LTS.
-- D1–D3 приняты (ADR-0003–ADR-0005):
-  - D1 — собственный Rust-демон `ghost-linkd`, без adopt/fork; у существующих ботов заимствуем
-    только идеи UX/дизайна, не код ([ADR-0003](docs/adr/0003-build-custom-rust-daemon.md)).
-  - D2 — прямой backend OpenCode V2 HTTP API, Open WebUI исключён; OpenCode 2.7.0 закреплён для
-    Phase 0.2–1.x, тонкий собственный Rust-адаптер (HTTP + SSE); ACP — только документированный
-    fallback, не выбранный путь ([ADR-0004](docs/adr/0004-direct-opencode-api-backend.md)).
-  - D3 — транспорт Telegram: outbound-only long polling; Cloudflare Tunnel/Worker вне пути
-    сообщений; опциональный внешний heartbeat Worker остаётся Phase 5 для offline-алертов
-    ([ADR-0005](docs/adr/0005-telegram-long-polling-transport.md)).
-- Запланирован Phase 0.2 API spike на OpenCode 2.7.0; локальный CLI OpenCode 2.6.7 нужно обновить
-  до 2.7.0 перед спайком.
+- Phase 0.2 API spike выполнен на изолированном официальном OpenCode 2.7.0 (Linux x64, SHA256
+  `da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60`): временные XDG-каталоги,
+  `env -i`, порты `127.0.0.1:14096` (OpenCode) и `127.0.0.1:14097` (локальный mock-провайдер), без
+  реальных секретов, проектов и вызовов Telegram. Существующий рабочий CLI 2.6.7 и его state не
+  изменялись — использовался отдельный бинарник 2.7.0.
+- Подтверждено live: health требует JSON + `version` (старые V1-пути отдают HTML 200);
+  идемпотентность `POST /api/session` и prompt по клиентским `id` (конфликт 409), `resume:false`
+  только ставит в очередь, `steer`/`queue`; SSE `/api/event` волатилен и не replay'ит пропущенное
+  (heartbeat ~15 с), experimental log на дефолтном `serve` отдаёт только `log.synced`
+  (`events.persist=false`); permissions `once`/`always`/`reject` (включая отмену всех pending в
+  сессии при `reject`); `opencode_api` allow/ask/deny и запрет self-approval через `opencode://`
+  (POST permission reply и PATCH session permissions заблокированы); `external_directory`
+  срабатывает для файловых инструментов, но не для shell `cat` вне репозитория; формы
+  (`question`), interrupt; foreground `opencode serve` не возобновляет run после SIGKILL.
+- Gate G0 закрыт; baseline permissions в `docs/security.md` обновлён (`opencode_api` и `execute`
+  в `deny`, пометки про `external_directory`, `reject`, `resources[0]`/`save[0]`), обновлены
+  architecture, ADR-0004 (addendum), roadmap, README, CHANGELOG и NEXT.
+- Публичный отчёт и 36 санитизированных фикстур:
+  `docs/spikes/2026-12-29-opencode-v2.7.0-api/`.
+- Ветка `main` защищена ruleset без bypass; обязательные проверки: `Repository hygiene`,
+  `Markdown lint`, `Secret scan`, `PR title`.
 
 ## Последний значимый шаг
 
-- 2026-12-29 — приняты D1–D3 и записаны как ADR-0003, ADR-0004 и ADR-0005 (Issue #5): собственный
-  Rust-демон, прямой OpenCode V2 HTTP API с пином 2.7.0, outbound-only long polling. Обновлены
-  индекс ADR, архитектура, security (предупреждение о проверке permissions в OpenCode 2.7.0),
-  roadmap, contributing, README, STATE/NEXT и CHANGELOG.
+- 2026-12-29 — Phase 0.2 spike опубликован (Issue #7,
+  [PR #8](https://github.com/code-warlord-dev/ghost-link/pull/8), отчёт
+  `docs/spikes/2026-12-29-opencode-v2.7.0-api/README.md`), Gate G0 и Phase 0 закрыты; обновлены
+  security/architecture/ADR-0004/roadmap/README/STATE/NEXT/CHANGELOG.
 
 ## Блокеры
 
-- Нет. Для Phase 0.2 нужны тестовое окружение и тестовый бот (без production-секретов); локальный
-  CLI OpenCode 2.6.7 требует обновления до 2.7.0.
+- Нет.
 
 ## Открытые решения
 
-- Нет (D1–D4 приняты).
-- Принятые решения:
+- Нет (D1–D4 приняты):
   - D1 — собственный Rust-демон `ghost-linkd`, без adopt/fork
     ([ADR-0003](docs/adr/0003-build-custom-rust-daemon.md)).
   - D2 — прямой OpenCode V2 HTTP API (пин 2.7.0), Open WebUI исключён

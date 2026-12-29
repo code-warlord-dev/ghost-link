@@ -1,0 +1,125 @@
+{
+  "data": [
+    {
+      "id": "msg_gen_014",
+      "time": {
+        "created": 1798542612615
+      },
+      "type": "idle",
+      "outcome": "succeeded"
+    },
+    {
+      "id": "msg_gen_013",
+      "time": {
+        "created": 1798542612591,
+        "firstToken": 1798542612601,
+        "streamed": 1798542612605,
+        "completed": 1798542612610
+      },
+      "type": "assistant",
+      "agent": "build",
+      "model": {
+        "id": "mock-model",
+        "providerID": "mockmock"
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "MOCK_TOOL_DONE results=1 last=spike-permission-ok\n"
+        }
+      ],
+      "snapshot": {
+        "start": "snap_test_001",
+        "end": "snap_test_001",
+        "files": []
+      },
+      "finish": "stop",
+      "rawFinish": "stop",
+      "cost": 0,
+      "tokens": {
+        "input": 20,
+        "output": 10,
+        "reasoning": 0,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      }
+    },
+    {
+      "id": "msg_gen_012",
+      "time": {
+        "created": 1798542607281,
+        "firstToken": 1798542607293,
+        "streamed": 1798542607300,
+        "completed": 1798542612574
+      },
+      "type": "assistant",
+      "agent": "build",
+      "model": {
+        "id": "mock-model",
+        "providerID": "mockmock"
+      },
+      "content": [
+        {
+          "type": "tool",
+          "id": "call_test_005",
+          "name": "shell",
+          "executed": false,
+          "state": {
+            "status": "completed",
+            "input": {
+              "command": "printf 'spike-permission-ok\\n'",
+              "description": "spike harmless command"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "spike-permission-ok\n"
+              }
+            ],
+            "metadata": {
+              "status": "completed",
+              "truncated": false,
+              "exit": 0
+            }
+          },
+          "time": {
+            "created": 1798542607295,
+            "ran": 1798542607298,
+            "completed": 1798542612564
+          }
+        }
+      ],
+      "snapshot": {
+        "start": "snap_test_001",
+        "end": "snap_test_001",
+        "files": []
+      },
+      "finish": "tool-calls",
+      "rawFinish": "tool_calls",
+      "cost": 0,
+      "tokens": {
+        "input": 20,
+        "output": 10,
+        "reasoning": 0,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      }
+    },
+    {
+      "id": "msg_perm_1",
+      "time": {
+        "created": 1798542607267
+      },
+      "text": "Please run the harmless shell command",
+      "type": "user"
+    }
+  ],
+  "cursor": {
+    "previous": "<cursor>",
+    "next": "<cursor>"
+  }
+}

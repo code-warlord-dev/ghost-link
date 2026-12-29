@@ -1,0 +1,11 @@
+{
+  "status": 401,
+  "headers": {
+    "www-authenticate": "Basic realm=\"Secure Area\"",
+    "content-type": "application/json"
+  },
+  "body": {
+    "_tag": "UnauthorizedError",
+    "message": "Authentication required"
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "unauthorized_401": {
+    "_tag": "UnauthorizedError",
+    "message": "Authentication required"
+  },
+  "prompt_id_conflict_409": {
+    "_tag": "ConflictError",
+    "message": "Prompt message ID conflicts with an existing durable record: msg_test_1",
+    "resource": "msg_test_1"
+  },
+  "permission_not_found_404": {
+    "_tag": "PermissionNotFoundError",
+    "requestID": "per_test_001",
+    "message": "Permission request not found: per_test_001"
+  },
+  "form_already_settled_409": {
+    "_tag": "FormAlreadySettledError",
+    "id": "frm_test_001",
+    "message": "Form already settled: frm_test_001"
+  }
+}

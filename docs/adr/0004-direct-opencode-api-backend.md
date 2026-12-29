@@ -147,3 +147,23 @@ only if browser chat or history is required. Facts verified on 2026-12-29:
 - [ADR-0005: Outbound-only Telegram long polling (D3)](0005-telegram-long-polling-transport.md)
 - [API spikes](../spikes/README.md) and the `api-spike` skill
 - [Development plan](<../Telegram-пульт для локального AI-агента план разработки.md>)
+
+## Addendum (2026-12-29): Phase 0.2 verification
+
+An isolated live spike on OpenCode v2.7.0 (official Linux x64 binary, SHA256
+`da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60`, local mock provider only, no
+real credentials or projects) verified auth and JSON `/api/info`, session/prompt idempotency
+(including 409 conflict), SSE volatility and no replay, default `serve` experimental log no-replay
+(`events.persist=false`), permission `once`/`always`/`reject` semantics (including session-wide
+`reject`), `opencode_api` `allow`/`ask`/`deny` and no self-approval through `opencode://`,
+`external_directory` for file tools plus the shell caveat, forms, interrupt, and foreground
+`opencode serve` not auto-resuming after `SIGKILL`.
+
+The permission baseline in [`docs/security.md`](../security.md#6-opencode-permission-baseline) was
+updated with the live-verified `opencode_api` rules (plus `external_directory` and `reject` notes)
+and an `execute` deny rule based on the documented action-gate semantics and default behavior; the
+end-to-end `execute` deny check remains tracked below. Report and fixtures:
+[spike report](../spikes/2026-12-29-opencode-v2.7.0-api/README.md).
+
+Remaining to verify: `execute` deny end-to-end and `--service` auto-resume (Phase 1.2/1.3), plus the
+items listed as unverified in the spike report.

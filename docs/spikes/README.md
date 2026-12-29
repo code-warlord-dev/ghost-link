@@ -3,6 +3,12 @@
 This directory stores time-boxed research from Phase 0 and later API investigations. A spike answers
 a question; it is not production code.
 
+## Published spikes
+
+| Date | Spike | Summary |
+| --- | --- | --- |
+| 2026-12-29 | [OpenCode 2.7.0 API](./2026-12-29-opencode-v2.7.0-api/README.md) | Auth/JSON health, sessions/prompts, SSE, permissions including Code Mode, forms, interrupt, and restart; 36 sanitized fixtures. |
+
 ## Naming
 
 ```text

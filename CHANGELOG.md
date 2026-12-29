@@ -29,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Open WebUI excluded; OpenCode 2.7.0 pinned for Phase 0.2–1.x; ACP documented only as a fallback.
 - ADR-0005 (D3): outbound-only Telegram long polling as the message transport, with no Cloudflare
   Tunnel/Worker in the message path; optional heartbeat Worker remains Phase 5.
+- Phase 0.2 OpenCode 2.7.0 API spike report and 36 sanitized fixtures under
+  `docs/spikes/2026-12-29-opencode-v2.7.0-api/`: auth and JSON health, idempotent session/prompt
+  calls, volatile SSE, permissions (`once`/`always`/`reject`, `opencode_api`, `external_directory`),
+  Code Mode, forms, interrupt, and restart/reconciliation of the isolated v2.7.0 binary.
 
 ### Changed
 
@@ -41,8 +45,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Accepted D1–D3 (ADR-0003 to ADR-0005) and updated the ADR index, architecture, security model,
   roadmap, contributing guide, README, and project state; no planning decision remains open, and the
   next ADR number is 0006.
-- Pinned OpenCode 2.7.0 as the target for the Phase 0.2 API spike (the local CLI 2.6.7 must be
-  upgraded first).
-- Added a permission-baseline warning to `docs/security.md`: on OpenCode 2.7.0+ the baseline is not
-  deployable until Phase 0.2 verifies `execute` (Code Mode), `opencode_api`, and explicit
-  `external_directory` deny/ask rules.
+- Pinned OpenCode 2.7.0 as the target and verified it in the Phase 0.2 spike with an isolated
+  binary; the pre-existing local CLI 2.6.7 and its state were left untouched.
+- Closed Gate G0 and Phase 0 (2026-12-29); updated the security model with the OpenCode 2.7.0
+  permission baseline (`opencode_api` live-verified; `execute` deny via the documented Code Mode
+  gate; `external_directory` shell caveat; `reject` semantics), and updated architecture, ADR-0004
+  addendum, roadmap, README, and project state.

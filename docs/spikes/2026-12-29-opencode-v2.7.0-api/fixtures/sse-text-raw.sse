@@ -1,0 +1,27 @@
+data: {"id": "evt_test_001", "type": "server.connected", "data": {"stream": "a9338983-0107-4e57-8292-543fb1ca8b80"}}
+
+data: {"id": "evt_test_002", "created": 1798542350735, "type": "session.inbox.enqueued", "location": {"directory": "/home/test/project"}, "data": {"inboxID": "msg_test_1", "sessionID": "ses_test_1", "item": {"type": "user", "payload": {"text": "Hello spike"}, "delivery": "queue"}}, "durable": {"aggregateID": "ses_test_1", "seq": 1, "version": 1}}
+
+data: {"id": "evt_test_003", "created": 1798542350748, "type": "session.execution.started", "data": {"sessionID": "ses_test_1"}, "durable": {"aggregateID": "ses_test_1", "seq": 2, "version": 1}}
+
+data: {"id": "evt_test_004", "created": 1798542350791, "metadata": {"instructions": {"initial": true}}, "type": "session.instructions.updated", "location": {"directory": "/home/test/project"}, "data": {"sessionID": "ses_test_1", "delta": {"core/codemode": "54f87aca324b1d5f5e420c600a8bf751cc26b7d50547d0a7b1a23d494cdda82b", "core/skill-guidance": "8394362d28c82fa4d13c7a9f5568c05680f6687e07db8f426a0e3c92f3027dc9", "core/date": "d8c9b06a70cf5381a3144ec0dfb1e327ba438d7e9e4bb21556481e2effcc0e5d", "core/environment": "a7528d20d49d5200adfb8e8d94781095df5289eea65e928ec4e4498f41047921", "core/temp-dir": "d9d4a5753d6ba4e92159656abff9c4beddfc321be3fe684368aea6cbbf8fe78b"}}, "durable": {"aggregateID": "ses_test_1", "seq": 3, "version": 2}}
+
+data: {"id": "evt_test_005", "created": 1798542350798, "type": "session.inbox.delivered", "location": {"directory": "/home/test/project"}, "data": {"sessionID": "ses_test_1", "inboxID": "msg_test_1"}, "durable": {"aggregateID": "ses_test_1", "seq": 4, "version": 1}}
+
+data: {"id": "evt_test_006", "created": 1798542350843, "type": "session.step.started", "location": {"directory": "/home/test/project"}, "data": {"sessionID": "ses_test_1", "agent": "build", "model": {"id": "mock-model", "providerID": "mockmock"}, "assistantMessageID": "msg_gen_001", "snapshot": "snap_test_001", "started": 1798542350817}, "durable": {"aggregateID": "ses_test_1", "seq": 5, "version": 1}}
+
+data: {"id": "evt_test_007", "created": 1798542350845, "type": "session.step.first-token", "location": {"directory": "/home/test/project"}, "data": {"sessionID": "ses_test_1", "assistantMessageID": "msg_gen_001"}, "durable": {"aggregateID": "ses_test_1", "seq": 6, "version": 1}}
+
+data: {"id": "evt_test_008", "created": 1798542350847, "type": "session.text.started", "location": {"directory": "/home/test/project"}, "data": {"sessionID": "ses_test_1", "assistantMessageID": "msg_gen_001", "ordinal": 0}, "durable": {"aggregateID": "ses_test_1", "seq": 7, "version": 1}}
+
+data: {"id": "evt_test_009", "created": 1798542350848, "type": "session.text.delta", "location": {"directory": "/home/test/project"}, "data": {"sessionID": "ses_test_1", "assistantMessageID": "msg_gen_001", "ordinal": 0, "delta": "MOCK_TEXT: hello from mock"}}
+
+data: {"id": "evt_test_010", "created": 1798542350849, "type": "session.text.ended", "location": {"directory": "/home/test/project"}, "data": {"sessionID": "ses_test_1", "assistantMessageID": "msg_gen_001", "ordinal": 0, "text": "MOCK_TEXT: hello from mock"}, "durable": {"aggregateID": "ses_test_1", "seq": 8, "version": 1}}
+
+data: {"id": "evt_test_011", "created": 1798542350851, "type": "session.step.streamed", "location": {"directory": "/home/test/project"}, "data": {"sessionID": "ses_test_1", "assistantMessageID": "msg_gen_001"}, "durable": {"aggregateID": "ses_test_1", "seq": 9, "version": 1}}
+
+data: {"id": "evt_test_012", "created": 1798542350862, "type": "session.step.ended", "location": {"directory": "/home/test/project"}, "data": {"sessionID": "ses_test_1", "assistantMessageID": "msg_gen_001", "finish": "stop", "rawFinish": "stop", "tokens": {"input": 10, "output": 5, "reasoning": 0, "cache": {"read": 0, "write": 0}}, "cost": 0, "snapshot": "snap_test_001", "files": []}, "durable": {"aggregateID": "ses_test_1", "seq": 10, "version": 1}}
+
+data: {"id": "evt_test_013", "created": 1798542350864, "type": "session.usage.updated", "data": {"sessionID": "ses_test_1", "cost": 0, "tokens": {"input": 10, "output": 5, "reasoning": 0, "cache": {"read": 0, "write": 0}}}}
+
+data: {"id": "evt_test_014", "created": 1798542350868, "type": "session.execution.succeeded", "data": {"sessionID": "ses_test_1"}, "durable": {"aggregateID": "ses_test_1", "seq": 11, "version": 1}}
