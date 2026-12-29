@@ -16,9 +16,17 @@ ruleset payloads live in [`.github/rulesets/`](../.github/rulesets/).
 | Branch cleanup | Delete head branches automatically after merge |
 | Auto-merge / update branch | Enabled; still requires all checks and the ruleset |
 | Topics | `telegram`, `telegram-bot`, `opencode`, `ai-agent`, `coding-agent`, `rust`, `sqlite`, `remote-control`, `long-polling`, `systemd` |
+| Social preview | `assets/social-preview.jpg` (manual upload; not configured yet) |
 
 Only squash merges are allowed, so the **pull request title becomes the commit subject** on `main`.
 The `PR title` check enforces Conventional Commits.
+
+## Social preview
+
+GitHub's social preview image cannot be configured through an API. The prepared asset is
+[`assets/social-preview.jpg`](../assets/social-preview.jpg), a 1280×640 optimized JPEG sized for
+GitHub's social preview. It is **not yet uploaded**; upload it manually via GitHub repository
+**Settings → Social preview → Edit → Upload an image**.
 
 ## Rulesets
 
