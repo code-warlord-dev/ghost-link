@@ -4,9 +4,10 @@
 //! loopback-only HTTP(S) base URL validation, Basic auth with username
 //! `opencode` and a redacted password, strict JSON/version health checks,
 //! session and prompt calls with client IDs and no automatic retries,
-//! interrupts, permissions, forms, and an incremental SSE event stream.
+//! interrupts, permissions, forms, read endpoints for reconciliation session
+//! messages and active sessions, and an incremental SSE event stream.
 //!
-//! The daemon is not wired to this adapter yet (Phase 2.3); the adapter is
+//! The daemon is not wired to this adapter yet (Phase 2.3b); the adapter is
 //! covered by contract tests from the Phase 0.2 sanitized fixtures and local
 //! loopback mock-server tests.
 
@@ -20,9 +21,10 @@ pub use error::OpencodeError;
 pub use sse::{EventStream, SseParser};
 pub use types::{
     CreateSessionRequest, Delivery, FormCancelled, FormField, FormInfo, FormOption, FormReplied,
-    FormState, InterruptResult, PINNED_OPENCODE_VERSION, PermissionDecision, PermissionReplied,
-    PermissionRequest, PromptInboxItem, PromptRequest, RecordTime, SavedPermission, ServerEvent,
-    ServerInfo, Session, SessionLocation, decode_form_cancelled, decode_form_created,
-    decode_form_replied, decode_permission_asked, decode_permission_replied,
+    FormState, InterruptResult, MessageContent, MessageError, MessageTime, PINNED_OPENCODE_VERSION,
+    PermissionDecision, PermissionReplied, PermissionRequest, PromptInboxItem, PromptRequest,
+    RecordTime, SavedPermission, ServerEvent, ServerInfo, Session, SessionLocation, SessionMessage,
+    assistant_text, decode_form_cancelled, decode_form_created, decode_form_replied,
+    decode_permission_asked, decode_permission_replied,
 };
 pub use url::Url;

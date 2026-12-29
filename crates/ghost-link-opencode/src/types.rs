@@ -142,6 +142,152 @@ pub struct PromptInboxItem {
     pub delivery: Option<Delivery>,
 }
 
+/// Timestamps reported on a session message, in Unix epoch milliseconds.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageTime {
+    /// Creation time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<i64>,
+    /// Time the first token arrived.
+    #[serde(
+        rename = "firstToken",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub first_token: Option<i64>,
+    /// Time the text was streamed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streamed: Option<i64>,
+    /// Completion time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed: Option<i64>,
+}
+
+/// Structured error reported on an assistant or idle message.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageError {
+    /// Error type, for example `aborted`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Human-readable error message, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Optional HTTP-like status code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// Optional retry delay in milliseconds.
+    #[serde(
+        rename = "retryAfterMs",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub retry_after_ms: Option<u64>,
+}
+
+/// One part of an assistant message's `content` array.
+///
+/// Modeled as an open shape so unknown future part types do not break
+/// reconciliation. Text extraction uses parts with `kind == "text"`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MessageContent {
+    /// Part type: `text`, `reasoning`, or `tool`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Text payload for `text` and `reasoning` parts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Tool call ID for `tool` parts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Tool name for `tool` parts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Whether the tool call was executed, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executed: Option<bool>,
+    /// Tool state (`streaming`, `running`, `completed`, or `error`), when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<Value>,
+}
+
+/// One message returned by `GET /api/session/{id}/message`.
+///
+/// OpenCode returns session messages newest-first. The struct keeps the fields
+/// needed for reconciliation and final-answer extraction and ignores unknown
+/// fields for forward compatibility.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionMessage {
+    /// Message ID.
+    pub id: String,
+    /// Wire message type: `user`, `assistant`, `idle`, `system`, `synthetic`,
+    /// `shell`, `skill`, `compaction`, `agent-switched`, `model-switched`, or
+    /// `location-switched`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Timestamps, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<MessageTime>,
+    /// Direct text payload of `user`, `system`, `synthetic`, or `skill` messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Content parts of an assistant message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub content: Vec<MessageContent>,
+    /// Finish reason of an assistant message, for example `stop`, `tool-calls`,
+    /// or `error`; absent on partial messages left by a server crash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish: Option<String>,
+    /// Structured error of an assistant or idle message, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<MessageError>,
+    /// Outcome of an `idle` message: `succeeded`, `failed`, or `interrupted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+}
+
+impl SessionMessage {
+    /// Concatenates the text parts of an assistant message.
+    ///
+    /// Only `content` parts with `type == "text"` are included; reasoning and
+    /// tool parts are ignored. Returns `None` for non-assistant messages, when
+    /// no text part exists, or when the concatenated text is empty.
+    pub fn assistant_text(&self) -> Option<String> {
+        if self.kind != "assistant" {
+            return None;
+        }
+        let mut text = String::new();
+        for part in &self.content {
+            if part.kind == "text"
+                && let Some(fragment) = &part.text
+            {
+                text.push_str(fragment);
+            }
+        }
+        if text.is_empty() { None } else { Some(text) }
+    }
+
+    /// Returns the textual payload of this message, when non-empty.
+    ///
+    /// Assistant messages use [`Self::assistant_text`]; other message types
+    /// return their direct `text` field.
+    pub fn text(&self) -> Option<String> {
+        if self.kind == "assistant" {
+            self.assistant_text()
+        } else {
+            self.text.clone().filter(|text| !text.is_empty())
+        }
+    }
+}
+
+/// Returns the newest non-empty assistant text from a message list.
+///
+/// OpenCode returns messages newest-first, so the first assistant message with
+/// non-empty text is the latest assistant reply. Tool-only messages and empty
+/// partial messages are skipped. Returns `None` when no assistant text exists.
+pub fn assistant_text(messages: &[SessionMessage]) -> Option<String> {
+    messages.iter().find_map(SessionMessage::assistant_text)
+}
+
 /// Response body of `POST /api/session/{id}/interrupt`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InterruptResult {

@@ -9,7 +9,7 @@ use ghost_link_core::Redacted;
 use ghost_link_opencode::{
     CreateSessionRequest, Delivery, InterruptResult, OpencodeClient, OpencodeError,
     PINNED_OPENCODE_VERSION, PermissionDecision, PromptInboxItem, PromptRequest, SavedPermission,
-    ServerEvent, ServerInfo, Session, SessionLocation, Url,
+    ServerEvent, ServerInfo, Session, SessionLocation, SessionMessage, Url, assistant_text,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1192,4 +1192,253 @@ async fn event_stream_invalid_json_event_is_an_invalid_response() {
     }
     assert_sanitized_error(&error, &[]);
     assert_eq!(finish_mock(server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn session_messages_gets_fixture_page_with_single_authenticated_request() {
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        200,
+        fixture_json("messages-text.json"),
+    )])
+    .await;
+    let client = test_client(base_url);
+
+    let messages: Vec<SessionMessage> = await_call(client.session_messages("ses_test_1"))
+        .await
+        .expect("session messages succeed");
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0].kind, "idle");
+    assert_eq!(messages[1].id, "msg_gen_001");
+    assert_eq!(
+        messages[1].assistant_text().as_deref(),
+        Some("MOCK_TEXT: hello from mock")
+    );
+    assert_eq!(
+        assistant_text(&messages).as_deref(),
+        Some("MOCK_TEXT: hello from mock")
+    );
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].target, "/api/session/ses_test_1/message");
+    assert!(requests[0].body.is_empty());
+    assert_authorized(&requests[0]);
+}
+
+#[tokio::test]
+async fn session_messages_handles_empty_malformed_and_api_errors_without_retry() {
+    let echoed = format!("Session {TEST_PASSWORD} not found");
+    let (base_url, server) = start_mock(vec![
+        MockResponse::json(200, json!({ "data": [] })),
+        MockResponse::json(
+            200,
+            json!({
+                "data": [
+                    { "id": "  ", "type": "assistant", "content": [] }
+                ],
+                "cursor": { "previous": null, "next": null }
+            }),
+        ),
+        MockResponse::json(
+            200,
+            json!({
+                "data": [{ "type": "user" }],
+                "cursor": { "previous": null, "next": null }
+            }),
+        ),
+        MockResponse::json(
+            404,
+            json!({
+                "_tag": "SessionNotFoundError",
+                "sessionID": "ses_missing",
+                "message": echoed
+            }),
+        ),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    let empty = await_call(client.session_messages("ses_test_1"))
+        .await
+        .expect("empty list is valid");
+    assert!(empty.is_empty());
+
+    let error = await_call(client.session_messages("ses_test_1"))
+        .await
+        .expect_err("empty message id rejected");
+    match &error {
+        OpencodeError::InvalidResponse(message) => {
+            assert!(message.contains("empty id"), "{message}");
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+
+    let error = await_call(client.session_messages("ses_test_1"))
+        .await
+        .expect_err("malformed message rejected");
+    assert!(matches!(error, OpencodeError::InvalidResponse(_)));
+    assert_sanitized_error(&error, &[]);
+
+    let error = await_call(client.session_messages("ses_test_1"))
+        .await
+        .expect_err("404 mapped");
+    match &error {
+        OpencodeError::Api {
+            status,
+            tag,
+            message,
+        } => {
+            assert_eq!(*status, 404);
+            assert_eq!(tag.as_deref(), Some("SessionNotFoundError"));
+            let message = message.as_deref().unwrap_or_default();
+            assert!(message.contains("[REDACTED]"), "{message}");
+            assert!(!message.contains(TEST_PASSWORD), "{message}");
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 4, "one request per call, no retries");
+    for request in &requests {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.target, "/api/session/ses_test_1/message");
+        assert!(request.body.is_empty());
+        assert_authorized(request);
+    }
+}
+
+#[tokio::test]
+async fn active_sessions_parses_idle_and_running_maps_with_basic_auth() {
+    let restart = fixture_json("restart-reconcile.json");
+    let (base_url, server) = start_mock(vec![
+        MockResponse::json(200, restart["after_restart"]["session_active"].clone()),
+        MockResponse::json(
+            200,
+            json!({
+                "data": {
+                    "ses_test_2": { "type": "running" },
+                    "ses_test_1": { "type": "running" }
+                }
+            }),
+        ),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    let idle = await_call(client.active_sessions())
+        .await
+        .expect("empty active map");
+    assert!(idle.is_empty());
+
+    let running = await_call(client.active_sessions())
+        .await
+        .expect("running active map");
+    assert_eq!(running, ["ses_test_1", "ses_test_2"]);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.target, "/api/session/active");
+        assert!(request.body.is_empty());
+        assert_authorized(request);
+    }
+}
+
+#[tokio::test]
+async fn active_sessions_rejects_malformed_maps_and_maps_api_errors() {
+    let (base_url, server) = start_mock(vec![
+        MockResponse::json(200, json!({ "data": { "": { "type": "running" } } })),
+        MockResponse::json(200, json!({ "data": { "ses_x": { "type": "paused" } } })),
+        MockResponse::json(200, json!({ "data": { "ses_x": {} } })),
+        MockResponse::json(200, json!({ "data": [] })),
+        MockResponse::json(
+            401,
+            fixture_json("auth-unauthorized-401.json")["body"].clone(),
+        ),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    for expected in [
+        "empty session id",
+        "unsupported session state",
+        "expected JSON",
+        "expected JSON",
+    ] {
+        let error = await_call(client.active_sessions())
+            .await
+            .expect_err("malformed active map rejected");
+        match &error {
+            OpencodeError::InvalidResponse(message) => {
+                assert!(message.contains(expected), "missing {expected}: {message}");
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+        assert_sanitized_error(&error, &[]);
+    }
+
+    let error = await_call(client.active_sessions())
+        .await
+        .expect_err("401 mapped");
+    match &error {
+        OpencodeError::Api {
+            status,
+            tag,
+            message,
+        } => {
+            assert_eq!(*status, 401);
+            assert_eq!(tag.as_deref(), Some("UnauthorizedError"));
+            assert_eq!(message.as_deref(), Some("Authentication required"));
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 5, "one request per call, no retries");
+    for request in &requests {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.target, "/api/session/active");
+        assert!(request.body.is_empty());
+        assert_authorized(request);
+    }
+}
+
+#[tokio::test]
+async fn read_method_transport_failures_are_single_attempt_and_sanitized() {
+    let (base_url, server) = start_closing_mock().await;
+    let client = test_client(base_url);
+    let error = await_call(client.session_messages("ses_test_1"))
+        .await
+        .expect_err("closed connection is a transport error");
+    assert!(matches!(error, OpencodeError::Transport(_)));
+    assert_sanitized_error(&error, &[]);
+    let second_connections = tokio::time::timeout(CALL_TIMEOUT, server)
+        .await
+        .expect("closing mock timed out")
+        .expect("closing mock task panicked");
+    assert_eq!(
+        second_connections, 0,
+        "session_messages must not retry automatically"
+    );
+
+    let (base_url, server) = start_closing_mock().await;
+    let client = test_client(base_url);
+    let error = await_call(client.active_sessions())
+        .await
+        .expect_err("closed connection is a transport error");
+    assert!(matches!(error, OpencodeError::Transport(_)));
+    assert_sanitized_error(&error, &[]);
+    let second_connections = tokio::time::timeout(CALL_TIMEOUT, server)
+        .await
+        .expect("closing mock timed out")
+        .expect("closing mock task panicked");
+    assert_eq!(
+        second_connections, 0,
+        "active_sessions must not retry automatically"
+    );
 }

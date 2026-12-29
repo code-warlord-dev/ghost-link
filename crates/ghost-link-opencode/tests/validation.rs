@@ -90,6 +90,10 @@ async fn rejects_empty_identifiers_before_network_calls() {
             .await
             .expect_err("empty session id"),
         client
+            .session_messages("")
+            .await
+            .expect_err("empty session id"),
+        client
             .reply_permission("", "per_test_001", PermissionDecision::Once)
             .await
             .expect_err("empty session id"),

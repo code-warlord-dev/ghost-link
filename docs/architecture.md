@@ -1,9 +1,11 @@
 # Architecture
 
 > **Status:** target design, pre-alpha. The daemon runtime now has configuration, redacted logging,
-> the Telegram Bot API adapter, a SQLite inbox with migrations, a single-instance lock, and a basic
-> long-polling loop with stub command replies; the `ghost-link-opencode` HTTP/SSE adapter exists and
-> is fixture/mock-tested, but the daemon is not wired to it yet. Phase 0 is
+> the Telegram Bot API adapter, SQLite schema v2 persistence (`inbox`, `chat_state`, `runs`), a
+> single-instance lock, and a basic long-polling loop with stub command replies; `ghost-link-core`
+> has the pure run state machine, and the `ghost-link-opencode` HTTP/SSE adapter with read methods
+> for reconciliation exists and is fixture/mock-tested, but the daemon is not wired to OpenCode yet.
+> Phase 0 is
 > complete (Gate G0 closed 2026-12-29): all Phase 0 planning decisions D1–D4 are accepted and
 > recorded in [the ADR index](adr/README.md):
 > [ADR-0002](adr/0002-toolchain-and-dependency-policy.md) (D4),
@@ -176,20 +178,23 @@ Idle ──▶ Running ⇄ AwaitingInput ──▶ Done
              └──▶ Aborted
 ```
 
-SQLite tables (`inbox` is implemented in Phase 2.1b with `PRAGMA user_version` migrations; the
-remaining tables land in later phases):
+SQLite schema v2 is implemented in `ghost-link-store` with stepwise `PRAGMA user_version`
+migrations: `inbox` landed in Phase 2.1b, and `chat_state` plus `runs` landed in Phase 2.3a (v1
+databases migrate in place without losing inbox rows). `pending_actions` and `outbox` land in later
+phases:
 
 | Table | Purpose |
 | --- | --- |
-| `chat_state` | `chat_id`, active `session_id`, selected project, selected model. |
-| `inbox` | Unique `update_id`, payload reference, status (`received`, `dispatching`, `done`), timestamps. |
-| `runs` | Session, run status, Telegram status message ID, timestamps, failure reason. |
+| `chat_state` | Implemented: `chat_id`, active `session_id` (nullable), `updated_at`; selected project/model land later. |
+| `inbox` | Implemented: unique `update_id`, payload reference, status (`received`, `dispatching`, `done`), timestamps. |
+| `runs` | Implemented: `chat_id`, `session_id`, optional client `prompt_message_id`, `status` (`running`, `awaiting_input`, `done`, `failed`, `aborted`), timestamps; a partial unique index enforces one active run per session. Telegram status message ID and failure reason land later. |
 | `pending_actions` | Short callback key, action type, backend request ID, expiry, consumed flag. |
 | `outbox` | Outbound Telegram messages, retry state, next attempt time, idempotency metadata. |
 
-In Phase 2.1b the store implements `inbox` only. Startup inbox replay, run recovery, pending action
-persistence, and the outbox are later-phase work; on a `sendMessage` failure the row stays
-`dispatching` until recovery support lands.
+Run transitions are defined by the pure state machine in `ghost-link-core::run` and enforced by the
+store on update. Startup inbox replay, run recovery, pending action persistence, and the outbox are
+later-phase work: on a `sendMessage` failure the inbox row stays `dispatching` until recovery support
+lands, and the daemon is not yet wired to the run state machine (Phase 2.3b).
 
 The database lives in a service-user-only directory (`0700` directory, `0600` database file). No
 message text is written to logs; storage of conversation content is limited to what is required to
