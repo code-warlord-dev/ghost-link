@@ -1,19 +1,22 @@
 # Architecture
 
 > **Status:** target design, pre-alpha. The daemon runtime now has configuration, redacted logging,
-> the Telegram Bot API adapter, SQLite schema v5 persistence (`inbox`, `chat_state`, `runs`,
-> `pending_actions`, `pending_forms`, `queued_prompts`), a single-instance lock, and concurrent
-> Telegram long polling plus OpenCode SSE subscription with reconnect/reconciliation for `/new`,
-> plain-text prompts, `/status`, `/cancel` (`/stop`), busy-session Queue / Interrupt-and-send
-> buttons, one-time TTL pending actions, local queued prompts, final answer delivery with safe
-> Markdown→Telegram HTML, plain fallback, UTF-16 splitting, and document delivery for long output,
-> OpenCode permission confirmations with full content/document fallback, Always-rule preview,
-> session-wide reject sibling cleanup, expiry auto-deny, and stale keyboard removal, and OpenCode
-> form/question handling with escaped HTML/document fallback, option buttons, multi-field durable
-> state, free-text answers, Cancel, expiry cancellation, and settlement-event cleanup
-> (mock-tested). Streaming and work context remain pending. `ghost-link-core` has the pure run state
-> machine and callback/command ingress rules, and the `ghost-link-opencode` HTTP/SSE adapter with
-> read methods is fixture/mock-tested. Phase 0 is
+> the Telegram Bot API adapter, SQLite schema v6 persistence (`inbox`, `chat_state` with selected
+> trusted project, `runs`, `pending_actions`, `pending_forms`, `queued_prompts`), a single-instance
+> lock, and concurrent Telegram long polling plus OpenCode SSE subscription with
+> reconnect/reconciliation for `/new`, `/projects`, `/project <name>`, `/sessions`,
+> `/resume <session-id>`, plain-text prompts, `/status`, `/cancel` (`/stop`), busy-session Queue /
+> Interrupt-and-send buttons, one-time TTL pending actions, local queued prompts, final answer
+> delivery with safe Markdown→Telegram HTML, plain fallback, UTF-16 splitting, and document
+> delivery for long output, OpenCode permission confirmations with full content/document fallback,
+> Always-rule preview, session-wide reject sibling cleanup, expiry auto-deny, and stale keyboard
+> removal, OpenCode form/question handling with escaped HTML/document fallback, option buttons,
+> multi-field durable state, free-text answers, Cancel, expiry cancellation, and settlement-event
+> cleanup, and trusted project/session context with config-only project selection, project-scoped
+> session listing/resume, and richer `/status` context (mock-tested). Streaming and model selection
+> (`/models`/`/model`, Phase 3.4b) remain pending. `ghost-link-core` has the pure run state machine
+> and callback/command ingress rules, and the `ghost-link-opencode` HTTP/SSE adapter with read
+> methods (including session list/get) is fixture/mock-tested. Phase 0 is
 > complete (Gate G0 closed 2026-12-29): all Phase 0 planning decisions D1–D4 are accepted and
 > recorded in [the ADR index](adr/README.md):
 > [ADR-0002](adr/0002-toolchain-and-dependency-policy.md) (D4),
@@ -115,7 +118,8 @@ The crates are in place as skeletons since Phase 1.1 (root `Cargo.toml`, edition
    chat. Anything else is dropped before command parsing; logs never contain message text.
 3. The update is written to `inbox` with its unique `update_id`. Only then is the Telegram offset
    confirmed, and only then is it dispatched. Duplicate `update_id` values are ignored.
-4. `core` resolves the chat's project, session, and model from `chat_state`.
+4. `core` resolves the chat's selected trusted project name (or the first sorted default), session,
+   and later model from `chat_state`; only trusted config paths are handed to OpenCode.
 5. If a run is already active for the session, the user is offered **Queue** or **Interrupt and send**
    buttons; the core never starts a second concurrent run for the session.
 6. Otherwise a run is persisted as `Running` and the prompt is sent to the OpenCode session.
@@ -138,8 +142,8 @@ across chunks), converted chunk by chunk into Telegram's supported HTML subset, 
 chunk and the remaining chunks are sent once as plain text without retrying HTML. Answers over
 12,000 UTF-16 units are sent as `ghostlink-response.md` with a short caption; if the upload fails,
 delivery falls back to chunked formatting. Phase 3.1 implements the permission confirmation flow
-in §5.2 and form handling in §5.3; streaming drafts, the outbox, and work context remain later
-work.
+in §5.2, form handling in §5.3, and Phase 3.4a implements trusted project/session context in §5.4;
+streaming drafts, the outbox, and model selection remain later work.
 
 ### 5.2 Agent permission request
 
@@ -218,13 +222,45 @@ The confirmation UI and state must reflect those effects. See
    remove stale keyboards without any backend call. Terminal run finalization (`Done`/`Failed`/
    `Aborted`) clears session form UI/keyboards consistently with permissions.
 
-### 5.4 Cancellation
+### 5.4 Trusted projects and sessions (work context)
+
+1. Projects come only from the trusted `[projects]` config map (`name -> absolute directory`).
+   `chat_state.project_name` stores the selected project **name** (schema v6), never a Telegram-
+   supplied path. If no selection is stored, the default is the first sorted project name; if a
+   stored name is no longer in configuration, the daemon falls back to the default and repairs
+   `chat_state` (clearing an idle session mapping).
+2. `/projects` lists only trusted project names in sorted order and marks the current selection.
+   `/project <name>` validates the argument syntax and looks the name up in the config map only;
+   path-like or unknown arguments receive a safe reply pointing to `/projects` without echoing raw
+   paths. Switching to a different project is blocked while the current session has an active run,
+   and atomically stores the new project name while clearing the session mapping; no OpenCode
+   session is created until `/new` or a prompt. Selecting the current project is a no-op.
+3. `/new` and plain-text auto-create call `POST /api/session` with
+   `location: {directory: <trusted project path>}` for the selected project and store the returned
+   session ID. The configured absolute path string is passed as-is and is never canonicalized.
+4. `/sessions` calls `GET /api/session` with the exact trusted absolute path (URL query-encoded),
+   a bounded recent limit (`limit=10`, `order=desc`, `parentID=null`), checks returned IDs, and
+   filters out any session whose present `location.directory` differs from the trusted path; a
+   missing location is shown because the query is already directory-filtered. Rendered titles are
+   whitespace-collapsed, control-stripped, and truncated; contents/paths are never logged.
+5. `/resume <session-id>` validates the safe session-ID segment, is blocked while the current
+   session has an active run, fetches `GET /api/session/{id}`, and requires an exact match between
+   `session.location.directory` and the current trusted project path (a missing or mismatched
+   location is refused). It also requires the target to be idle: a target listed by
+   `GET /api/session/active` or with a local active run is refused, and failure to verify active
+   state fails closed. On success it stores only the verified session ID mapping; it never creates
+   a session, sends a prompt, or retries automatically.
+6. `/status` keeps backend health/version or offline and active-run state and adds the current
+   project name (never a path), current session ID (or none), and per-chat counts of pending
+   permission confirmations and active forms. The model line is deferred to Phase 3.4b.
+
+### 5.5 Cancellation
 
 `/cancel` (with `/stop` as an alias) requests interruption of the active run through OpenCode's
 interrupt endpoint. The run moves to `Aborted` only after the backend confirms or state
 reconciliation proves it stopped.
 
-### 5.5 Restart, sleep, and reconciliation
+### 5.6 Restart, sleep, and reconciliation
 
 - On startup the daemon reconciles active runs and open confirmations with the OpenCode API before
   serving new work. The event stream is not assumed to replay missed events: `/api/event` is
@@ -255,16 +291,17 @@ Idle ──▶ Running ⇄ AwaitingInput ──▶ Done
              └──▶ Aborted
 ```
 
-SQLite schema v5 is implemented in `ghost-link-store` with stepwise `PRAGMA user_version`
+SQLite schema v6 is implemented in `ghost-link-store` with stepwise `PRAGMA user_version`
 migrations: `inbox` landed in Phase 2.1b, `chat_state` and `runs` in Phase 2.3a,
 `pending_actions` plus `queued_prompts` in Phase 2.3c, Phase 3.1 adds Telegram message IDs and
-permission request context to `pending_actions`, and Phase 3.2 adds `pending_forms` plus
-`pending_actions.form_id`/indexes (v1/v2/v3/v4 databases migrate in place without losing existing
-rows). `outbox` lands in a later phase:
+permission request context to `pending_actions`, Phase 3.2 adds `pending_forms` plus
+`pending_actions.form_id`/indexes, and Phase 3.4a adds `chat_state.project_name` (selected trusted
+project name; schema v6) (v1–v5 databases migrate in place without losing existing rows). `outbox`
+lands in a later phase:
 
 | Table | Purpose |
 | --- | --- |
-| `chat_state` | Implemented: `chat_id`, active `session_id` (nullable), `updated_at`; selected project/model land later. |
+| `chat_state` | Implemented: `chat_id`, active `session_id` (nullable), selected trusted `project_name` (nullable, schema v6), `updated_at`; project selection and `/resume` update one column without clobbering the other, and project switch clears `session_id` atomically. Model selection lands later. |
 | `inbox` | Implemented: unique `update_id`, payload reference, status (`received`, `dispatching`, `done`), timestamps. Messages only; callbacks use their one-time pending action as the guard. |
 | `runs` | Implemented: `chat_id`, `session_id`, optional client `prompt_message_id`, `status` (`running`, `awaiting_input`, `done`, `failed`, `aborted`), timestamps; a partial unique index enforces one active run per session. Telegram status message ID and failure reason land later. |
 | `pending_actions` | Implemented: short random key, `kind` (`busy_choice`, `permission_choice`, `permission_always_confirm`, `form_choice`), `chat_id`, bound `from_id`, nullable `session_id`, locally stored `prompt_text` (empty for permission/form actions), Telegram `message_id`, permission `request_id`/`action`/`resources` (JSON)/`save` (JSON), nullable `form_id`, timestamps, nullable `consumed_at`; `Debug` redacts key, prompt text, and permission resources/save. One-time atomic take checks user/chat/TTL/expected kind; partial unique indexes allow one active permission action per request ID and one active form action per form ID; expiry claims and form invalidation consume actions atomically without touching busy-choice or permission rows unless explicitly targeted. |
@@ -355,6 +392,10 @@ auto-resume after a crash; `--service` auto-resume remains unverified. See
 | Form cancel / TTL expiry | Atomic claim consumes the form and all form actions in one transaction; `cancel_form` is sent once with no retry, stale keyboards are removed best-effort, and the chat is notified. |
 | `form.replied` / `form.cancelled` event | Invalidates local pending form state/actions for that form ID and removes stale keyboards without calling OpenCode. |
 | `/cancel` (`/stop`) | Requests OpenCode interrupt (`resume=false`), clears queued prompts on success, and marks the run `aborted` only after the interrupted event or reconciliation confirms it; terminal finalization clears pending permission and form UI. |
+| `/project <name>` with unknown/path-like name | Safe reply pointing to `/projects`; no path echoed, no state change, and no OpenCode call. |
+| `/project <name>` during active run | Blocked with a `/cancel` hint; selected project and session mapping unchanged; no OpenCode call. |
+| `/resume <session-id>` | Safe ID validation; blocked during active current run or active target; requires exact current trusted project location; fails closed if active state cannot be verified; stores the mapping only and never prompts/retries. |
+| `/sessions` | Read-only (works during active run); queries exact trusted directory, filters mismatched locations/unsafe IDs, sanitizes titles, and returns a concise error without leaking paths/titles on backend failure. |
 | Crash after inbox write | Update is processed after restart if not yet dispatched; otherwise left for user decision. |
 | Crash or timeout during prompt dispatch | Run is not retried automatically; user is asked. |
 | SSE stream disconnect | Reconnect with backoff and jitter; reconcile run state through the API. |

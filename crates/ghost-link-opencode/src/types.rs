@@ -74,6 +74,9 @@ pub struct Session {
     pub time: Option<RecordTime>,
 }
 
+/// OpenCode `Session.Info` wire type used by create/list/get session calls.
+pub type SessionInfo = Session;
+
 /// Millisecond timestamps reported on OpenCode records.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecordTime {

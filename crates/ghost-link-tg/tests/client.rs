@@ -321,7 +321,12 @@ async fn set_my_commands_serializes_commands() {
         .iter()
         .map(|command| command.command.as_str())
         .collect();
-    assert_eq!(names, ["start", "help", "new", "status", "cancel"]);
+    assert_eq!(
+        names,
+        [
+            "start", "help", "projects", "project", "new", "sessions", "resume", "status", "cancel"
+        ]
+    );
     assert!(
         commands
             .iter()

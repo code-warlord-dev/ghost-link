@@ -2,12 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use ghost_link_core::Redacted;
+use ghost_link_core::{Redacted, is_valid_session_id};
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use reqwest::redirect::Policy;
 use reqwest::{Client, RequestBuilder, StatusCode};
@@ -20,10 +20,14 @@ use crate::error::OpencodeError;
 use crate::sse::EventStream;
 use crate::types::{
     CreateSessionRequest, InterruptResult, PINNED_OPENCODE_VERSION, PermissionDecision,
-    PromptInboxItem, PromptRequest, SavedPermission, ServerInfo, Session, SessionMessage,
+    PromptInboxItem, PromptRequest, SavedPermission, ServerInfo, Session, SessionInfo,
+    SessionMessage,
 };
 
 const USERNAME: &str = "opencode";
+
+/// Largest page size accepted by [`OpencodeClient::list_sessions`].
+pub const MAX_SESSION_LIST_LIMIT: u32 = 50;
 
 /// Thin async client for the local OpenCode 2.7.0 HTTP API.
 ///
@@ -134,15 +138,96 @@ impl OpencodeClient {
     /// Creates a session with `POST /api/session`.
     ///
     /// Supplying a client `id` makes the call idempotent on OpenCode; the
-    /// client only sends the provided value and never retries.
+    /// client only sends the provided value and never retries. The session
+    /// location directory must be a non-root absolute path.
     pub async fn create_session(
         &self,
         request: &CreateSessionRequest,
     ) -> Result<Session, OpencodeError> {
+        let directory = validate_directory(&request.location.directory)?;
         let url = self.endpoint_url(&["api", "session"], &[])?;
-        let envelope: DataEnvelope<Session> = self
+        let result: Result<DataEnvelope<SessionInfo>, OpencodeError> = self
             .send_json(self.auth(self.http.post(url)).json(request))
-            .await?;
+            .await;
+        match result {
+            Ok(envelope) => {
+                if envelope.data.id.trim().is_empty() {
+                    return Err(OpencodeError::InvalidResponse(
+                        "POST /api/session returned a session with an empty id".to_owned(),
+                    ));
+                }
+                Ok(envelope.data)
+            }
+            Err(error) => Err(scrub_directory_from_error(error, directory)),
+        }
+    }
+
+    /// Lists recent root sessions for a trusted project directory with
+    /// `GET /api/session?directory=...&limit=...&order=desc&parentID=null`.
+    ///
+    /// `directory` must be a non-root absolute UTF-8 path without `..`
+    /// components; it is sent with URL query encoding exactly as provided and
+    /// never canonicalized. `limit` must be between 1 and
+    /// [`MAX_SESSION_LIST_LIMIT`]. Every returned session must have a non-empty
+    /// ID. This performs exactly one HTTP request and never retries.
+    pub async fn list_sessions(
+        &self,
+        directory: &Path,
+        limit: u32,
+    ) -> Result<Vec<SessionInfo>, OpencodeError> {
+        let directory = validate_directory(directory)?;
+        if limit == 0 || limit > MAX_SESSION_LIST_LIMIT {
+            return Err(OpencodeError::InvalidRequest(format!(
+                "limit must be between 1 and {MAX_SESSION_LIST_LIMIT}"
+            )));
+        }
+        let limit_text = limit.to_string();
+        let query = [
+            ("directory", directory),
+            ("limit", limit_text.as_str()),
+            ("order", "desc"),
+            ("parentID", "null"),
+        ];
+        let url = self.endpoint_url(&["api", "session"], &query)?;
+        let result: Result<SessionListEnvelope, OpencodeError> =
+            self.send_json(self.auth(self.http.get(url))).await;
+        let envelope = match result {
+            Ok(envelope) => envelope,
+            Err(error) => return Err(scrub_directory_from_error(error, directory)),
+        };
+        if envelope
+            .data
+            .iter()
+            .any(|session| session.id.trim().is_empty())
+        {
+            return Err(OpencodeError::InvalidResponse(
+                "GET /api/session returned a session with an empty id".to_owned(),
+            ));
+        }
+        Ok(envelope.data)
+    }
+
+    /// Fetches one session with `GET /api/session/{id}`.
+    ///
+    /// `session_id` must be a safe path segment (ASCII alphanumeric, `_`, or
+    /// `-`, at most 128 characters). Malformed responses, empty IDs, and a
+    /// returned ID that does not match the request are rejected. This performs
+    /// exactly one HTTP request and never retries.
+    pub async fn get_session(&self, session_id: &str) -> Result<SessionInfo, OpencodeError> {
+        ensure_safe_session_id(session_id)?;
+        let url = self.endpoint_url(&["api", "session", session_id], &[])?;
+        let envelope: DataEnvelope<SessionInfo> =
+            self.send_json(self.auth(self.http.get(url))).await?;
+        if envelope.data.id.trim().is_empty() {
+            return Err(OpencodeError::InvalidResponse(
+                "GET /api/session/{id} returned a session with an empty id".to_owned(),
+            ));
+        }
+        if envelope.data.id != session_id {
+            return Err(OpencodeError::InvalidResponse(
+                "GET /api/session/{id} returned a mismatched session id".to_owned(),
+            ));
+        }
         Ok(envelope.data)
     }
 
@@ -155,7 +240,7 @@ impl OpencodeClient {
         &self,
         session_id: &str,
     ) -> Result<Vec<SessionMessage>, OpencodeError> {
-        ensure_non_empty("session_id", session_id)?;
+        ensure_safe_session_id(session_id)?;
         let url = self.endpoint_url(&["api", "session", session_id, "message"], &[])?;
         let envelope: SessionMessagesEnvelope =
             self.send_json(self.auth(self.http.get(url))).await?;
@@ -207,7 +292,7 @@ impl OpencodeClient {
         session_id: &str,
         request: &PromptRequest,
     ) -> Result<PromptInboxItem, OpencodeError> {
-        ensure_non_empty("session_id", session_id)?;
+        ensure_safe_session_id(session_id)?;
         let url = self.endpoint_url(&["api", "session", session_id, "prompt"], &[])?;
         let envelope: DataEnvelope<PromptInboxItem> = self
             .send_json(self.auth(self.http.post(url)).json(request))
@@ -222,7 +307,7 @@ impl OpencodeClient {
         session_id: &str,
         resume: bool,
     ) -> Result<InterruptResult, OpencodeError> {
-        ensure_non_empty("session_id", session_id)?;
+        ensure_safe_session_id(session_id)?;
         let resume_value = if resume { "true" } else { "false" };
         let url = self.endpoint_url(
             &["api", "session", session_id, "interrupt"],
@@ -242,7 +327,7 @@ impl OpencodeClient {
         request_id: &str,
         decision: PermissionDecision,
     ) -> Result<(), OpencodeError> {
-        ensure_non_empty("session_id", session_id)?;
+        ensure_safe_session_id(session_id)?;
         ensure_non_empty("request_id", request_id)?;
         let url = self.endpoint_url(
             &[
@@ -297,7 +382,7 @@ impl OpencodeClient {
         form_id: &str,
         answer: &Value,
     ) -> Result<(), OpencodeError> {
-        ensure_non_empty("session_id", session_id)?;
+        ensure_safe_session_id(session_id)?;
         ensure_non_empty("form_id", form_id)?;
         let url = self.endpoint_url(
             &["api", "session", session_id, "form", form_id, "reply"],
@@ -320,7 +405,7 @@ impl OpencodeClient {
         form_id: &str,
         message: Option<&str>,
     ) -> Result<(), OpencodeError> {
-        ensure_non_empty("session_id", session_id)?;
+        ensure_safe_session_id(session_id)?;
         ensure_non_empty("form_id", form_id)?;
         let url = match message {
             Some(message) => self.endpoint_url(
@@ -452,6 +537,11 @@ struct DataEnvelope<T> {
 }
 
 #[derive(Debug, Deserialize)]
+struct SessionListEnvelope {
+    data: Vec<SessionInfo>,
+}
+
+#[derive(Debug, Deserialize)]
 struct SessionMessagesEnvelope {
     data: Vec<SessionMessage>,
 }
@@ -532,6 +622,62 @@ fn ensure_non_empty(field: &'static str, value: &str) -> Result<(), OpencodeErro
         )))
     } else {
         Ok(())
+    }
+}
+
+fn ensure_safe_session_id(session_id: &str) -> Result<(), OpencodeError> {
+    if session_id.is_empty() {
+        return Err(OpencodeError::InvalidRequest(
+            "session_id must not be empty".to_owned(),
+        ));
+    }
+    if !is_valid_session_id(session_id) {
+        return Err(OpencodeError::InvalidRequest(
+            "session_id must be a safe path segment".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_directory(directory: &Path) -> Result<&str, OpencodeError> {
+    let value = directory
+        .to_str()
+        .ok_or_else(|| OpencodeError::InvalidRequest("directory must be valid UTF-8".to_owned()))?;
+    let only_root = {
+        let mut components = directory.components();
+        matches!(components.next(), Some(Component::RootDir)) && components.next().is_none()
+    };
+    if value.is_empty()
+        || !directory.is_absolute()
+        || only_root
+        || directory
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(OpencodeError::InvalidRequest(
+            "directory must be a non-root absolute path".to_owned(),
+        ));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(OpencodeError::InvalidRequest(
+            "directory must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(value)
+}
+
+fn scrub_directory_from_error(error: OpencodeError, directory: &str) -> OpencodeError {
+    match error {
+        OpencodeError::Api {
+            status,
+            tag,
+            message,
+        } => OpencodeError::Api {
+            status,
+            tag: tag.map(|value| value.replace(directory, "[REDACTED]")),
+            message: message.map(|value| value.replace(directory, "[REDACTED]")),
+        },
+        other => other,
     }
 }
 

@@ -139,12 +139,9 @@ async fn run_daemon(cli: &Cli, config: &Config) -> Result<(), DaemonError> {
     let opencode_password = credentials::load_opencode_password()?;
     tracing::info!("OpenCode password loaded");
 
-    let default_project = config
-        .projects
-        .values()
-        .next()
-        .cloned()
-        .ok_or(DaemonError::MissingProject)?;
+    if config.projects.is_empty() {
+        return Err(DaemonError::MissingProject);
+    }
 
     let telegram = Arc::new(TelegramClient::new(token)?);
     let opencode = Arc::new(OpencodeClient::new(
@@ -156,7 +153,7 @@ async fn run_daemon(cli: &Cli, config: &Config) -> Result<(), DaemonError> {
         Arc::clone(&telegram),
         opencode,
         Arc::clone(&store),
-        default_project,
+        config.projects.clone(),
         config.timeouts.confirmation_ttl_secs,
     ));
 

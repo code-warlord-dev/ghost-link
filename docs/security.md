@@ -61,7 +61,7 @@ Telegram servers ──Bot API over HTTPS──▶ ghost-linkd  [service OS user
 | **I5** | **One active run per session.** New text during a run offers Queue or Interrupt and send. | State-machine tests and backend call assertions. |
 | **I6** | **A prompt is never replayed automatically after a failure.** Uncertain dispatch (`dispatching`) is resolved by asking the user. | Crash/timeout recovery test; no second prompt call without confirmation. |
 | **I7** | **Confirmation buttons are one-time, bound to `from.id`, and expire by TTL.** A user cannot confirm what was not shown in full. | Callback tests: wrong user, double click, expired key, full command/Always rule, document delivery before buttons. |
-| **I8** | **Projects come only from trusted configuration.** User-supplied paths are never accepted. | Command tests with `/project ../../etc` and unknown names. |
+| **I8** | **Projects come only from trusted configuration.** User-supplied paths are never accepted; `/project` accepts only exact trusted `[projects]` config keys (rejecting path-like/unknown values), `/new`/auto-create use only the configured project directory, `/sessions` queries it by exact path, and `/resume` requires the fetched session's `location.directory` to match it exactly. | Parser/dialogue tests with `/project ../../etc`, `/project /etc`, unknown names, wrong/missing-location resume targets, schema v6 project selection, and no-backend-call assertions. |
 | **I9** | **Inbox is written before acknowledgement, and duplicate `update_id` values are ignored.** When webhooks are used (alternative branch), HTTP 200 is returned only after the inbox write. | Persistence-order and duplicate-update tests. |
 | **I10** | **Secrets are delivered by environment or systemd `LoadCredential=` and never stored in the repository or logs.** | `gitleaks`, secret scanning, log review, `docs/secrets.md` checklist. |
 | **I11** | **Logs contain identifiers and statuses only.** No message text, prompts, token values, or raw update payloads at default level. | Log-field review and redaction tests. |
@@ -87,6 +87,19 @@ Additional limits:
   `Debug`, and are cleared from SQLite on submit/cancel/expiry/settlement. Cancel, expiry,
   `form.replied`/`form.cancelled` events, and run finalization clear local form actions and stale
   keyboards; no form answer or cancellation is retried automatically after a failure.
+- Trusted work context: project names come only from the `[projects]` config map; user-supplied
+  filesystem paths are rejected before lookup (path-like/unknown `/project` arguments get a safe
+  reply pointing to `/projects`), and only a trusted config directory is ever sent to OpenCode as
+  `location.directory`. Selected project names are stored in `chat_state` (schema v6) and bounded;
+  stale names no longer in config fall back to the sorted default and repair state. `/sessions`
+  and `/resume` operate only on the current trusted project using exact configured path string
+  comparison (no canonicalization); `/resume` refuses sessions with a missing or mismatched
+  location, validates session IDs as safe path segments, blocks during active runs, refuses
+  targets active in OpenCode or locally, and fails closed if active state cannot be verified. `/new`
+  and `/project` are blocked during active runs; `/project` switching clears the session mapping
+  without creating a session. Project names, paths, session titles, and raw command arguments are
+  never logged; session titles are display-sanitized (control characters collapsed, truncated), and
+  OpenCode list/get errors are sanitized and not echoed to logs.
 - Responses may duplicate after an ambiguous `sendMessage` timeout; actions and approvals must not.
 - Outbox retries respect Telegram `retry_after` on HTTP 429 and use backoff.
 
@@ -96,6 +109,7 @@ Additional limits:
 | --- | --- | --- |
 | A stranger finds the bot and sends `/start` or a prompt | I1, I2; silence and a content-free log entry | Telegram username discovery is out of scope; the bot must not advertise itself in groups. |
 | Forged, replayed, or double-clicked callback | I7; validate `from.id`; random key; single-use row update; TTL; kind check; keyboard removal after use | Inline keyboards are removed best-effort; if removal fails, TTL and the one-time row still reject reuse. |
+| Malicious `/project` or `/resume` argument (path traversal, arbitrary session ID, other project's session) | Ingress allowlist/private admission; strict core argument parsing rejects path-like values; config-key-only project lookup; safe session-ID segment validation; fetched session location must exactly match current trusted project path; active-run/active-target blocks; safe replies never echo raw paths | A compromised owner account can select any trusted configured project or resume any idle session in it, which is within owner authority; unknown/other-project sessions are refused. |
 | Forged or replayed form callback, or plain text injected during a form | Ingress allowlist/private-chat admission; one-time TTL `form_choice` action bound to from/chat/session/form; option index validated against stored options; free text routed only to the owner-bound active field that allows it; option-only text becomes a reminder | Stale keyboards may remain visible if `editMessageReplyMarkup` fails, but consumed/expired actions reject reuse; form content/answers stay in SQLite only for the bounded TTL and are never logged. |
 | Owner's Telegram account is taken over | Telegram cloud password (2FA), `deny` rules for destructive commands, full-command confirmation, short TTL | Account compromise is treated as owner compromise within approved limits. |
 | Prompt injection from repository or web page | OS isolation (I3); OpenCode `ask`/`deny` rules (I4); explicit Telegram confirmation; rollback via worktree/snapshot | The user may still approve a malicious command after reading it; presentation must be clear and complete. |

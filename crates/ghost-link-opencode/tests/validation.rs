@@ -1,8 +1,10 @@
+use std::path::Path;
 use std::time::Duration;
 
 use ghost_link_core::Redacted;
 use ghost_link_opencode::{
-    Delivery, OpencodeClient, OpencodeError, PermissionDecision, PromptRequest, Url,
+    CreateSessionRequest, Delivery, MAX_SESSION_LIST_LIMIT, OpencodeClient, OpencodeError,
+    PermissionDecision, PromptRequest, SessionLocation, Url,
 };
 use serde_json::json;
 
@@ -131,5 +133,80 @@ async fn rejects_empty_identifiers_before_network_calls() {
         }
         let rendered = format!("{error} {error:?}");
         assert!(!rendered.contains(TEST_PASSWORD));
+    }
+}
+
+#[tokio::test]
+async fn rejects_invalid_session_ids_paths_and_limits_before_network_calls() {
+    let client = client_for("http://127.0.0.1:9/").expect("client builds");
+
+    for value in [
+        "",
+        "ses.bad",
+        "ses/bad",
+        "..",
+        "../ses",
+        "ses bad",
+        "ses@bad",
+        "ses\n",
+        "ses_ok:extra",
+    ] {
+        let error = client
+            .get_session(value)
+            .await
+            .expect_err("unsafe session id rejected");
+        match &error {
+            OpencodeError::InvalidRequest(message) => {
+                assert!(
+                    message.contains("session_id"),
+                    "unexpected message: {message}"
+                );
+                if !value.is_empty() {
+                    assert!(!message.contains(value));
+                }
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+        assert!(!format!("{error} {error:?}").contains(TEST_PASSWORD));
+    }
+    let too_long = "a".repeat(129);
+    assert!(matches!(
+        client.get_session(&too_long).await,
+        Err(OpencodeError::InvalidRequest(_))
+    ));
+
+    for directory in ["/", "relative/path", "./relative", "/home/test/../etc", ""] {
+        let error = client
+            .list_sessions(Path::new(directory), 10)
+            .await
+            .expect_err("unsafe directory rejected");
+        assert!(
+            matches!(error, OpencodeError::InvalidRequest(_)),
+            "{directory:?}: {error:?}"
+        );
+        assert!(!format!("{error} {error:?}").contains(TEST_PASSWORD));
+    }
+    for limit in [0, MAX_SESSION_LIST_LIMIT + 1, u32::MAX] {
+        let error = client
+            .list_sessions(Path::new("/home/test/project"), limit)
+            .await
+            .expect_err("invalid limit rejected");
+        assert!(matches!(error, OpencodeError::InvalidRequest(_)));
+    }
+
+    for directory in [
+        std::path::PathBuf::from("relative"),
+        std::path::PathBuf::from("/"),
+    ] {
+        let request = CreateSessionRequest {
+            id: Some("ses_test_1".to_owned()),
+            location: SessionLocation { directory },
+            title: None,
+        };
+        let error = client
+            .create_session(&request)
+            .await
+            .expect_err("invalid session location rejected");
+        assert!(matches!(error, OpencodeError::InvalidRequest(_)));
     }
 }

@@ -236,6 +236,7 @@ fn unix_now() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
@@ -288,7 +289,7 @@ mod tests {
                 Arc::clone(&telegram_client),
                 opencode_client,
                 Arc::clone(&store),
-                PathBuf::from(PROJECT_DIR),
+                BTreeMap::from([("ghostlink".to_owned(), PathBuf::from(PROJECT_DIR))]),
                 300,
             ));
             let poller = Poller::new(telegram_client, Arc::clone(&dialogue), allowed);

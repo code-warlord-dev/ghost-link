@@ -109,8 +109,11 @@ instead of being silently ignored.
 - Each value must be an absolute path to an existing directory (not a file) and must not be the
   filesystem root `/` or resolve to it.
 - Only projects listed here are trusted; user-supplied paths are never accepted by commands.
-- Until `/project` exists, `/new` uses the first project in this map in sorted-name order
-  (`BTreeMap` order) for OpenCode session creation.
+- The selected project defaults to the first project in this map in sorted-name order (`BTreeMap`
+  order); `/project <name>` selects another exact configured key (path-like or unknown arguments
+  are rejected) and `/new` or plain-text auto-create sends that project's configured path as
+  OpenCode `location.directory`. The configured path string is passed and compared as-is (no
+  canonicalization); stale saved project names fall back to the sorted default.
 
 ### `timeouts`
 

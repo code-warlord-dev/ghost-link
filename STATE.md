@@ -1,23 +1,87 @@
 # STATE — GhostLink
 
 Обновлено: 2026-12-29
-Текущий этап: Phase 3.2 завершён (2026-12-29: OpenCode forms/questions — форма как HTML или
-документом до кнопок, option-кнопки и Cancel, многошаговые формы с durable state, свободный
-текст, TTL-отмена через `cancel_form`, очистка по `form.replied`/`form.cancelled`, reconcile и
-завершению run, SQLite schema v5); Phase 3.3 native Stop остаётся pending; следующий — Phase 3.4
-(work context: `/projects`/`/project`, `/sessions`/`/resume`, `/models`/`/model`, более богатый
-`/status`).
+Текущий этап: Phase 3.4a завершён (2026-12-29: trusted work context — `/projects`,
+`/project <name>`, `/sessions`, `/resume <session-id>`, создание сессии в выбранном доверенном
+проекте, richer `/status` с project/session/pending counts, SQLite schema v6); Phase 3.3 native
+Stop остаётся pending; следующий — Phase 3.4b (`/models`/`/model` и строка model в `/status`).
 Статус проекта: pre-alpha; Cargo workspace, fail-fast TOML-конфигурация, редактируемое
 логирование, deploy-шаблоны sandbox/OpenCode/systemd, проверка baseline permissions в bubblewrap,
-pure ingress/парсинг команд включая `/cancel` (`/stop`), token-safe Telegram Bot API клиент,
-SQLite schema v5 (`inbox`, `chat_state`, `runs`, `pending_actions`, `pending_forms`,
-`queued_prompts`) с пошаговыми миграциями v1→v5, single-instance lock, long-polling runtime,
-OpenCode HTTP/SSE адаптер, busy-кнопки/очередь, formatted output/документы, permission
-confirmations (Phase 3.1) и form/questions (Phase 3.2) готовы (mock-tested). Streaming (draft),
-outbox и work context ещё не реализованы. Gate G1 закрыт, Phase 1 завершён (включая live-run
-Phase 1.3 с тестовым токеном и mock OpenCode); production caveats сохраняются.
+pure ingress/парсинг команд включая `/cancel` (`/stop`) и команды work context, token-safe
+Telegram Bot API клиент, SQLite schema v6 (`inbox`, `chat_state` с выбранным проектом, `runs`,
+`pending_actions`, `pending_forms`, `queued_prompts`) с пошаговыми миграциями v1→v6,
+single-instance lock, long-polling runtime, OpenCode HTTP/SSE адаптер (включая list/get
+sessions), busy-кнопки/очередь, formatted output/документы, permission confirmations (Phase 3.1),
+form/questions (Phase 3.2) и trusted project/session context (Phase 3.4a) готовы (mock-tested).
+Streaming (draft), outbox, `/models`/`/model` и native Stop ещё не реализованы. Gate G1 закрыт,
+Phase 1 завершён (включая live-run Phase 1.3 с тестовым токеном и mock OpenCode); production
+caveats сохраняются.
 
 ## Сейчас
+
+- Phase 3.4a завершён (2026-12-29): trusted work context реализован и покрыт loopback mock-тестами.
+  - `ghost-link-core::ingress`: `Command` расширен вариантами `Projects`, `Sessions`,
+    `Project(String)`, `Resume(String)`; строгий парсер с аргументами (`parse_command_input`,
+    `CommandParse`, `CommandError`) различает валидную команду, некорректную slash-команду и
+    обычный текст; `/start`/`/help`/`/new`/`/status`/`/cancel`/`/stop`/`/projects`/`/sessions`
+    остаются no-argument, `@botname` и пробелы поддержаны; `/project` принимает ровно один
+    непустой аргумент (1–64 символа, без `/`, `\`, пробелов/control, не `.`/`..`/`..`-сегментов),
+    `/resume` — ровно один безопасный session-id (1–128 ASCII alnum/`_`/`-`); ошибки не содержат
+    raw args; `Debug` `Command` редактирует аргументы; экспортированы `is_valid_project_name_arg`,
+    `is_valid_session_id`.
+  - `ghost-link-store` schema v6 (`SCHEMA_VERSION = 6`): пошаговая миграция v5→v6 добавляет
+    `chat_state.project_name TEXT NULL` с сохранением всех строк; `get_project`, `set_project`
+    (не затирает session), `set_project_and_clear_session` (атомарно меняет проект и очищает
+    session), валидация имени проекта (непустое, ≤64 символов, без whitespace/control);
+    `set_session`/`clear_session` не затирают project.
+  - `ghost-link-opencode`: `SessionInfo` alias; `list_sessions(&Path, limit)` — `GET /api/session`
+    с query `directory` (точный абсолютный путь, URL-encoded), `limit` (1–50), `order=desc`,
+    `parentID=null`, парсинг `{data:[Session.Info], cursor?}`, проверка непустых id; `get_session`
+    — `GET /api/session/{id}` с проверкой безопасного сегмента id, непустого/совпадающего id;
+    валидация location в `create_session` (не root, абсолютный UTF-8 путь без `..`); все
+    session-методы проверяют безопасный session-id; ошибки API с путём проекта редактируются
+    (`[REDACTED]`), как и пароль/base URL; один HTTP-запрос без retry.
+  - `ghost-linkd`: `/projects` выводит только имена доверенных проектов из `[projects]`
+    (сортировка `BTreeMap`), отмечает текущий; `/project <name>` принимает только ключ конфига,
+    отклоняет raw path/unknown с подсказкой `/projects` без эха пути, блокируется при активном run
+    текущей сессии (подсказка `/cancel`), при смене проекта атомарно сохраняет выбор и очищает
+    session (новый OpenCode session не создаётся), тот же проект — no-op; `/new` и plain-text
+    auto-create передают в `POST /api/session` `location.directory` выбранного доверенного
+    проекта; stale сохранённое имя проекта вне конфига безопасно откатывается к первому
+    сортированному проекту и чинит state (idle session очищается, active session сохраняется);
+    `/sessions` read-only (работает при активном run), вызывает `list_sessions` с лимитом 10,
+    фильтрует sessions по точному совпадению `.location.directory` (если location присутствует;
+    отсутствующий location показывается, т.к. запрос уже отфильтрован OpenCode, но не принимается
+    `/resume`), санитизирует/сокращает title (control/whitespace схлопываются, ≤80 символов),
+    отмечает текущую сессию, отвечает на none/error без утечек; `/resume <session-id>`
+    блокируется при активном run текущей сессии, вызывает `get_session`, требует точное
+    совпадение `.location.directory` с текущим доверенным путём (missing/mismatch — отказ),
+    проверяет `active_sessions` (ошибка проверки — fail-closed) и локальный active run, сохраняет
+    session только после проверок, не создаёт сессию и не шлёт prompt/retry; `/status` показывает
+    backend health/version или offline, имя проекта (без пути), session или none, active run и
+    per-chat counts pending permission confirmations и active forms, устойчив к ошибкам store;
+    `/help` и Telegram command menu обновлены. Логи новых путей не содержат имён проектов, путей,
+    title сессий, raw args и содержимого confirmations/forms.
+  - Безопасность/инварианты: I1/I2 без изменений (admission до парсинга/действий, unauthorized/
+    group silent, backend не вызывается); I8 — проекты только из `[projects]`, raw paths/unknown
+    отклоняются, session resume только после точной проверки location текущего доверенного
+    проекта, в OpenCode уходит только путь из конфига; I5/I6 — переключение проекта и resume
+    блокируются при активном run, prompt не повторяется; I10/I11 — без секретов/реальных ID,
+    ошибки клиента и логи без имён/путей/title/raw args.
+  - Тесты: 359 тестов + 1 doctest (core 40, opencode 63, store 38, tg 28, ghost-linkd 181 unit +
+    9 CLI); новые +20: core +3 (парсинг аргументов/ошибок/валидаторов), opencode +6 (list/get
+    fixtures/query/validation/malformed/sanitization/create location), store +2 (v6 миграция,
+    project CRUD/взаимодействие с session), ghost-linkd +9 (`/projects`/`/project`,
+    switch/active block/selected project auto-create, stale fallback, `/sessions`, `/resume`,
+    `/status` counts, malformed commands, empty projects). Реальная сеть/секреты не использовались;
+    новых внешних зависимостей нет; `deny.toml` не менялся.
+  - Ограничения Phase 3.4a: `/models`/`/model` и строка model в `/status` — Phase 3.4b; native
+    Stop (Phase 3.3) pending; точное сравнение location использует конфигурационную строку пути
+    без canonicalization (fail-closed при несовпадении/отсутствии location для `/resume`);
+    `/sessions` при отсутствующем location доверяет directory-фильтру запроса OpenCode; при
+    stale проекте с активным run session сохраняется до завершения run; live stack на целевом
+    хосте всё ещё на более ранней сборке и не передеплоен на Phase 3.1–3.4a — передеплой
+    выполняет оркестратор после merge.
 
 - Phase 3.2 завершён (2026-12-29): обработка OpenCode форм/вопросов реализована и покрыта
   loopback mock-тестами.
@@ -79,10 +143,11 @@ Phase 1.3 с тестовым токеном и mock OpenCode); production cavea
     ошибке `editMessageReplyMarkup` одноразовый TTL/kind всё равно отклоняет повтор); финализация
     run очищает локальный form UI без `cancel_form` (как permission UI); при нескольких активных
     формах в одной сессии/чате свободный текст уходит в самую раннюю активную форму; формы без
-    активного run игнорируются; `/status` пока не показывает формы/project/model (Phase 3.4);
-    native Stop (Phase 3.3) и work context (Phase 3.4) впереди; live stack на целевом хосте всё
-    ещё на более ранней сборке и не передеплоен на Phase 3.1/3.2 — передеплой выполняет
-    оркестратор после merge.
+    активного run игнорируются; на момент Phase 3.2 `/status` не показывал формы/project;
+    теперь Phase 3.4a показывает project/session/permission/form counts, model — Phase 3.4b;
+    native Stop (Phase 3.3) и `/models`/`/model` (Phase 3.4b) впереди; live stack на целевом
+    хосте всё ещё на более ранней сборке и не передеплоен на Phase 3.1–3.4a — передеплой
+    выполняет оркестратор после merge.
 - Phase 3.1 завершён (2026-12-29): OpenCode permission confirmations — HTML/документ до кнопок,
   Once/Always/Deny с TTL, Always preview точного правила `save[]`, reject очищает siblings и
   клавиатуры, expiry auto-deny, `permission.replied` cleanup, reconcile/terminal cleanup,
@@ -99,6 +164,9 @@ Phase 1.3 с тестовым токеном и mock OpenCode); production cavea
 
 ## Последний значимый шаг
 
+- 2026-12-29 — Phase 3.4a: trusted project/session context (`/projects`, `/project <name>`,
+  `/sessions`, `/resume <session-id>`, selected-project `/new`/auto-create, richer `/status`,
+  schema v6), тесты и документация (Issue #42, PR #43).
 - 2026-12-29 — Phase 3.2: OpenCode forms/questions (option buttons, multi-field durable state,
   free-text answers, Cancel/expiry `cancel_form` once, settlement events, reconcile cleanup,
   schema v5), тесты и документация (Issue #40, PR #41).
@@ -110,8 +178,8 @@ Phase 1.3 с тестовым токеном и mock OpenCode); production cavea
   на реального доверенного провайдера с неизменным 10-rule baseline; решить, включать ли
   `ghost-linkd.service`/`opencode.service` при загрузке (сейчас disabled); решить судьбу/ротацию
   тестового бот-токена и credentials (секреты не печатать/не коммитить); передеплоить текущий main
-  (Phase 3.1/3.2) на целевой хост и повторить live smoke/form+permission проверки с mock provider,
-  затем с реальным провайдером.
+  (Phase 3.1–3.4a) на целевой хост и повторить live smoke/form+permission/context проверки с mock
+  provider, затем с реальным провайдером.
 
 ## Открытые решения
 

@@ -154,6 +154,7 @@ impl EventRuntime {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -191,7 +192,7 @@ mod tests {
                 Arc::new(telegram.client()),
                 Arc::new(opencode.client()),
                 Arc::clone(&store),
-                PathBuf::from(PROJECT_DIR),
+                BTreeMap::from([("ghostlink".to_owned(), PathBuf::from(PROJECT_DIR))]),
                 300,
             ));
             Self {

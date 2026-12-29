@@ -1,12 +1,12 @@
 # Roadmap
 
-> **Current stage:** **Phase 3.2 complete (2026-12-29) — OpenCode forms/questions with escaped full
-> content or a document before controls, option buttons, multi-field durable state, free-text
-> answers, Cancel, once-only TTL expiry cancellation, settlement-event cleanup, and SQLite schema
-> v5 (mock-tested)**; next is **Phase 3.4 — work context** (`/projects`, `/project`, `/sessions`,
-> `/resume`, `/models`, `/model`, richer `/status`). Phase 3.3 basic cancellation (`/cancel` /
-> `/stop`) shipped in Phase 2.3c; native draft Stop support (`can_stop` /
-> `stopped_message_generation`) remains pending. Phase 2 is complete: Phase 2.1–2.4 cover the
+> **Current stage:** **Phase 3.4a complete (2026-12-29) — trusted work context: `/projects`,
+> `/project <name>`, `/sessions`, `/resume <session-id>`, selected-project `/new` and auto-create
+> sessions, richer `/status` context and pending counts, SQLite schema v6, and exact trusted-path
+> session verification (mock-tested)**; next is **Phase 3.4b — `/models`/`/model` and the final
+> `/status` model line**. Phase 3.3 basic cancellation (`/cancel` / `/stop`) shipped in Phase 2.3c;
+> native draft Stop support (`can_stop` / `stopped_message_generation`) remains pending. Phase 2 is
+> complete: Phase 2.1–2.4 cover the
 > Telegram polling runtime, SQLite inbox/queue, OpenCode HTTP/SSE adapter, `/new`, plain-text
 > prompts, `/status`, `/cancel` (`/stop`), busy-session Queue / Interrupt-and-send buttons,
 > one-time TTL pending actions, local queued prompts, reconciliation, and formatted HTML final
@@ -18,9 +18,12 @@
 > `form.replied`, and `form.cancelled` for active runs, HTML-escaped form rendering with
 > document-before-controls for long content, option callbacks + Cancel, durable multi-field pending
 > state, free-text routing with option-only reminders, one-shot `reply_form`/`cancel_form`, expiry
-> cancellation, and terminal/reconcile cleanup. **Live redeploy and production readiness remain
-> pending** (the target host still runs an earlier build); Issue #33 (image attachments) remains in
-> the backlog until prioritized.
+> cancellation, and terminal/reconcile cleanup. Phase 3.4a adds trusted project/session context:
+> config-only `/projects` and `/project`, project-scoped `/sessions`/`/resume` with exact
+> location and active-run checks, selected-project session creation, richer `/status` with
+> project/session/pending confirmation and form counts, and schema v6 selected-project state.
+> **Live redeploy and production readiness remain pending** (the target host still runs an earlier
+> build); Issue #33 (image attachments) remains in the backlog until prioritized.
 >
 > **Phase 1 is complete (2026-12-29):** Gate G1 isolation is closed and the Phase 1.3 live bot run
 > passed with a real test bot token and a mock OpenCode provider (`/start`, `/new`, `/status`,
@@ -67,7 +70,7 @@
 | 0. Research and decisions | S | Planning decisions D1–D4 accepted as ADRs; OpenCode 2.7.0 API fixtures captured. | Done — Gate G0 closed |
 | 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | Done — Gate G1 closed; Phase 1.3 live bot run passed (mock OpenCode provider); replace mock provider before production |
 | 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | Done — Phase 2.1–2.4 complete (dialogue, busy controls/queue/`/cancel`, formatted output/documents; mock-tested) |
-| 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | In progress — Phase 3.1 permissions and Phase 3.2 forms/questions done (schema v5); Phase 3.3 native Stop support pending; Phase 3.4 work context next |
+| 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | In progress — Phase 3.1 permissions, Phase 3.2 forms/questions, and Phase 3.4a trusted project/session context done (schema v6); Phase 3.3 native Stop support pending; Phase 3.4b models next |
 | 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Planned |
 | 5. External heartbeat | S | Optional Cloudflare Worker alert when the laptop goes silent. | Optional |
 | 6. Verification and release | M | Tests, attack scenarios, checklist, runbook, first release. | Planned |
@@ -304,10 +307,29 @@ silence; restarting the daemon does not duplicate a prompt.
 - **3.3 Cancellation — partially done.** Basic `/cancel` (and `/stop` alias) via OpenCode interrupt
   shipped in Phase 2.3c. Native draft Stop button support if the client supports `can_stop` and
   `stopped_message_generation` remains pending.
-- **3.4 Work context — next.** `/projects` and `/project` accept only values from trusted config,
-  never raw paths; `/sessions` and `/resume`; `/models` and `/model`; `/status` reports backend,
-  active run, pending confirmations, project, and model. `/system` and `/tools` are out of MVP
-  scope.
+- **3.4a Trusted project/session context — done (2026-12-29, mock-tested).** `/projects`,
+  `/project <name>`, `/sessions`, `/resume <session-id>`, selected-project `/new` and plain-text
+  auto-create sessions, and richer `/status` context are implemented. `ghost-link-core` adds
+  argument-aware command parsing with strict validation (one validated project-name argument that
+  rejects path-like input, one safe-session-ID argument, bot suffix support, and content-free
+  errors). `ghost-link-store` schema v6 adds `chat_state.project_name` via a stepwise v5→v6
+  migration preserving all rows, with CRUD and atomic project-switch-and-clear-session methods.
+  `ghost-link-opencode` adds typed `list_sessions` (`GET /api/session` with exact encoded trusted
+  directory, bounded `limit`, `order=desc`, and `parentID=null`) and `get_session`
+  (`GET /api/session/{id}`) with safe path-segment IDs, strict response validation, `SessionInfo`,
+  and sanitized errors. `/project` accepts only trusted `[projects]` keys, blocks during an active
+  run, and clears the current session mapping when switching; stale stored project names fall back
+  to the sorted default and repair state. `/sessions` filters to the current project path and
+  renders sanitized/truncated titles; `/resume` requires an exact trusted location match and an
+  idle target (fails closed if active state cannot be verified), stores the session, and never
+  sends a prompt or retries. `/status` shows backend health/version or offline, project name
+  (never a path), session, active run, and pending permission/confirmation and active-form counts;
+  no model line yet. Loopback mock tests cover parsing, v6 migration, client list/get request/
+  response/sanitization, project/session flows, active-run blocks, and status; workspace total 359
+  tests plus 1 doctest. `/models` and `/model` remain out of scope for 3.4a. `/system` and
+  `/tools` are out of MVP scope.
+- **3.4b Models and final `/status` — next.** Add `/models` and `/model` for the current session
+  and the model line in `/status`, completing the Phase 3.4 work-context outcome.
 
 **Gate G3:** a task such as "fix the failing test and run it" completes from the phone end-to-end,
 including one denied permission and one cancelled run.
