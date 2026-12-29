@@ -11,19 +11,30 @@ use ghost_link_core::{
 };
 use ghost_link_opencode::{OpencodeClient, ServerEvent};
 use ghost_link_store::{
-    NewPendingAction, NewQueuedPrompt, PENDING_ACTION_KIND_BUSY_CHOICE,
-    PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM, PENDING_ACTION_KIND_PERMISSION_CHOICE,
-    PendingAction, PendingPermission, RunRecord, Store,
+    FormStatus, NewPendingAction, NewPendingForm, NewQueuedPrompt, PENDING_ACTION_KIND_BUSY_CHOICE,
+    PENDING_ACTION_KIND_FORM_CHOICE, PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM,
+    PENDING_ACTION_KIND_PERMISSION_CHOICE, PendingAction, PendingForm, PendingFormField,
+    PendingFormOption, PendingPermission, RunRecord, Store,
 };
 use ghost_link_tg::Url;
 use serde_json::{Value, json};
 
 use crate::dialogue::{
-    BUSY_SESSION_REPLY, CALLBACK_INTERRUPTING_REPLY, CALLBACK_PERMISSION_ALWAYS_ALLOWED_REPLY,
-    CALLBACK_PERMISSION_ALWAYS_CONFIRM_REPLY, CALLBACK_PERMISSION_DENIED_REPLY,
-    CALLBACK_PERMISSION_DOCUMENT_FAILED_REPLY, CALLBACK_PERMISSION_FAILED_REPLY,
-    CALLBACK_PERMISSION_ONCE_ALLOWED_REPLY, CALLBACK_QUEUED_REPLY, CALLBACK_UNAVAILABLE_REPLY,
-    CANCEL_NO_ACTIVE_REPLY, CANCEL_REQUESTED_REPLY, Dialogue, FORMATTED_PARSE_MODE, HELP_REPLY,
+    BUSY_SESSION_REPLY, CALLBACK_FORM_ALREADY_SETTLED_REPLY, CALLBACK_FORM_CANCEL_FAILED_REPLY,
+    CALLBACK_FORM_CANCELLED_REPLY, CALLBACK_FORM_NEXT_FIELD_FAILED_REPLY,
+    CALLBACK_FORM_OPTION_RECORDED_REPLY, CALLBACK_FORM_SUBMIT_FAILED_REPLY,
+    CALLBACK_FORM_SUBMITTED_REPLY, CALLBACK_INTERRUPTING_REPLY,
+    CALLBACK_PERMISSION_ALWAYS_ALLOWED_REPLY, CALLBACK_PERMISSION_ALWAYS_CONFIRM_REPLY,
+    CALLBACK_PERMISSION_DENIED_REPLY, CALLBACK_PERMISSION_DOCUMENT_FAILED_REPLY,
+    CALLBACK_PERMISSION_FAILED_REPLY, CALLBACK_PERMISSION_ONCE_ALLOWED_REPLY,
+    CALLBACK_QUEUED_REPLY, CALLBACK_UNAVAILABLE_REPLY, CANCEL_NO_ACTIVE_REPLY,
+    CANCEL_REQUESTED_REPLY, Dialogue, FORM_ALREADY_SETTLED_NOTICE, FORM_ANSWER_SUBMITTED_NOTICE,
+    FORM_CANCEL_BUTTON_TEXT, FORM_CANCEL_FAILED_NOTICE, FORM_CANCEL_MESSAGE, FORM_CANCELLED_NOTICE,
+    FORM_DELIVERY_FAILED_CANCEL_MESSAGE, FORM_EXPIRED_CANCEL_MESSAGE, FORM_EXPIRED_NOTICE,
+    FORM_NEXT_FIELD_FAILED_CANCELLED_NOTICE, FORM_OPTION_ONLY_REMINDER,
+    FORM_REQUEST_CONTROLS_FAILED_CANCELLED_NOTICE, FORM_REQUEST_DOCUMENT_CAPTION,
+    FORM_REQUEST_DOCUMENT_FAILED_CANCELLED_NOTICE, FORM_REQUEST_DOCUMENT_PREFIX,
+    FORM_SUBMIT_FAILED_NOTICE, FORM_SUBMITTING_RECONCILE_NOTICE, FORMATTED_PARSE_MODE, HELP_REPLY,
     INTERRUPT_BUTTON_TEXT, NEW_BLOCKED_ACTIVE_RUN_REPLY, NEW_SESSION_FAILED_REPLY,
     NEW_SESSION_REPLY, ONLY_TEXT_SUPPORTED_REPLY, PERMISSION_ALWAYS_BUTTON_TEXT,
     PERMISSION_CONFIRM_ALWAYS_BUTTON_TEXT, PERMISSION_CONFIRM_DENY_BUTTON_TEXT,
@@ -497,6 +508,7 @@ fn pending_for(
         prompt_text: prompt_text.to_owned(),
         message_id: None,
         permission: None,
+        form_id: None,
         created_at: now,
         expires_at,
     }
@@ -2267,16 +2279,16 @@ async fn permission_asked_renders_full_escaped_request_buttons_and_pending_actio
         .handle_server_event(&malformed)
         .await
         .expect("malformed event ignored");
-    let form: ServerEvent = serde_json::from_value(json!({
+    let malformed_form: ServerEvent = serde_json::from_value(json!({
         "id": "evt_form",
         "type": "form.created",
-        "data": { "form": { "id": "frm_1", "sessionID": session_id, "title": "secret question" } }
+        "data": { "unexpected": "sensitive payload" }
     }))
-    .expect("parse form event");
+    .expect("parse malformed form event");
     rig.dialogue
-        .handle_server_event(&form)
+        .handle_server_event(&malformed_form)
         .await
-        .expect("form event ignored for Phase 3.1");
+        .expect("malformed form event ignored safely");
     assert_eq!(rig.telegram.keyboard_messages().len(), 1);
     assert_eq!(
         lock_store(&rig.store)
@@ -3352,6 +3364,7 @@ async fn reconcile_expires_persisted_permission_actions_and_clears_siblings() {
                     resources: vec!["printf 'reconcile'\n".to_owned()],
                     save: vec!["printf *".to_owned()],
                 }),
+                form_id: None,
                 created_at: 1,
                 expires_at: 2,
             })
@@ -3462,4 +3475,1809 @@ async fn permission_replied_event_invalidates_open_always_confirmation_without_b
             .expect("answer")["text"],
         json!(CALLBACK_UNAVAILABLE_REPLY)
     );
+}
+
+fn form_field(
+    key: &str,
+    title: &str,
+    description: Option<&str>,
+    options: Value,
+    custom: bool,
+) -> Value {
+    json!({
+        "key": key,
+        "title": title,
+        "description": description,
+        "type": "string",
+        "options": options,
+        "custom": custom
+    })
+}
+
+fn form_options(options: &[(&str, &str, Option<&str>)]) -> Value {
+    Value::Array(
+        options
+            .iter()
+            .map(|(value, label, description)| {
+                json!({ "value": value, "label": label, "description": description })
+            })
+            .collect(),
+    )
+}
+
+fn form_created_event(form_id: &str, session_id: &str, title: &str, fields: Value) -> ServerEvent {
+    serde_json::from_value(json!({
+        "id": "evt_form_created",
+        "type": "form.created",
+        "location": { "directory": PROJECT_DIR },
+        "data": {
+            "form": {
+                "id": form_id,
+                "sessionID": session_id,
+                "title": title,
+                "metadata": { "kind": "question" },
+                "fields": fields
+            }
+        }
+    }))
+    .expect("parse form.created event")
+}
+
+fn form_replied_event(form_id: &str, session_id: &str) -> ServerEvent {
+    serde_json::from_value(json!({
+        "id": "evt_form_replied",
+        "type": "form.replied",
+        "data": {
+            "id": form_id,
+            "sessionID": session_id,
+            "answer": { "q0": "Alpha" }
+        }
+    }))
+    .expect("parse form.replied event")
+}
+
+fn form_cancelled_event(form_id: &str, session_id: &str) -> ServerEvent {
+    serde_json::from_value(json!({
+        "id": "evt_form_cancelled",
+        "type": "form.cancelled",
+        "data": { "id": form_id, "sessionID": session_id }
+    }))
+    .expect("parse form.cancelled event")
+}
+
+fn accepted_form_option_callback(
+    key: &str,
+    option_index: usize,
+    from_id: u64,
+    chat_id: i64,
+) -> AcceptedCallback {
+    let data = CallbackAction::form_option_callback_data(key, option_index)
+        .expect("build form option callback data");
+    let query = CallbackQueryUpdate {
+        update_id: 901,
+        callback_query_id: "callback-form".to_owned(),
+        from_id: Some(from_id),
+        chat_id: Some(chat_id),
+        message_id: Some(1),
+        chat_kind: Some(ChatKind::Private),
+        data: Some(data),
+    };
+    match admit_callback(&query, &[OWNER_ID, OTHER_CHAT_ID as u64]) {
+        CallbackAdmission::Accepted(accepted) => accepted,
+        CallbackAdmission::Rejected(reason) => panic!("form callback must pass ingress: {reason}"),
+    }
+}
+
+fn form_pending(rig: &DialogueRig, form_id: &str) -> PendingForm {
+    lock_store(&rig.store)
+        .get_pending_form(form_id)
+        .expect("get form")
+        .expect("form exists")
+}
+
+fn form_action_for(rig: &DialogueRig, key: &str) -> PendingAction {
+    lock_store(&rig.store)
+        .get_pending_action(key)
+        .expect("get form action")
+        .expect("form action exists")
+}
+
+fn form_cancel_key(keyboard: &Value) -> String {
+    button_data(keyboard, FORM_CANCEL_BUTTON_TEXT)
+        .strip_prefix("fc:")
+        .expect("fc prefix")
+        .to_owned()
+}
+
+fn form_option_button_data(keyboard: &Value, label: &str) -> (String, usize) {
+    let data = button_data(keyboard, label);
+    match CallbackAction::parse_callback_data(&data) {
+        Some((CallbackAction::FormOption, key, Some(index))) => (key, index),
+        other => panic!("unexpected form option callback data {data:?}: {other:?}"),
+    }
+}
+
+fn response_query_value(target: &str, name: &str) -> Option<String> {
+    let url = Url::parse(&format!("http://127.0.0.1{target}")).expect("parse request target");
+    url.query_pairs()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
+}
+
+fn assert_no_form_backend_calls(rig: &DialogueRig) {
+    assert!(
+        rig.opencode.form_reply_requests().is_empty(),
+        "unexpected reply_form call: {:?}",
+        rig.opencode.form_reply_requests()
+    );
+    assert!(
+        rig.opencode.form_cancel_requests().is_empty(),
+        "unexpected cancel_form call: {:?}",
+        rig.opencode.form_cancel_requests()
+    );
+}
+
+#[tokio::test]
+async fn form_created_renders_escaped_full_form_buttons_and_dedups() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let fields = json!([
+        form_field(
+            "q0",
+            "<b>Pick & choose</b>",
+            Some("A < B & C"),
+            form_options(&[
+                ("alpha-value", "Alpha <1>", Some("First & option")),
+                ("beta-value", "Beta", Some("Second > option")),
+            ]),
+            true,
+        ),
+        form_field("q1", "Notes", Some("Write <text>"), json!([]), false,),
+    ]);
+    let event = form_created_event("frm_escaped", &session_id, "<i>Form & title</i>", fields);
+
+    rig.dialogue
+        .handle_server_event(&event)
+        .await
+        .expect("form.created");
+
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 1);
+    assert_eq!(keyboards[0]["parse_mode"], json!(FORMATTED_PARSE_MODE));
+    let text = keyboards[0]["text"].as_str().expect("form text");
+    assert_balanced_telegram_html(text);
+    assert!(
+        text.contains("&lt;i&gt;Form &amp; title&lt;/i&gt;"),
+        "{text}"
+    );
+    assert!(
+        text.contains("&lt;b&gt;Pick &amp; choose&lt;/b&gt;"),
+        "{text}"
+    );
+    assert!(text.contains("A &lt; B &amp; C"), "{text}");
+    assert!(text.contains("Alpha &lt;1&gt;"), "{text}");
+    assert!(text.contains("First &amp; option"), "{text}");
+    assert!(text.contains("Second &gt; option"), "{text}");
+    assert!(text.contains("Write &lt;text&gt;"), "{text}");
+    assert!(text.contains("Answer with a free-text message."), "{text}");
+    assert!(
+        text.contains("Choose an option or reply with a free-text message."),
+        "{text}"
+    );
+    assert!(
+        !text.contains("<i>Form"),
+        "raw title must be escaped: {text}"
+    );
+    assert!(
+        !text.contains("<b>Pick"),
+        "raw field title must be escaped: {text}"
+    );
+
+    let keyboard = &keyboards[0]["reply_markup"];
+    let (alpha_key, alpha_index) = form_option_button_data(keyboard, "Alpha <1>");
+    let (beta_key, beta_index) = form_option_button_data(keyboard, "Beta");
+    let cancel_key = form_cancel_key(keyboard);
+    assert_eq!(alpha_index, 0);
+    assert_eq!(beta_index, 1);
+    assert_eq!(alpha_key, beta_key);
+    assert_eq!(alpha_key, cancel_key);
+    assert_eq!(alpha_key.len(), 32);
+    let data = button_data(keyboard, "Alpha <1>");
+    assert!(data.starts_with("fo:") && data.ends_with(":0"));
+    assert!(data.len() <= 64);
+    let cancel_data = button_data(keyboard, FORM_CANCEL_BUTTON_TEXT);
+    assert_eq!(cancel_data, format!("fc:{alpha_key}"));
+
+    let form = form_pending(&rig, "frm_escaped");
+    assert_eq!(form.status, FormStatus::Active);
+    assert_eq!(form.chat_id, CHAT_ID);
+    assert_eq!(form.from_id, OWNER_ID);
+    assert_eq!(form.current_field, 0);
+    assert!(form.answers.is_empty());
+    assert_eq!(form.fields.len(), 2);
+    assert_eq!(form.fields[0].options[0].value, "alpha-value");
+    assert_eq!(form.message_id, Some(101));
+    let form_debug = format!("{form:?}");
+    assert!(form_debug.contains("[REDACTED]"), "{form_debug}");
+    for secret in [
+        "Form & title",
+        "Pick & choose",
+        "A < B & C",
+        "Alpha <1>",
+        "First & option",
+        "Write <text>",
+    ] {
+        assert!(
+            !form_debug.contains(secret),
+            "leaked {secret}: {form_debug}"
+        );
+    }
+
+    let action = form_action_for(&rig, &alpha_key);
+    assert_eq!(action.kind, PENDING_ACTION_KIND_FORM_CHOICE);
+    assert_eq!(action.form_id.as_deref(), Some("frm_escaped"));
+    assert_eq!(action.session_id.as_deref(), Some(session_id.as_str()));
+    assert_eq!(action.chat_id, CHAT_ID);
+    assert_eq!(action.from_id, OWNER_ID);
+    assert_eq!(action.prompt_text, "");
+    assert_eq!(action.message_id, Some(101));
+    assert_eq!(action.expires_at - action.created_at, 300);
+    assert_eq!(action.consumed_at, None);
+    let action_debug = format!("{action:?}");
+    assert!(!action_debug.contains(&alpha_key), "{action_debug}");
+    assert!(action_debug.contains("[REDACTED]"));
+
+    // Duplicate delivery is ignored without duplicate UI or actions.
+    rig.dialogue
+        .handle_server_event(&event)
+        .await
+        .expect("duplicate form.created");
+    assert_eq!(rig.telegram.keyboard_messages().len(), 1);
+    assert_eq!(
+        lock_store(&rig.store)
+            .list_unconsumed_form_actions()
+            .expect("form actions")
+            .len(),
+        1
+    );
+
+    // Forms for sessions without an active run, empty IDs, malformed payloads,
+    // and unknown form events are ignored safely.
+    let unknown_session = form_created_event(
+        "frm_no_run",
+        "ses_without_run",
+        "Ignored form",
+        json!([form_field("q0", "Ignored", None, json!([]), true)]),
+    );
+    rig.dialogue
+        .handle_server_event(&unknown_session)
+        .await
+        .expect("no active run ignored");
+    let malformed: ServerEvent = serde_json::from_value(json!({
+        "id": "evt_bad_form",
+        "type": "form.created",
+        "data": { "form": { "unexpected": "sensitive" } }
+    }))
+    .expect("parse malformed form");
+    rig.dialogue
+        .handle_server_event(&malformed)
+        .await
+        .expect("malformed form ignored");
+    let empty_ids: ServerEvent = serde_json::from_value(json!({
+        "id": "evt_empty_form",
+        "type": "form.created",
+        "data": { "form": { "id": " ", "sessionID": "", "title": "x", "fields": [] } }
+    }))
+    .expect("parse empty ids");
+    rig.dialogue
+        .handle_server_event(&empty_ids)
+        .await
+        .expect("empty ids ignored");
+    let unknown_kind: ServerEvent = serde_json::from_value(json!({
+        "id": "evt_unknown_form",
+        "type": "form.updated",
+        "data": { "content": "must not appear" }
+    }))
+    .expect("parse unknown form event");
+    rig.dialogue
+        .handle_server_event(&unknown_kind)
+        .await
+        .expect("unknown form event ignored");
+    assert_eq!(rig.telegram.keyboard_messages().len(), 1);
+    assert_eq!(
+        lock_store(&rig.store)
+            .list_unconsumed_form_actions()
+            .expect("form actions")
+            .len(),
+        1
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .list_active_forms()
+            .expect("active forms")
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn long_form_document_precedes_controls_and_delivery_failures_cancel_fail_safe() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let long_description = format!("START-MARKER {} END-MARKER", "x".repeat(4_000));
+    let fields = json!([form_field(
+        "q0",
+        "Long question",
+        Some(&long_description),
+        form_options(&[
+            ("Alpha", "Alpha <label>", Some("Option <desc>")),
+            ("Beta", "Beta", None)
+        ]),
+        true,
+    )]);
+    let event = form_created_event("frm_long", &session_id, "Long <form>", fields);
+    rig.dialogue
+        .handle_server_event(&event)
+        .await
+        .expect("long form");
+
+    let documents = rig.telegram.sent_documents();
+    assert_eq!(documents.len(), 1);
+    assert_eq!(documents[0].chat_id, CHAT_ID);
+    assert!(
+        documents[0]
+            .filename
+            .starts_with(FORM_REQUEST_DOCUMENT_PREFIX)
+    );
+    assert!(documents[0].filename.ends_with(".txt"));
+    let filename = documents[0].filename.clone();
+    assert!(
+        filename[FORM_REQUEST_DOCUMENT_PREFIX.len()..filename.len() - 4]
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit()),
+        "document suffix must be safe hex: {filename}"
+    );
+    assert_eq!(
+        documents[0].caption.as_deref(),
+        Some(FORM_REQUEST_DOCUMENT_CAPTION)
+    );
+    let document_text = String::from_utf8(documents[0].bytes.clone()).expect("UTF-8 document");
+    assert!(document_text.contains("Long <form>"));
+    assert!(document_text.contains(&long_description));
+    assert!(document_text.contains("Alpha <label>"));
+    assert!(document_text.contains("Option <desc>"));
+    assert!(document_text.contains("Choose an option or reply with a free-text message."));
+
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 1);
+    assert_eq!(keyboards[0]["parse_mode"], json!(FORMATTED_PARSE_MODE));
+    let controls_text = keyboards[0]["text"].as_str().expect("controls text");
+    assert!(
+        controls_text.contains("The full form is attached above."),
+        "{controls_text}"
+    );
+    assert!(
+        controls_text.len() < 500,
+        "controls prompt should stay short"
+    );
+    let key = form_cancel_key(&keyboards[0]["reply_markup"]);
+    assert!(form_action_for(&rig, &key).message_id.is_some());
+    let requests = rig.telegram.requests();
+    let document_index = requests
+        .iter()
+        .position(|request| request.path() == "/bottest-token/sendDocument")
+        .expect("document request");
+    let keyboard_index = requests
+        .iter()
+        .position(|request| {
+            request.path() == "/bottest-token/sendMessage"
+                && request.json().get("reply_markup").is_some()
+        })
+        .expect("keyboard request");
+    assert!(document_index < keyboard_index);
+    assert!(rig.opencode.form_cancel_requests().is_empty());
+
+    // Document upload failure: no controls are sent and the form is cancelled.
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.telegram.fail_next_document(500, "upload failed");
+    let event = form_created_event(
+        "frm_long_fail",
+        &session_id,
+        "Long <form>",
+        json!([form_field(
+            "q0",
+            "Long",
+            Some(&long_description),
+            json!([]),
+            true
+        )]),
+    );
+    rig.dialogue
+        .handle_server_event(&event)
+        .await
+        .expect("failed document");
+    assert!(
+        rig.telegram.keyboard_messages().is_empty(),
+        "answer controls must not be sent after document failure"
+    );
+    assert_eq!(rig.opencode.form_cancel_requests().len(), 1);
+    assert_eq!(
+        response_query_value(&rig.opencode.form_cancel_requests()[0].target, "message").as_deref(),
+        Some(FORM_DELIVERY_FAILED_CANCEL_MESSAGE)
+    );
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == FORM_REQUEST_DOCUMENT_FAILED_CANCELLED_NOTICE)
+    );
+    assert_eq!(
+        form_pending(&rig, "frm_long_fail").status,
+        FormStatus::Cancelled
+    );
+    assert!(form_pending(&rig, "frm_long_fail").title.is_empty());
+    assert!(
+        lock_store(&rig.store)
+            .list_unconsumed_form_actions()
+            .expect("actions")
+            .is_empty()
+    );
+    assert!(rig.opencode.form_reply_requests().is_empty());
+
+    // Controls send failure: no controls delivered, local state cancelled, and
+    // OpenCode is asked to cancel once.
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.telegram.fail_next_send(500, "send failed");
+    let event = form_created_event(
+        "frm_controls_fail",
+        &session_id,
+        "Short form",
+        json!([form_field(
+            "q0",
+            "Pick",
+            None,
+            form_options(&[("Alpha", "Alpha", None)]),
+            true
+        )]),
+    );
+    rig.dialogue
+        .handle_server_event(&event)
+        .await
+        .expect("failed controls");
+    assert!(
+        rig.telegram
+            .successful_sent_messages()
+            .iter()
+            .all(|message| message.get("reply_markup").is_none()),
+        "no keyboard message may be delivered on controls failure"
+    );
+    assert_eq!(rig.opencode.form_cancel_requests().len(), 1);
+    assert_eq!(
+        response_query_value(&rig.opencode.form_cancel_requests()[0].target, "message").as_deref(),
+        Some(FORM_DELIVERY_FAILED_CANCEL_MESSAGE)
+    );
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == FORM_REQUEST_CONTROLS_FAILED_CANCELLED_NOTICE)
+    );
+    assert_eq!(
+        form_pending(&rig, "frm_controls_fail").status,
+        FormStatus::Cancelled
+    );
+    assert!(
+        lock_store(&rig.store)
+            .list_unconsumed_form_actions()
+            .expect("actions")
+            .is_empty()
+    );
+    assert!(rig.opencode.form_reply_requests().is_empty());
+}
+
+#[tokio::test]
+async fn form_option_callbacks_advance_multi_field_submit_once_and_reject_invalid() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let fields = json!([
+        form_field(
+            "q0",
+            "Choose first",
+            None,
+            form_options(&[("Alpha", "Alpha", None), ("Beta", "Beta", None)]),
+            false,
+        ),
+        form_field(
+            "q1",
+            "Choose second",
+            None,
+            form_options(&[("Gamma", "Gamma", None), ("Delta", "Delta", None)]),
+            false,
+        ),
+    ]);
+    rig.dialogue
+        .handle_server_event(&form_created_event(
+            "frm_multi",
+            &session_id,
+            "Multi form",
+            fields,
+        ))
+        .await
+        .expect("form created");
+    let first_keyboard = rig.telegram.last_reply_markup().expect("first keyboard");
+    let first_key = form_cancel_key(&first_keyboard);
+    let first_message = form_action_for(&rig, &first_key)
+        .message_id
+        .expect("first message id");
+
+    // Wrong user and wrong chat are rejected without consuming or calling OpenCode.
+    for (from_id, chat_id) in [(OTHER_CHAT_ID as u64, CHAT_ID), (OWNER_ID, OTHER_CHAT_ID)] {
+        let callback = accepted_form_option_callback(&first_key, 0, from_id, chat_id);
+        rig.dialogue
+            .handle_callback(&callback)
+            .await
+            .expect("unauthorized option");
+        assert_eq!(
+            rig.telegram
+                .answer_callback_requests()
+                .last()
+                .expect("answer")["text"],
+            json!(CALLBACK_UNAVAILABLE_REPLY)
+        );
+    }
+    assert_eq!(
+        form_action_for(&rig, &first_key).consumed_at,
+        None,
+        "unauthorized callbacks must not consume"
+    );
+    assert_no_form_backend_calls(&rig);
+    assert_eq!(rig.telegram.keyboard_messages().len(), 1);
+
+    // Wrong prefix/kind never consumes the form action or the other action.
+    let busy_key = "dddddddddddddddddddddddddddddd01";
+    lock_store(&rig.store)
+        .create_pending_action(&pending_for(
+            busy_key,
+            OWNER_ID,
+            CHAT_ID,
+            &session_id,
+            "busy prompt",
+            1,
+            9_999,
+        ))
+        .expect("busy action");
+    let wrong_prefix = accepted_callback(CallbackAction::Queue, &first_key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&wrong_prefix)
+        .await
+        .expect("wrong prefix");
+    assert_eq!(form_action_for(&rig, &first_key).consumed_at, None);
+    let wrong_kind = accepted_callback(CallbackAction::FormCancel, busy_key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&wrong_kind)
+        .await
+        .expect("wrong kind");
+    assert_eq!(
+        lock_store(&rig.store)
+            .get_pending_action(busy_key)
+            .expect("busy")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    assert_no_form_backend_calls(&rig);
+
+    // Invalid option index is rejected without consuming the action.
+    let invalid_index = accepted_form_option_callback(&first_key, 99, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&invalid_index)
+        .await
+        .expect("invalid index");
+    assert_eq!(form_action_for(&rig, &first_key).consumed_at, None);
+    assert_eq!(rig.telegram.keyboard_messages().len(), 1);
+
+    // Valid first-field option advances and sends a fresh next-field prompt.
+    let first_choice = accepted_form_option_callback(&first_key, 1, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&first_choice)
+        .await
+        .expect("first option");
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_FORM_OPTION_RECORDED_REPLY)
+    );
+    assert_eq!(rig.telegram.keyboard_messages().len(), 2);
+    assert_edit_removed_keyboard(&rig, CHAT_ID, first_message).await;
+    let second_keyboard = rig.telegram.last_reply_markup().expect("second keyboard");
+    let second_key = form_cancel_key(&second_keyboard);
+    assert_ne!(second_key, first_key);
+    assert_eq!(
+        form_option_button_data(&second_keyboard, "Gamma"),
+        (second_key.clone(), 0)
+    );
+    assert_eq!(
+        form_option_button_data(&second_keyboard, "Delta"),
+        (second_key.clone(), 1)
+    );
+    let second_text = rig
+        .telegram
+        .keyboard_messages()
+        .last()
+        .expect("second message")["text"]
+        .as_str()
+        .expect("text")
+        .to_owned();
+    assert!(second_text.contains("Question 2 of 2"), "{second_text}");
+    assert!(second_text.contains("Choose second"), "{second_text}");
+    let form = form_pending(&rig, "frm_multi");
+    assert_eq!(form.current_field, 1);
+    assert_eq!(form.answers.get("q0"), Some(&json!("Beta")));
+    assert_eq!(form.message_id, Some(102));
+    assert!(form_action_for(&rig, &first_key).consumed_at.is_some());
+    let second_action = form_action_for(&rig, &second_key);
+    assert_eq!(second_action.consumed_at, None);
+    assert_eq!(second_action.message_id, Some(102));
+    assert_no_form_backend_calls(&rig);
+
+    // Double click / stale first key is rejected without changing state.
+    let stale_click = accepted_form_option_callback(&first_key, 0, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&stale_click)
+        .await
+        .expect("stale option");
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+    assert_eq!(rig.telegram.keyboard_messages().len(), 2);
+    assert_no_form_backend_calls(&rig);
+
+    // Final field submits one complete answer map and settles local state.
+    let final_choice = accepted_form_option_callback(&second_key, 0, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&final_choice)
+        .await
+        .expect("final option");
+    let replies = rig.opencode.form_reply_requests();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].path(),
+        format!("/api/session/{session_id}/form/frm_multi/reply")
+    );
+    assert_eq!(
+        replies[0].json(),
+        json!({ "answer": { "q0": "Beta", "q1": "Gamma" } })
+    );
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_FORM_SUBMITTED_REPLY)
+    );
+    assert_edit_removed_keyboard(&rig, CHAT_ID, 102).await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == FORM_ANSWER_SUBMITTED_NOTICE)
+    );
+    let settled = form_pending(&rig, "frm_multi");
+    assert_eq!(settled.status, FormStatus::Settled);
+    assert!(settled.title.is_empty());
+    assert!(settled.fields.is_empty());
+    assert!(settled.answers.is_empty());
+    assert!(
+        lock_store(&rig.store)
+            .list_unconsumed_form_actions()
+            .expect("actions")
+            .is_empty()
+    );
+    assert!(rig.opencode.form_cancel_requests().is_empty());
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+
+    // Double click on the final option never calls reply_form twice.
+    rig.dialogue
+        .handle_callback(&final_choice)
+        .await
+        .expect("double final option");
+    assert_eq!(rig.opencode.form_reply_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn form_reply_failure_is_reported_once_clears_state_and_never_retries() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.fail_form_reply(500);
+    rig.dialogue
+        .handle_server_event(&form_created_event(
+            "frm_fail_reply",
+            &session_id,
+            "Reply failure form",
+            json!([form_field(
+                "q0",
+                "Pick",
+                None,
+                form_options(&[("Alpha", "Alpha", None)]),
+                false,
+            )]),
+        ))
+        .await
+        .expect("form created");
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let key = form_cancel_key(&keyboard);
+    let message_id = form_action_for(&rig, &key).message_id.expect("msg id");
+    let callback = accepted_form_option_callback(&key, 0, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&callback)
+        .await
+        .expect("option submit failure");
+
+    let replies = rig.opencode.form_reply_requests();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].json(), json!({ "answer": { "q0": "Alpha" } }));
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_FORM_SUBMIT_FAILED_REPLY)
+    );
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == FORM_SUBMIT_FAILED_NOTICE)
+    );
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_id).await;
+    let form = form_pending(&rig, "frm_fail_reply");
+    assert_eq!(form.status, FormStatus::Cancelled);
+    assert!(form.title.is_empty());
+    assert!(form.answers.is_empty());
+    assert!(
+        lock_store(&rig.store)
+            .list_unconsumed_form_actions()
+            .expect("actions")
+            .is_empty()
+    );
+
+    // No automatic or manual retry via double click.
+    rig.dialogue
+        .handle_callback(&callback)
+        .await
+        .expect("double click after failure");
+    assert_eq!(rig.opencode.form_reply_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn free_text_form_routes_owner_text_multifield_and_reminds_option_only() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let fields = json!([
+        form_field("q0", "Describe it", Some("Type anything"), json!([]), true),
+        form_field(
+            "q1",
+            "Pick one",
+            None,
+            form_options(&[("Alpha", "Alpha", None), ("Beta", "Beta", None)]),
+            false,
+        ),
+    ]);
+    rig.dialogue
+        .handle_server_event(&form_created_event(
+            "frm_text_multi",
+            &session_id,
+            "Text then option",
+            fields,
+        ))
+        .await
+        .expect("form created");
+    let first_keyboard = rig.telegram.last_reply_markup().expect("first keyboard");
+    assert_eq!(
+        first_keyboard["inline_keyboard"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .flat_map(|row| row.as_array().expect("row"))
+            .count(),
+        1,
+        "free-text field must only show Cancel"
+    );
+    let first_key = form_cancel_key(&first_keyboard);
+    let first_message = form_action_for(&rig, &first_key)
+        .message_id
+        .expect("first message id");
+    let first_text = rig
+        .telegram
+        .keyboard_messages()
+        .last()
+        .expect("first form message")["text"]
+        .as_str()
+        .expect("text")
+        .to_owned();
+    assert!(first_text.contains("free-text"), "{first_text}");
+
+    // Owner text is routed to the form instead of becoming a prompt/busy choice
+    // even though the run is active.
+    rig.handle(2, Some("my private form answer")).await;
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert!(
+        rig.telegram
+            .successful_sent_messages()
+            .iter()
+            .all(|message| message.get("reply_markup").is_none()
+                || message["reply_markup"]["inline_keyboard"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().all(|row| {
+                        row.as_array().is_some_and(|buttons| {
+                            buttons.iter().all(|button| {
+                                button["text"].as_str() == Some(FORM_CANCEL_BUTTON_TEXT)
+                                    || button["text"].as_str() == Some("Alpha")
+                                    || button["text"].as_str() == Some("Beta")
+                            })
+                        })
+                    }))),
+        "no busy Queue/Interrupt keyboard should be created"
+    );
+    assert_eq!(rig.telegram.keyboard_messages().len(), 2);
+    assert_edit_removed_keyboard(&rig, CHAT_ID, first_message).await;
+    let second_keyboard = rig.telegram.last_reply_markup().expect("second keyboard");
+    let second_key = form_cancel_key(&second_keyboard);
+    assert_eq!(
+        form_option_button_data(&second_keyboard, "Alpha"),
+        (second_key.clone(), 0)
+    );
+    let form = form_pending(&rig, "frm_text_multi");
+    assert_eq!(form.current_field, 1);
+    assert_eq!(
+        form.answers.get("q0"),
+        Some(&json!("my private form answer"))
+    );
+    let debug = format!("{form:?}");
+    assert!(!debug.contains("my private form answer"), "{debug}");
+    assert_no_form_backend_calls(&rig);
+
+    // Text on an option-only field gets a reminder, not a prompt or busy action.
+    rig.handle(3, Some("not an option")).await;
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == FORM_OPTION_ONLY_REMINDER)
+    );
+    assert_eq!(rig.telegram.keyboard_messages().len(), 2);
+    assert_eq!(form_pending(&rig, "frm_text_multi").current_field, 1);
+    assert_eq!(form_action_for(&rig, &second_key).consumed_at, None);
+    assert_no_form_backend_calls(&rig);
+
+    // Choosing the option submits both accumulated answers once.
+    let choice = accepted_form_option_callback(&second_key, 0, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&choice)
+        .await
+        .expect("final option");
+    let replies = rig.opencode.form_reply_requests();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].json(),
+        json!({ "answer": { "q0": "my private form answer", "q1": "Alpha" } })
+    );
+    assert_eq!(
+        form_pending(&rig, "frm_text_multi").status,
+        FormStatus::Settled
+    );
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == FORM_ANSWER_SUBMITTED_NOTICE)
+    );
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert!(rig.opencode.form_cancel_requests().is_empty());
+}
+
+#[tokio::test]
+async fn slash_commands_remain_commands_during_form_and_terminal_run_clears_form_ui() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.dialogue
+        .handle_server_event(&form_created_event(
+            "frm_cmd",
+            &session_id,
+            "Free text",
+            json!([form_field("q0", "Answer", None, json!([]), true)]),
+        ))
+        .await
+        .expect("form created");
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let key = form_cancel_key(&keyboard);
+    let message_id = form_action_for(&rig, &key).message_id.expect("msg id");
+
+    rig.handle(2, Some("/status")).await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text.contains("GhostLink is running."))
+    );
+    assert_eq!(form_pending(&rig, "frm_cmd").status, FormStatus::Active);
+    assert_eq!(form_action_for(&rig, &key).consumed_at, None);
+    assert_no_form_backend_calls(&rig);
+
+    rig.handle(3, Some("/cancel")).await;
+    assert_eq!(rig.opencode.interrupt_requests().len(), 1);
+    assert_eq!(form_pending(&rig, "frm_cmd").status, FormStatus::Active);
+
+    rig.dialogue
+        .handle_server_event(&execution_event(
+            "session.execution.interrupted",
+            &session_id,
+        ))
+        .await
+        .expect("interrupted event");
+    assert_eq!(rig.run(1).status, RunStatus::Aborted);
+    let form = form_pending(&rig, "frm_cmd");
+    assert_eq!(form.status, FormStatus::Cancelled);
+    assert!(form.title.is_empty());
+    assert!(form.answers.is_empty());
+    assert!(form_action_for(&rig, &key).consumed_at.is_some());
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_id).await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == RUN_ABORTED_NOTICE)
+    );
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == CANCEL_REQUESTED_REPLY)
+    );
+    assert_no_form_backend_calls(&rig);
+
+    // Completed runs also clear form UI without replying or cancelling.
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.dialogue
+        .handle_server_event(&form_created_event(
+            "frm_done",
+            &session_id,
+            "Free text",
+            json!([form_field("q0", "Answer", None, json!([]), true)]),
+        ))
+        .await
+        .expect("form created");
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let key = form_cancel_key(&keyboard);
+    let message_id = form_action_for(&rig, &key).message_id.expect("msg id");
+    rig.complete_with_answer(&session_id, "done answer").await;
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    assert_eq!(form_pending(&rig, "frm_done").status, FormStatus::Cancelled);
+    assert!(form_action_for(&rig, &key).consumed_at.is_some());
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_id).await;
+    assert_no_form_backend_calls(&rig);
+}
+
+#[tokio::test]
+async fn form_cancel_button_calls_cancel_form_once_and_handles_failures_gracefully() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.dialogue
+        .handle_server_event(&form_created_event(
+            "frm_cancel",
+            &session_id,
+            "Cancel form",
+            json!([form_field(
+                "q0",
+                "Pick",
+                None,
+                form_options(&[("Alpha", "Alpha", None)]),
+                true,
+            )]),
+        ))
+        .await
+        .expect("form created");
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let key = form_cancel_key(&keyboard);
+    let message_id = form_action_for(&rig, &key).message_id.expect("msg id");
+
+    for (from_id, chat_id) in [(OTHER_CHAT_ID as u64, CHAT_ID), (OWNER_ID, OTHER_CHAT_ID)] {
+        let unauthorized = accepted_callback(CallbackAction::FormCancel, &key, from_id, chat_id);
+        rig.dialogue
+            .handle_callback(&unauthorized)
+            .await
+            .expect("unauthorized cancel");
+        assert_eq!(
+            rig.telegram
+                .answer_callback_requests()
+                .last()
+                .expect("answer")["text"],
+            json!(CALLBACK_UNAVAILABLE_REPLY)
+        );
+    }
+    assert_eq!(form_action_for(&rig, &key).consumed_at, None);
+    assert_eq!(form_pending(&rig, "frm_cancel").status, FormStatus::Active);
+    assert_no_form_backend_calls(&rig);
+
+    let busy_key = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    lock_store(&rig.store)
+        .create_pending_action(&pending_for(
+            busy_key,
+            OWNER_ID,
+            CHAT_ID,
+            &session_id,
+            "busy",
+            1,
+            9_999,
+        ))
+        .expect("busy");
+    let wrong_kind = accepted_callback(CallbackAction::FormCancel, busy_key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&wrong_kind)
+        .await
+        .expect("wrong kind");
+    assert_eq!(
+        lock_store(&rig.store)
+            .get_pending_action(busy_key)
+            .expect("busy")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    assert_eq!(form_action_for(&rig, &key).consumed_at, None);
+
+    let cancel = accepted_callback(CallbackAction::FormCancel, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue.handle_callback(&cancel).await.expect("cancel");
+    let cancels = rig.opencode.form_cancel_requests();
+    assert_eq!(cancels.len(), 1);
+    assert_eq!(
+        cancels[0].path(),
+        format!("/api/session/{session_id}/form/frm_cancel")
+    );
+    assert_eq!(
+        response_query_value(&cancels[0].target, "message").as_deref(),
+        Some(FORM_CANCEL_MESSAGE)
+    );
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_FORM_CANCELLED_REPLY)
+    );
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == FORM_CANCELLED_NOTICE)
+    );
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_id).await;
+    let form = form_pending(&rig, "frm_cancel");
+    assert_eq!(form.status, FormStatus::Cancelled);
+    assert!(form.title.is_empty());
+    assert!(form.fields.is_empty());
+    assert!(!form.form_id.is_empty());
+    assert!(
+        lock_store(&rig.store)
+            .list_unconsumed_form_actions()
+            .expect("actions")
+            .is_empty()
+    );
+    assert!(rig.opencode.form_reply_requests().is_empty());
+
+    rig.dialogue
+        .handle_callback(&cancel)
+        .await
+        .expect("double cancel");
+    assert_eq!(rig.opencode.form_cancel_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+
+    // Cancellation API failure: local state is still cleared, reported honestly,
+    // and never retried.
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.fail_form_cancel(500);
+    rig.dialogue
+        .handle_server_event(&form_created_event(
+            "frm_cancel_fail",
+            &session_id,
+            "Cancel failure",
+            json!([form_field(
+                "q0",
+                "Pick",
+                None,
+                form_options(&[("A", "A", None)]),
+                true
+            )]),
+        ))
+        .await
+        .expect("form created");
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let key = form_cancel_key(&keyboard);
+    let message_id = form_action_for(&rig, &key).message_id.expect("msg id");
+    let cancel = accepted_callback(CallbackAction::FormCancel, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&cancel)
+        .await
+        .expect("cancel failure");
+    assert_eq!(rig.opencode.form_cancel_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_FORM_CANCEL_FAILED_REPLY)
+    );
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == FORM_CANCEL_FAILED_NOTICE)
+    );
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_id).await;
+    assert_eq!(
+        form_pending(&rig, "frm_cancel_fail").status,
+        FormStatus::Cancelled
+    );
+    rig.dialogue
+        .handle_callback(&cancel)
+        .await
+        .expect("double cancel after failure");
+    assert_eq!(rig.opencode.form_cancel_requests().len(), 1);
+
+    // Already-settled 409 race is reported gracefully and cleaned locally.
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.fail_form_cancel(409);
+    rig.dialogue
+        .handle_server_event(&form_created_event(
+            "frm_cancel_race",
+            &session_id,
+            "Cancel race",
+            json!([form_field(
+                "q0",
+                "Pick",
+                None,
+                form_options(&[("A", "A", None)]),
+                true
+            )]),
+        ))
+        .await
+        .expect("form created");
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let key = form_cancel_key(&keyboard);
+    let cancel = accepted_callback(CallbackAction::FormCancel, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&cancel)
+        .await
+        .expect("cancel race");
+    assert_eq!(rig.opencode.form_cancel_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_FORM_ALREADY_SETTLED_REPLY)
+    );
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == FORM_ALREADY_SETTLED_NOTICE)
+    );
+    assert_eq!(
+        form_pending(&rig, "frm_cancel_race").status,
+        FormStatus::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn form_expiry_cancels_once_clears_state_and_rejects_late_callbacks() {
+    let rig = DialogueRig::with_ttl(1).await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.dialogue
+        .handle_server_event(&form_created_event(
+            "frm_expire",
+            &session_id,
+            "Expiring form",
+            json!([form_field(
+                "q0",
+                "Pick",
+                None,
+                form_options(&[("Alpha", "Alpha", None)]),
+                false,
+            )]),
+        ))
+        .await
+        .expect("form created");
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let key = form_cancel_key(&keyboard);
+    let message_id = form_action_for(&rig, &key).message_id.expect("msg id");
+
+    wait_for(Duration::from_secs(4), || {
+        rig.opencode.form_cancel_requests().len() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let cancels = rig.opencode.form_cancel_requests();
+    assert_eq!(cancels.len(), 1);
+    assert_eq!(
+        response_query_value(&cancels[0].target, "message").as_deref(),
+        Some(FORM_EXPIRED_CANCEL_MESSAGE)
+    );
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_id).await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == FORM_EXPIRED_NOTICE)
+    );
+    let form = form_pending(&rig, "frm_expire");
+    assert_eq!(form.status, FormStatus::Cancelled);
+    assert!(form.title.is_empty());
+    assert!(form.answers.is_empty());
+    assert!(form_action_for(&rig, &key).consumed_at.is_some());
+    assert!(rig.opencode.form_reply_requests().is_empty());
+
+    // Late option and cancel clicks never send a second request.
+    let late_option = accepted_form_option_callback(&key, 0, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&late_option)
+        .await
+        .expect("late option");
+    let late_cancel = accepted_callback(CallbackAction::FormCancel, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&late_cancel)
+        .await
+        .expect("late cancel");
+    assert_eq!(rig.opencode.form_cancel_requests().len(), 1);
+    assert!(rig.opencode.form_reply_requests().is_empty());
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn expired_form_option_callback_cancels_once_without_answering() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let key = "abababababababababababababababab";
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_secs() as i64;
+    lock_store(&rig.store)
+        .create_pending_form(&NewPendingForm {
+            form_id: "frm_stale".to_owned(),
+            session_id: session_id.clone(),
+            chat_id: CHAT_ID,
+            from_id: OWNER_ID,
+            title: "Stale form".to_owned(),
+            fields: vec![PendingFormField {
+                key: "q0".to_owned(),
+                title: "Pick".to_owned(),
+                description: None,
+                kind: "string".to_owned(),
+                options: vec![PendingFormOption {
+                    value: "Alpha".to_owned(),
+                    label: "Alpha".to_owned(),
+                    description: None,
+                }],
+                custom: false,
+            }],
+            created_at: now - 500,
+            expires_at: now - 100,
+        })
+        .expect("persisted form");
+    lock_store(&rig.store)
+        .create_pending_action(&NewPendingAction {
+            key: key.to_owned(),
+            kind: PENDING_ACTION_KIND_FORM_CHOICE.to_owned(),
+            chat_id: CHAT_ID,
+            from_id: OWNER_ID,
+            session_id: Some(session_id.clone()),
+            prompt_text: String::new(),
+            message_id: Some(555),
+            permission: None,
+            form_id: Some("frm_stale".to_owned()),
+            created_at: now - 500,
+            expires_at: now - 100,
+        })
+        .expect("persisted action");
+    let callback = accepted_form_option_callback(key, 0, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&callback)
+        .await
+        .expect("expired option");
+    assert_eq!(rig.opencode.form_cancel_requests().len(), 1);
+    assert_eq!(
+        response_query_value(&rig.opencode.form_cancel_requests()[0].target, "message").as_deref(),
+        Some(FORM_EXPIRED_CANCEL_MESSAGE)
+    );
+    assert!(rig.opencode.form_reply_requests().is_empty());
+    assert_eq!(
+        form_pending(&rig, "frm_stale").status,
+        FormStatus::Cancelled
+    );
+    assert_edit_removed_keyboard(&rig, CHAT_ID, 555).await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == FORM_EXPIRED_NOTICE)
+    );
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn reconcile_expires_persisted_form_resumes_prompt_and_cleans_submitting_form() {
+    // Expired persisted form cancels once.
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_secs() as i64;
+    let key = "acacacacacacacacacacacacacacacac";
+    lock_store(&rig.store)
+        .create_pending_form(&NewPendingForm {
+            form_id: "frm_reconcile_exp".to_owned(),
+            session_id: session_id.clone(),
+            chat_id: CHAT_ID,
+            from_id: OWNER_ID,
+            title: "Expired persisted".to_owned(),
+            fields: vec![PendingFormField {
+                key: "q0".to_owned(),
+                title: "Pick".to_owned(),
+                description: None,
+                kind: "string".to_owned(),
+                options: vec![PendingFormOption {
+                    value: "Alpha".to_owned(),
+                    label: "Alpha".to_owned(),
+                    description: None,
+                }],
+                custom: false,
+            }],
+            created_at: now - 500,
+            expires_at: now - 100,
+        })
+        .expect("persisted form");
+    lock_store(&rig.store)
+        .create_pending_action(&NewPendingAction {
+            key: key.to_owned(),
+            kind: PENDING_ACTION_KIND_FORM_CHOICE.to_owned(),
+            chat_id: CHAT_ID,
+            from_id: OWNER_ID,
+            session_id: Some(session_id.clone()),
+            prompt_text: String::new(),
+            message_id: Some(601),
+            permission: None,
+            form_id: Some("frm_reconcile_exp".to_owned()),
+            created_at: now - 500,
+            expires_at: now - 100,
+        })
+        .expect("persisted action");
+    rig.dialogue.reconcile().await.expect("reconcile");
+    assert_eq!(rig.opencode.form_cancel_requests().len(), 1);
+    assert_eq!(
+        response_query_value(&rig.opencode.form_cancel_requests()[0].target, "message").as_deref(),
+        Some(FORM_EXPIRED_CANCEL_MESSAGE)
+    );
+    assert_eq!(
+        form_pending(&rig, "frm_reconcile_exp").status,
+        FormStatus::Cancelled
+    );
+    assert_edit_removed_keyboard(&rig, CHAT_ID, 601).await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == FORM_EXPIRED_NOTICE)
+    );
+    rig.dialogue.reconcile().await.expect("second reconcile");
+    assert_eq!(rig.opencode.form_cancel_requests().len(), 1);
+
+    // Active persisted form with an undelivered prompt is resumed once.
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_secs() as i64;
+    let key = "adadadadadadadadadadadadadadadad";
+    lock_store(&rig.store)
+        .create_pending_form(&NewPendingForm {
+            form_id: "frm_reconcile_resume".to_owned(),
+            session_id: session_id.clone(),
+            chat_id: CHAT_ID,
+            from_id: OWNER_ID,
+            title: "Resume form".to_owned(),
+            fields: vec![PendingFormField {
+                key: "q0".to_owned(),
+                title: "Resume question".to_owned(),
+                description: None,
+                kind: "string".to_owned(),
+                options: vec![PendingFormOption {
+                    value: "Alpha".to_owned(),
+                    label: "Alpha".to_owned(),
+                    description: None,
+                }],
+                custom: false,
+            }],
+            created_at: now,
+            expires_at: now + 300,
+        })
+        .expect("persisted form");
+    lock_store(&rig.store)
+        .create_pending_action(&NewPendingAction {
+            key: key.to_owned(),
+            kind: PENDING_ACTION_KIND_FORM_CHOICE.to_owned(),
+            chat_id: CHAT_ID,
+            from_id: OWNER_ID,
+            session_id: Some(session_id.clone()),
+            prompt_text: String::new(),
+            message_id: None,
+            permission: None,
+            form_id: Some("frm_reconcile_resume".to_owned()),
+            created_at: now,
+            expires_at: now + 300,
+        })
+        .expect("persisted action");
+    rig.dialogue.reconcile().await.expect("reconcile resume");
+    assert_eq!(rig.telegram.keyboard_messages().len(), 1);
+    assert!(
+        form_action_for(&rig, key).message_id.is_some(),
+        "resumed prompt message id must be persisted"
+    );
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    assert_eq!(form_cancel_key(&keyboard), key);
+    assert_eq!(
+        rig.telegram.keyboard_messages()[0]["parse_mode"],
+        json!(FORMATTED_PARSE_MODE)
+    );
+    rig.dialogue.reconcile().await.expect("second reconcile");
+    assert_eq!(
+        rig.telegram.keyboard_messages().len(),
+        1,
+        "delivered prompt must not be resent"
+    );
+    assert_no_form_backend_calls(&rig);
+
+    // A form left in `submitting` after a crash is cleaned without resubmission.
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_secs() as i64;
+    let key = "aeaeaeaeaeaeaeaeaeaeaeaeaeaeaeae";
+    lock_store(&rig.store)
+        .create_pending_form(&NewPendingForm {
+            form_id: "frm_submitting".to_owned(),
+            session_id: session_id.clone(),
+            chat_id: CHAT_ID,
+            from_id: OWNER_ID,
+            title: "Submitting form".to_owned(),
+            fields: vec![PendingFormField {
+                key: "q0".to_owned(),
+                title: "Pick".to_owned(),
+                description: None,
+                kind: "string".to_owned(),
+                options: vec![PendingFormOption {
+                    value: "Alpha".to_owned(),
+                    label: "Alpha".to_owned(),
+                    description: None,
+                }],
+                custom: false,
+            }],
+            created_at: now,
+            expires_at: now + 300,
+        })
+        .expect("form");
+    lock_store(&rig.store)
+        .create_pending_action(&NewPendingAction {
+            key: key.to_owned(),
+            kind: PENDING_ACTION_KIND_FORM_CHOICE.to_owned(),
+            chat_id: CHAT_ID,
+            from_id: OWNER_ID,
+            session_id: Some(session_id.clone()),
+            prompt_text: String::new(),
+            message_id: Some(603),
+            permission: None,
+            form_id: Some("frm_submitting".to_owned()),
+            created_at: now,
+            expires_at: now + 300,
+        })
+        .expect("action");
+    lock_store(&rig.store)
+        .set_pending_form_message_id("frm_submitting", 603)
+        .expect("form message");
+    let submitted = lock_store(&rig.store)
+        .answer_form_option_by_key(
+            key,
+            OWNER_ID,
+            CHAT_ID,
+            0,
+            "afafafafafafafafafafafafafafafaf",
+            now + 300,
+            now,
+        )
+        .expect("claim submit");
+    assert!(matches!(
+        submitted,
+        ghost_link_store::FormOptionOutcome::Submit { .. }
+    ));
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    rig.dialogue
+        .reconcile()
+        .await
+        .expect("reconcile submitting");
+    assert_eq!(
+        form_pending(&rig, "frm_submitting").status,
+        FormStatus::Cancelled
+    );
+    assert_edit_removed_keyboard(&rig, CHAT_ID, 603).await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == FORM_SUBMITTING_RECONCILE_NOTICE)
+    );
+    assert_no_form_backend_calls(&rig);
+    rig.dialogue
+        .reconcile()
+        .await
+        .expect("second submitting reconcile");
+    assert_eq!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .filter(|text| *text == FORM_SUBMITTING_RECONCILE_NOTICE)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn form_replied_and_cancelled_events_clean_local_state_without_backend_calls() {
+    for (event_kind, form_id, expected_status) in [
+        ("replied", "frm_event_replied", FormStatus::Settled),
+        ("cancelled", "frm_event_cancelled", FormStatus::Cancelled),
+    ] {
+        let rig = DialogueRig::new().await;
+        rig.handle(1, Some("first")).await;
+        let session_id = rig.session().expect("session");
+        rig.dialogue
+            .handle_server_event(&form_created_event(
+                form_id,
+                &session_id,
+                "Event form",
+                json!([form_field(
+                    "q0",
+                    "Pick",
+                    None,
+                    form_options(&[("Alpha", "Alpha", None)]),
+                    true,
+                )]),
+            ))
+            .await
+            .expect("form created");
+        let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+        let key = form_cancel_key(&keyboard);
+        let message_id = form_action_for(&rig, &key).message_id.expect("msg id");
+        let event = if event_kind == "replied" {
+            form_replied_event(form_id, &session_id)
+        } else {
+            form_cancelled_event(form_id, &session_id)
+        };
+        rig.dialogue
+            .handle_server_event(&event)
+            .await
+            .expect("settlement event");
+        assert_no_form_backend_calls(&rig);
+        let form = form_pending(&rig, form_id);
+        assert_eq!(form.status, expected_status);
+        assert!(form.title.is_empty());
+        assert!(form.fields.is_empty());
+        assert!(form.answers.is_empty());
+        assert!(form_action_for(&rig, &key).consumed_at.is_some());
+        assert_edit_removed_keyboard(&rig, CHAT_ID, message_id).await;
+
+        // Duplicate and out-of-band events are safe.
+        rig.dialogue
+            .handle_server_event(&event)
+            .await
+            .expect("duplicate event");
+        let wrong_session = form_replied_event(form_id, "ses_other");
+        rig.dialogue
+            .handle_server_event(&wrong_session)
+            .await
+            .expect("wrong session event");
+        let out_of_band = form_cancelled_event("frm_unknown", &session_id);
+        rig.dialogue
+            .handle_server_event(&out_of_band)
+            .await
+            .expect("unknown form event");
+        let malformed: ServerEvent = serde_json::from_value(json!({
+            "id": "evt_bad_settle",
+            "type": "form.replied",
+            "data": { "unexpected": "sensitive answer" }
+        }))
+        .expect("parse malformed");
+        rig.dialogue
+            .handle_server_event(&malformed)
+            .await
+            .expect("malformed settlement event");
+        assert_no_form_backend_calls(&rig);
+
+        // Stale option/cancel callbacks are unavailable and never call backend.
+        let stale_option = accepted_form_option_callback(&key, 0, OWNER_ID, CHAT_ID);
+        rig.dialogue
+            .handle_callback(&stale_option)
+            .await
+            .expect("stale option");
+        let stale_cancel = accepted_callback(CallbackAction::FormCancel, &key, OWNER_ID, CHAT_ID);
+        rig.dialogue
+            .handle_callback(&stale_cancel)
+            .await
+            .expect("stale cancel");
+        assert_eq!(
+            rig.telegram
+                .answer_callback_requests()
+                .last()
+                .expect("answer")["text"],
+            json!(CALLBACK_UNAVAILABLE_REPLY)
+        );
+        assert_no_form_backend_calls(&rig);
+    }
+}
+
+#[tokio::test]
+async fn next_form_field_delivery_failure_cancels_form_fail_safe() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let fields = json!([
+        form_field(
+            "q0",
+            "First",
+            None,
+            form_options(&[("Alpha", "Alpha", None), ("Beta", "Beta", None)]),
+            false,
+        ),
+        form_field(
+            "q1",
+            "Second",
+            None,
+            form_options(&[("Gamma", "Gamma", None)]),
+            false,
+        ),
+    ]);
+    rig.dialogue
+        .handle_server_event(&form_created_event(
+            "frm_next_fail",
+            &session_id,
+            "Next failure form",
+            fields,
+        ))
+        .await
+        .expect("form created");
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let first_key = form_cancel_key(&keyboard);
+    let first_message = form_action_for(&rig, &first_key)
+        .message_id
+        .expect("msg id");
+    rig.telegram.fail_next_send(500, "next field send failed");
+    let callback = accepted_form_option_callback(&first_key, 0, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&callback)
+        .await
+        .expect("option with failed next field");
+
+    let cancels = rig.opencode.form_cancel_requests();
+    assert_eq!(cancels.len(), 1);
+    assert_eq!(
+        cancels[0].path(),
+        format!("/api/session/{session_id}/form/frm_next_fail")
+    );
+    assert_eq!(
+        response_query_value(&cancels[0].target, "message").as_deref(),
+        Some("Next form question could not be shown in Telegram")
+    );
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_FORM_NEXT_FIELD_FAILED_REPLY)
+    );
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == FORM_NEXT_FIELD_FAILED_CANCELLED_NOTICE)
+    );
+    assert_edit_removed_keyboard(&rig, CHAT_ID, first_message).await;
+    let form = form_pending(&rig, "frm_next_fail");
+    assert_eq!(form.status, FormStatus::Cancelled);
+    assert!(form.title.is_empty());
+    assert!(
+        lock_store(&rig.store)
+            .list_unconsumed_form_actions()
+            .expect("actions")
+            .is_empty()
+    );
+    assert!(rig.opencode.form_reply_requests().is_empty());
+    let successful = rig.telegram.successful_sent_messages();
+    assert_eq!(
+        successful
+            .iter()
+            .filter(|message| message.get("reply_markup").is_some())
+            .count(),
+        1,
+        "only the initial form keyboard was delivered"
+    );
+    for message in &successful {
+        let text = message["text"].as_str().unwrap_or_default();
+        assert!(!text.contains("Question 2 of 2"), "{text}");
+    }
 }

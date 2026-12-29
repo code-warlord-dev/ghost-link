@@ -2,10 +2,13 @@ use std::fs;
 
 use ghost_link_core::{Admission, ChatKind, MessageUpdate, RunStatus, admit_update};
 use ghost_link_store::{
-    InboxEntry, InboxStatus, NewInboxEntry, NewPendingAction, NewQueuedPrompt,
-    PENDING_ACTION_KIND_BUSY_CHOICE, PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM,
-    PENDING_ACTION_KIND_PERMISSION_CHOICE, PendingPermission, QueuedPrompt, RunRecord,
-    SCHEMA_VERSION, Store, StoreError, TakePendingAction, is_permission_action_kind,
+    FormCancelOutcome, FormOptionOutcome, FormStatus, FormTextOutcome, InboxEntry, InboxStatus,
+    NewInboxEntry, NewPendingAction, NewPendingForm, NewQueuedPrompt,
+    PENDING_ACTION_KIND_BUSY_CHOICE, PENDING_ACTION_KIND_FORM_CHOICE,
+    PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM, PENDING_ACTION_KIND_PERMISSION_CHOICE,
+    PendingFormField, PendingFormOption, PendingPermission, QueuedPrompt, RunRecord,
+    SCHEMA_VERSION, Store, StoreError, TakePendingAction, is_form_action_kind,
+    is_permission_action_kind,
 };
 use rusqlite::{Connection, params};
 use tempfile::tempdir;
@@ -69,7 +72,7 @@ fn in_memory_migration_creates_schema_and_user_version() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
 
     let mut statement = conn
         .prepare(
@@ -89,6 +92,7 @@ fn in_memory_migration_creates_schema_and_user_version() {
             "chat_state",
             "inbox",
             "pending_actions",
+            "pending_forms",
             "queued_prompts",
             "runs"
         ]
@@ -139,6 +143,7 @@ fn in_memory_migration_creates_schema_and_user_version() {
             "permission_action",
             "permission_resources",
             "permission_save",
+            "form_id",
         ]
     );
 
@@ -451,7 +456,8 @@ fn migrates_v1_database_in_place_preserving_inbox_rows() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
-    assert_eq!(version, 4);
+    assert_eq!(version, SCHEMA_VERSION);
+    assert_eq!(version, 5);
     let inbox_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM inbox", [], |row| row.get(0))
         .expect("count inbox rows");
@@ -962,6 +968,19 @@ CREATE UNIQUE INDEX runs_one_active_per_session
     WHERE status IN ('running','awaiting_input');
 ";
 
+const V4_SCHEMA: &str = r"
+ALTER TABLE pending_actions ADD COLUMN message_id INTEGER NULL;
+ALTER TABLE pending_actions ADD COLUMN permission_request_id TEXT NULL;
+ALTER TABLE pending_actions ADD COLUMN permission_action TEXT NULL;
+ALTER TABLE pending_actions ADD COLUMN permission_resources TEXT NULL;
+ALTER TABLE pending_actions ADD COLUMN permission_save TEXT NULL;
+CREATE INDEX pending_actions_permission_request
+    ON pending_actions(permission_request_id);
+CREATE UNIQUE INDEX pending_actions_one_active_permission
+    ON pending_actions(permission_request_id)
+    WHERE permission_request_id IS NOT NULL AND consumed_at IS NULL;
+";
+
 fn pending_action(key: &str, chat_id: i64, from_id: u64, expires_at: i64) -> NewPendingAction {
     NewPendingAction {
         key: key.to_owned(),
@@ -972,6 +991,7 @@ fn pending_action(key: &str, chat_id: i64, from_id: u64, expires_at: i64) -> New
         prompt_text: "sensitive pending prompt".to_owned(),
         message_id: None,
         permission: None,
+        form_id: None,
         created_at: 1_000,
         expires_at,
     }
@@ -997,6 +1017,7 @@ fn permission_choice_action(
             resources: vec!["printf 'sensitive permission command'".to_owned()],
             save: vec!["printf *".to_owned()],
         }),
+        form_id: None,
         created_at: 1_000,
         expires_at,
     }
@@ -1088,7 +1109,8 @@ fn migrates_v2_database_in_place_preserving_all_rows_and_adds_v3_tables() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
-    assert_eq!(version, 4);
+    assert_eq!(version, SCHEMA_VERSION);
+    assert_eq!(version, 5);
     let mut statement = conn
         .prepare(
             "SELECT name FROM sqlite_master
@@ -1519,7 +1541,8 @@ fn migrates_v3_database_in_place_preserving_busy_pending_actions_and_queued_prom
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
-    assert_eq!(version, 4);
+    assert_eq!(version, SCHEMA_VERSION);
+    assert_eq!(version, 5);
     let mut statement = conn
         .prepare(
             "SELECT name FROM sqlite_master
@@ -1691,6 +1714,7 @@ fn permission_pending_action_round_trips_redacts_and_enforces_context_and_unique
         prompt_text: String::new(),
         message_id: None,
         permission: new_action.permission.clone(),
+        form_id: new_action.form_id.clone(),
         created_at: 1_600,
         expires_at: 2_000,
     };
@@ -2246,4 +2270,1274 @@ fn claim_expired_permission_action_consumes_session_siblings_atomically() {
             .expect("busy claim")
             .is_none()
     );
+}
+
+const FORM_KEY_1: &str = "11111111111111111111111111111111";
+const FORM_KEY_2: &str = "22222222222222222222222222222222";
+const FORM_KEY_3: &str = "33333333333333333333333333333333";
+const FORM_KEY_4: &str = "44444444444444444444444444444444";
+
+fn form_action(
+    key: &str,
+    session_id: &str,
+    form_id: &str,
+    chat_id: i64,
+    from_id: u64,
+    created_at: i64,
+    expires_at: i64,
+) -> NewPendingAction {
+    NewPendingAction {
+        key: key.to_owned(),
+        kind: PENDING_ACTION_KIND_FORM_CHOICE.to_owned(),
+        chat_id,
+        from_id,
+        session_id: Some(session_id.to_owned()),
+        prompt_text: String::new(),
+        message_id: None,
+        permission: None,
+        form_id: Some(form_id.to_owned()),
+        created_at,
+        expires_at,
+    }
+}
+
+fn sample_form(form_id: &str, session_id: &str, expires_at: i64) -> NewPendingForm {
+    NewPendingForm {
+        form_id: form_id.to_owned(),
+        session_id: session_id.to_owned(),
+        chat_id: CHAT_ID,
+        from_id: ALLOWED_ID,
+        title: "Sensitive form title".to_owned(),
+        fields: vec![
+            PendingFormField {
+                key: "q0".to_owned(),
+                title: "Sensitive first question".to_owned(),
+                description: Some("Sensitive first description".to_owned()),
+                kind: "string".to_owned(),
+                options: vec![
+                    PendingFormOption {
+                        value: "Alpha".to_owned(),
+                        label: "Alpha label".to_owned(),
+                        description: Some("Sensitive option description".to_owned()),
+                    },
+                    PendingFormOption {
+                        value: "Beta".to_owned(),
+                        label: "Beta label".to_owned(),
+                        description: None,
+                    },
+                ],
+                custom: true,
+            },
+            PendingFormField {
+                key: "q1".to_owned(),
+                title: "Sensitive second question".to_owned(),
+                description: Some("Second free text prompt".to_owned()),
+                kind: "string".to_owned(),
+                options: Vec::new(),
+                custom: false,
+            },
+        ],
+        created_at: 1_000,
+        expires_at,
+    }
+}
+
+#[test]
+fn migrates_v4_database_in_place_preserving_permission_rows_and_adds_form_schema() {
+    const BUSY_KEY: &str = "ababababababababababababababab01";
+    const PERM_KEY: &str = "ababababababababababababababab02";
+    let dir = tempdir().expect("create tempdir");
+    let path = dir.path().join("ghost-link.db");
+    {
+        let conn = Connection::open(&path).expect("create v4 database");
+        conn.execute_batch(V3_SCHEMA).expect("apply v3 schema");
+        conn.execute_batch(V4_SCHEMA).expect("apply v4 migration");
+        conn.execute(
+            "INSERT INTO inbox (
+                 update_id, from_id, chat_id, message_text, message_date, status,
+                 received_at, updated_at
+             ) VALUES (10, ?1, ?2, 'legacy v4 text', ?3, 'done', 100, 110)",
+            params![
+                i64::try_from(ALLOWED_ID).expect("id fits"),
+                CHAT_ID,
+                MESSAGE_DATE
+            ],
+        )
+        .expect("insert inbox");
+        conn.execute(
+            "INSERT INTO pending_actions (
+                 key, kind, chat_id, from_id, session_id, prompt_text, created_at,
+                 expires_at, consumed_at, message_id, permission_request_id,
+                 permission_action, permission_resources, permission_save
+             ) VALUES (?1, 'busy_choice', ?2, ?3, 'ses_v4', 'legacy busy prompt',
+                       100, 500, NULL, 71, NULL, NULL, NULL, NULL)",
+            params![
+                BUSY_KEY,
+                CHAT_ID,
+                i64::try_from(ALLOWED_ID).expect("id fits")
+            ],
+        )
+        .expect("insert busy action");
+        conn.execute(
+            "INSERT INTO pending_actions (
+                 key, kind, chat_id, from_id, session_id, prompt_text, created_at,
+                 expires_at, consumed_at, message_id, permission_request_id,
+                 permission_action, permission_resources, permission_save
+             ) VALUES (?1, 'permission_choice', ?2, ?3, 'ses_v4', '',
+                       100, 500, NULL, 72, 'per_v4', 'shell',
+                       '[\"ls\"]', '[\"ls *\"]')",
+            params![
+                PERM_KEY,
+                CHAT_ID,
+                i64::try_from(ALLOWED_ID).expect("id fits")
+            ],
+        )
+        .expect("insert permission action");
+        conn.execute(
+            "INSERT INTO queued_prompts (
+                 chat_id, session_id, prompt_text, prompt_message_id, priority, created_at
+             ) VALUES (?1, 'ses_v4', 'legacy queued', 'msg_q_v4', 1, 120)",
+            [CHAT_ID],
+        )
+        .expect("insert queued prompt");
+        conn.pragma_update(None, "user_version", 4_i64)
+            .expect("set v4 user_version");
+    }
+
+    let store = Store::open(&path).expect("migrate v4 to v5");
+    let busy = store
+        .get_pending_action(BUSY_KEY)
+        .expect("busy lookup")
+        .expect("busy preserved");
+    assert_eq!(busy.kind, PENDING_ACTION_KIND_BUSY_CHOICE);
+    assert_eq!(busy.prompt_text, "legacy busy prompt");
+    assert_eq!(busy.message_id, Some(71));
+    assert_eq!(busy.form_id, None);
+    let permission = store
+        .get_pending_action(PERM_KEY)
+        .expect("permission lookup")
+        .expect("permission preserved");
+    assert_eq!(permission.kind, PENDING_ACTION_KIND_PERMISSION_CHOICE);
+    assert_eq!(permission.message_id, Some(72));
+    assert_eq!(permission.form_id, None);
+    let permission_context = permission.permission.expect("permission context preserved");
+    assert_eq!(permission_context.request_id, "per_v4");
+    assert_eq!(permission_context.resources, ["ls"]);
+    assert_eq!(permission_context.save, ["ls *"]);
+    assert_eq!(
+        store
+            .list_all()
+            .expect("inbox")
+            .iter()
+            .map(|entry| entry.text.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("legacy v4 text")]
+    );
+    assert_eq!(store.queued_prompt_count("ses_v4").expect("count"), 1);
+    assert_eq!(
+        store
+            .list_unconsumed_permission_actions()
+            .expect("permissions")
+            .len(),
+        1
+    );
+
+    let form = store
+        .create_pending_form(&sample_form("frm_v5", "ses_v4", 2_000))
+        .expect("create form on migrated schema");
+    assert_eq!(form.status, FormStatus::Active);
+    store
+        .create_pending_action(&form_action(
+            FORM_KEY_1, "ses_v4", "frm_v5", CHAT_ID, ALLOWED_ID, 1_000, 2_000,
+        ))
+        .expect("create form action on migrated schema");
+    assert_eq!(
+        store
+            .list_unconsumed_form_actions()
+            .expect("form actions")
+            .len(),
+        1
+    );
+
+    drop(store);
+    let conn = Connection::open(&path).expect("open migrated raw database");
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("read user_version");
+    assert_eq!(version, 5);
+    let mut statement = conn
+        .prepare(
+            "SELECT name FROM sqlite_master
+             WHERE type = 'index' AND name NOT LIKE 'sqlite_%'
+             ORDER BY name",
+        )
+        .expect("prepare index list");
+    let indexes: Vec<String> = statement
+        .query_map([], |row| row.get(0))
+        .expect("query index list")
+        .collect::<Result<_, _>>()
+        .expect("collect indexes");
+    for name in [
+        "pending_actions_one_active_form",
+        "pending_actions_form_id",
+        "pending_forms_session",
+        "pending_forms_expires_at",
+        "pending_actions_one_active_permission",
+    ] {
+        assert!(indexes.contains(&name.to_owned()), "missing index {name}");
+    }
+}
+
+#[test]
+fn form_pending_state_round_trips_redacts_and_enforces_validation_and_duplicates() {
+    let store = Store::open_in_memory().expect("open store");
+    let form = store
+        .create_pending_form(&sample_form("frm_1", "ses_a", 2_000))
+        .expect("create form");
+    assert_eq!(form.form_id, "frm_1");
+    assert_eq!(form.status, FormStatus::Active);
+    assert_eq!(form.current_field, 0);
+    assert!(form.answers.is_empty());
+    assert_eq!(form.fields.len(), 2);
+    assert_eq!(form.fields[0].options[0].value, "Alpha");
+
+    assert!(matches!(
+        store.create_pending_form(&sample_form("frm_1", "ses_a", 2_000)),
+        Err(StoreError::PendingFormExists)
+    ));
+    for invalid in [
+        {
+            let mut form = sample_form("frm_blank_id", "ses_a", 2_000);
+            form.form_id = "  ".to_owned();
+            form
+        },
+        {
+            let mut form = sample_form("frm_blank_session", "  ", 2_000);
+            form.session_id = "  ".to_owned();
+            form
+        },
+        {
+            let mut form = sample_form("frm_blank_key", "ses_a", 2_000);
+            form.fields[0].key = "  ".to_owned();
+            form
+        },
+        {
+            let mut form = sample_form("frm_dup_key", "ses_a", 2_000);
+            form.fields[1].key = "q0".to_owned();
+            form
+        },
+    ] {
+        assert!(
+            matches!(
+                store.create_pending_form(&invalid),
+                Err(StoreError::InvalidInput(_))
+            ),
+            "expected invalid input for {}",
+            invalid.form_id
+        );
+    }
+    assert!(matches!(
+        store.get_pending_form("   "),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert_eq!(store.get_pending_form("missing").expect("missing"), None);
+
+    let loaded = store
+        .get_pending_form("frm_1")
+        .expect("load")
+        .expect("exists");
+    assert_eq!(loaded, form);
+    let debug = format!("{loaded:?}");
+    assert!(debug.contains("[REDACTED]"), "{debug}");
+    for secret in [
+        "Sensitive form title",
+        "Sensitive first question",
+        "Sensitive first description",
+        "Alpha label",
+        "Sensitive option description",
+        "Second free text prompt",
+    ] {
+        assert!(!debug.contains(secret), "leaked {secret}: {debug}");
+    }
+    let new_form_debug = format!("{:?}", sample_form("frm_1", "ses_a", 2_000));
+    assert!(!new_form_debug.contains("Sensitive form title"));
+    let field_debug = format!("{:?}", form.fields[0]);
+    assert!(!field_debug.contains("Sensitive first question"));
+    assert!(!field_debug.contains("Sensitive option description"));
+    let option_debug = format!("{:?}", form.fields[0].options[0]);
+    assert!(!option_debug.contains("Alpha label"));
+    assert!(!option_debug.contains("Alpha"));
+
+    // Form pending actions require form context and form kind, and reject
+    // conflicting permission/prompt fields.
+    assert!(is_form_action_kind(PENDING_ACTION_KIND_FORM_CHOICE));
+    assert!(!is_form_action_kind(PENDING_ACTION_KIND_BUSY_CHOICE));
+    let mut missing_form = form_action(
+        FORM_KEY_1, "ses_a", "frm_1", CHAT_ID, ALLOWED_ID, 1_000, 2_000,
+    );
+    missing_form.form_id = None;
+    assert!(matches!(
+        store.create_pending_action(&missing_form),
+        Err(StoreError::InvalidInput(_))
+    ));
+    let mut with_permission = form_action(
+        FORM_KEY_1, "ses_a", "frm_1", CHAT_ID, ALLOWED_ID, 1_000, 2_000,
+    );
+    with_permission.permission = Some(PendingPermission {
+        request_id: "per".to_owned(),
+        action: "shell".to_owned(),
+        resources: vec!["ls".to_owned()],
+        save: vec!["ls *".to_owned()],
+    });
+    assert!(matches!(
+        store.create_pending_action(&with_permission),
+        Err(StoreError::InvalidInput(_))
+    ));
+    let mut with_prompt = form_action(
+        FORM_KEY_1, "ses_a", "frm_1", CHAT_ID, ALLOWED_ID, 1_000, 2_000,
+    );
+    with_prompt.prompt_text = "not allowed".to_owned();
+    assert!(matches!(
+        store.create_pending_action(&with_prompt),
+        Err(StoreError::InvalidInput(_))
+    ));
+    let mut busy_with_form = pending_action(FORM_KEY_1, CHAT_ID, ALLOWED_ID, 2_000);
+    busy_with_form.form_id = Some("frm_1".to_owned());
+    assert!(matches!(
+        store.create_pending_action(&busy_with_form),
+        Err(StoreError::InvalidInput(_))
+    ));
+    let mut permission_with_form = permission_choice_action(FORM_KEY_1, "ses_a", "per_1", 2_000);
+    permission_with_form.form_id = Some("frm_1".to_owned());
+    assert!(matches!(
+        store.create_pending_action(&permission_with_form),
+        Err(StoreError::InvalidInput(_))
+    ));
+
+    let action = store
+        .create_pending_action(&form_action(
+            FORM_KEY_1, "ses_a", "frm_1", CHAT_ID, ALLOWED_ID, 1_000, 2_000,
+        ))
+        .expect("create form action");
+    assert_eq!(action.form_id.as_deref(), Some("frm_1"));
+    assert_eq!(action.prompt_text, "");
+    assert_eq!(action.message_id, None);
+    let action_debug = format!("{action:?}");
+    assert!(!action_debug.contains(FORM_KEY_1), "{action_debug}");
+    assert!(action_debug.contains("[REDACTED]"));
+    assert!(
+        store
+            .set_pending_action_message_id(FORM_KEY_1, 88)
+            .expect("set message id")
+    );
+    assert_eq!(
+        store
+            .active_form_action("frm_1")
+            .expect("active form action")
+            .expect("exists")
+            .message_id,
+        Some(88)
+    );
+    // One active form action per form ID.
+    assert!(matches!(
+        store.create_pending_action(&form_action(
+            FORM_KEY_2, "ses_a", "frm_1", CHAT_ID, ALLOWED_ID, 1_001, 2_000,
+        )),
+        Err(StoreError::PendingActionExists)
+    ));
+    assert_eq!(store.list_active_forms().expect("list active").len(), 1);
+    assert_eq!(store.list_unconsumed_form_actions().expect("list").len(), 1);
+}
+
+#[test]
+fn form_option_answers_advance_accumulate_submit_once_and_enforce_binding() {
+    let store = Store::open_in_memory().expect("open store");
+    let form = sample_form("frm_opt", "ses_opt", 2_000);
+    store.create_pending_form(&form).expect("create form");
+    // Replace the second field with an option-only field for this test.
+    store
+        .create_pending_form(&NewPendingForm {
+            fields: vec![
+                form.fields[0].clone(),
+                PendingFormField {
+                    key: "q1".to_owned(),
+                    title: "Second option".to_owned(),
+                    description: None,
+                    kind: "string".to_owned(),
+                    options: vec![
+                        PendingFormOption {
+                            value: "Gamma".to_owned(),
+                            label: "Gamma".to_owned(),
+                            description: None,
+                        },
+                        PendingFormOption {
+                            value: "Delta".to_owned(),
+                            label: "Delta".to_owned(),
+                            description: None,
+                        },
+                    ],
+                    custom: false,
+                },
+            ],
+            ..form
+        })
+        .expect_err("duplicate form id");
+
+    let store = Store::open_in_memory().expect("fresh store");
+    let mut new_form = sample_form("frm_opt", "ses_opt", 2_000);
+    new_form.fields[1] = PendingFormField {
+        key: "q1".to_owned(),
+        title: "Second option".to_owned(),
+        description: None,
+        kind: "string".to_owned(),
+        options: vec![
+            PendingFormOption {
+                value: "Gamma".to_owned(),
+                label: "Gamma".to_owned(),
+                description: None,
+            },
+            PendingFormOption {
+                value: "Delta".to_owned(),
+                label: "Delta".to_owned(),
+                description: None,
+            },
+        ],
+        custom: false,
+    };
+    store.create_pending_form(&new_form).expect("create form");
+    store
+        .create_pending_action(&form_action(
+            FORM_KEY_1, "ses_opt", "frm_opt", CHAT_ID, ALLOWED_ID, 1_000, 2_000,
+        ))
+        .expect("first action");
+    store
+        .create_pending_action(&pending_action(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaab001",
+            CHAT_ID,
+            ALLOWED_ID,
+            2_000,
+        ))
+        .expect("busy action");
+
+    // Wrong kind, wrong user/chat, bad option index, and expiry never consume.
+    assert_eq!(
+        store
+            .answer_form_option_by_key(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaab001",
+                ALLOWED_ID,
+                CHAT_ID,
+                0,
+                FORM_KEY_2,
+                2_500,
+                1_500,
+            )
+            .expect("wrong kind"),
+        FormOptionOutcome::Unavailable
+    );
+    assert_eq!(
+        store
+            .get_pending_action("aaaaaaaaaaaaaaaaaaaaaaaaaaaab001")
+            .expect("busy")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    for (from_id, chat_id) in [(ALLOWED_ID + 1, CHAT_ID), (ALLOWED_ID, CHAT_ID + 1)] {
+        assert_eq!(
+            store
+                .answer_form_option_by_key(
+                    FORM_KEY_1, from_id, chat_id, 0, FORM_KEY_2, 2_500, 1_500,
+                )
+                .expect("wrong binding"),
+            FormOptionOutcome::Unavailable
+        );
+    }
+    assert_eq!(
+        store
+            .answer_form_option_by_key(
+                FORM_KEY_1, ALLOWED_ID, CHAT_ID, 99, FORM_KEY_2, 2_500, 1_500,
+            )
+            .expect("bad index"),
+        FormOptionOutcome::Unavailable
+    );
+    assert_eq!(
+        store
+            .answer_form_option_by_key(
+                FORM_KEY_1,
+                ALLOWED_ID,
+                CHAT_ID,
+                0,
+                FORM_KEY_2,
+                2_500,
+                2_000,
+            )
+            .expect("expired"),
+        FormOptionOutcome::Expired
+    );
+    assert_eq!(
+        store
+            .get_pending_action(FORM_KEY_1)
+            .expect("action")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+
+    let advanced = store
+        .answer_form_option_by_key(FORM_KEY_1, ALLOWED_ID, CHAT_ID, 1, FORM_KEY_2, 2_500, 1_500)
+        .expect("answer first field");
+    match advanced {
+        FormOptionOutcome::Advanced {
+            form,
+            consumed_actions,
+            next_action_key,
+        } => {
+            assert_eq!(form.current_field, 1);
+            assert_eq!(form.answers.get("q0"), Some(&serde_json::json!("Beta")));
+            assert_eq!(form.expires_at, 2_500);
+            assert_eq!(consumed_actions.len(), 1);
+            assert_eq!(consumed_actions[0].key, FORM_KEY_1);
+            assert_eq!(consumed_actions[0].consumed_at, Some(1_500));
+            assert_eq!(next_action_key, FORM_KEY_2);
+            let debug = format!("{form:?}");
+            assert!(!debug.contains("Beta"), "{debug}");
+            assert!(!debug.contains("secret"), "{debug}");
+        }
+        other => panic!("expected advanced, got {other:?}"),
+    }
+    assert!(matches!(
+        store
+            .answer_form_option_by_key(
+                FORM_KEY_1,
+                ALLOWED_ID,
+                CHAT_ID,
+                0,
+                FORM_KEY_3,
+                2_600,
+                1_600,
+            )
+            .expect("double click"),
+        FormOptionOutcome::Unavailable
+    ));
+    let next_action = store
+        .get_pending_action(FORM_KEY_2)
+        .expect("next action")
+        .expect("exists");
+    assert_eq!(next_action.kind, PENDING_ACTION_KIND_FORM_CHOICE);
+    assert_eq!(next_action.form_id.as_deref(), Some("frm_opt"));
+    assert_eq!(next_action.expires_at, 2_500);
+    assert_eq!(
+        store
+            .active_form_action("frm_opt")
+            .expect("active")
+            .expect("exists")
+            .key,
+        FORM_KEY_2
+    );
+    let persisted = store
+        .get_pending_form("frm_opt")
+        .expect("form")
+        .expect("exists");
+    assert_eq!(persisted.current_field, 1);
+    assert_eq!(
+        persisted.answers.get("q0"),
+        Some(&serde_json::json!("Beta"))
+    );
+
+    let submitted = store
+        .answer_form_option_by_key(FORM_KEY_2, ALLOWED_ID, CHAT_ID, 0, FORM_KEY_3, 2_600, 1_600)
+        .expect("submit");
+    match submitted {
+        FormOptionOutcome::Submit {
+            form,
+            consumed_actions,
+        } => {
+            assert_eq!(form.status, FormStatus::Submitting);
+            assert_eq!(form.answers.len(), 2);
+            assert_eq!(form.answers.get("q0"), Some(&serde_json::json!("Beta")));
+            assert_eq!(form.answers.get("q1"), Some(&serde_json::json!("Gamma")));
+            assert_eq!(consumed_actions.len(), 1);
+            assert_eq!(consumed_actions[0].key, FORM_KEY_2);
+            assert_eq!(consumed_actions[0].consumed_at, Some(1_600));
+        }
+        other => panic!("expected submit, got {other:?}"),
+    }
+    let stored = store
+        .get_pending_form("frm_opt")
+        .expect("form")
+        .expect("exists");
+    assert_eq!(stored.status, FormStatus::Submitting);
+    assert_eq!(stored.title, "");
+    assert!(stored.fields.is_empty());
+    assert!(stored.answers.is_empty());
+    assert_eq!(stored.settled_at, None);
+    assert!(store.list_active_forms().expect("active").is_empty());
+    assert_eq!(store.list_submitting_forms().expect("submitting").len(), 1);
+    assert!(
+        store
+            .list_unconsumed_form_actions()
+            .expect("active form actions")
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .answer_form_option_by_key(
+                FORM_KEY_2,
+                ALLOWED_ID,
+                CHAT_ID,
+                0,
+                FORM_KEY_3,
+                2_600,
+                1_700,
+            )
+            .expect("double submit"),
+        FormOptionOutcome::Unavailable
+    );
+    let finalized = store
+        .finalize_pending_form("frm_opt", true, 1_700)
+        .expect("finalize")
+        .expect("transitioned");
+    assert_eq!(finalized.forms.len(), 1);
+    assert_eq!(finalized.forms[0].status, FormStatus::Settled);
+    assert_eq!(finalized.forms[0].settled_at, Some(1_700));
+    assert!(finalized.actions.is_empty());
+    assert!(
+        store
+            .finalize_pending_form("frm_opt", true, 1_800)
+            .expect("duplicate finalize")
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .get_pending_form("frm_opt")
+            .expect("form")
+            .expect("exists")
+            .status,
+        FormStatus::Settled
+    );
+    assert_eq!(
+        store
+            .get_pending_action("aaaaaaaaaaaaaaaaaaaaaaaaaaaab001")
+            .expect("busy")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    assert!(matches!(
+        store.create_pending_form(&new_form),
+        Err(StoreError::PendingFormExists)
+    ));
+}
+
+#[test]
+fn form_text_answers_validate_binding_allow_free_text_and_submit_once() {
+    let store = Store::open_in_memory().expect("open store");
+    let new_form = NewPendingForm {
+        form_id: "frm_text".to_owned(),
+        session_id: "ses_text".to_owned(),
+        chat_id: CHAT_ID,
+        from_id: ALLOWED_ID,
+        title: "Mixed form".to_owned(),
+        fields: vec![
+            PendingFormField {
+                key: "q0".to_owned(),
+                title: "Custom with options".to_owned(),
+                description: None,
+                kind: "string".to_owned(),
+                options: vec![PendingFormOption {
+                    value: "Alpha".to_owned(),
+                    label: "Alpha".to_owned(),
+                    description: None,
+                }],
+                custom: true,
+            },
+            PendingFormField {
+                key: "q1".to_owned(),
+                title: "Empty options free text".to_owned(),
+                description: None,
+                kind: "string".to_owned(),
+                options: Vec::new(),
+                custom: false,
+            },
+            PendingFormField {
+                key: "q2".to_owned(),
+                title: "Option only".to_owned(),
+                description: None,
+                kind: "string".to_owned(),
+                options: vec![PendingFormOption {
+                    value: "Gamma".to_owned(),
+                    label: "Gamma".to_owned(),
+                    description: None,
+                }],
+                custom: false,
+            },
+        ],
+        created_at: 1_000,
+        expires_at: 2_000,
+    };
+    store.create_pending_form(&new_form).expect("create form");
+    store
+        .create_pending_action(&form_action(
+            FORM_KEY_1, "ses_text", "frm_text", CHAT_ID, ALLOWED_ID, 1_000, 2_000,
+        ))
+        .expect("action");
+    for (session_id, chat_id, from_id) in [
+        ("ses_other", CHAT_ID, ALLOWED_ID),
+        ("ses_text", CHAT_ID + 1, ALLOWED_ID),
+        ("ses_text", CHAT_ID, ALLOWED_ID + 1),
+    ] {
+        assert_eq!(
+            store
+                .answer_form_text(
+                    session_id,
+                    chat_id,
+                    from_id,
+                    "not routed",
+                    FORM_KEY_2,
+                    2_500,
+                    1_500,
+                )
+                .expect("wrong binding"),
+            FormTextOutcome::NoActiveForm
+        );
+    }
+    match store
+        .answer_form_text(
+            "ses_text",
+            CHAT_ID,
+            ALLOWED_ID,
+            "secret custom answer",
+            FORM_KEY_2,
+            2_500,
+            1_500,
+        )
+        .expect("text first field")
+    {
+        FormTextOutcome::Advanced {
+            form,
+            consumed_actions,
+            next_action_key,
+        } => {
+            assert_eq!(form.current_field, 1);
+            assert_eq!(form.expires_at, 2_500);
+            assert_eq!(
+                form.answers.get("q0"),
+                Some(&serde_json::json!("secret custom answer"))
+            );
+            assert_eq!(consumed_actions.len(), 1);
+            assert_eq!(consumed_actions[0].key, FORM_KEY_1);
+            assert_eq!(consumed_actions[0].consumed_at, Some(1_500));
+            assert_eq!(next_action_key, FORM_KEY_2);
+            let debug = format!("{form:?}");
+            assert!(!debug.contains("secret custom answer"), "{debug}");
+        }
+        other => panic!("expected advanced, got {other:?}"),
+    }
+    assert_eq!(
+        store
+            .active_form_action("frm_text")
+            .expect("active")
+            .expect("exists")
+            .key,
+        FORM_KEY_2
+    );
+    match store
+        .answer_form_text(
+            "ses_text",
+            CHAT_ID,
+            ALLOWED_ID,
+            "empty options answer",
+            FORM_KEY_3,
+            2_600,
+            1_600,
+        )
+        .expect("text second field")
+    {
+        FormTextOutcome::Advanced {
+            form,
+            consumed_actions,
+            next_action_key,
+        } => {
+            assert_eq!(form.current_field, 2);
+            assert_eq!(
+                form.answers.get("q1"),
+                Some(&serde_json::json!("empty options answer"))
+            );
+            assert_eq!(consumed_actions[0].key, FORM_KEY_2);
+            assert_eq!(next_action_key, FORM_KEY_3);
+        }
+        other => panic!("expected advanced second field, got {other:?}"),
+    }
+    assert_eq!(
+        store
+            .answer_form_text(
+                "ses_text",
+                CHAT_ID,
+                ALLOWED_ID,
+                "text on option-only field",
+                FORM_KEY_4,
+                2_700,
+                1_700,
+            )
+            .expect("option-only reminder"),
+        FormTextOutcome::OptionOnly {
+            form_id: "frm_text".to_owned()
+        }
+    );
+    assert_eq!(
+        store
+            .get_pending_action(FORM_KEY_3)
+            .expect("action")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    assert_eq!(
+        store
+            .get_pending_form("frm_text")
+            .expect("form")
+            .expect("exists")
+            .current_field,
+        2
+    );
+    match store
+        .answer_form_option_by_key(FORM_KEY_3, ALLOWED_ID, CHAT_ID, 0, FORM_KEY_4, 2_700, 1_700)
+        .expect("final option")
+    {
+        FormOptionOutcome::Submit {
+            form,
+            consumed_actions,
+        } => {
+            assert_eq!(form.status, FormStatus::Submitting);
+            assert_eq!(
+                form.answers.get("q0"),
+                Some(&serde_json::json!("secret custom answer"))
+            );
+            assert_eq!(
+                form.answers.get("q1"),
+                Some(&serde_json::json!("empty options answer"))
+            );
+            assert_eq!(form.answers.get("q2"), Some(&serde_json::json!("Gamma")));
+            assert_eq!(consumed_actions[0].key, FORM_KEY_3);
+        }
+        other => panic!("expected submit, got {other:?}"),
+    }
+    let stored = store
+        .get_pending_form("frm_text")
+        .expect("form")
+        .expect("exists");
+    assert_eq!(stored.status, FormStatus::Submitting);
+    assert_eq!(stored.title, "");
+    assert!(stored.fields.is_empty());
+    assert!(stored.answers.is_empty());
+    let finalized = store
+        .finalize_pending_form("frm_text", false, 1_800)
+        .expect("finalize failure")
+        .expect("transitioned");
+    assert_eq!(finalized.forms[0].status, FormStatus::Cancelled);
+    assert_eq!(
+        store
+            .get_pending_form("frm_text")
+            .expect("form")
+            .expect("exists")
+            .status,
+        FormStatus::Cancelled
+    );
+
+    // Expired forms report Expired without mutating state.
+    let expired_form = sample_form("frm_expired_text", "ses_expired_text", 2_000);
+    store
+        .create_pending_form(&expired_form)
+        .expect("expired form");
+    store
+        .create_pending_action(&form_action(
+            FORM_KEY_4,
+            "ses_expired_text",
+            "frm_expired_text",
+            CHAT_ID,
+            ALLOWED_ID,
+            1_000,
+            2_000,
+        ))
+        .expect("expired action");
+    assert_eq!(
+        store
+            .answer_form_text(
+                "ses_expired_text",
+                CHAT_ID,
+                ALLOWED_ID,
+                "too late",
+                "55555555555555555555555555555555",
+                3_000,
+                2_000,
+            )
+            .expect("expired text"),
+        FormTextOutcome::Expired {
+            form_id: "frm_expired_text".to_owned(),
+            session_id: "ses_expired_text".to_owned(),
+        }
+    );
+    assert_eq!(
+        store
+            .get_pending_action(FORM_KEY_4)
+            .expect("expired action")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+}
+
+#[test]
+fn form_cancel_expiry_and_key_claims_are_atomic_and_isolate_other_actions() {
+    let store = Store::open_in_memory().expect("open store");
+    let busy_key = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb01";
+    let perm_key = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb02";
+    store
+        .create_pending_action(&pending_action(busy_key, CHAT_ID, ALLOWED_ID, 9_999))
+        .expect("busy");
+    store
+        .create_pending_action(&permission_choice_action(
+            perm_key,
+            "ses_cancel",
+            "per_keep",
+            9_999,
+        ))
+        .expect("permission");
+
+    store
+        .create_pending_form(&sample_form("frm_cancel", "ses_cancel", 2_000))
+        .expect("form cancel");
+    store
+        .create_pending_action(&form_action(
+            FORM_KEY_1,
+            "ses_cancel",
+            "frm_cancel",
+            CHAT_ID,
+            ALLOWED_ID,
+            1_000,
+            2_000,
+        ))
+        .expect("action cancel");
+    store
+        .set_pending_action_message_id(FORM_KEY_1, 601)
+        .expect("message id");
+
+    assert_eq!(
+        store
+            .cancel_pending_form_by_key(FORM_KEY_1, ALLOWED_ID + 1, CHAT_ID, 1_500)
+            .expect("wrong user"),
+        FormCancelOutcome::Unavailable
+    );
+    assert_eq!(
+        store
+            .cancel_pending_form_by_key(busy_key, ALLOWED_ID, CHAT_ID, 1_500)
+            .expect("wrong kind"),
+        FormCancelOutcome::Unavailable
+    );
+    assert_eq!(
+        store
+            .cancel_pending_form_by_key(FORM_KEY_1, ALLOWED_ID, CHAT_ID, 2_000)
+            .expect("expired cancel"),
+        FormCancelOutcome::Expired
+    );
+    assert_eq!(
+        store
+            .get_pending_action(FORM_KEY_1)
+            .expect("action")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    let claimed = match store
+        .cancel_pending_form_by_key(FORM_KEY_1, ALLOWED_ID, CHAT_ID, 1_500)
+        .expect("cancel")
+    {
+        FormCancelOutcome::Claimed(claimed) => claimed,
+        other => panic!("expected claimed, got {other:?}"),
+    };
+    assert_eq!(claimed.form.status, FormStatus::Cancelled);
+    assert_eq!(claimed.form.settled_at, Some(1_500));
+    assert_eq!(claimed.form.title, "");
+    assert!(claimed.form.fields.is_empty());
+    assert!(claimed.form.answers.is_empty());
+    assert_eq!(claimed.actions.len(), 1);
+    assert_eq!(claimed.actions[0].key, FORM_KEY_1);
+    assert_eq!(claimed.actions[0].message_id, Some(601));
+    assert_eq!(claimed.actions[0].consumed_at, Some(1_500));
+    let stored = store
+        .get_pending_form("frm_cancel")
+        .expect("form")
+        .expect("exists");
+    assert_eq!(stored.status, FormStatus::Cancelled);
+    assert_eq!(stored.title, "");
+    assert!(matches!(
+        store.cancel_pending_form_by_key(FORM_KEY_1, ALLOWED_ID, CHAT_ID, 1_600),
+        Ok(FormCancelOutcome::Unavailable)
+    ));
+    assert!(
+        store
+            .claim_expired_form_action(FORM_KEY_1, 9_999)
+            .expect("expired after cancel")
+            .is_none()
+    );
+
+    // Expired action claim works once at the TTL boundary.
+    store
+        .create_pending_form(&sample_form("frm_expire", "ses_cancel", 2_000))
+        .expect("form expire");
+    store
+        .create_pending_action(&form_action(
+            FORM_KEY_2,
+            "ses_cancel",
+            "frm_expire",
+            CHAT_ID,
+            ALLOWED_ID,
+            1_000,
+            2_000,
+        ))
+        .expect("action expire");
+    store
+        .set_pending_action_message_id(FORM_KEY_2, 602)
+        .expect("message id expire");
+    assert!(
+        store
+            .claim_expired_form_action(FORM_KEY_2, 1_999)
+            .expect("not yet expired")
+            .is_none()
+    );
+    let expired = store
+        .claim_expired_form_action(FORM_KEY_2, 2_000)
+        .expect("claim expired")
+        .expect("claimed");
+    assert_eq!(expired.form.status, FormStatus::Cancelled);
+    assert_eq!(expired.form.settled_at, Some(2_000));
+    assert_eq!(expired.actions.len(), 1);
+    assert_eq!(expired.actions[0].key, FORM_KEY_2);
+    assert_eq!(expired.actions[0].message_id, Some(602));
+    assert!(
+        store
+            .claim_expired_form_action(FORM_KEY_2, 2_000)
+            .expect("second claim")
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .get_pending_action(FORM_KEY_2)
+            .expect("action")
+            .expect("exists")
+            .consumed_at,
+        Some(2_000)
+    );
+
+    // Expired form claim by ID handles forms with no action row.
+    store
+        .create_pending_form(&sample_form("frm_expire_id", "ses_cancel", 2_000))
+        .expect("form expire by id");
+    assert!(
+        store
+            .claim_expired_form("frm_expire_id", 1_999)
+            .expect("not expired")
+            .is_none()
+    );
+    let expired_by_id = store
+        .claim_expired_form("frm_expire_id", 2_000)
+        .expect("claim by id")
+        .expect("claimed");
+    assert_eq!(expired_by_id.form.status, FormStatus::Cancelled);
+    assert!(expired_by_id.actions.is_empty());
+    assert!(
+        store
+            .claim_expired_form("frm_expire_id", 2_001)
+            .expect("second claim by id")
+            .is_none()
+    );
+
+    // Fail-safe claim by form ID works once and consumes its action.
+    store
+        .create_pending_form(&sample_form("frm_failsafe", "ses_cancel", 3_000))
+        .expect("form failsafe");
+    store
+        .create_pending_action(&form_action(
+            FORM_KEY_3,
+            "ses_cancel",
+            "frm_failsafe",
+            CHAT_ID,
+            ALLOWED_ID,
+            1_000,
+            3_000,
+        ))
+        .expect("action failsafe");
+    let claimed = store
+        .claim_pending_form_for_cancel("frm_failsafe", 1_500)
+        .expect("claim failsafe")
+        .expect("claimed");
+    assert_eq!(claimed.form.status, FormStatus::Cancelled);
+    assert_eq!(claimed.actions.len(), 1);
+    assert_eq!(claimed.actions[0].key, FORM_KEY_3);
+    assert!(
+        store
+            .claim_pending_form_for_cancel("frm_failsafe", 1_600)
+            .expect("second failsafe")
+            .is_none()
+    );
+
+    // Busy and permission actions were never touched.
+    assert_eq!(
+        store
+            .get_pending_action(busy_key)
+            .expect("busy")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    assert_eq!(
+        store
+            .get_pending_action(perm_key)
+            .expect("permission")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    assert!(
+        store
+            .list_unconsumed_form_actions()
+            .expect("remaining form actions")
+            .is_empty()
+    );
+}
+
+#[test]
+fn form_event_and_session_invalidation_clear_only_form_state() {
+    let store = Store::open_in_memory().expect("open store");
+    let busy_s1 = "cccccccccccccccccccccccccccccc01";
+    let perm_s1 = "cccccccccccccccccccccccccccccc02";
+    store
+        .create_pending_action(&{
+            let mut action = pending_action(busy_s1, CHAT_ID, ALLOWED_ID, 9_999);
+            action.session_id = Some("ses_s1".to_owned());
+            action
+        })
+        .expect("busy s1");
+    store
+        .create_pending_action(&permission_choice_action(
+            perm_s1, "ses_s1", "per_keep", 9_999,
+        ))
+        .expect("perm s1");
+    store
+        .enqueue_prompt(&queued_prompt("ses_s1", "msg_q", "keep queued", 0, 100))
+        .expect("queue");
+    for (form_id, key, session) in [
+        ("frm_event", FORM_KEY_1, "ses_s1"),
+        ("frm_session", FORM_KEY_2, "ses_s2"),
+    ] {
+        store
+            .create_pending_form(&sample_form(form_id, session, 3_000))
+            .expect("form");
+        store
+            .create_pending_action(&form_action(
+                key, session, form_id, CHAT_ID, ALLOWED_ID, 1_000, 3_000,
+            ))
+            .expect("form action");
+    }
+
+    assert!(
+        store
+            .invalidate_pending_form_for_event("frm_event", "ses_wrong", true, 1_500)
+            .expect("wrong session")
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .get_pending_form("frm_event")
+            .expect("form")
+            .expect("exists")
+            .status,
+        FormStatus::Active
+    );
+    let event = store
+        .invalidate_pending_form_for_event("frm_event", "ses_s1", true, 1_500)
+        .expect("event invalidate")
+        .expect("changed");
+    assert_eq!(event.forms.len(), 1);
+    assert_eq!(event.forms[0].status, FormStatus::Settled);
+    assert_eq!(event.actions.len(), 1);
+    assert_eq!(event.actions[0].key, FORM_KEY_1);
+    assert_eq!(event.actions[0].consumed_at, Some(1_500));
+    assert!(
+        store
+            .invalidate_pending_form_for_event("frm_event", "ses_s1", true, 1_600)
+            .expect("duplicate event")
+            .is_none()
+    );
+    assert!(
+        store
+            .invalidate_pending_form_for_event("frm_missing", "ses_s1", false, 1_600)
+            .expect("unknown event")
+            .is_none()
+    );
+
+    // Session invalidation clears active/submitting forms and all unconsumed
+    // form actions in that session only.
+    store
+        .create_pending_form(&sample_form("frm_s1_c", "ses_s1", 3_000))
+        .expect("form s1 c");
+    store
+        .create_pending_action(&form_action(
+            FORM_KEY_3, "ses_s1", "frm_s1_c", CHAT_ID, ALLOWED_ID, 1_000, 3_000,
+        ))
+        .expect("form action s1 c");
+    store
+        .set_pending_action_message_id(FORM_KEY_3, 703)
+        .expect("message id c");
+    let invalidation = store
+        .invalidate_pending_forms_for_session("ses_s1", 2_000)
+        .expect("session invalidate");
+    assert_eq!(invalidation.forms.len(), 1);
+    assert_eq!(invalidation.forms[0].form_id, "frm_s1_c");
+    assert_eq!(invalidation.forms[0].status, FormStatus::Cancelled);
+    assert_eq!(invalidation.actions.len(), 1);
+    assert_eq!(invalidation.actions[0].key, FORM_KEY_3);
+    assert_eq!(invalidation.actions[0].message_id, Some(703));
+    let second = store
+        .invalidate_pending_forms_for_session("ses_s1", 2_100)
+        .expect("second session invalidate");
+    assert!(second.forms.is_empty());
+    assert!(second.actions.is_empty());
+    assert_eq!(
+        store
+            .get_pending_form("frm_session")
+            .expect("other session form")
+            .expect("exists")
+            .status,
+        FormStatus::Active
+    );
+    assert_eq!(
+        store
+            .get_pending_action(FORM_KEY_2)
+            .expect("other session action")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    assert_eq!(
+        store
+            .get_pending_action(busy_s1)
+            .expect("busy")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    assert_eq!(
+        store
+            .get_pending_action(perm_s1)
+            .expect("permission")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    assert_eq!(store.queued_prompt_count("ses_s1").expect("queue"), 1);
+    assert!(matches!(
+        store.invalidate_pending_forms_for_session("  ", 2_000),
+        Err(StoreError::InvalidInput(_))
+    ));
 }

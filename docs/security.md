@@ -77,6 +77,16 @@ Additional limits:
 - Permission actions are one-time, bound to `from.id`/chat, and expire by TTL with an automatic
   single `reject`; a reject clears sibling permission buttons in the session and stale inline
   keyboards are removed best-effort with `editMessageReplyMarkup`.
+- Form actions are one-time, bound to `from.id`/chat/session/form, and expire by TTL; option
+  callbacks carry only `fo:<key>:<index>` / `fc:<key>`, the key is one-time, and the option index is
+  validated against the stored current field. Full form content is rendered as escaped HTML or
+  sent as a document before any answer controls; delivery failure shows no controls and cancels
+  fail-safe once. Free-text answers are accepted only from the owner-bound chat for the active form
+  field that allows custom/empty-option input, option-only text receives a reminder instead of a
+  prompt, and form title/fields/options/answers/free text are never logged, are redacted in
+  `Debug`, and are cleared from SQLite on submit/cancel/expiry/settlement. Cancel, expiry,
+  `form.replied`/`form.cancelled` events, and run finalization clear local form actions and stale
+  keyboards; no form answer or cancellation is retried automatically after a failure.
 - Responses may duplicate after an ambiguous `sendMessage` timeout; actions and approvals must not.
 - Outbox retries respect Telegram `retry_after` on HTTP 429 and use backoff.
 
@@ -86,6 +96,7 @@ Additional limits:
 | --- | --- | --- |
 | A stranger finds the bot and sends `/start` or a prompt | I1, I2; silence and a content-free log entry | Telegram username discovery is out of scope; the bot must not advertise itself in groups. |
 | Forged, replayed, or double-clicked callback | I7; validate `from.id`; random key; single-use row update; TTL; kind check; keyboard removal after use | Inline keyboards are removed best-effort; if removal fails, TTL and the one-time row still reject reuse. |
+| Forged or replayed form callback, or plain text injected during a form | Ingress allowlist/private-chat admission; one-time TTL `form_choice` action bound to from/chat/session/form; option index validated against stored options; free text routed only to the owner-bound active field that allows it; option-only text becomes a reminder | Stale keyboards may remain visible if `editMessageReplyMarkup` fails, but consumed/expired actions reject reuse; form content/answers stay in SQLite only for the bounded TTL and are never logged. |
 | Owner's Telegram account is taken over | Telegram cloud password (2FA), `deny` rules for destructive commands, full-command confirmation, short TTL | Account compromise is treated as owner compromise within approved limits. |
 | Prompt injection from repository or web page | OS isolation (I3); OpenCode `ask`/`deny` rules (I4); explicit Telegram confirmation; rollback via worktree/snapshot | The user may still approve a malicious command after reading it; presentation must be clear and complete. |
 | Agent tries to read bot token, `~/.ssh`, or other projects | Separate OS users, file modes, ACLs or container mounts, sanitized environment, `external_directory` deny, `*.env`/`*.env.*` read deny, `git push` deny | Requires `isolation-check` on the real host; container/host misconfiguration can break the boundary. |
@@ -164,6 +175,13 @@ and live tool calls with test-only credentials and a mock provider; see the
   clears sibling permission actions/keyboards, expiry auto-rejects once, and stale keyboards are
   removed via `editMessageReplyMarkup`. Saved rules are project-scoped, listed by
   `GET /api/permission/saved`, and removable with `DELETE`.
+- Forms (spike §10): `POST /api/session/{id}/form/{formID}/reply` with `{"answer": {...}}` and
+  `DELETE /api/session/{id}/form/{formID}?message=...` return `204`; a second reply/cancel after
+  settlement returns `409 FormAlreadySettledError`. Phase 3.2 implements the Telegram form flow:
+  active-run-only `form.created`, full escaped content or document-before-controls, one-time TTL
+  option/Cancel actions, durable multi-field answers, free-text routing for allowing fields, one
+  `reply_form`/`cancel_form` per claimed form, expiry cancellation, and settlement-event cleanup;
+  fail-closed delivery failures and 409 races are handled without automatic retries.
 
 Command templates are convenience, not a boundary. Do not use `--auto`. Confirm that no
 auto-approval mode or environment variable silently bypasses the rules.

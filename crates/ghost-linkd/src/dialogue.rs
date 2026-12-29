@@ -21,14 +21,17 @@ use ghost_link_core::{
     AcceptedCallback, AcceptedUpdate, CallbackAction, Command, PermissionDecisionChoice, RunStatus,
 };
 use ghost_link_opencode::{
-    CreateSessionRequest, Delivery, OpencodeClient, PermissionDecision, PermissionRequest,
-    PromptRequest, ServerEvent, SessionLocation, SessionMessage, assistant_text,
-    decode_permission_asked, decode_permission_replied,
+    CreateSessionRequest, Delivery, FormInfo, OpencodeClient, OpencodeError, PermissionDecision,
+    PermissionRequest, PromptRequest, ServerEvent, SessionLocation, SessionMessage, assistant_text,
+    decode_form_cancelled, decode_form_created, decode_form_replied, decode_permission_asked,
+    decode_permission_replied,
 };
 use ghost_link_store::{
-    NewPendingAction, NewQueuedPrompt, PENDING_ACTION_KIND_BUSY_CHOICE,
-    PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM, PENDING_ACTION_KIND_PERMISSION_CHOICE,
-    PendingAction, PendingPermission, QueuedPrompt, RunRecord, Store, StoreError,
+    ClaimedForm, FormCancelOutcome, FormInvalidation, FormOptionOutcome, FormTextOutcome,
+    NewPendingAction, NewPendingForm, NewQueuedPrompt, PENDING_ACTION_KIND_BUSY_CHOICE,
+    PENDING_ACTION_KIND_FORM_CHOICE, PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM,
+    PENDING_ACTION_KIND_PERMISSION_CHOICE, PendingAction, PendingForm, PendingFormField,
+    PendingFormOption, PendingPermission, QueuedPrompt, RunRecord, Store, StoreError,
     TakePendingAction,
 };
 use ghost_link_tg::{InlineButton, TelegramClient, TelegramError};
@@ -61,6 +64,8 @@ pub const RESPONSE_DOCUMENT_CAPTION: &str =
 pub const FORMATTED_PARSE_MODE: &str = "HTML";
 /// Safe HTML message budget in UTF-16 code units for permission descriptions.
 pub const PERMISSION_SAFE_MESSAGE_UTF16_UNITS: usize = 3500;
+/// Safe HTML message budget in UTF-16 code units for form descriptions.
+pub const FORM_SAFE_MESSAGE_UTF16_UNITS: usize = 3500;
 /// Label of the Once permission button.
 pub const PERMISSION_ONCE_BUTTON_TEXT: &str = "Once";
 /// Label of the Always permission button.
@@ -117,10 +122,75 @@ pub const PERMISSION_RULE_DOCUMENT_FAILED_DENIED_NOTICE: &str =
 pub const PERMISSION_RULE_DELIVERY_FAILED_DENIED_NOTICE: &str =
     "Could not show the Always confirmation; the permission request was denied for safety.";
 
+/// Label of the Cancel button shown on form prompts.
+pub const FORM_CANCEL_BUTTON_TEXT: &str = "Cancel";
+/// Cancellation message sent to OpenCode from the Telegram Cancel button.
+pub const FORM_CANCEL_MESSAGE: &str = "Cancelled from Telegram";
+/// Cancellation message sent to OpenCode when a form expires in Telegram.
+pub const FORM_EXPIRED_CANCEL_MESSAGE: &str = "Form expired in Telegram";
+/// Cancellation message sent to OpenCode after the initial form could not be delivered.
+pub const FORM_DELIVERY_FAILED_CANCEL_MESSAGE: &str = "Form could not be shown in Telegram";
+/// Cancellation message sent to OpenCode after a next-field prompt could not be delivered.
+pub const FORM_NEXT_FIELD_FAILED_CANCEL_MESSAGE: &str =
+    "Next form question could not be shown in Telegram";
+/// Filename prefix for long form request documents.
+pub const FORM_REQUEST_DOCUMENT_PREFIX: &str = "form-request-";
+/// Caption for a long form request document.
+pub const FORM_REQUEST_DOCUMENT_CAPTION: &str =
+    "The full form is attached. Answer the current question below.";
+/// Callback answer when a form option was recorded and the next field shown.
+pub const CALLBACK_FORM_OPTION_RECORDED_REPLY: &str = "Answer recorded.";
+/// Callback answer when the complete form answer was submitted.
+pub const CALLBACK_FORM_SUBMITTED_REPLY: &str = "Answer submitted.";
+/// Callback answer when the form answer could not be delivered to OpenCode.
+pub const CALLBACK_FORM_SUBMIT_FAILED_REPLY: &str = "Could not submit the form answer to OpenCode.";
+/// Callback answer when the form was cancelled and cancellation was delivered.
+pub const CALLBACK_FORM_CANCELLED_REPLY: &str = "Form cancelled.";
+/// Callback answer when the form was already settled in OpenCode.
+pub const CALLBACK_FORM_ALREADY_SETTLED_REPLY: &str = "The form was already settled.";
+/// Callback answer when local cancellation succeeded but OpenCode did not confirm it.
+pub const CALLBACK_FORM_CANCEL_FAILED_REPLY: &str =
+    "The form was closed locally, but OpenCode did not confirm the cancellation.";
+/// Callback answer when the next field prompt could not be shown and the form was cancelled.
+pub const CALLBACK_FORM_NEXT_FIELD_FAILED_REPLY: &str =
+    "Could not show the next form question; the form was cancelled.";
+/// Chat notice when the full form document could not be delivered.
+pub const FORM_REQUEST_DOCUMENT_FAILED_CANCELLED_NOTICE: &str =
+    "Could not deliver the full form; it was cancelled for safety.";
+/// Chat notice when the form controls could not be delivered.
+pub const FORM_REQUEST_CONTROLS_FAILED_CANCELLED_NOTICE: &str =
+    "Could not show the form controls; the form was cancelled for safety.";
+/// Chat notice when the next form field prompt could not be delivered.
+pub const FORM_NEXT_FIELD_FAILED_CANCELLED_NOTICE: &str =
+    "Could not show the next form question; the form was cancelled.";
+/// Chat notice when a form expires and is cancelled.
+pub const FORM_EXPIRED_NOTICE: &str = "Form request expired and was cancelled.";
+/// Chat notice when a form expires but OpenCode did not confirm cancellation.
+pub const FORM_EXPIRED_CANCEL_FAILED_NOTICE: &str =
+    "Form request expired; OpenCode did not confirm the cancellation.";
+/// Chat notice after a form answer is submitted successfully.
+pub const FORM_ANSWER_SUBMITTED_NOTICE: &str = "Form answer submitted.";
+/// Chat notice after a form answer submission fails (no retry).
+pub const FORM_SUBMIT_FAILED_NOTICE: &str =
+    "Could not submit the form answer to OpenCode. It was not retried automatically.";
+/// Chat notice when a form was cancelled from Telegram.
+pub const FORM_CANCELLED_NOTICE: &str = "Form cancelled.";
+/// Chat notice when a form was already settled in OpenCode before cancellation.
+pub const FORM_ALREADY_SETTLED_NOTICE: &str = "The form was already settled in OpenCode.";
+/// Chat notice when local cancellation succeeded but OpenCode did not confirm it.
+pub const FORM_CANCEL_FAILED_NOTICE: &str =
+    "The form was closed locally, but OpenCode did not confirm the cancellation.";
+/// Chat reminder when plain text is sent to an option-only form field.
+pub const FORM_OPTION_ONLY_REMINDER: &str =
+    "This question requires choosing an option button or Cancel. Reply with an option.";
+/// Chat notice when reconciliation cleans a form interrupted during submission.
+pub const FORM_SUBMITTING_RECONCILE_NOTICE: &str =
+    "A form answer could not be confirmed after restart; it was not resubmitted automatically.";
+
 /// Static greeting for `/start`.
 pub const START_REPLY: &str = "GhostLink is running. Use /help to see available commands.";
 /// Static help text for `/help`.
-pub const HELP_REPLY: &str = "/start — show greeting\n/help — show this help\n/new — start a new OpenCode session\n/status — show GhostLink status\n/cancel — interrupt the active run (/stop alias)\nSend any text to prompt the current session.";
+pub const HELP_REPLY: &str = "/start — show greeting\n/help — show this help\n/new — start a new OpenCode session\n/status — show GhostLink status\n/cancel — interrupt the active run (/stop alias)\nSend any text to prompt the current session or answer a free-text form question; use option buttons or Cancel on form questions.";
 /// Confirmation after `/new` creates and stores a session.
 pub const NEW_SESSION_REPLY: &str = "New OpenCode session created.";
 /// Reply when `/new` is requested while the current session has an active run.
@@ -258,7 +328,10 @@ impl Dialogue {
     /// Commands and plain text are processed in order on the poller task. A
     /// successful prompt call produces no immediate reply; the final answer is
     /// delivered by the SSE/reconciliation path.
-    pub async fn handle_update(&self, accepted: &AcceptedUpdate) -> Result<(), RuntimeError> {
+    pub async fn handle_update(
+        self: &Arc<Self>,
+        accepted: &AcceptedUpdate,
+    ) -> Result<(), RuntimeError> {
         let chat_id = accepted.chat_id();
         match accepted.command() {
             Some(Command::Start) => self.reply(chat_id, START_REPLY).await,
@@ -438,13 +511,81 @@ impl Dialogue {
         self.reply(chat_id, &text).await
     }
 
-    async fn handle_plain_text(&self, accepted: &AcceptedUpdate) -> Result<(), RuntimeError> {
+    async fn handle_plain_text(
+        self: &Arc<Self>,
+        accepted: &AcceptedUpdate,
+    ) -> Result<(), RuntimeError> {
         let chat_id = accepted.chat_id();
         let Some(text) = accepted.text().filter(|text| !text.trim().is_empty()) else {
             return self.reply(chat_id, ONLY_TEXT_SUPPORTED_REPLY).await;
         };
 
         let existing_session = { lock_store(&self.store).get_session(chat_id)? };
+        if let Some(session_id) = existing_session.as_deref()
+            && !text.trim_start().starts_with('/')
+        {
+            let now = unix_now();
+            let next_key = Uuid::new_v4().simple().to_string();
+            let next_expires_at = now.saturating_add(self.confirmation_ttl_secs);
+            let outcome = {
+                let store = lock_store(&self.store);
+                store.answer_form_text(
+                    session_id,
+                    chat_id,
+                    accepted.from_id(),
+                    text,
+                    &next_key,
+                    next_expires_at,
+                    now,
+                )?
+            };
+            match outcome {
+                FormTextOutcome::NoActiveForm => {}
+                FormTextOutcome::OptionOnly { form_id } => {
+                    tracing::debug!(
+                        chat_id,
+                        session_id,
+                        form_id = %form_id,
+                        "text reply for option-only form field ignored; reminder sent"
+                    );
+                    return self.reply(chat_id, FORM_OPTION_ONLY_REMINDER).await;
+                }
+                FormTextOutcome::Expired { form_id, .. } => {
+                    tracing::info!(
+                        chat_id,
+                        session_id,
+                        form_id = %form_id,
+                        "text arrived for an expired form; expiring it"
+                    );
+                    self.expire_form_by_id_best_effort(&form_id).await;
+                    return Ok(());
+                }
+                FormTextOutcome::Advanced {
+                    form,
+                    consumed_actions,
+                    next_action_key,
+                } => {
+                    let sent = self
+                        .handle_form_advanced(form, consumed_actions, next_action_key, now)
+                        .await?;
+                    tracing::info!(
+                        chat_id,
+                        form_advanced = sent,
+                        "plain text routed to form answer"
+                    );
+                    return Ok(());
+                }
+                FormTextOutcome::Submit {
+                    form,
+                    consumed_actions,
+                } => {
+                    self.handle_form_submit(form, consumed_actions, now).await?;
+                    tracing::info!(chat_id, "plain text completed form answer");
+                    return Ok(());
+                }
+            }
+        }
+
         let session = match existing_session {
             Some(session) => session,
             None => match self.ensure_new_session(chat_id).await? {
@@ -542,6 +683,7 @@ impl Dialogue {
             prompt_text: text.to_owned(),
             message_id: None,
             permission: None,
+            form_id: None,
             created_at: now,
             expires_at: now.saturating_add(self.confirmation_ttl_secs),
         };
@@ -601,6 +743,9 @@ impl Dialogue {
     ) -> Result<(), RuntimeError> {
         let accepted = accepted.borrow();
         let now = unix_now();
+        if accepted.action().is_form() {
+            return self.handle_form_callback(accepted, now).await;
+        }
         let Some(expected_kind) = expected_kind_for_callback(accepted.action()) else {
             tracing::warn!(
                 chat_id = accepted.chat_id(),
@@ -987,6 +1132,7 @@ impl Dialogue {
             prompt_text: String::new(),
             message_id: None,
             permission: Some(permission.clone()),
+            form_id: None,
             created_at: now,
             expires_at: now.saturating_add(self.confirmation_ttl_secs),
         };
@@ -1595,6 +1741,7 @@ impl Dialogue {
                 resources: request.resources.clone(),
                 save: request.save.clone(),
             }),
+            form_id: None,
             created_at: now,
             expires_at,
         };
@@ -1731,6 +1878,1076 @@ impl Dialogue {
             "permission.replied event cleaned local actions"
         );
         Ok(())
+    }
+
+    async fn handle_form_callback(
+        self: &Arc<Self>,
+        accepted: &AcceptedCallback,
+        now: i64,
+    ) -> Result<(), RuntimeError> {
+        match accepted.action() {
+            CallbackAction::FormOption => self.handle_form_option_callback(accepted, now).await,
+            CallbackAction::FormCancel => self.handle_form_cancel_callback(accepted, now).await,
+            other => {
+                tracing::warn!(
+                    chat_id = accepted.chat_id(),
+                    action = ?other,
+                    "non-form callback action reached form handler; ignoring"
+                );
+                self.answer_callback_best_effort(
+                    accepted.callback_query_id(),
+                    CALLBACK_UNAVAILABLE_REPLY,
+                )
+                .await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn handle_form_option_callback(
+        self: &Arc<Self>,
+        accepted: &AcceptedCallback,
+        now: i64,
+    ) -> Result<(), RuntimeError> {
+        let Some(option_index) = accepted.option_index() else {
+            tracing::warn!(
+                chat_id = accepted.chat_id(),
+                "form option callback has no option index; ignoring"
+            );
+            self.answer_callback_best_effort(
+                accepted.callback_query_id(),
+                CALLBACK_UNAVAILABLE_REPLY,
+            )
+            .await;
+            return Ok(());
+        };
+        let next_key = Uuid::new_v4().simple().to_string();
+        let next_expires_at = now.saturating_add(self.confirmation_ttl_secs);
+        let outcome = {
+            let store = lock_store(&self.store);
+            store.answer_form_option_by_key(
+                accepted.key(),
+                accepted.from_id(),
+                accepted.chat_id(),
+                option_index,
+                &next_key,
+                next_expires_at,
+                now,
+            )?
+        };
+        match outcome {
+            FormOptionOutcome::Unavailable => {
+                tracing::debug!(
+                    chat_id = accepted.chat_id(),
+                    "form option callback unavailable"
+                );
+                self.answer_callback_best_effort(
+                    accepted.callback_query_id(),
+                    CALLBACK_UNAVAILABLE_REPLY,
+                )
+                .await;
+                Ok(())
+            }
+            FormOptionOutcome::Expired => {
+                tracing::info!(chat_id = accepted.chat_id(), "form option callback expired");
+                self.expire_form_action_best_effort(accepted.key()).await;
+                self.answer_callback_best_effort(
+                    accepted.callback_query_id(),
+                    CALLBACK_UNAVAILABLE_REPLY,
+                )
+                .await;
+                Ok(())
+            }
+            FormOptionOutcome::Advanced {
+                form,
+                consumed_actions,
+                next_action_key,
+            } => {
+                self.clear_callback_keyboard_if_needed(accepted, &consumed_actions)
+                    .await;
+                let sent = self
+                    .handle_form_advanced(form, consumed_actions, next_action_key, now)
+                    .await?;
+                let reply = if sent {
+                    CALLBACK_FORM_OPTION_RECORDED_REPLY
+                } else {
+                    CALLBACK_FORM_NEXT_FIELD_FAILED_REPLY
+                };
+                self.answer_callback_best_effort(accepted.callback_query_id(), reply)
+                    .await;
+                Ok(())
+            }
+            FormOptionOutcome::Submit {
+                form,
+                consumed_actions,
+            } => {
+                self.clear_callback_keyboard_if_needed(accepted, &consumed_actions)
+                    .await;
+                let delivered = self.handle_form_submit(form, consumed_actions, now).await?;
+                let reply = if delivered {
+                    CALLBACK_FORM_SUBMITTED_REPLY
+                } else {
+                    CALLBACK_FORM_SUBMIT_FAILED_REPLY
+                };
+                self.answer_callback_best_effort(accepted.callback_query_id(), reply)
+                    .await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn handle_form_cancel_callback(
+        self: &Arc<Self>,
+        accepted: &AcceptedCallback,
+        now: i64,
+    ) -> Result<(), RuntimeError> {
+        let outcome = {
+            let store = lock_store(&self.store);
+            store.cancel_pending_form_by_key(
+                accepted.key(),
+                accepted.from_id(),
+                accepted.chat_id(),
+                now,
+            )?
+        };
+        match outcome {
+            FormCancelOutcome::Unavailable => {
+                tracing::debug!(
+                    chat_id = accepted.chat_id(),
+                    "form cancel callback unavailable"
+                );
+                self.answer_callback_best_effort(
+                    accepted.callback_query_id(),
+                    CALLBACK_UNAVAILABLE_REPLY,
+                )
+                .await;
+                Ok(())
+            }
+            FormCancelOutcome::Expired => {
+                tracing::info!(chat_id = accepted.chat_id(), "form cancel callback expired");
+                self.expire_form_action_best_effort(accepted.key()).await;
+                self.answer_callback_best_effort(
+                    accepted.callback_query_id(),
+                    CALLBACK_UNAVAILABLE_REPLY,
+                )
+                .await;
+                Ok(())
+            }
+            FormCancelOutcome::Claimed(claimed) => {
+                self.abort_expiry_tasks_for_actions(&claimed.actions);
+                self.clear_keyboards_for_forms(
+                    std::slice::from_ref(&claimed.form),
+                    &claimed.actions,
+                )
+                .await;
+                self.clear_callback_keyboard_if_needed(accepted, &claimed.actions)
+                    .await;
+                let api = self
+                    .cancel_form_api(
+                        &claimed.form.session_id,
+                        &claimed.form.form_id,
+                        FORM_CANCEL_MESSAGE,
+                        "form cancel callback",
+                    )
+                    .await;
+                let (reply, notice) = match api {
+                    FormCancelApiOutcome::Cancelled => {
+                        (CALLBACK_FORM_CANCELLED_REPLY, FORM_CANCELLED_NOTICE)
+                    }
+                    FormCancelApiOutcome::AlreadySettled => (
+                        CALLBACK_FORM_ALREADY_SETTLED_REPLY,
+                        FORM_ALREADY_SETTLED_NOTICE,
+                    ),
+                    FormCancelApiOutcome::Failed => {
+                        (CALLBACK_FORM_CANCEL_FAILED_REPLY, FORM_CANCEL_FAILED_NOTICE)
+                    }
+                };
+                tracing::info!(
+                    chat_id = claimed.form.chat_id,
+                    session_id = %claimed.form.session_id,
+                    form_id = %claimed.form.form_id,
+                    api = api.as_str(),
+                    actions_cleared = claimed.actions.len(),
+                    "form cancelled from callback"
+                );
+                self.answer_callback_best_effort(accepted.callback_query_id(), reply)
+                    .await;
+                self.send_notice_best_effort(claimed.form.chat_id, notice)
+                    .await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn clear_callback_keyboard_if_needed(
+        &self,
+        accepted: &AcceptedCallback,
+        consumed_actions: &[PendingAction],
+    ) {
+        if let Some(message_id) = accepted.message_id()
+            && !consumed_actions
+                .iter()
+                .any(|action| action.message_id.is_some())
+        {
+            self.clear_keyboard_best_effort(accepted.chat_id(), Some(message_id))
+                .await;
+        }
+    }
+
+    async fn handle_form_advanced(
+        self: &Arc<Self>,
+        form: PendingForm,
+        consumed_actions: Vec<PendingAction>,
+        next_action_key: String,
+        _now: i64,
+    ) -> Result<bool, RuntimeError> {
+        self.abort_expiry_tasks_for_actions(&consumed_actions);
+        self.clear_keyboards_for_actions(&consumed_actions).await;
+        self.schedule_form_expiry(&next_action_key, form.expires_at);
+        let buttons = match build_form_keyboard(&form, &next_action_key) {
+            Ok(buttons) => buttons,
+            Err(error) => {
+                tracing::warn!(
+                    chat_id = form.chat_id,
+                    session_id = %form.session_id,
+                    form_id = %form.form_id,
+                    error = %error,
+                    "failed to build next form keyboard; cancelling form"
+                );
+                self.abort_expiry_task(&next_action_key);
+                self.fail_safe_cancel_form(
+                    form.chat_id,
+                    &form.form_id,
+                    FORM_NEXT_FIELD_FAILED_CANCEL_MESSAGE,
+                    FORM_NEXT_FIELD_FAILED_CANCELLED_NOTICE,
+                )
+                .await;
+                return Ok(false);
+            }
+        };
+        let prompt = render_form_field_prompt(&form);
+        let html = if form_message_too_long(&prompt) {
+            form_document_controls_prompt(&form)
+        } else {
+            prompt.html
+        };
+        match self
+            .send_form_controls(
+                form.chat_id,
+                &form.form_id,
+                &html,
+                &buttons,
+                &next_action_key,
+            )
+            .await
+        {
+            Ok(_) => {
+                tracing::info!(
+                    chat_id = form.chat_id,
+                    session_id = %form.session_id,
+                    form_id = %form.form_id,
+                    field_index = form.current_field,
+                    "form field answered; next prompt sent"
+                );
+                Ok(true)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    chat_id = form.chat_id,
+                    session_id = %form.session_id,
+                    form_id = %form.form_id,
+                    error = %error,
+                    "failed to send next form prompt; cancelling form"
+                );
+                self.abort_expiry_task(&next_action_key);
+                self.fail_safe_cancel_form(
+                    form.chat_id,
+                    &form.form_id,
+                    FORM_NEXT_FIELD_FAILED_CANCEL_MESSAGE,
+                    FORM_NEXT_FIELD_FAILED_CANCELLED_NOTICE,
+                )
+                .await;
+                Ok(false)
+            }
+        }
+    }
+
+    async fn handle_form_submit(
+        &self,
+        form: PendingForm,
+        consumed_actions: Vec<PendingAction>,
+        now: i64,
+    ) -> Result<bool, RuntimeError> {
+        self.abort_expiry_tasks_for_actions(&consumed_actions);
+        self.clear_keyboards_for_actions(&consumed_actions).await;
+        self.submit_form_answer(&form, now).await
+    }
+
+    async fn submit_form_answer(&self, form: &PendingForm, now: i64) -> Result<bool, RuntimeError> {
+        let answer_map: serde_json::Map<String, Value> = form
+            .answers
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let answer = Value::Object(answer_map);
+        let delivered = match self
+            .opencode
+            .reply_form(&form.session_id, &form.form_id, &answer)
+            .await
+        {
+            Ok(()) => {
+                tracing::info!(
+                    chat_id = form.chat_id,
+                    session_id = %form.session_id,
+                    form_id = %form.form_id,
+                    fields = form.fields.len(),
+                    "form answer delivered to OpenCode"
+                );
+                true
+            }
+            Err(error) => {
+                tracing::warn!(
+                    chat_id = form.chat_id,
+                    session_id = %form.session_id,
+                    form_id = %form.form_id,
+                    error = %error,
+                    "form answer delivery failed; not retrying"
+                );
+                false
+            }
+        };
+        let invalidation = {
+            let store = lock_store(&self.store);
+            store.finalize_pending_form(&form.form_id, delivered, now)?
+        };
+        if let Some(invalidation) = invalidation {
+            self.finish_form_invalidation(invalidation).await;
+        }
+        let notice = if delivered {
+            FORM_ANSWER_SUBMITTED_NOTICE
+        } else {
+            FORM_SUBMIT_FAILED_NOTICE
+        };
+        self.send_notice_best_effort(form.chat_id, notice).await;
+        Ok(delivered)
+    }
+
+    async fn finish_form_invalidation(&self, invalidation: FormInvalidation) -> Vec<PendingAction> {
+        self.abort_expiry_tasks_for_actions(&invalidation.actions);
+        self.clear_keyboards_for_forms(&invalidation.forms, &invalidation.actions)
+            .await;
+        invalidation.actions
+    }
+
+    async fn clear_keyboards_for_forms(&self, forms: &[PendingForm], actions: &[PendingAction]) {
+        let mut cleared = HashSet::new();
+        for action in actions {
+            if let Some(message_id) = action.message_id
+                && cleared.insert((action.chat_id, message_id))
+            {
+                self.clear_keyboard_best_effort(action.chat_id, Some(message_id))
+                    .await;
+            }
+        }
+        for form in forms {
+            if let Some(message_id) = form.message_id
+                && cleared.insert((form.chat_id, message_id))
+            {
+                self.clear_keyboard_best_effort(form.chat_id, Some(message_id))
+                    .await;
+            }
+        }
+    }
+
+    async fn send_form_controls(
+        &self,
+        chat_id: i64,
+        form_id: &str,
+        html: &str,
+        buttons: &[Vec<InlineButton>],
+        action_key: &str,
+    ) -> Result<i64, TelegramError> {
+        let message_id = self
+            .telegram
+            .send_formatted_message_with_keyboard(chat_id, html, FORMATTED_PARSE_MODE, buttons)
+            .await?;
+        {
+            let store = lock_store(&self.store);
+            if let Err(error) = store.set_pending_action_message_id(action_key, message_id) {
+                tracing::warn!(
+                    chat_id,
+                    error = %error,
+                    "failed to persist form message id"
+                );
+            }
+            if let Err(error) = store.set_pending_form_message_id(form_id, message_id) {
+                tracing::warn!(
+                    chat_id,
+                    error = %error,
+                    "failed to persist form prompt message id"
+                );
+            }
+        }
+        Ok(message_id)
+    }
+
+    async fn fail_safe_cancel_form(
+        &self,
+        chat_id: i64,
+        form_id: &str,
+        cancel_message: &str,
+        notice: &str,
+    ) {
+        let now = unix_now();
+        let claimed = { lock_store(&self.store).claim_pending_form_for_cancel(form_id, now) };
+        match claimed {
+            Ok(Some(claimed)) => {
+                self.abort_expiry_tasks_for_actions(&claimed.actions);
+                self.clear_keyboards_for_forms(
+                    std::slice::from_ref(&claimed.form),
+                    &claimed.actions,
+                )
+                .await;
+                let api = self
+                    .cancel_form_api(
+                        &claimed.form.session_id,
+                        &claimed.form.form_id,
+                        cancel_message,
+                        "form fail-safe cancel",
+                    )
+                    .await;
+                tracing::info!(
+                    chat_id = claimed.form.chat_id,
+                    session_id = %claimed.form.session_id,
+                    form_id = %claimed.form.form_id,
+                    api = api.as_str(),
+                    "form cancelled fail-safe"
+                );
+                self.send_notice_best_effort(claimed.form.chat_id, notice)
+                    .await;
+            }
+            Ok(None) => {
+                tracing::debug!(
+                    chat_id,
+                    form_id,
+                    "fail-safe form cancel found no active form"
+                );
+                self.send_notice_best_effort(chat_id, notice).await;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    chat_id,
+                    form_id,
+                    error = %error,
+                    "failed to claim form for fail-safe cancellation"
+                );
+                self.send_notice_best_effort(chat_id, notice).await;
+            }
+        }
+    }
+
+    async fn cancel_form_api(
+        &self,
+        session_id: &str,
+        form_id: &str,
+        message: &str,
+        context: &'static str,
+    ) -> FormCancelApiOutcome {
+        match self
+            .opencode
+            .cancel_form(session_id, form_id, Some(message))
+            .await
+        {
+            Ok(()) => {
+                tracing::info!(
+                    session_id,
+                    form_id,
+                    context,
+                    "OpenCode form cancellation delivered"
+                );
+                FormCancelApiOutcome::Cancelled
+            }
+            Err(OpencodeError::Api {
+                status: 409,
+                tag: Some(tag),
+                ..
+            }) if tag == "FormAlreadySettledError" => {
+                tracing::info!(
+                    session_id,
+                    form_id,
+                    context,
+                    "OpenCode form was already settled"
+                );
+                FormCancelApiOutcome::AlreadySettled
+            }
+            Err(error) => {
+                tracing::warn!(
+                    session_id,
+                    form_id,
+                    context,
+                    error = %error,
+                    "OpenCode form cancellation failed; not retrying"
+                );
+                FormCancelApiOutcome::Failed
+            }
+        }
+    }
+
+    async fn expire_form_action_best_effort(&self, key: &str) {
+        let now = unix_now();
+        let claimed = { lock_store(&self.store).claim_expired_form_action(key, now) };
+        match claimed {
+            Ok(Some(claimed)) => self.handle_claimed_expired_form(claimed, None).await,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(error = %error, "failed to claim expired form action");
+            }
+        }
+    }
+
+    async fn expire_form_by_id_best_effort(&self, form_id: &str) {
+        let now = unix_now();
+        let claimed = { lock_store(&self.store).claim_expired_form(form_id, now) };
+        match claimed {
+            Ok(Some(claimed)) => self.handle_claimed_expired_form(claimed, None).await,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(error = %error, "failed to claim expired form");
+            }
+        }
+    }
+
+    async fn handle_claimed_expired_form(
+        &self,
+        claimed: ClaimedForm,
+        current_task_key: Option<&str>,
+    ) {
+        for action in &claimed.actions {
+            if current_task_key != Some(action.key.as_str()) {
+                self.abort_expiry_task(&action.key);
+            }
+        }
+        self.clear_keyboards_for_forms(std::slice::from_ref(&claimed.form), &claimed.actions)
+            .await;
+        let api = self
+            .cancel_form_api(
+                &claimed.form.session_id,
+                &claimed.form.form_id,
+                FORM_EXPIRED_CANCEL_MESSAGE,
+                "form expiry",
+            )
+            .await;
+        let notice = match api {
+            FormCancelApiOutcome::Cancelled | FormCancelApiOutcome::AlreadySettled => {
+                FORM_EXPIRED_NOTICE
+            }
+            FormCancelApiOutcome::Failed => FORM_EXPIRED_CANCEL_FAILED_NOTICE,
+        };
+        self.send_notice_best_effort(claimed.form.chat_id, notice)
+            .await;
+        tracing::info!(
+            chat_id = claimed.form.chat_id,
+            session_id = %claimed.form.session_id,
+            form_id = %claimed.form.form_id,
+            api = api.as_str(),
+            siblings_cleared = claimed.actions.len(),
+            "form expired and was cancelled"
+        );
+    }
+
+    fn schedule_form_expiry(self: &Arc<Self>, key: &str, expires_at: i64) {
+        let mut tasks = lock_expiry_tasks(&self.expiry_tasks);
+        if tasks.contains_key(key) {
+            return;
+        }
+        let dialogue = Arc::clone(self);
+        let key_owned = key.to_owned();
+        let handle = tokio::spawn(async move {
+            dialogue.run_form_expiry_task(&key_owned, expires_at).await;
+        });
+        tasks.insert(key.to_owned(), handle.abort_handle());
+    }
+
+    async fn run_form_expiry_task(self: &Arc<Self>, key: &str, expires_at: i64) {
+        loop {
+            let now = unix_now();
+            if now >= expires_at {
+                let claimed = { lock_store(&self.store).claim_expired_form_action(key, now) };
+                match claimed {
+                    Ok(Some(claimed)) => {
+                        tracing::debug!(
+                            chat_id = claimed.form.chat_id,
+                            form_id = %claimed.form.form_id,
+                            "claimed expired form action"
+                        );
+                        self.handle_claimed_expired_form(claimed, Some(key)).await;
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        tracing::warn!(error = %error, "failed to claim expired form action");
+                        break;
+                    }
+                }
+            }
+            let remaining = u64::try_from(expires_at.saturating_sub(now))
+                .unwrap_or(0)
+                .max(1);
+            tokio::time::sleep(Duration::from_secs(remaining)).await;
+        }
+        lock_expiry_tasks(&self.expiry_tasks).remove(key);
+    }
+
+    async fn reconcile_form_actions(self: &Arc<Self>) -> Result<(), RuntimeError> {
+        let now = unix_now();
+        let forms = lock_store(&self.store).list_active_forms()?;
+        for form in forms {
+            if form.expires_at <= now {
+                let claimed = { lock_store(&self.store).claim_expired_form(&form.form_id, now)? };
+                if let Some(claimed) = claimed {
+                    self.handle_claimed_expired_form(claimed, None).await;
+                }
+                continue;
+            }
+            let action = { lock_store(&self.store).active_form_action(&form.form_id)? };
+            match action {
+                Some(action) => {
+                    if action.expires_at <= now {
+                        let claimed = {
+                            lock_store(&self.store).claim_expired_form_action(&action.key, now)?
+                        };
+                        if let Some(claimed) = claimed {
+                            self.handle_claimed_expired_form(claimed, None).await;
+                        }
+                        continue;
+                    }
+                    self.schedule_form_expiry(&action.key, action.expires_at);
+                    if action.message_id.is_none() {
+                        match self.send_form_field_prompt(&form, &action.key).await {
+                            Ok(_) => tracing::info!(
+                                chat_id = form.chat_id,
+                                session_id = %form.session_id,
+                                form_id = %form.form_id,
+                                "form field prompt resumed during reconciliation"
+                            ),
+                            Err(error) => {
+                                tracing::warn!(
+                                    chat_id = form.chat_id,
+                                    session_id = %form.session_id,
+                                    form_id = %form.form_id,
+                                    error = %error,
+                                    "failed to resume form prompt; cancelling form"
+                                );
+                                self.abort_expiry_task(&action.key);
+                                self.fail_safe_cancel_form(
+                                    form.chat_id,
+                                    &form.form_id,
+                                    FORM_NEXT_FIELD_FAILED_CANCEL_MESSAGE,
+                                    FORM_NEXT_FIELD_FAILED_CANCELLED_NOTICE,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    let key = Uuid::new_v4().simple().to_string();
+                    let pending = NewPendingAction {
+                        key: key.clone(),
+                        kind: PENDING_ACTION_KIND_FORM_CHOICE.to_owned(),
+                        chat_id: form.chat_id,
+                        from_id: form.from_id,
+                        session_id: Some(form.session_id.clone()),
+                        prompt_text: String::new(),
+                        message_id: None,
+                        permission: None,
+                        form_id: Some(form.form_id.clone()),
+                        created_at: now,
+                        expires_at: form.expires_at,
+                    };
+                    let created = { lock_store(&self.store).create_pending_action(&pending) };
+                    match created {
+                        Ok(_) => {
+                            self.schedule_form_expiry(&key, form.expires_at);
+                            if let Err(error) = self.send_form_field_prompt(&form, &key).await {
+                                tracing::warn!(
+                                    chat_id = form.chat_id,
+                                    session_id = %form.session_id,
+                                    form_id = %form.form_id,
+                                    error = %error,
+                                    "failed to resume form prompt; cancelling form"
+                                );
+                                self.abort_expiry_task(&key);
+                                self.fail_safe_cancel_form(
+                                    form.chat_id,
+                                    &form.form_id,
+                                    FORM_NEXT_FIELD_FAILED_CANCEL_MESSAGE,
+                                    FORM_NEXT_FIELD_FAILED_CANCELLED_NOTICE,
+                                )
+                                .await;
+                            }
+                        }
+                        Err(StoreError::PendingActionExists) => {
+                            tracing::debug!(
+                                session_id = %form.session_id,
+                                form_id = %form.form_id,
+                                "form action already exists; skipping resume"
+                            );
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+        }
+
+        let submitting = lock_store(&self.store).list_submitting_forms()?;
+        for form in submitting {
+            let invalidation = {
+                let store = lock_store(&self.store);
+                store.finalize_pending_form(&form.form_id, false, now)?
+            };
+            if let Some(invalidation) = invalidation {
+                self.finish_form_invalidation(invalidation).await;
+                self.send_notice_best_effort(form.chat_id, FORM_SUBMITTING_RECONCILE_NOTICE)
+                    .await;
+                tracing::info!(
+                    chat_id = form.chat_id,
+                    session_id = %form.session_id,
+                    form_id = %form.form_id,
+                    "submitting form cleaned after restart without resubmission"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn send_form_field_prompt(
+        &self,
+        form: &PendingForm,
+        action_key: &str,
+    ) -> Result<i64, RuntimeError> {
+        let buttons = build_form_keyboard(form, action_key)?;
+        let prompt = render_form_field_prompt(form);
+        let html = if form_message_too_long(&prompt) {
+            form_document_controls_prompt(form)
+        } else {
+            prompt.html
+        };
+        Ok(self
+            .send_form_controls(form.chat_id, &form.form_id, &html, &buttons, action_key)
+            .await?)
+    }
+
+    async fn handle_form_created_event(
+        self: &Arc<Self>,
+        event: &ServerEvent,
+    ) -> Result<(), RuntimeError> {
+        let info = match decode_form_created(event) {
+            Ok(info) => info,
+            Err(error) => {
+                tracing::warn!(
+                    kind = %event.kind,
+                    error = %error,
+                    "ignored malformed form.created event"
+                );
+                return Ok(());
+            }
+        };
+        if info.id.trim().is_empty() || info.session_id.trim().is_empty() {
+            tracing::warn!(
+                kind = %event.kind,
+                "ignored form.created event with empty identifiers"
+            );
+            return Ok(());
+        }
+        let active_run = { lock_store(&self.store).active_run(&info.session_id)? };
+        let Some(run) = active_run else {
+            tracing::info!(
+                session_id = %info.session_id,
+                "form request for session without an active run ignored"
+            );
+            return Ok(());
+        };
+        let chat_id = run.chat_id;
+        let Ok(from_id) = u64::try_from(chat_id) else {
+            tracing::warn!(
+                chat_id,
+                session_id = %info.session_id,
+                "form request chat is not a positive private user id; ignoring"
+            );
+            return Ok(());
+        };
+        if from_id == 0 {
+            tracing::warn!(
+                chat_id,
+                session_id = %info.session_id,
+                "form request chat is not a positive private user id; ignoring"
+            );
+            return Ok(());
+        }
+        let now = unix_now();
+        let expires_at = now.saturating_add(self.confirmation_ttl_secs);
+        let fields = pending_form_fields(&info);
+        let new_form = NewPendingForm {
+            form_id: info.id.clone(),
+            session_id: info.session_id.clone(),
+            chat_id,
+            from_id,
+            title: info.title.clone(),
+            fields,
+            created_at: now,
+            expires_at,
+        };
+        let created_form = { lock_store(&self.store).create_pending_form(&new_form) };
+        let form = match created_form {
+            Ok(form) => form,
+            Err(StoreError::PendingFormExists) => {
+                tracing::debug!(
+                    session_id = %info.session_id,
+                    form_id = %info.id,
+                    "duplicate form.created event ignored"
+                );
+                return Ok(());
+            }
+            Err(StoreError::InvalidInput(reason)) => {
+                tracing::warn!(
+                    kind = %event.kind,
+                    reason,
+                    "ignored invalid form.created event"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let overview = render_form_overview(&form);
+        let field_prompt = render_form_field_prompt(&form);
+        let initial_html = format!("{}\n\n{}", overview.html, field_prompt.html);
+        let long = utf16_len(&initial_html) > FORM_SAFE_MESSAGE_UTF16_UNITS
+            || utf16_len(&overview.plain) > FORM_SAFE_MESSAGE_UTF16_UNITS;
+        let key = Uuid::new_v4().simple().to_string();
+        let pending = NewPendingAction {
+            key: key.clone(),
+            kind: PENDING_ACTION_KIND_FORM_CHOICE.to_owned(),
+            chat_id,
+            from_id,
+            session_id: Some(form.session_id.clone()),
+            prompt_text: String::new(),
+            message_id: None,
+            permission: None,
+            form_id: Some(form.form_id.clone()),
+            created_at: now,
+            expires_at,
+        };
+        let action_created = { lock_store(&self.store).create_pending_action(&pending) };
+        if let Err(error) = action_created {
+            match error {
+                StoreError::PendingActionExists => tracing::warn!(
+                    chat_id,
+                    session_id = %form.session_id,
+                    form_id = %form.form_id,
+                    "form action already exists; cancelling form fail-safe"
+                ),
+                other => tracing::error!(
+                    chat_id,
+                    session_id = %form.session_id,
+                    form_id = %form.form_id,
+                    error = %other,
+                    "failed to persist form action; cancelling form fail-safe"
+                ),
+            }
+            self.fail_safe_cancel_form(
+                chat_id,
+                &form.form_id,
+                FORM_DELIVERY_FAILED_CANCEL_MESSAGE,
+                FORM_REQUEST_CONTROLS_FAILED_CANCELLED_NOTICE,
+            )
+            .await;
+            return Ok(());
+        }
+        if long {
+            let filename = format!("{FORM_REQUEST_DOCUMENT_PREFIX}{}.txt", &key[..12]);
+            if let Err(error) = self
+                .telegram
+                .send_document(
+                    chat_id,
+                    &filename,
+                    overview.plain.as_bytes(),
+                    Some(FORM_REQUEST_DOCUMENT_CAPTION),
+                    None,
+                )
+                .await
+            {
+                tracing::warn!(
+                    chat_id,
+                    session_id = %form.session_id,
+                    form_id = %form.form_id,
+                    error = %error,
+                    "failed to deliver full form document; cancelling form"
+                );
+                self.fail_safe_cancel_form(
+                    chat_id,
+                    &form.form_id,
+                    FORM_DELIVERY_FAILED_CANCEL_MESSAGE,
+                    FORM_REQUEST_DOCUMENT_FAILED_CANCELLED_NOTICE,
+                )
+                .await;
+                return Ok(());
+            }
+        }
+        let buttons = match build_form_keyboard(&form, &key) {
+            Ok(buttons) => buttons,
+            Err(error) => {
+                tracing::warn!(
+                    chat_id,
+                    session_id = %form.session_id,
+                    form_id = %form.form_id,
+                    error = %error,
+                    "failed to build form keyboard; cancelling form"
+                );
+                self.fail_safe_cancel_form(
+                    chat_id,
+                    &form.form_id,
+                    FORM_DELIVERY_FAILED_CANCEL_MESSAGE,
+                    FORM_REQUEST_CONTROLS_FAILED_CANCELLED_NOTICE,
+                )
+                .await;
+                return Ok(());
+            }
+        };
+        let controls_html = if long {
+            form_document_controls_prompt(&form)
+        } else {
+            initial_html
+        };
+        if let Err(error) = self
+            .send_form_controls(chat_id, &form.form_id, &controls_html, &buttons, &key)
+            .await
+        {
+            tracing::warn!(
+                chat_id,
+                session_id = %form.session_id,
+                form_id = %form.form_id,
+                error = %error,
+                "failed to send form controls; cancelling form"
+            );
+            self.fail_safe_cancel_form(
+                chat_id,
+                &form.form_id,
+                FORM_DELIVERY_FAILED_CANCEL_MESSAGE,
+                FORM_REQUEST_CONTROLS_FAILED_CANCELLED_NOTICE,
+            )
+            .await;
+            return Ok(());
+        }
+        self.schedule_form_expiry(&key, expires_at);
+        tracing::info!(
+            chat_id,
+            session_id = %form.session_id,
+            form_id = %form.form_id,
+            fields = form.fields.len(),
+            document = long,
+            "form request controls sent"
+        );
+        Ok(())
+    }
+
+    async fn handle_form_replied_event(&self, event: &ServerEvent) -> Result<(), RuntimeError> {
+        let replied = match decode_form_replied(event) {
+            Ok(replied) => replied,
+            Err(error) => {
+                tracing::warn!(
+                    kind = %event.kind,
+                    error = %error,
+                    "ignored malformed form.replied event"
+                );
+                return Ok(());
+            }
+        };
+        if replied.id.trim().is_empty() || replied.session_id.trim().is_empty() {
+            tracing::warn!(
+                kind = %event.kind,
+                "ignored form.replied event with empty identifiers"
+            );
+            return Ok(());
+        }
+        self.invalidate_form_from_event(&replied.id, &replied.session_id, true)
+            .await
+    }
+
+    async fn handle_form_cancelled_event(&self, event: &ServerEvent) -> Result<(), RuntimeError> {
+        let cancelled = match decode_form_cancelled(event) {
+            Ok(cancelled) => cancelled,
+            Err(error) => {
+                tracing::warn!(
+                    kind = %event.kind,
+                    error = %error,
+                    "ignored malformed form.cancelled event"
+                );
+                return Ok(());
+            }
+        };
+        if cancelled.id.trim().is_empty() || cancelled.session_id.trim().is_empty() {
+            tracing::warn!(
+                kind = %event.kind,
+                "ignored form.cancelled event with empty identifiers"
+            );
+            return Ok(());
+        }
+        self.invalidate_form_from_event(&cancelled.id, &cancelled.session_id, false)
+            .await
+    }
+
+    async fn invalidate_form_from_event(
+        &self,
+        form_id: &str,
+        session_id: &str,
+        settled: bool,
+    ) -> Result<(), RuntimeError> {
+        let now = unix_now();
+        let invalidation = {
+            let store = lock_store(&self.store);
+            store.invalidate_pending_form_for_event(form_id, session_id, settled, now)?
+        };
+        if let Some(invalidation) = invalidation {
+            let forms = invalidation.forms.len();
+            let actions = self.finish_form_invalidation(invalidation).await.len();
+            tracing::debug!(
+                session_id,
+                form_id,
+                settled,
+                forms,
+                actions,
+                "form event cleaned local form state"
+            );
+        }
+        Ok(())
+    }
+
+    async fn clear_session_ui_actions(&self, session_id: &str) {
+        self.clear_session_permission_actions(session_id).await;
+        self.clear_session_form_actions(session_id).await;
+    }
+
+    async fn clear_session_form_actions(&self, session_id: &str) {
+        let result = {
+            lock_store(&self.store).invalidate_pending_forms_for_session(session_id, unix_now())
+        };
+        match result {
+            Ok(invalidation) => {
+                let forms = invalidation.forms.len();
+                let actions = self.finish_form_invalidation(invalidation).await.len();
+                if forms > 0 || actions > 0 {
+                    tracing::debug!(session_id, forms, actions, "cleared session form UI");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    session_id,
+                    error = %error,
+                    "failed to invalidate pending form actions for session"
+                );
+            }
+        }
     }
 
     fn enqueue_queued_prompt(
@@ -1945,8 +3162,11 @@ impl Dialogue {
         match event.kind.as_str() {
             "permission.asked" => return self.handle_permission_asked_event(event).await,
             "permission.replied" => return self.handle_permission_replied_event(event).await,
+            "form.created" => return self.handle_form_created_event(event).await,
+            "form.replied" => return self.handle_form_replied_event(event).await,
+            "form.cancelled" => return self.handle_form_cancelled_event(event).await,
             kind if kind.starts_with("form.") => {
-                tracing::debug!(kind, "ignored OpenCode form event (Phase 3.2)");
+                tracing::debug!(kind, "ignored unknown OpenCode form event");
                 return Ok(());
             }
             _ => {}
@@ -2034,6 +3254,7 @@ impl Dialogue {
     /// helper as the SSE path may dispatch a locally queued follow-up prompt
     /// once, if one exists.
     pub async fn reconcile(self: &Arc<Self>) -> Result<(), RuntimeError> {
+        self.reconcile_form_actions().await?;
         self.reconcile_permission_actions().await?;
         let runs: Vec<RunRecord> = lock_store(&self.store)
             .active_runs()?
@@ -2109,7 +3330,7 @@ impl Dialogue {
                             "final answer delivered"
                         );
                         if changed {
-                            self.clear_session_permission_actions(&run.session_id).await;
+                            self.clear_session_ui_actions(&run.session_id).await;
                             self.start_next_queued_if_idle(&run.session_id).await?;
                         }
                     }
@@ -2163,7 +3384,7 @@ impl Dialogue {
             status = target.as_str(),
             "run finalized"
         );
-        self.clear_session_permission_actions(&run.session_id).await;
+        self.clear_session_ui_actions(&run.session_id).await;
         if let Err(error) = self.send_text(run.chat_id, notice).await {
             tracing::warn!(
                 run_id = run.id,
@@ -2489,6 +3710,9 @@ fn expected_kind_for_callback(action: CallbackAction) -> Option<&'static str> {
         CallbackAction::PermissionAlwaysConfirm | CallbackAction::PermissionAlwaysDeny => {
             Some(PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM)
         }
+        CallbackAction::FormOption | CallbackAction::FormCancel => {
+            Some(PENDING_ACTION_KIND_FORM_CHOICE)
+        }
     }
 }
 
@@ -2504,6 +3728,308 @@ fn permission_decision_for_action(action: CallbackAction) -> Option<PermissionDe
     action
         .permission_decision()
         .map(opencode_permission_decision)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormCancelApiOutcome {
+    Cancelled,
+    AlreadySettled,
+    Failed,
+}
+
+impl FormCancelApiOutcome {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::AlreadySettled => "already_settled",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+struct RenderedFormMessage {
+    plain: String,
+    html: String,
+}
+
+fn pending_form_fields(info: &FormInfo) -> Vec<PendingFormField> {
+    info.fields
+        .iter()
+        .map(|field| PendingFormField {
+            key: field.key.clone(),
+            title: field.title.clone(),
+            description: field.description.clone(),
+            kind: field.kind.clone(),
+            options: field
+                .options
+                .iter()
+                .map(|option| PendingFormOption {
+                    value: option.value.clone(),
+                    label: option.label.clone(),
+                    description: option.description.clone(),
+                })
+                .collect(),
+            custom: field.custom,
+        })
+        .collect()
+}
+
+fn form_field_title(field: &PendingFormField, index: usize) -> String {
+    if field.title.trim().is_empty() {
+        format!("Question {}", index + 1)
+    } else {
+        field.title.clone()
+    }
+}
+
+fn form_option_label(option: &PendingFormOption, index: usize) -> String {
+    if !option.label.trim().is_empty() {
+        option.label.clone()
+    } else if !option.value.trim().is_empty() {
+        option.value.clone()
+    } else {
+        format!("Option {}", index + 1)
+    }
+}
+
+fn form_option_button_text(option: &PendingFormOption, index: usize) -> String {
+    let raw = form_option_label(option, index);
+    let collapsed = raw
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = if collapsed.is_empty() {
+        format!("Option {}", index + 1)
+    } else {
+        collapsed
+    };
+    let mut out = String::new();
+    let mut bytes = 0usize;
+    for character in trimmed.chars() {
+        let len = character.len_utf8();
+        if bytes + len > 56 {
+            out.push('…');
+            break;
+        }
+        out.push(character);
+        bytes += len;
+    }
+    if out.is_empty() {
+        format!("Option {}", index + 1)
+    } else {
+        out
+    }
+}
+
+fn form_field_hint(field: &PendingFormField) -> &'static str {
+    if field.options.is_empty() {
+        "Answer with a free-text message."
+    } else if field.custom {
+        "Choose an option or reply with a free-text message."
+    } else {
+        "Choose one of the options."
+    }
+}
+
+fn push_form_field_to_message(
+    field: &PendingFormField,
+    index: usize,
+    plain: &mut String,
+    html: &mut String,
+) {
+    let title = form_field_title(field, index);
+    plain.push_str(&format!("{}. {title}\n", index + 1));
+    html.push_str(&format!(
+        "<b>{}. {}</b>\n",
+        index + 1,
+        escape_html_text(&title)
+    ));
+    if let Some(description) = field
+        .description
+        .as_deref()
+        .filter(|description| !description.trim().is_empty())
+    {
+        plain.push_str(&format!("Description: {description}\n"));
+        html.push_str(&format!("Description: {}\n", escape_html_text(description)));
+    }
+    if !field.kind.trim().is_empty() {
+        plain.push_str(&format!("Type: {}\n", field.kind));
+        html.push_str(&format!(
+            "Type: <code>{}</code>\n",
+            escape_html_text(&field.kind)
+        ));
+    }
+    if !field.options.is_empty() {
+        plain.push_str("Options:\n");
+        html.push_str("Options:\n");
+        for (option_index, option) in field.options.iter().enumerate() {
+            let label = form_option_label(option, option_index);
+            plain.push_str(&format!("- {label}"));
+            html.push_str(&format!("- <b>{}</b>", escape_html_text(&label)));
+            if let Some(description) = option
+                .description
+                .as_deref()
+                .filter(|description| !description.trim().is_empty())
+            {
+                plain.push_str(&format!(" — {description}"));
+                html.push_str(&format!(" — {}", escape_html_text(description)));
+            }
+            plain.push('\n');
+            html.push('\n');
+        }
+    }
+    let hint = form_field_hint(field);
+    plain.push_str(&format!("{hint}\n"));
+    html.push_str(&format!("{hint}\n"));
+}
+
+fn render_form_overview(form: &PendingForm) -> RenderedFormMessage {
+    let title = if form.title.trim().is_empty() {
+        "Form"
+    } else {
+        form.title.as_str()
+    };
+    let mut plain = format!("Form: {title}\n");
+    let mut html = format!("<b>Form: {}</b>\n", escape_html_text(title));
+    if form.fields.is_empty() {
+        let line = "This form has no fields. Use Cancel to close it.";
+        plain.push_str(line);
+        plain.push('\n');
+        html.push_str(line);
+        html.push('\n');
+    } else {
+        for (index, field) in form.fields.iter().enumerate() {
+            plain.push('\n');
+            html.push('\n');
+            push_form_field_to_message(field, index, &mut plain, &mut html);
+        }
+    }
+    RenderedFormMessage {
+        plain: plain.trim_end().to_owned(),
+        html: html.trim_end().to_owned(),
+    }
+}
+
+fn render_form_field_prompt(form: &PendingForm) -> RenderedFormMessage {
+    let total = form.fields.len();
+    let Some(field) = form.fields.get(form.current_field) else {
+        let text = "This form has no answerable fields. Use Cancel to close it.";
+        return RenderedFormMessage {
+            plain: text.to_owned(),
+            html: text.to_owned(),
+        };
+    };
+    let index = form.current_field;
+    let title = form_field_title(field, index);
+    let mut plain = format!("Question {} of {total}\n{title}\n", index + 1);
+    let mut html = format!(
+        "<b>Question {} of {total}</b>\n<b>{}</b>\n",
+        index + 1,
+        escape_html_text(&title)
+    );
+    if let Some(description) = field
+        .description
+        .as_deref()
+        .filter(|description| !description.trim().is_empty())
+    {
+        plain.push_str(&format!("Description: {description}\n"));
+        html.push_str(&format!("Description: {}\n", escape_html_text(description)));
+    }
+    if !field.kind.trim().is_empty() {
+        plain.push_str(&format!("Type: {}\n", field.kind));
+        html.push_str(&format!(
+            "Type: <code>{}</code>\n",
+            escape_html_text(&field.kind)
+        ));
+    }
+    if !field.options.is_empty() {
+        plain.push_str("Options:\n");
+        html.push_str("Options:\n");
+        for (option_index, option) in field.options.iter().enumerate() {
+            let label = form_option_label(option, option_index);
+            plain.push_str(&format!("- {label}"));
+            html.push_str(&format!("- <b>{}</b>", escape_html_text(&label)));
+            if let Some(description) = option
+                .description
+                .as_deref()
+                .filter(|description| !description.trim().is_empty())
+            {
+                plain.push_str(&format!(" — {description}"));
+                html.push_str(&format!(" — {}", escape_html_text(description)));
+            }
+            plain.push('\n');
+            html.push('\n');
+        }
+    }
+    let hint = form_field_hint(field);
+    plain.push_str(hint);
+    html.push_str(hint);
+    RenderedFormMessage {
+        plain: plain.trim_end().to_owned(),
+        html: html.trim_end().to_owned(),
+    }
+}
+
+fn form_document_controls_prompt(form: &PendingForm) -> String {
+    let total = form.fields.len();
+    if total == 0 {
+        return "The full form is attached above. Use Cancel to close it.".to_owned();
+    }
+    let index = form.current_field.min(total - 1);
+    let Some(field) = form.fields.get(index) else {
+        return "The full form is attached above. Use Cancel to close it.".to_owned();
+    };
+    let mut prompt = format!(
+        "The full form is attached above. Answer question {} of {total}:",
+        index + 1
+    );
+    if field.options.is_empty() {
+        prompt.push_str(" Reply with a text message.");
+    } else if field.custom {
+        prompt.push_str(" Choose an option or reply with a text message.");
+    } else {
+        prompt.push_str(" Choose an option below.");
+    }
+    prompt
+}
+
+fn form_message_too_long(message: &RenderedFormMessage) -> bool {
+    utf16_len(&message.html) > FORM_SAFE_MESSAGE_UTF16_UNITS
+        || utf16_len(&message.plain) > FORM_SAFE_MESSAGE_UTF16_UNITS
+}
+
+fn build_form_keyboard(
+    form: &PendingForm,
+    key: &str,
+) -> Result<Vec<Vec<InlineButton>>, StoreError> {
+    let mut rows = Vec::new();
+    if let Some(field) = form.fields.get(form.current_field) {
+        for (index, option) in field.options.iter().enumerate() {
+            let data = CallbackAction::form_option_callback_data(key, index)
+                .map_err(|_| StoreError::InvalidData("invalid form option callback data"))?;
+            rows.push(vec![InlineButton::new(
+                form_option_button_text(option, index),
+                data,
+            )]);
+        }
+    }
+    let cancel_data = CallbackAction::FormCancel
+        .callback_data(key)
+        .map_err(|_| StoreError::InvalidData("invalid form callback key"))?;
+    rows.push(vec![InlineButton::new(
+        FORM_CANCEL_BUTTON_TEXT,
+        cancel_data,
+    )]);
+    Ok(rows)
 }
 
 /// Splits text into chunks of at most `max_chars` characters.
