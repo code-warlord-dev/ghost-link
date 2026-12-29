@@ -7,10 +7,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ghost_link_core::Redacted;
 use ghost_link_opencode::{
-    CreateSessionRequest, Delivery, InterruptResult, OpencodeClient, OpencodeError,
-    PINNED_OPENCODE_VERSION, PermissionDecision, PromptInboxItem, PromptRequest, SavedPermission,
-    ServerEvent, ServerInfo, Session, SessionInfo, SessionLocation, SessionMessage, Url,
-    assistant_text,
+    CreateSessionRequest, Delivery, InterruptResult, ModelInfo, ModelRef, OpencodeClient,
+    OpencodeError, PINNED_OPENCODE_VERSION, PermissionDecision, PromptInboxItem, PromptRequest,
+    SavedPermission, ServerEvent, ServerInfo, Session, SessionInfo, SessionLocation,
+    SessionMessage, Url, assistant_text,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1576,6 +1576,7 @@ async fn get_session_fetches_typed_session_and_rejects_bad_responses() {
         .expect("get session succeeds");
     assert_eq!(session.id, "ses_test_1");
     assert_eq!(session.title.as_deref(), Some("Spike session 1"));
+    assert_eq!(session.model, None);
     assert_eq!(
         session
             .location
@@ -1621,6 +1622,340 @@ async fn get_session_fetches_typed_session_and_rejects_bad_responses() {
         assert_eq!(request.target, "/api/session/ses_test_1");
         assert_authorized(request);
     }
+}
+
+#[tokio::test]
+async fn get_session_surfaces_optional_model_ref() {
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        200,
+        json!({
+            "data": {
+                "id": "ses_model",
+                "location": { "directory": "/home/test/project" },
+                "model": { "id": "mock-model", "providerID": "mockmock", "variant": "high" }
+            }
+        }),
+    )])
+    .await;
+    let client = test_client(base_url);
+
+    let session: SessionInfo = await_call(client.get_session("ses_model"))
+        .await
+        .expect("get session with model succeeds");
+    assert_eq!(session.id, "ses_model");
+    assert_eq!(
+        session.model,
+        Some(ModelRef {
+            id: "mock-model".to_owned(),
+            provider_id: "mockmock".to_owned(),
+            variant: Some("high".to_owned()),
+        })
+    );
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].target, "/api/session/ses_model");
+    assert_authorized(&requests[0]);
+}
+
+#[tokio::test]
+async fn list_models_encodes_trusted_directory_query_and_parses_catalog() {
+    let directory = "/home/test/project with space&x";
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        200,
+        json!({
+            "location": { "directory": directory },
+            "data": [
+                {
+                    "id": "mockmock/mock-model",
+                    "modelID": "mock-model",
+                    "providerID": "mockmock",
+                    "name": "Mock Model",
+                    "capabilities": { "toolcall": true, "reasoning": true },
+                    "variants": [{ "id": "low" }, { "id": "medium" }, { "id": "high" }],
+                    "time": { "released": 1_798_542_339_680u64 },
+                    "cost": { "input": 0, "output": 0 },
+                    "status": "active",
+                    "enabled": true,
+                    "limit": { "context": 64_000, "output": 4_096 },
+                    "unknownFutureField": { "nested": [1, 2, 3] }
+                },
+                {
+                    "id": "other/disabled",
+                    "modelID": "disabled",
+                    "providerID": "other",
+                    "name": "Disabled Model",
+                    "status": "deprecated",
+                    "enabled": false
+                },
+                {
+                    "id": "minimal/minimal",
+                    "modelID": "minimal",
+                    "providerID": "minimal"
+                }
+            ]
+        }),
+    )])
+    .await;
+    let client = test_client(base_url);
+
+    let models: Vec<ModelInfo> = await_call(client.list_models(Path::new(directory)))
+        .await
+        .expect("list models succeeds");
+    assert_eq!(models.len(), 3);
+    assert_eq!(models[0].id, "mockmock/mock-model");
+    assert_eq!(models[0].model_id, "mock-model");
+    assert_eq!(models[0].provider_id, "mockmock");
+    assert_eq!(models[0].name.as_deref(), Some("Mock Model"));
+    assert_eq!(models[0].enabled, Some(true));
+    assert_eq!(models[0].status.as_deref(), Some("active"));
+    assert_eq!(models[1].id, "other/disabled");
+    assert_eq!(models[1].enabled, Some(false));
+    assert_eq!(models[1].status.as_deref(), Some("deprecated"));
+    assert_eq!(models[2].name, None);
+    assert_eq!(models[2].enabled, None);
+    assert_eq!(models[2].status, None);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.method, "GET");
+    assert!(request.body.is_empty());
+    assert_authorized(request);
+    assert!(
+        request.target.starts_with("/api/model?"),
+        "unexpected target: {}",
+        request.target
+    );
+    assert!(!request.target.contains(' '), "raw space in target");
+    assert!(
+        !request.target.contains("&x"),
+        "raw ampersand in target: {}",
+        request.target
+    );
+    let parsed =
+        Url::parse(&format!("http://127.0.0.1:1{}", request.target)).expect("parse target");
+    let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    assert_eq!(
+        params.get("location[directory]").map(String::as_str),
+        Some(directory)
+    );
+    assert_eq!(params.get("types").map(String::as_str), Some("chat"));
+}
+
+#[tokio::test]
+async fn list_models_rejects_malformed_shapes_and_scrubs_errors_without_retry() {
+    let directory = "/home/test/project with space&x";
+    let echoed = format!("failed listing {directory} with {TEST_PASSWORD}");
+    let long_id = "m".repeat(257);
+    let (base_url, server) = start_mock(vec![
+        MockResponse::json(200, json!({ "data": "not-an-array" })),
+        MockResponse::json(200, json!({ "data": [{ "id": "m", "modelID": "m" }] })),
+        MockResponse::json(
+            200,
+            json!({ "data": [{ "id": "  ", "modelID": "m", "providerID": "p" }] }),
+        ),
+        MockResponse::json(
+            200,
+            json!({ "data": [{ "id": "m", "modelID": "m", "providerID": "p/q" }] }),
+        ),
+        MockResponse::json(
+            200,
+            json!({ "data": [{ "id": "m", "modelID": "../m", "providerID": "p" }] }),
+        ),
+        MockResponse::json(
+            200,
+            json!({ "data": [{ "id": long_id, "modelID": "m", "providerID": "p" }] }),
+        ),
+        MockResponse::json(200, json!({ "data": {} })),
+        MockResponse::json(500, json!({ "_tag": "InternalError", "message": echoed })),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    for _ in 0..7 {
+        let error = await_call(client.list_models(Path::new(directory)))
+            .await
+            .expect_err("malformed model list rejected");
+        match &error {
+            OpencodeError::InvalidResponse(_) => {}
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+        assert_sanitized_error(&error, &[directory]);
+    }
+
+    let error = await_call(client.list_models(Path::new(directory)))
+        .await
+        .expect_err("API error mapped and scrubbed");
+    match &error {
+        OpencodeError::Api {
+            status,
+            tag,
+            message,
+        } => {
+            assert_eq!(*status, 500);
+            assert_eq!(tag.as_deref(), Some("InternalError"));
+            let message = message.as_deref().unwrap_or_default();
+            assert!(message.contains("[REDACTED]"), "{message}");
+            assert!(!message.contains(directory), "{message}");
+            assert!(!message.contains(TEST_PASSWORD), "{message}");
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[directory]);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 8, "one request per call, no retries");
+    for request in &requests {
+        assert_eq!(request.method, "GET");
+        assert!(request.target.starts_with("/api/model?"));
+        assert_authorized(request);
+    }
+}
+
+#[tokio::test]
+async fn set_session_model_posts_model_json_and_expects_204() {
+    let (base_url, server) =
+        start_mock(vec![MockResponse::empty(204), MockResponse::empty(204)]).await;
+    let client = test_client(base_url);
+    let plain = ModelRef {
+        id: "mock-model".to_owned(),
+        provider_id: "mockmock".to_owned(),
+        variant: None,
+    };
+    let variant = ModelRef {
+        id: "claude-sonnet".to_owned(),
+        provider_id: "anthropic".to_owned(),
+        variant: Some("high".to_owned()),
+    };
+
+    await_call(client.set_session_model("ses_test_1", &plain))
+        .await
+        .expect("set model succeeds");
+    await_call(client.set_session_model("ses_test_1", &variant))
+        .await
+        .expect("set model with variant succeeds");
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_json_request(request, "POST", "/api/session/ses_test_1/model");
+    }
+    let first = requests[0].json();
+    assert_eq!(
+        first,
+        json!({ "model": { "id": "mock-model", "providerID": "mockmock" } })
+    );
+    assert!(first["model"].get("variant").is_none());
+    assert_eq!(
+        requests[1].json(),
+        json!({
+            "model": {
+                "id": "claude-sonnet",
+                "providerID": "anthropic",
+                "variant": "high"
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn set_session_model_rejects_bad_status_and_scrubs_model_values_without_retry() {
+    let model = ModelRef {
+        id: "mock-model".to_owned(),
+        provider_id: "mockmock".to_owned(),
+        variant: Some("high".to_owned()),
+    };
+    let echoed = format!("bad model mock-model mockmock high mockmock/mock-model {TEST_PASSWORD}");
+    let (base_url, server) = start_mock(vec![
+        MockResponse::empty(200),
+        MockResponse::json(400, json!({ "_tag": "BadRequestError", "message": echoed })),
+        MockResponse::empty(500),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    let error = await_call(client.set_session_model("ses_test_1", &model))
+        .await
+        .expect_err("200 without 204 rejected");
+    assert!(matches!(error, OpencodeError::InvalidResponse(_)));
+    assert_sanitized_error(&error, &["mock-model", "mockmock", "high"]);
+
+    let error = await_call(client.set_session_model("ses_test_1", &model))
+        .await
+        .expect_err("API error mapped");
+    match &error {
+        OpencodeError::Api {
+            status,
+            tag,
+            message,
+        } => {
+            assert_eq!(*status, 400);
+            assert_eq!(tag.as_deref(), Some("BadRequestError"));
+            let message = message.as_deref().unwrap_or_default();
+            assert!(message.contains("[REDACTED]"), "{message}");
+            for leaked in ["mock-model", "mockmock", "high"] {
+                assert!(!message.contains(leaked), "model value leaked: {message}");
+            }
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &["mock-model", "mockmock", "high"]);
+
+    let error = await_call(client.set_session_model("ses_test_1", &model))
+        .await
+        .expect_err("500 mapped");
+    assert!(matches!(error, OpencodeError::Api { status: 500, .. }));
+    assert_sanitized_error(&error, &["mock-model", "mockmock", "high"]);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 3, "one request per call, no retries");
+    for request in &requests {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.target, "/api/session/ses_test_1/model");
+        assert_authorized(request);
+    }
+}
+
+#[tokio::test]
+async fn set_session_model_and_list_models_transport_failures_are_single_attempt() {
+    let (base_url, server) = start_closing_mock().await;
+    let client = test_client(base_url);
+    let model = ModelRef {
+        id: "mock-model".to_owned(),
+        provider_id: "mockmock".to_owned(),
+        variant: None,
+    };
+    let error = await_call(client.set_session_model("ses_test_1", &model))
+        .await
+        .expect_err("closing mock fails");
+    assert!(matches!(error, OpencodeError::Transport(_)));
+    assert_sanitized_error(&error, &["mock-model", "mockmock"]);
+    let second_connections = tokio::time::timeout(CALL_TIMEOUT, server)
+        .await
+        .expect("closing mock timed out")
+        .expect("closing mock task panicked");
+    assert_eq!(
+        second_connections, 0,
+        "set_session_model must not retry automatically"
+    );
+
+    let (base_url, server) = start_closing_mock().await;
+    let client = test_client(base_url);
+    let error = await_call(client.list_models(Path::new("/home/test/project")))
+        .await
+        .expect_err("closing mock fails");
+    assert!(matches!(error, OpencodeError::Transport(_)));
+    assert_sanitized_error(&error, &["/home/test/project"]);
+    let second_connections = tokio::time::timeout(CALL_TIMEOUT, server)
+        .await
+        .expect("closing mock timed out")
+        .expect("closing mock task panicked");
+    assert_eq!(
+        second_connections, 0,
+        "list_models must not retry automatically"
+    );
 }
 
 #[tokio::test]

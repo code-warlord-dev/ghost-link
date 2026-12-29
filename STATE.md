@@ -1,23 +1,103 @@
 # STATE — GhostLink
 
 Обновлено: 2026-12-29
-Текущий этап: Phase 3.4a завершён (2026-12-29: trusted work context — `/projects`,
-`/project <name>`, `/sessions`, `/resume <session-id>`, создание сессии в выбранном доверенном
-проекте, richer `/status` с project/session/pending counts, SQLite schema v6); Phase 3.3 native
-Stop остаётся pending; следующий — Phase 3.4b (`/models`/`/model` и строка model в `/status`).
+Текущий этап: Phase 3.4 завершён (2026-12-29: Phase 3.4b — models + финальный `/status`:
+`/models`, `/model <provider/model>`, строка `Model:` в `/status`; Phase 3.4a — trusted work
+context: `/projects`, `/project <name>`, `/sessions`, `/resume <session-id>`, создание сессии в
+выбранном доверенном проекте, SQLite schema v6); Phase 3.3 native Stop остаётся pending;
+следующий — Phase 4 (reliability) и live redeploy текущего main.
 Статус проекта: pre-alpha; Cargo workspace, fail-fast TOML-конфигурация, редактируемое
 логирование, deploy-шаблоны sandbox/OpenCode/systemd, проверка baseline permissions в bubblewrap,
-pure ingress/парсинг команд включая `/cancel` (`/stop`) и команды work context, token-safe
-Telegram Bot API клиент, SQLite schema v6 (`inbox`, `chat_state` с выбранным проектом, `runs`,
-`pending_actions`, `pending_forms`, `queued_prompts`) с пошаговыми миграциями v1→v6,
-single-instance lock, long-polling runtime, OpenCode HTTP/SSE адаптер (включая list/get
-sessions), busy-кнопки/очередь, formatted output/документы, permission confirmations (Phase 3.1),
-form/questions (Phase 3.2) и trusted project/session context (Phase 3.4a) готовы (mock-tested).
-Streaming (draft), outbox, `/models`/`/model` и native Stop ещё не реализованы. Gate G1 закрыт,
-Phase 1 завершён (включая live-run Phase 1.3 с тестовым токеном и mock OpenCode); production
-caveats сохраняются.
+pure ingress/парсинг команд включая `/cancel` (`/stop`), команды work context и models
+(`/models`, `/model`), token-safe Telegram Bot API клиент, SQLite schema v6 (`inbox`, `chat_state`
+с выбранным проектом, `runs`, `pending_actions`, `pending_forms`, `queued_prompts`) с пошаговыми
+миграциями v1→v6, single-instance lock, long-polling runtime, OpenCode HTTP/SSE адаптер (включая
+list/get sessions, model catalog и выбор модели), busy-кнопки/очередь, formatted output/документы,
+permission confirmations (Phase 3.1), form/questions (Phase 3.2), trusted project/session context
+(Phase 3.4a) и models + status model line (Phase 3.4b) готовы (mock-tested). Streaming (draft),
+outbox, native Stop и live redeploy на целевой хост ещё не выполнены. Gate G1 закрыт, Phase 1
+завершён (включая live-run Phase 1.3 с тестовым токеном и mock OpenCode); production caveats
+сохраняются.
 
 ## Сейчас
+
+- Phase 3.4b завершён (2026-12-29): `/models`, `/model <provider/model>` и строка `Model:` в
+  `/status` реализованы и покрыты loopback mock-тестами; Phase 3.4 (work context) завершён.
+  - `ghost-link-core::ingress`: `Command` расширен `Models` и `Model(String)`; `/models` —
+    строго no-argument, `/model <provider/model>` — ровно один аргумент (формат `provider/model`,
+    split по первому `/`, чтобы modelID мог содержать `/`). Валидация: аргумент ≤256 символов,
+    providerID 1–128 ASCII alnum/`.`/`_`/`-` без ведущей `.` и `..`, modelID 1–256 ASCII
+    alnum/`.`/`_`/`-`/`/`/`:`/`@` без ведущей `.`/`/`, конечной `/`, `..`, `//`; variant 1–64
+    ASCII alnum/`.`/`_`/`-`; пробелы/control/URL/query/`\`/traversal отклоняются. Ошибки не содержат
+    raw args (`MissingArgument`/`UnexpectedArguments` → usage, `InvalidArgument` → invalid),
+    `Debug` `Command` редактирует аргумент; экспортированы `is_valid_model_arg`,
+    `is_valid_model_id`, `is_valid_model_provider_id`, `is_valid_model_variant`, `split_model_arg`
+    и константы длин; `/help` и Telegram `setMyCommands` дополнены `/models` ("List available
+    models") и `/model` ("Set model for current session").
+  - `ghost-link-opencode`: добавлены `ModelRef` (`id`, `providerID`, optional `variant`),
+    `Session.model: Option<ModelRef>` (старые fixture без model парсятся), минимальный устойчивый
+    `ModelInfo` (`id`, `modelID`, `providerID`, optional `name`/`enabled`/`status`, неизвестные
+    metadata игнорируются) и `list_models(&Path)`/`set_session_model(&str, &ModelRef)`.
+    `list_models` валидирует trusted-style directory (non-root absolute UTF-8 без `..`), вызывает
+    `GET /api/model?location[directory]=<directory>&types=chat` с URL-query кодированием, проверяет
+    непустые безопасные ограниченные id/modelID/providerID, редактирует directory в API errors и
+    делает один запрос без retry. `set_session_model` валидирует safe session-id и
+    model/provider/variant до сети, отправляет `POST /api/session/{sessionID}/model` с
+    `{"model":{"id":...,"providerID":...}}` (optional `variant`), ожидает `204 No Content`,
+    редактирует значения модели вместе с credentials/base URL в API errors и делает один запрос
+    без retry; `get_session` возвращает `.model` для `/status`.
+  - `ghost-linkd`: `/models` берёт текущий доверенный проект (нет проекта — безопасный ответ
+    `NO_PROJECTS_REPLY`), read-only и разрешён при активном run, вызывает `list_models` для
+    доверенного пути, оставляет только enabled (`enabled != false`), дедуплицирует и сортирует по
+    providerID/modelID (детерминированный tie-break по catalog id), санитизирует/схлопывает
+    control/whitespace в name и обрезает до 80 символов, выводит `- provider/model — name` с
+    маркером `(current)` (через `get_session`, только если сессия принадлежит проекту; ошибка
+    lookup не ломает список), ограничивает вывод 30 строками с footer count/hint, пустой каталог —
+    краткий none-ответ, ошибка — статичный безопасный ответ; логи содержат только chat_id,
+    count/status, без имён/ID моделей и путей. `/model <provider/model>` валидирует синтаксис,
+    требует доверенный проект и сохранённую сессию (без неявного создания), блокируется при
+    активном run текущей сессии (`/cancel` hint), вызывает `get_session`, требует точное
+    совпадение `location.directory` с текущим доверенным путём (missing/mismatch → отказ
+    fail-closed), получает каталог `list_models` и требует точное совпадение enabled
+    `providerID`+`modelID`, затем один раз вызывает `set_session_model` с
+    `ModelRef{id:modelID, provider_id, variant:None}` и подтверждает `provider/model`; 404/ошибки
+    get/list/set/wrong project/unknown/disabled → статичные безопасные ответы без эха аргумента,
+    без авто-повтора и без локальной записи модели. `/status` добавляет строку `Model:`: при
+    online и наличии сессии вызывает `get_session` и показывает `providerID/modelID[#variant]`
+    (валидные поля), `none` при отсутствии модели/сессии, `unavailable` при ошибке lookup,
+    невалидных данных или offline (offline не делает лишний session lookup); остальные строки и
+    pending counts сохранены, store/OpenCode ошибки не роняют статус. Новых callbacks/pending
+    actions нет; permissions/forms/busy/queue/cancel/reconcile не изменены; SQLite schema остаётся
+    v6 (миграции v7 нет; выбранная модель живёт в состоянии сессии OpenCode).
+  - Безопасность/инварианты: I1/I2 без изменений (admission до парсинга/действий, unauthorized/
+    group silent, backend не вызывается); I8 расширен — каталог и выбор модели привязаны к
+    текущему доверенному `[projects]` directory, `/model` принимает только валидный
+    `provider/model` и точное enabled-совпадение из каталога проекта после проверки точного
+    location текущей сессии, raw paths/URLs/disabled/unknown/other-project модели отклоняются;
+    I5/I6 сохранены (`/model` блокируется при активном run, один POST без retry, prompt не
+    повторяется); I10/I11 — клиент редактирует directory/model values/credentials/base URL в
+    ошибках, логи содержат только chat_id/count/status, имена/ID моделей показываются только
+    владельцу в Telegram и не пишутся в SQLite/логи.
+  - Тесты: 374 теста + 1 doctest (core 41, opencode 72, store 38, tg 28, ghost-linkd 186 unit +
+    9 CLI); новые +15: core +1 (model arg validation/split/Command), opencode +9 (contract +2:
+    ModelRef/Session.model старые и новые fixture, ModelInfo full/minimal/unknown fields; mock +6:
+    get_session model, list_models query encoding/parse, malformed/error scrub/no-retry,
+    set_session_model JSON/204/variant, bad status/error scrub/no-retry, transport single attempt;
+    validation +1: model refs/directories до сети), ghost-linkd +5 (`/models` sorted/enabled/
+    sanitized/dedupe/current marker/active run/project scope; `/models` empty/disabled/error/cap;
+    `/model` exact success/slash modelID/unknown/disabled/no POST/status/models after selection;
+    `/model` no session/active-run/location mismatch/404/500/list/set errors/static replies;
+    `/status` model variant/none/invalid/lookup failure/offline and existing lines). Реальная
+    сеть/секреты не использовались; новых внешних зависимостей нет; `deny.toml` не менялся.
+  - Ограничения Phase 3.4b: выбор variant через Telegram не предусмотрен (в POST всегда
+    `variant: None`; `/status` показывает variant, если OpenCode его вернул); модель не хранится
+    локально — источник истины OpenCode session state; `/models` показывает первые 30 после
+    сортировки (footer сообщает остаток); lookup/list/set — один HTTP-вызов без авто-повтора;
+    переключение модели только для текущей сессии и только при отсутствии активного run;
+    callbacks/кнопок для моделей нет; при ошибке `get_session` в `/status` строка `Model:`
+    становится `unavailable`; native Stop (Phase 3.3) pending; live stack на целевом хосте всё
+    ещё на более ранней сборке и не передеплоен на Phase 3.1–3.4b — передеплой выполняет
+    оркестратор после merge; Issue #33 (image attachments) в backlog.
 
 - Phase 3.4a завершён (2026-12-29): trusted work context реализован и покрыт loopback mock-тестами.
   - `ghost-link-core::ingress`: `Command` расширен вариантами `Projects`, `Sessions`,
@@ -164,6 +244,8 @@ caveats сохраняются.
 
 ## Последний значимый шаг
 
+- 2026-12-29 — Phase 3.4b: `/models`, `/model <provider/model>` и строка `Model:` в `/status`
+  (завершает Phase 3.4; schema остаётся v6), тесты и документация (Issue #44, PR #45).
 - 2026-12-29 — Phase 3.4a: trusted project/session context (`/projects`, `/project <name>`,
   `/sessions`, `/resume <session-id>`, selected-project `/new`/auto-create, richer `/status`,
   schema v6), тесты и документация (Issue #42, PR #43).
@@ -178,8 +260,8 @@ caveats сохраняются.
   на реального доверенного провайдера с неизменным 10-rule baseline; решить, включать ли
   `ghost-linkd.service`/`opencode.service` при загрузке (сейчас disabled); решить судьбу/ротацию
   тестового бот-токена и credentials (секреты не печатать/не коммитить); передеплоить текущий main
-  (Phase 3.1–3.4a) на целевой хост и повторить live smoke/form+permission/context проверки с mock
-  provider, затем с реальным провайдером.
+  (Phase 3.1–3.4b) на целевой хост и повторить live smoke/form+permission/context/model проверки с
+  mock provider (`/models`, `/model`, строка `Model:` в `/status`), затем с реальным провайдером.
 
 ## Открытые решения
 

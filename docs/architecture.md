@@ -5,18 +5,20 @@
 > trusted project, `runs`, `pending_actions`, `pending_forms`, `queued_prompts`), a single-instance
 > lock, and concurrent Telegram long polling plus OpenCode SSE subscription with
 > reconnect/reconciliation for `/new`, `/projects`, `/project <name>`, `/sessions`,
-> `/resume <session-id>`, plain-text prompts, `/status`, `/cancel` (`/stop`), busy-session Queue /
+> `/resume <session-id>`, `/models`, `/model <provider/model>`, plain-text prompts, `/status`,
+> `/cancel` (`/stop`), busy-session Queue /
 > Interrupt-and-send buttons, one-time TTL pending actions, local queued prompts, final answer
 > delivery with safe Markdown→Telegram HTML, plain fallback, UTF-16 splitting, and document
 > delivery for long output, OpenCode permission confirmations with full content/document fallback,
 > Always-rule preview, session-wide reject sibling cleanup, expiry auto-deny, and stale keyboard
 > removal, OpenCode form/question handling with escaped HTML/document fallback, option buttons,
 > multi-field durable state, free-text answers, Cancel, expiry cancellation, and settlement-event
-> cleanup, and trusted project/session context with config-only project selection, project-scoped
-> session listing/resume, and richer `/status` context (mock-tested). Streaming and model selection
-> (`/models`/`/model`, Phase 3.4b) remain pending. `ghost-link-core` has the pure run state machine
-> and callback/command ingress rules, and the `ghost-link-opencode` HTTP/SSE adapter with read
-> methods (including session list/get) is fixture/mock-tested. Phase 0 is
+> cleanup, and trusted project/session/model context with config-only project selection,
+> project-scoped session listing/resume and model catalog/selection, and richer `/status` context
+> with project/session/model/pending counts (mock-tested). Streaming remains pending. `ghost-link-core`
+> has the pure run state machine and callback/command ingress rules, and the
+> `ghost-link-opencode` HTTP/SSE adapter with session/model read and model-selection methods is
+> fixture/mock-tested. Phase 0 is
 > complete (Gate G0 closed 2026-12-29): all Phase 0 planning decisions D1–D4 are accepted and
 > recorded in [the ADR index](adr/README.md):
 > [ADR-0002](adr/0002-toolchain-and-dependency-policy.md) (D4),
@@ -118,8 +120,9 @@ The crates are in place as skeletons since Phase 1.1 (root `Cargo.toml`, edition
    chat. Anything else is dropped before command parsing; logs never contain message text.
 3. The update is written to `inbox` with its unique `update_id`. Only then is the Telegram offset
    confirmed, and only then is it dispatched. Duplicate `update_id` values are ignored.
-4. `core` resolves the chat's selected trusted project name (or the first sorted default), session,
-   and later model from `chat_state`; only trusted config paths are handed to OpenCode.
+4. `core` resolves the chat's selected trusted project name (or the first sorted default) and
+   session from `chat_state`; the selected model lives in OpenCode session state (`/model` updates
+   it), and only trusted config paths are handed to OpenCode.
 5. If a run is already active for the session, the user is offered **Queue** or **Interrupt and send**
    buttons; the core never starts a second concurrent run for the session.
 6. Otherwise a run is persisted as `Running` and the prompt is sent to the OpenCode session.
@@ -142,8 +145,8 @@ across chunks), converted chunk by chunk into Telegram's supported HTML subset, 
 chunk and the remaining chunks are sent once as plain text without retrying HTML. Answers over
 12,000 UTF-16 units are sent as `ghostlink-response.md` with a short caption; if the upload fails,
 delivery falls back to chunked formatting. Phase 3.1 implements the permission confirmation flow
-in §5.2, form handling in §5.3, and Phase 3.4a implements trusted project/session context in §5.4;
-streaming drafts, the outbox, and model selection remain later work.
+in §5.2, form handling in §5.3, and Phase 3.4a–3.4b implement trusted project/session/model
+context in §5.4; streaming drafts and the outbox remain later work.
 
 ### 5.2 Agent permission request
 
@@ -222,7 +225,7 @@ The confirmation UI and state must reflect those effects. See
    remove stale keyboards without any backend call. Terminal run finalization (`Done`/`Failed`/
    `Aborted`) clears session form UI/keyboards consistently with permissions.
 
-### 5.4 Trusted projects and sessions (work context)
+### 5.4 Trusted projects, sessions, and models (work context)
 
 1. Projects come only from the trusted `[projects]` config map (`name -> absolute directory`).
    `chat_state.project_name` stores the selected project **name** (schema v6), never a Telegram-
@@ -251,8 +254,31 @@ The confirmation UI and state must reflect those effects. See
    state fails closed. On success it stores only the verified session ID mapping; it never creates
    a session, sends a prompt, or retries automatically.
 6. `/status` keeps backend health/version or offline and active-run state and adds the current
-   project name (never a path), current session ID (or none), and per-chat counts of pending
-   permission confirmations and active forms. The model line is deferred to Phase 3.4b.
+   project name (never a path), current session ID (or none), a `Model:` line
+   (`providerID/modelID` with optional `#variant`, `none` when no model/session is reported, or
+   `unavailable` when the lookup fails, the model data is invalid, or OpenCode is offline), and
+   per-chat counts of pending permission confirmations and active forms. Offline status does not
+   make an extra session lookup, and failures in the model line or store do not drop the other
+   lines; model paths/values are never logged.
+7. `/models` resolves the current trusted project and calls
+   `GET /api/model?location[directory]=<trusted path>&types=chat` once (no retry; directory
+   scrubbed from errors). Returned catalog IDs/provider IDs must be safe and bounded. The reply
+   lists only enabled (`enabled != false`) chat models, deduplicated and sorted by provider ID then
+   model ID, with sanitized/truncated display names and at most 30 lines plus a count/hint when
+   truncated. When the current session belongs to the project and its session lookup succeeds, the
+   matching model is marked `(current)`. Listing is read-only and allowed during an active run;
+   empty catalogs and backend errors get concise static replies.
+8. `/model <provider/model>` accepts only the validated `provider/model` syntax (provider IDs are
+   bounded ASCII letters/digits/`.`, `_`, `-`; model IDs also allow `/`, `:`, `@`, splitting at the
+   first `/`). It requires a current trusted project and stored session mapping, blocks while the
+   current session has an active run, fetches `GET /api/session/{id}` and requires an exact match
+   between the session location and the trusted project path (missing/mismatched location fails
+   closed), then fetches the project catalog and requires an exact match on enabled `providerID` +
+   `modelID`. On a match it calls `POST /api/session/{id}/model` once with
+   `{"model":{"id":<modelID>,"providerID":<providerID>}}` (no variant), expecting `204`; errors and
+   validation failures get static replies and are never retried automatically. No model state is
+   written to SQLite: the selection lives in the OpenCode session, so the schema stays v6 and
+   `/status` reads it back via `GET /api/session/{id}`.
 
 ### 5.5 Cancellation
 
@@ -301,7 +327,7 @@ lands in a later phase:
 
 | Table | Purpose |
 | --- | --- |
-| `chat_state` | Implemented: `chat_id`, active `session_id` (nullable), selected trusted `project_name` (nullable, schema v6), `updated_at`; project selection and `/resume` update one column without clobbering the other, and project switch clears `session_id` atomically. Model selection lands later. |
+| `chat_state` | Implemented: `chat_id`, active `session_id` (nullable), selected trusted `project_name` (nullable, schema v6), `updated_at`; project selection and `/resume` update one column without clobbering the other, and project switch clears `session_id` atomically. Model selection lives in OpenCode session state and is not persisted in SQLite (schema remains v6). |
 | `inbox` | Implemented: unique `update_id`, payload reference, status (`received`, `dispatching`, `done`), timestamps. Messages only; callbacks use their one-time pending action as the guard. |
 | `runs` | Implemented: `chat_id`, `session_id`, optional client `prompt_message_id`, `status` (`running`, `awaiting_input`, `done`, `failed`, `aborted`), timestamps; a partial unique index enforces one active run per session. Telegram status message ID and failure reason land later. |
 | `pending_actions` | Implemented: short random key, `kind` (`busy_choice`, `permission_choice`, `permission_always_confirm`, `form_choice`), `chat_id`, bound `from_id`, nullable `session_id`, locally stored `prompt_text` (empty for permission/form actions), Telegram `message_id`, permission `request_id`/`action`/`resources` (JSON)/`save` (JSON), nullable `form_id`, timestamps, nullable `consumed_at`; `Debug` redacts key, prompt text, and permission resources/save. One-time atomic take checks user/chat/TTL/expected kind; partial unique indexes allow one active permission action per request ID and one active form action per form ID; expiry claims and form invalidation consume actions atomically without touching busy-choice or permission rows unless explicitly targeted. |
@@ -396,6 +422,9 @@ auto-resume after a crash; `--service` auto-resume remains unverified. See
 | `/project <name>` during active run | Blocked with a `/cancel` hint; selected project and session mapping unchanged; no OpenCode call. |
 | `/resume <session-id>` | Safe ID validation; blocked during active current run or active target; requires exact current trusted project location; fails closed if active state cannot be verified; stores the mapping only and never prompts/retries. |
 | `/sessions` | Read-only (works during active run); queries exact trusted directory, filters mismatched locations/unsafe IDs, sanitizes titles, and returns a concise error without leaking paths/titles on backend failure. |
+| `/models` | Read-only (works during active run); lists enabled chat models for the exact trusted project directory, deduplicated/sorted/capped/sanitized, marks the current model when session lookup succeeds, and returns safe none/error replies without paths or raw metadata logging. |
+| `/model <provider/model>` | Validates syntax; requires current trusted project and session mapping; blocks active runs; verifies exact session location and exact enabled catalog match for the trusted project; calls `POST /api/session/{id}/model` once with no automatic retry; unknown/disabled/mismatched models and API errors are refused with static replies and no local model persistence. |
+| `/status` model lookup | Online with session fetches `GET /api/session/{id}` for `provider/model[#variant]`; reports `none` when no session/model is reported and `unavailable` on lookup failure, offline backend, or invalid model data, without failing the other status lines or logging model values. |
 | Crash after inbox write | Update is processed after restart if not yet dispatched; otherwise left for user decision. |
 | Crash or timeout during prompt dispatch | Run is not retried automatically; user is asked. |
 | SSE stream disconnect | Reconnect with backoff and jitter; reconcile run state through the API. |

@@ -21,10 +21,10 @@ pub use error::OpencodeError;
 pub use sse::{EventStream, SseParser};
 pub use types::{
     CreateSessionRequest, Delivery, FormCancelled, FormField, FormInfo, FormOption, FormReplied,
-    FormState, InterruptResult, MessageContent, MessageError, MessageTime, PINNED_OPENCODE_VERSION,
-    PermissionDecision, PermissionReplied, PermissionRequest, PromptInboxItem, PromptRequest,
-    RecordTime, SavedPermission, ServerEvent, ServerInfo, Session, SessionInfo, SessionLocation,
-    SessionMessage, assistant_text, decode_form_cancelled, decode_form_created,
-    decode_form_replied, decode_permission_asked, decode_permission_replied,
+    FormState, InterruptResult, MessageContent, MessageError, MessageTime, ModelInfo, ModelRef,
+    PINNED_OPENCODE_VERSION, PermissionDecision, PermissionReplied, PermissionRequest,
+    PromptInboxItem, PromptRequest, RecordTime, SavedPermission, ServerEvent, ServerInfo, Session,
+    SessionInfo, SessionLocation, SessionMessage, assistant_text, decode_form_cancelled,
+    decode_form_created, decode_form_replied, decode_permission_asked, decode_permission_replied,
 };
 pub use url::Url;

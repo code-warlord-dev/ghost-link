@@ -622,6 +622,10 @@ pub enum Command {
     Sessions,
     /// `/resume <session-id>` with a syntactically valid session ID.
     Resume(String),
+    /// `/models`
+    Models,
+    /// `/model <provider/model>` with a syntactically valid model reference.
+    Model(String),
     /// `/cancel` (with `/stop` as an alias)
     Cancel,
 }
@@ -645,7 +649,7 @@ impl Command {
     /// Returns the validated command argument for commands that take one.
     pub fn argument(&self) -> Option<&str> {
         match self {
-            Self::Project(name) | Self::Resume(name) => Some(name),
+            Self::Project(name) | Self::Resume(name) | Self::Model(name) => Some(name),
             _ => None,
         }
     }
@@ -661,6 +665,8 @@ impl Command {
             Self::Status => CommandKind::Status,
             Self::Sessions => CommandKind::Sessions,
             Self::Resume(_) => CommandKind::Resume,
+            Self::Models => CommandKind::Models,
+            Self::Model(_) => CommandKind::Model,
             Self::Cancel => CommandKind::Cancel,
         }
     }
@@ -685,6 +691,10 @@ pub enum CommandKind {
     Sessions,
     /// `/resume`
     Resume,
+    /// `/models`
+    Models,
+    /// `/model`
+    Model,
     /// `/cancel` / `/stop`
     Cancel,
 }
@@ -701,6 +711,8 @@ impl CommandKind {
             Self::Status => "/status",
             Self::Sessions => "/sessions",
             Self::Resume => "/resume",
+            Self::Models => "/models",
+            Self::Model => "/model",
             Self::Cancel => "/cancel",
         }
     }
@@ -738,6 +750,18 @@ pub const MAX_SESSION_ID_CHARS: usize = 128;
 /// Maximum accepted `/project` project-name argument length in characters.
 pub const MAX_PROJECT_ARG_CHARS: usize = 64;
 
+/// Maximum accepted `/model` argument length in characters (`provider/model`).
+pub const MAX_MODEL_ARG_CHARS: usize = 256;
+
+/// Maximum accepted model provider identifier length in characters.
+pub const MAX_MODEL_PROVIDER_CHARS: usize = 128;
+
+/// Maximum accepted model identifier length in characters.
+pub const MAX_MODEL_ID_CHARS: usize = 256;
+
+/// Maximum accepted model variant length in characters.
+pub const MAX_MODEL_VARIANT_CHARS: usize = 64;
+
 /// Returns whether `value` is a syntactically safe session ID.
 ///
 /// Safe session IDs are 1-128 ASCII alphanumeric, underscore, or hyphen
@@ -769,11 +793,93 @@ pub fn is_valid_project_name_arg(value: &str) -> bool {
     })
 }
 
+/// Returns whether `value` is a syntactically safe model provider identifier.
+///
+/// Provider IDs are 1–128 ASCII letters, digits, `.`, `_`, or `-`, without a
+/// leading `.` or a `..` sequence. They are used only for catalog lookup and
+/// JSON payloads, never as URL paths or filesystem paths.
+pub fn is_valid_model_provider_id(value: &str) -> bool {
+    let length = value.len();
+    if !(1..=MAX_MODEL_PROVIDER_CHARS).contains(&length) {
+        return false;
+    }
+    if value.starts_with('.') || value.contains("..") {
+        return false;
+    }
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Returns whether `value` is a syntactically safe OpenCode model identifier.
+///
+/// Model IDs are 1–256 ASCII letters, digits, `.`, `_`, `-`, `/`, `:`, or `@`.
+/// They must not start with `.` or `/`, end with `/`, or contain `..` or `//`.
+/// Slashes allow provider-qualified model IDs such as
+/// `anthropic/claude-sonnet-4`; colons and `@` allow tags and dated variants
+/// such as `llama3:8b` or `model@2025`.
+pub fn is_valid_model_id(value: &str) -> bool {
+    let length = value.len();
+    if !(1..=MAX_MODEL_ID_CHARS).contains(&length) {
+        return false;
+    }
+    if value.starts_with('.')
+        || value.starts_with('/')
+        || value.ends_with('/')
+        || value.contains("..")
+        || value.contains("//")
+    {
+        return false;
+    }
+    value.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/' | b':' | b'@')
+    })
+}
+
+/// Returns whether `value` is a syntactically safe model variant.
+///
+/// Variants are 1–64 ASCII letters, digits, `.`, `_`, or `-` (for example
+/// `low`, `medium`, or `high`).
+pub fn is_valid_model_variant(value: &str) -> bool {
+    let length = value.len();
+    (1..=MAX_MODEL_VARIANT_CHARS).contains(&length)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Splits and validates a `provider/model` reference.
+///
+/// The reference is split at the first `/`: the provider ID uses
+/// [`is_valid_model_provider_id`] and the model ID uses [`is_valid_model_id`],
+/// so a model ID may itself contain `/`. The whole argument is bounded by
+/// [`MAX_MODEL_ARG_CHARS`]. No whitespace, control characters, URLs, query
+/// strings, or path traversal sequences are accepted.
+pub fn split_model_arg(value: &str) -> Option<(&str, &str)> {
+    if value.len() > MAX_MODEL_ARG_CHARS {
+        return None;
+    }
+    let (provider, model) = value.split_once('/')?;
+    if !is_valid_model_provider_id(provider) || !is_valid_model_id(model) {
+        return None;
+    }
+    Some((provider, model))
+}
+
+/// Returns whether `value` is a syntactically acceptable `/model` argument.
+///
+/// The accepted format is `provider/model` as documented on
+/// [`split_model_arg`]. Catalog availability and trusted-project scoping are
+/// checked separately by the daemon.
+pub fn is_valid_model_arg(value: &str) -> bool {
+    split_model_arg(value).is_some()
+}
+
 /// Parses one of the supported slash commands from message text.
 ///
 /// `/stop` is accepted as an alias for `/cancel` and parses to
-/// [`Command::Cancel`]. `/project` and `/resume` require exactly one validated
-/// argument; all other supported commands are no-argument commands.
+/// [`Command::Cancel`]. `/project`, `/resume`, and `/model` require exactly one
+/// validated argument; all other supported commands are no-argument commands.
 ///
 /// The parser is deliberately strict:
 ///
@@ -782,8 +888,8 @@ pub fn is_valid_project_name_arg(value: &str) -> bool {
 /// - An optional Telegram bot suffix is accepted on the command token, such
 ///   as `/start@ghost_link_bot`; the suffix must be non-empty ASCII
 ///   alphanumeric or underscore characters.
-/// - Trailing arguments make no-argument commands invalid; `/project` and
-///   `/resume` accept exactly one syntactically validated token.
+/// - Trailing arguments make no-argument commands invalid; `/project`,
+///   `/resume`, and `/model` accept exactly one syntactically validated token.
 /// - Unknown commands, plain text, empty input, and prefixes such as
 ///   `/startle` return `None`.
 ///
@@ -821,6 +927,7 @@ pub fn parse_command_input(text: &str) -> CommandParse {
         "projects" => no_argument_command(&mut tokens, Command::Projects, CommandKind::Projects),
         "status" => no_argument_command(&mut tokens, Command::Status, CommandKind::Status),
         "sessions" => no_argument_command(&mut tokens, Command::Sessions, CommandKind::Sessions),
+        "models" => no_argument_command(&mut tokens, Command::Models, CommandKind::Models),
         "cancel" | "stop" => no_argument_command(&mut tokens, Command::Cancel, CommandKind::Cancel),
         "project" => argument_command(
             &mut tokens,
@@ -833,6 +940,12 @@ pub fn parse_command_input(text: &str) -> CommandParse {
             CommandKind::Resume,
             Command::Resume,
             is_valid_session_id,
+        ),
+        "model" => argument_command(
+            &mut tokens,
+            CommandKind::Model,
+            Command::Model,
+            is_valid_model_arg,
         ),
         _ => CommandParse::Invalid(CommandError::UnknownCommand),
     }
@@ -1031,6 +1144,7 @@ mod tests {
             ("/cancel", Command::Cancel),
             ("/projects", Command::Projects),
             ("/sessions", Command::Sessions),
+            ("/models", Command::Models),
         ] {
             let update = message(Some(ALLOWED_USER), ChatKind::Private, Some(text));
             let accepted = expect_accepted(admit_update(&update, ALLOWED));
@@ -1060,6 +1174,26 @@ mod tests {
                 "\t/resume@my_bot ses-ABC_123\n",
                 Command::Resume("ses-ABC_123".to_owned()),
             ),
+            (
+                "/model openai/gpt-5",
+                Command::Model("openai/gpt-5".to_owned()),
+            ),
+            (
+                "  /model@ghost_link_bot  anthropic/claude-sonnet-4.5 \n",
+                Command::Model("anthropic/claude-sonnet-4.5".to_owned()),
+            ),
+            (
+                "/model openrouter/anthropic/claude-3.5",
+                Command::Model("openrouter/anthropic/claude-3.5".to_owned()),
+            ),
+            (
+                "/model ollama/llama3:8b",
+                Command::Model("ollama/llama3:8b".to_owned()),
+            ),
+            (
+                "/model google/gemini@2025-01",
+                Command::Model("google/gemini@2025-01".to_owned()),
+            ),
         ] {
             assert_eq!(parse_command(text), Some(expected.clone()), "{text:?}");
             assert_eq!(
@@ -1088,6 +1222,14 @@ mod tests {
             Command::Resume("ses_abc".to_owned()).argument(),
             Some("ses_abc")
         );
+        assert_eq!(Command::Model("openai/gpt-5".to_owned()).as_str(), "/model");
+        assert_eq!(
+            Command::Model("openai/gpt-5".to_owned()).argument(),
+            Some("openai/gpt-5")
+        );
+        assert_eq!(Command::Models.as_str(), "/models");
+        assert_eq!(Command::Models.kind(), CommandKind::Models);
+        assert_eq!(Command::Models.argument(), None);
         assert_eq!(Command::Start.argument(), None);
     }
 
@@ -1162,6 +1304,63 @@ mod tests {
                 "/resume ses_ok@bot",
                 CommandError::InvalidArgument(CommandKind::Resume),
             ),
+            ("/model", CommandError::MissingArgument(CommandKind::Model)),
+            (
+                "/model@ghost_link_bot",
+                CommandError::MissingArgument(CommandKind::Model),
+            ),
+            (
+                "/model openai/gpt-5 extra",
+                CommandError::UnexpectedArguments(CommandKind::Model),
+            ),
+            (
+                "/model provider",
+                CommandError::InvalidArgument(CommandKind::Model),
+            ),
+            (
+                "/model /model",
+                CommandError::InvalidArgument(CommandKind::Model),
+            ),
+            (
+                "/model provider/",
+                CommandError::InvalidArgument(CommandKind::Model),
+            ),
+            (
+                "/model /provider/model",
+                CommandError::InvalidArgument(CommandKind::Model),
+            ),
+            (
+                "/model provider/../secret",
+                CommandError::InvalidArgument(CommandKind::Model),
+            ),
+            (
+                "/model ../etc/passwd",
+                CommandError::InvalidArgument(CommandKind::Model),
+            ),
+            (
+                "/model http://example.com/model",
+                CommandError::InvalidArgument(CommandKind::Model),
+            ),
+            (
+                "/model provider/model?x=1",
+                CommandError::InvalidArgument(CommandKind::Model),
+            ),
+            (
+                "/model provider/model#frag",
+                CommandError::InvalidArgument(CommandKind::Model),
+            ),
+            (
+                "/model provider/model\\path",
+                CommandError::InvalidArgument(CommandKind::Model),
+            ),
+            (
+                "/model provider//model",
+                CommandError::InvalidArgument(CommandKind::Model),
+            ),
+            (
+                "/models extra",
+                CommandError::UnexpectedArguments(CommandKind::Models),
+            ),
             (
                 "/projects extra",
                 CommandError::UnexpectedArguments(CommandKind::Projects),
@@ -1227,6 +1426,74 @@ mod tests {
         ] {
             assert!(!is_valid_project_name_arg(invalid), "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn model_argument_validation_and_splitting_are_safe_and_bounded() {
+        for (value, expected) in [
+            ("openai/gpt-5", ("openai", "gpt-5")),
+            (
+                "anthropic/claude-sonnet-4.5",
+                ("anthropic", "claude-sonnet-4.5"),
+            ),
+            (
+                "openrouter/anthropic/claude-3.5",
+                ("openrouter", "anthropic/claude-3.5"),
+            ),
+            ("ollama/llama3:8b", ("ollama", "llama3:8b")),
+            ("google/gemini@2025-01", ("google", "gemini@2025-01")),
+            ("my-provider_2/model-v1", ("my-provider_2", "model-v1")),
+        ] {
+            assert!(is_valid_model_arg(value), "{value:?}");
+            assert_eq!(split_model_arg(value), Some(expected), "{value:?}");
+        }
+        let max_provider = format!("{}/m", "p".repeat(MAX_MODEL_PROVIDER_CHARS));
+        assert!(is_valid_model_arg(&max_provider));
+        let max_model = format!("p/{}", "m".repeat(MAX_MODEL_ARG_CHARS - 2));
+        assert!(is_valid_model_arg(&max_model));
+        let max_model_id = "m".repeat(MAX_MODEL_ID_CHARS);
+        assert!(is_valid_model_id(&max_model_id));
+        assert!(!is_valid_model_id(&format!("{max_model_id}m")));
+        let over_arg = format!("{}/{}", "p".repeat(200), "m".repeat(57));
+        assert!(over_arg.len() > MAX_MODEL_ARG_CHARS);
+        assert!(!is_valid_model_arg(&over_arg));
+        let over_model = format!("p/{}", "m".repeat(MAX_MODEL_ID_CHARS + 1));
+        assert!(!is_valid_model_arg(&over_model));
+
+        for invalid in [
+            "",
+            "provider",
+            "/model",
+            "provider/",
+            "provider//model",
+            "provider/../model",
+            "../etc/passwd",
+            "http://example.com/model",
+            "provider/model?query=1",
+            "provider/model#fragment",
+            "provider/model path",
+            "provider/model\n",
+            "provider\\model",
+            "provider%2fmodel",
+            "provider|model",
+            ".provider/model",
+            "provider/.model",
+            "provider/model/",
+            "provider/model\\name",
+            &"p".repeat(MAX_MODEL_PROVIDER_CHARS + 1),
+            &format!("p/{}", "m".repeat(MAX_MODEL_ID_CHARS + 1)),
+        ] {
+            assert!(!is_valid_model_arg(invalid), "{invalid:?}");
+            assert_eq!(split_model_arg(invalid), None, "{invalid:?}");
+        }
+        assert!(is_valid_model_provider_id("open-ai_2.0"));
+        assert!(!is_valid_model_provider_id("open/ai"));
+        assert!(!is_valid_model_provider_id(".."));
+        assert!(!is_valid_model_provider_id("open ai"));
+        assert!(!is_valid_model_id("model space"));
+        assert!(!is_valid_model_id("model?x"));
+        assert!(!is_valid_model_id("model\\x"));
+        assert!(!is_valid_model_id(".."));
     }
 
     #[test]

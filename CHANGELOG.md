@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Phase 3.4b model listing and selection: `ghost-link-core` adds strict no-argument `/models` and
+  one-argument `/model <provider/model>` parsing (first `/` splits provider and model; bounded safe
+  provider/model identifier validation allowing `.`, `_`, `-`, and provider-qualified model IDs
+  with `/`, `:`, `@`; no whitespace/control/`..`/`//`/URL/query characters; content-free errors
+  and redacted `Debug`) plus exported validators. `ghost-link-opencode` adds typed `ModelRef`,
+  optional `Session.model`, minimal tolerant `ModelInfo` (ignoring unknown metadata fields),
+  `list_models(directory)` (`GET /api/model?location[directory]=...&types=chat`, exact trusted
+  directory query encoding, safe bounded returned IDs, directory and credential error scrubbing,
+  single attempt), and `set_session_model(session_id, model)` (`POST /api/session/{id}/model` with
+  `{"model":{"id":...,"providerID":...}}` plus optional serialized variant, validates session and
+  model/variant before network, expects `204`, scrubs model values and credentials from API
+  errors, single attempt). `ghost-linkd` implements `/models` (read-only and allowed during active
+  runs; enabled chat models only; deduplicated and sorted by provider/model; sanitized/truncated
+  names; optional `(current)` marker via verified project session lookup; cap of 30 with count and
+  hint; concise empty/error replies), `/model <provider/model>` (requires current trusted project
+  and session mapping; blocks active runs; fetches the session and requires exact trusted project
+  location; fetches the project catalog and requires an exact enabled `providerID`+`modelID` match;
+  one `set_session_model` call with no automatic retry; static safe errors; no local model DB
+  state), and updates `/help`, Telegram command menu, `/status` model line, and documentation.
+  Loopback mock tests cover parser validation, adapter requests/responses/error scrubbing/no-retry,
+  `/models` sorting/filtering/marker/cap/active-run/empty/error, `/model` success/unknown/disabled/
+  blocks/location mismatch/API failures, and `/status` model online/none/unavailable/offline;
+  workspace total 374 tests plus 1 doctest; schema remains v6 (no DB migration; model state lives
+  in OpenCode), no new dependencies (`deny.toml` unchanged), no real network or secrets.
 - Phase 3.4a trusted project and session context: `ghost-link-core` extends command parsing with
   argument-aware `/projects`, `/project <name>`, `/sessions`, and `/resume <session-id>` commands
   while keeping existing no-argument commands strict; optional bot suffixes and whitespace remain
@@ -347,6 +371,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     remain.
 
 ### Changed
+
+- `/status` now includes a `Model:` line for the current session (`providerID/modelID` with
+  optional `#variant`, `none` when no session/model is reported, or `unavailable` when OpenCode is
+  offline, session/model lookup fails, or the reported model is invalid) while keeping backend,
+  project, session, active-run, and pending confirmation/form lines intact. `/help` and the
+  Telegram `setMyCommands` menu now list `/models` and `/model`.
 
 - Phase 3.4a updates `/status` to include the current project name (never a path), current session,
   active run, and pending confirmation/form counts alongside backend health/version or offline,

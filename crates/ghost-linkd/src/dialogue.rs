@@ -19,13 +19,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ghost_link_core::{
     AcceptedCallback, AcceptedUpdate, CallbackAction, Command, CommandError, CommandKind,
-    CommandParse, PermissionDecisionChoice, RunStatus, is_valid_session_id,
+    CommandParse, PermissionDecisionChoice, RunStatus, is_valid_model_id,
+    is_valid_model_provider_id, is_valid_model_variant, is_valid_session_id, split_model_arg,
 };
 use ghost_link_opencode::{
-    CreateSessionRequest, Delivery, FormInfo, OpencodeClient, OpencodeError, PermissionDecision,
-    PermissionRequest, PromptRequest, ServerEvent, Session, SessionLocation, SessionMessage,
-    assistant_text, decode_form_cancelled, decode_form_created, decode_form_replied,
-    decode_permission_asked, decode_permission_replied,
+    CreateSessionRequest, Delivery, FormInfo, ModelInfo, ModelRef, OpencodeClient, OpencodeError,
+    PermissionDecision, PermissionRequest, PromptRequest, ServerEvent, Session, SessionLocation,
+    SessionMessage, assistant_text, decode_form_cancelled, decode_form_created,
+    decode_form_replied, decode_permission_asked, decode_permission_replied,
 };
 use ghost_link_store::{
     ClaimedForm, FormCancelOutcome, FormInvalidation, FormOptionOutcome, FormTextOutcome,
@@ -192,6 +193,44 @@ pub const FORM_SUBMITTING_RECONCILE_NOTICE: &str =
 pub const SESSION_LIST_LIMIT: u32 = 10;
 /// Maximum characters of an OpenCode session title shown in Telegram replies.
 pub const SESSION_TITLE_MAX_CHARS: usize = 80;
+/// Maximum number of enabled chat models rendered by `/models`.
+pub const MODEL_LIST_LIMIT: usize = 30;
+/// Maximum characters of an OpenCode model display name shown in Telegram replies.
+pub const MODEL_NAME_MAX_CHARS: usize = 80;
+/// Heading prefix for the `/models` reply.
+pub const MODELS_HEADER_PREFIX: &str = "Models for project ";
+/// Reply prefix when no enabled chat models are available for the current project.
+pub const NO_MODELS_PREFIX: &str = "No enabled chat models available for project ";
+/// Reply when `/models` cannot load the model catalog from OpenCode.
+pub const MODELS_ERROR_REPLY: &str = "Could not load models from OpenCode. Please try again later.";
+/// Usage reply for `/model` without a valid single argument.
+pub const MODEL_USAGE_REPLY: &str =
+    "Usage: /model <provider/model>. Use /models to list available models.";
+/// Reply when `/model` receives a syntactically invalid argument.
+pub const MODEL_INVALID_ARGUMENT_REPLY: &str =
+    "Invalid model. Use /models to list available models.";
+/// Reply when `/model` is requested without a current session mapping.
+pub const MODEL_NO_SESSION_REPLY: &str =
+    "No current session. Use /new or send a message to start a session first.";
+/// Reply when `/model` is requested while the current session has an active run.
+pub const MODEL_BLOCKED_ACTIVE_RUN_REPLY: &str =
+    "A run is active for the current session. Cancel it with /cancel before changing the model.";
+/// Reply when the current session cannot be found in OpenCode.
+pub const MODEL_SESSION_NOT_FOUND_REPLY: &str =
+    "The current session was not found in OpenCode. Use /new to start a new session.";
+/// Reply when the current session cannot be loaded from OpenCode.
+pub const MODEL_SESSION_FAILED_REPLY: &str =
+    "Could not load the current session from OpenCode. Please try again later.";
+/// Reply when the current session does not belong to the current trusted project.
+pub const MODEL_WRONG_PROJECT_REPLY: &str = "The current session does not belong to the current project. Use /new to start a new session in this project.";
+/// Reply when the requested model is disabled or absent from the current project catalog.
+pub const MODEL_UNKNOWN_REPLY: &str =
+    "That model is not available for the current project. Use /models to list available models.";
+/// Reply when OpenCode rejects the model update.
+pub const MODEL_SET_FAILED_REPLY: &str =
+    "Could not change the model in OpenCode. It was not retried automatically.";
+/// Reply prefix when a model is selected for the current session.
+pub const MODEL_SELECTED_PREFIX: &str = "Model selected for the current session: ";
 /// Heading for the `/projects` reply.
 pub const PROJECTS_HEADER: &str = "Trusted projects:";
 /// Reply when no trusted projects are configured.
@@ -250,7 +289,7 @@ pub const UNEXPECTED_ARGUMENTS_REPLY: &str =
 /// Static greeting for `/start`.
 pub const START_REPLY: &str = "GhostLink is running. Use /help to see available commands.";
 /// Static help text for `/help`.
-pub const HELP_REPLY: &str = "/start — show greeting\n/help — show this help\n/projects — list trusted projects\n/project <name> — select a trusted project\n/new — start a new OpenCode session in the current project\n/sessions — list sessions in the current project\n/resume <session-id> — resume a session from the current project\n/status — show GhostLink status\n/cancel — interrupt the active run (/stop alias)\nSend any text to prompt the current session or answer a free-text form question; use option buttons or Cancel on form questions.";
+pub const HELP_REPLY: &str = "/start — show greeting\n/help — show this help\n/projects — list trusted projects\n/project <name> — select a trusted project\n/new — start a new OpenCode session in the current project\n/sessions — list sessions in the current project\n/resume <session-id> — resume a session from the current project\n/models — list available chat models for the current project\n/model <provider/model> — set the model for the current session\n/status — show GhostLink status\n/cancel — interrupt the active run (/stop alias)\nSend any text to prompt the current session or answer a free-text form question; use option buttons or Cancel on form questions.";
 /// Confirmation after `/new` creates and stores a session.
 pub const NEW_SESSION_REPLY: &str = "New OpenCode session created.";
 /// Reply when `/new` is requested while the current session has an active run.
@@ -406,6 +445,10 @@ impl Dialogue {
             CommandParse::Command(Command::Sessions) => self.handle_sessions(chat_id).await,
             CommandParse::Command(Command::Resume(session_id)) => {
                 self.handle_resume(chat_id, &session_id).await
+            }
+            CommandParse::Command(Command::Models) => self.handle_models(chat_id).await,
+            CommandParse::Command(Command::Model(reference)) => {
+                self.handle_model(chat_id, &reference).await
             }
             CommandParse::Command(Command::Cancel) => self.handle_cancel(chat_id).await,
             CommandParse::Invalid(error) => self.reply(chat_id, command_error_reply(error)).await,
@@ -719,6 +762,150 @@ impl Dialogue {
         self.reply(chat_id, &reply).await
     }
 
+    async fn handle_models(&self, chat_id: i64) -> Result<(), RuntimeError> {
+        let Some((project_name, project_path)) = self.current_project(chat_id)? else {
+            return self.reply(chat_id, NO_PROJECTS_REPLY).await;
+        };
+        let catalog = match self.opencode.list_models(&project_path).await {
+            Ok(models) => models,
+            Err(_) => {
+                tracing::warn!(chat_id, "OpenCode model listing failed");
+                return self.reply(chat_id, MODELS_ERROR_REPLY).await;
+            }
+        };
+        let models = enabled_catalog_models(&catalog);
+        if models.is_empty() {
+            tracing::debug!(chat_id, "no enabled chat models available");
+            let reply = format!("{NO_MODELS_PREFIX}{project_name}.");
+            return self.reply(chat_id, &reply).await;
+        }
+        let current_session = { lock_store(&self.store).get_session(chat_id)? };
+        let current_model = match current_session.as_deref() {
+            Some(session_id) if is_valid_session_id(session_id) => {
+                match self.opencode.get_session(session_id).await {
+                    Ok(session) if session_matches_project(&session, &project_path) => {
+                        session.model.filter(|model| {
+                            is_valid_model_provider_id(&model.provider_id)
+                                && is_valid_model_id(&model.id)
+                        })
+                    }
+                    Ok(_) => None,
+                    Err(_) => {
+                        tracing::debug!(chat_id, "model list current-session lookup failed");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        let total = models.len();
+        let mut lines = vec![format!("{MODELS_HEADER_PREFIX}{project_name}:")];
+        for model in models.iter().take(MODEL_LIST_LIMIT) {
+            let mut line = format!("- {}/{}", model.provider_id, model.model_id);
+            if let Some(name) = sanitize_model_name(model.name.as_deref()) {
+                line.push_str(" — ");
+                line.push_str(&name);
+            }
+            if current_model.as_ref().is_some_and(|current| {
+                current.provider_id == model.provider_id && current.id == model.model_id
+            }) {
+                line.push_str(" (current)");
+            }
+            lines.push(line);
+        }
+        if total > MODEL_LIST_LIMIT {
+            let remaining = total - MODEL_LIST_LIMIT;
+            lines.push(format!(
+                "… and {remaining} more models (showing first {MODEL_LIST_LIMIT} of {total}). Use /model <provider/model> to select an available model."
+            ));
+        }
+        tracing::debug!(chat_id, total, "listed available models");
+        self.reply(chat_id, &lines.join("\n")).await
+    }
+
+    async fn handle_model(&self, chat_id: i64, reference: &str) -> Result<(), RuntimeError> {
+        let Some((provider, model)) = split_model_arg(reference) else {
+            return self.reply(chat_id, MODEL_INVALID_ARGUMENT_REPLY).await;
+        };
+        let Some((_project_name, project_path)) = self.current_project(chat_id)? else {
+            return self.reply(chat_id, NO_PROJECTS_REPLY).await;
+        };
+        let (session, active) = {
+            let store = lock_store(&self.store);
+            let session = store.get_session(chat_id)?;
+            let active = match session.as_deref() {
+                Some(session_id) => store.active_run(session_id)?.is_some(),
+                None => false,
+            };
+            (session, active)
+        };
+        let Some(session_id) = session else {
+            return self.reply(chat_id, MODEL_NO_SESSION_REPLY).await;
+        };
+        if active {
+            return self.reply(chat_id, MODEL_BLOCKED_ACTIVE_RUN_REPLY).await;
+        }
+        if !is_valid_session_id(&session_id) {
+            tracing::warn!(chat_id, "stored session id is not safe for model selection");
+            return self.reply(chat_id, MODEL_SESSION_FAILED_REPLY).await;
+        }
+        let session_info = match self.opencode.get_session(&session_id).await {
+            Ok(session) => session,
+            Err(OpencodeError::Api { status: 404, .. }) => {
+                tracing::info!(chat_id, "model selection session not found");
+                return self.reply(chat_id, MODEL_SESSION_NOT_FOUND_REPLY).await;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    chat_id,
+                    "OpenCode session lookup failed during model selection"
+                );
+                return self.reply(chat_id, MODEL_SESSION_FAILED_REPLY).await;
+            }
+        };
+        if !session_matches_project(&session_info, &project_path) {
+            tracing::info!(chat_id, "model selection rejected: project mismatch");
+            return self.reply(chat_id, MODEL_WRONG_PROJECT_REPLY).await;
+        }
+        let catalog = match self.opencode.list_models(&project_path).await {
+            Ok(models) => models,
+            Err(_) => {
+                tracing::warn!(chat_id, "OpenCode model listing failed during selection");
+                return self.reply(chat_id, MODELS_ERROR_REPLY).await;
+            }
+        };
+        let models = enabled_catalog_models(&catalog);
+        let Some(selected) = models
+            .iter()
+            .find(|candidate| candidate.provider_id == provider && candidate.model_id == model)
+        else {
+            return self.reply(chat_id, MODEL_UNKNOWN_REPLY).await;
+        };
+        let model_ref = ModelRef {
+            id: selected.model_id.clone(),
+            provider_id: selected.provider_id.clone(),
+            variant: None,
+        };
+        match self
+            .opencode
+            .set_session_model(&session_id, &model_ref)
+            .await
+        {
+            Ok(()) => {
+                tracing::info!(chat_id, "model selected for current session");
+                let reply = format!(
+                    "{MODEL_SELECTED_PREFIX}{}/{}.",
+                    selected.provider_id, selected.model_id
+                );
+                self.reply(chat_id, &reply).await
+            }
+            Err(_) => {
+                tracing::warn!(chat_id, "OpenCode session model update failed");
+                self.reply(chat_id, MODEL_SET_FAILED_REPLY).await
+            }
+        }
+    }
+
     /// Creates a new OpenCode session with a client-generated ID in the
     /// selected trusted project and stores the chat mapping. Returns `Ok(None)`
     /// when OpenCode fails or returns an unusable ID; failures are logged
@@ -771,6 +958,7 @@ impl Dialogue {
 
     async fn handle_status(&self, chat_id: i64) -> Result<(), RuntimeError> {
         let health = self.opencode.health().await;
+        let online = health.is_ok();
         let backend_line = match health {
             Ok(info) => format!("OpenCode: connected (version {})", info.version),
             Err(_) => {
@@ -807,9 +995,16 @@ impl Dialogue {
                 Ok((session, active, permissions, forms))
             })()
         };
-        let (session_line, run_line, confirmations_line, forms_line) = match snapshot {
+        let (
+            session_line,
+            run_line,
+            confirmations_line,
+            forms_line,
+            current_session_id,
+            snapshot_ok,
+        ) = match snapshot {
             Ok((session, active, permissions, forms)) => {
-                let session_line = match session {
+                let session_line = match &session {
                     Some(session_id) => format!("Session: {session_id}"),
                     None => "Session: none".to_owned(),
                 };
@@ -822,6 +1017,8 @@ impl Dialogue {
                     run_line,
                     format!("Pending confirmations: {permissions}"),
                     format!("Pending forms: {forms}"),
+                    session,
+                    true,
                 )
             }
             Err(_) => {
@@ -831,11 +1028,51 @@ impl Dialogue {
                     "Active run: unavailable".to_owned(),
                     "Pending confirmations: unavailable".to_owned(),
                     "Pending forms: unavailable".to_owned(),
+                    None,
+                    false,
                 )
             }
         };
+        let model_line = if !snapshot_ok {
+            "Model: unavailable".to_owned()
+        } else {
+            match current_session_id.as_deref() {
+                None => "Model: none".to_owned(),
+                Some(session_id) if !online || !is_valid_session_id(session_id) => {
+                    "Model: unavailable".to_owned()
+                }
+                Some(session_id) => match self.opencode.get_session(session_id).await {
+                    Ok(session) => match session.model.as_ref() {
+                        None => "Model: none".to_owned(),
+                        Some(model)
+                            if !is_valid_model_provider_id(&model.provider_id)
+                                || !is_valid_model_id(&model.id) =>
+                        {
+                            tracing::warn!(chat_id, "status returned an invalid session model");
+                            "Model: unavailable".to_owned()
+                        }
+                        Some(model) => {
+                            let mut displayed = format!("{}/{}", model.provider_id, model.id);
+                            if let Some(variant) = model
+                                .variant
+                                .as_deref()
+                                .filter(|variant| is_valid_model_variant(variant))
+                            {
+                                displayed.push('#');
+                                displayed.push_str(variant);
+                            }
+                            format!("Model: {displayed}")
+                        }
+                    },
+                    Err(_) => {
+                        tracing::warn!(chat_id, "status session model lookup failed");
+                        "Model: unavailable".to_owned()
+                    }
+                },
+            }
+        };
         let text = format!(
-            "GhostLink is running.\n{backend_line}\n{project_line}\n{session_line}\n{run_line}\n{confirmations_line}\n{forms_line}"
+            "GhostLink is running.\n{backend_line}\n{project_line}\n{session_line}\n{model_line}\n{run_line}\n{confirmations_line}\n{forms_line}"
         );
         self.reply(chat_id, &text).await
     }
@@ -4404,11 +4641,60 @@ fn command_error_reply(error: CommandError) -> &'static str {
         CommandError::UnexpectedArguments(CommandKind::Resume)
         | CommandError::MissingArgument(CommandKind::Resume) => RESUME_USAGE_REPLY,
         CommandError::InvalidArgument(CommandKind::Resume) => RESUME_INVALID_ARGUMENT_REPLY,
+        CommandError::UnexpectedArguments(CommandKind::Model)
+        | CommandError::MissingArgument(CommandKind::Model) => MODEL_USAGE_REPLY,
+        CommandError::InvalidArgument(CommandKind::Model) => MODEL_INVALID_ARGUMENT_REPLY,
         CommandError::UnexpectedArguments(_) => UNEXPECTED_ARGUMENTS_REPLY,
         CommandError::MissingArgument(_) | CommandError::InvalidArgument(_) => {
             UNKNOWN_COMMAND_REPLY
         }
     }
+}
+
+fn enabled_catalog_models(catalog: &[ModelInfo]) -> Vec<&ModelInfo> {
+    let mut models: BTreeMap<(&str, &str), &ModelInfo> = BTreeMap::new();
+    for model in catalog {
+        if model.enabled == Some(false)
+            || !is_valid_model_provider_id(&model.provider_id)
+            || !is_valid_model_id(&model.model_id)
+            || !is_valid_model_id(&model.id)
+        {
+            continue;
+        }
+        let key = (model.provider_id.as_str(), model.model_id.as_str());
+        match models.get(&key) {
+            Some(existing) if existing.id <= model.id => {}
+            _ => {
+                models.insert(key, model);
+            }
+        }
+    }
+    models.into_values().collect()
+}
+
+fn sanitize_model_name(name: Option<&str>) -> Option<String> {
+    let raw = name?;
+    let cleaned: String = raw
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    if collapsed.chars().count() <= MODEL_NAME_MAX_CHARS {
+        return Some(collapsed);
+    }
+    let mut truncated: String = collapsed.chars().take(MODEL_NAME_MAX_CHARS).collect();
+    truncated = truncated.trim_end().to_owned();
+    truncated.push('…');
+    Some(truncated)
 }
 
 fn session_matches_project(session: &Session, project_path: &Path) -> bool {

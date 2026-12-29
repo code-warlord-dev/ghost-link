@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use ghost_link_core::Redacted;
 use ghost_link_opencode::{
-    CreateSessionRequest, Delivery, MAX_SESSION_LIST_LIMIT, OpencodeClient, OpencodeError,
-    PermissionDecision, PromptRequest, SessionLocation, Url,
+    CreateSessionRequest, Delivery, MAX_SESSION_LIST_LIMIT, ModelRef, OpencodeClient,
+    OpencodeError, PermissionDecision, PromptRequest, SessionLocation, Url,
 };
 use serde_json::json;
 
@@ -208,5 +208,88 @@ async fn rejects_invalid_session_ids_paths_and_limits_before_network_calls() {
             .await
             .expect_err("invalid session location rejected");
         assert!(matches!(error, OpencodeError::InvalidRequest(_)));
+    }
+}
+
+#[tokio::test]
+async fn rejects_invalid_model_references_and_directories_before_network_calls() {
+    let client = client_for("http://127.0.0.1:9/").expect("client builds");
+
+    for directory in ["/", "relative/path", "./relative", "/home/test/../etc", ""] {
+        let error = client
+            .list_models(Path::new(directory))
+            .await
+            .expect_err("unsafe directory rejected");
+        assert!(
+            matches!(error, OpencodeError::InvalidRequest(_)),
+            "{directory:?}: {error:?}"
+        );
+        assert!(!format!("{error} {error:?}").contains(TEST_PASSWORD));
+    }
+
+    let valid = ModelRef {
+        id: "mock-model".to_owned(),
+        provider_id: "mockmock".to_owned(),
+        variant: None,
+    };
+    let error = client
+        .set_session_model("", &valid)
+        .await
+        .expect_err("empty session id rejected");
+    assert!(matches!(error, OpencodeError::InvalidRequest(_)));
+
+    for session_id in ["../ses", "ses/bad", "ses.bad", "ses bad", "ses\n"] {
+        let error = client
+            .set_session_model(session_id, &valid)
+            .await
+            .expect_err("unsafe session id rejected");
+        assert!(matches!(error, OpencodeError::InvalidRequest(_)));
+    }
+
+    let long_id = "m".repeat(257);
+    let long_provider = "p".repeat(129);
+    let long_variant = "v".repeat(65);
+    let invalid_models = [
+        ("", "mockmock", None),
+        ("mock model", "mockmock", None),
+        ("../mock-model", "mockmock", None),
+        ("mock?model", "mockmock", None),
+        ("mock\nmodel", "mockmock", None),
+        ("mock-model", "", None),
+        ("mock-model", "mock/mock", None),
+        ("mock-model", "..", None),
+        ("mock-model", "mock mock", None),
+        ("mock-model", "mockmock", Some("")),
+        ("mock-model", "mockmock", Some("high low")),
+        ("mock-model", "mockmock", Some("high\n")),
+        (long_id.as_str(), "mockmock", None),
+        ("mock-model", long_provider.as_str(), None),
+        ("mock-model", "mockmock", Some(long_variant.as_str())),
+    ];
+    for (id, provider, variant) in invalid_models {
+        let model = ModelRef {
+            id: id.to_owned(),
+            provider_id: provider.to_owned(),
+            variant: variant.map(str::to_owned),
+        };
+        let error = client
+            .set_session_model("ses_test_1", &model)
+            .await
+            .expect_err("invalid model reference rejected");
+        match &error {
+            OpencodeError::InvalidRequest(message) => {
+                assert!(!message.contains(TEST_PASSWORD));
+                if !id.is_empty() {
+                    assert!(!message.contains(id), "raw model leaked: {message}");
+                }
+                if !provider.is_empty() {
+                    assert!(
+                        !message.contains(provider),
+                        "raw provider leaked: {message}"
+                    );
+                }
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
     }
 }
