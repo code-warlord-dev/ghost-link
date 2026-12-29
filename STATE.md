@@ -51,8 +51,9 @@
 
 - 2026-12-29 — Phase 1.1 завершён: fail-fast TOML-конфигурация, CLI `--check-config`, `Redacted<T>`,
   редактируемое `tracing`-логирование, тесты и документация
-  ([Issue #11](https://github.com/code-warlord-dev/ghost-link/issues/11)); обновлены roadmap,
-  README, docs/secrets, STATE, NEXT и CHANGELOG.
+  ([Issue #11](https://github.com/code-warlord-dev/ghost-link/issues/11),
+  [PR #12](https://github.com/code-warlord-dev/ghost-link/pull/12)); обновлены roadmap, README,
+  docs/secrets, STATE, NEXT и CHANGELOG.
 
 ## Блокеры
 
