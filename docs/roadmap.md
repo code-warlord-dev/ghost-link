@@ -1,11 +1,14 @@
 # Roadmap
 
-> **Current stage:** **Phase 2.2 — OpenCode HTTP/SSE adapter**, next. Phase 2.1 is complete
-> (2026-12-29): the Telegram adapter and ingress filter (2.1a) plus the SQLite inbox, single-instance
-> lock, token loading, polling loop, offset-after-inbox ordering, duplicate suppression, and basic
-> command stub replies (2.1b) are implemented and tested against a local mock Bot API; no live
-> Telegram token or network calls were used. Phase 1.2 dev sandbox and templates are complete
-> (2026-12-29): bubblewrap isolation checks, the OpenCode 2.7.0 permission baseline, deploy
+> **Current stage:** **Phase 2.2 complete — OpenCode HTTP/SSE adapter**; next is **Phase 2.3 — core
+> run state machine and daemon wiring**. The thin `ghost-link-opencode` adapter is fixture/mock-tested
+> (loopback Basic auth, pinned OpenCode 2.7.0 JSON health, session/prompt/interrupt/permissions/forms,
+> incremental SSE parser and stream); the daemon still returns stub replies until Phase 2.3. Phase
+> 2.1 is complete (2026-12-29): the Telegram adapter and ingress filter (2.1a) plus the SQLite inbox,
+> single-instance lock, token loading, polling loop, offset-after-inbox ordering, duplicate
+> suppression, and basic command stub replies (2.1b) are implemented and tested against a local mock
+> Bot API; no live Telegram token or network calls were used. Phase 1.2 dev sandbox and templates are
+> complete (2026-12-29): bubblewrap isolation checks, the OpenCode 2.7.0 permission baseline, deploy
 > templates, and the sanitized
 > [bubblewrap sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md) are published. Target-host
 > OS-user/ACL/systemd verification (Gate G1) and Phase 1.3 secrets/bot provisioning remain pending
@@ -35,7 +38,7 @@
 | Bootstrap | S | Public repository, governance, CI baseline, security hygiene, agent workspace. | Done |
 | 0. Research and decisions | S | Planning decisions D1–D4 accepted as ADRs; OpenCode 2.7.0 API fixtures captured. | Done — Gate G0 closed |
 | 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | In progress — dev sandbox (bwrap) + templates done; target-host OS-user verification and secrets pending |
-| 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | In progress — Phase 2.1 Telegram polling/inbox done (mock-tested); OpenCode adapter next |
+| 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | In progress — Phase 2.1 Telegram polling/inbox and Phase 2.2 OpenCode adapter done (mock/fixture-tested); Phase 2.3 core run machine + wiring next |
 | 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | Planned |
 | 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Planned |
 | 5. External heartbeat | S | Optional Cloudflare Worker alert when the laptop goes silent. | Optional |
@@ -151,11 +154,20 @@ root/passwordless sudo. Criteria and target-host commands are in
   for `/start`, `/help`, `/new`, `/status` and plain text (honest stubs because the OpenCode backend
   is not connected yet). Local mock Bot API tests verify request order, offset confirmation,
   credential/lock/store behavior, and redaction; no live Telegram token or calls were made.
-- **2.2 OpenCode adapter — next.** HTTP client with Basic auth, timeouts, and typed errors. Create session,
-  send prompt, subscribe to events with reconnect, backoff, and jitter. Reconcile after reconnect.
-  Log unknown event types without crashing.
-- **2.3 Core.** Ports and fakes for tests; run state machine; when new text arrives during an active
-  run, offer **Queue** and **Interrupt and send** buttons.
+- **2.2 OpenCode adapter — done (2026-12-29).** Thin `ghost-link-opencode` client with loopback-only
+  HTTP(S) base URL validation, Basic auth (`opencode` + `Redacted` password), redirects disabled,
+  sanitized errors/debug, and a pinned 2.7.0 JSON health check (rejects HTML/other non-JSON 200 and
+  version mismatch). Typed methods: idempotent session create and prompt with explicit
+  `delivery: queue|steer` / `resume` and single-attempt no-auto-replay calls, interrupt
+  (`?resume=`), permission reply (`decision`), saved-permission list/delete, and form reply/cancel;
+  manual incremental SSE parser (`SseParser`) and `EventStream` for `/api/event` with heartbeats,
+  chunk boundaries, multi-line data, and unknown event kinds; typed permission/form decoders.
+  Contract tests from the Phase 0.2 fixtures plus loopback mock HTTP/SSE tests (49 tests, no real
+  network or credentials). SSE reconnect/backoff and reconciliation remain Phase 2.3.
+- **2.3 Core — next.** Ports and fakes for tests; run state machine; wire `/new`, `/status`, and
+  prompts to the OpenCode adapter; when new text arrives during an active run, offer **Queue** and
+  **Interrupt and send** buttons; add SSE reconnect backoff/jitter and reconciliation via read APIs
+  without automatic prompt replay.
 - **2.4 Telegram output.** Split messages over 4096 characters without breaking code blocks; render
   with entities or HTML and fall back to plain text (never MarkdownV2); send large diffs and logs via
   `sendDocument`.

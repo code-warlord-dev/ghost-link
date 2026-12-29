@@ -2,7 +2,8 @@
 
 > **Status:** target design, pre-alpha. The daemon runtime now has configuration, redacted logging,
 > the Telegram Bot API adapter, a SQLite inbox with migrations, a single-instance lock, and a basic
-> long-polling loop with stub command replies; OpenCode integration is still absent. Phase 0 is
+> long-polling loop with stub command replies; the `ghost-link-opencode` HTTP/SSE adapter exists and
+> is fixture/mock-tested, but the daemon is not wired to it yet. Phase 0 is
 > complete (Gate G0 closed 2026-12-29): all Phase 0 planning decisions D1–D4 are accepted and
 > recorded in [the ADR index](adr/README.md):
 > [ADR-0002](adr/0002-toolchain-and-dependency-policy.md) (D4),

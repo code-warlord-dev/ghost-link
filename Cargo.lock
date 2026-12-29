@@ -386,6 +386,16 @@ version = "0.1.0-alpha.0"
 [[package]]
 name = "ghost-link-opencode"
 version = "0.1.0-alpha.0"
+dependencies = [
+ "base64",
+ "ghost-link-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "url",
+]
 
 [[package]]
 name = "ghost-link-store"

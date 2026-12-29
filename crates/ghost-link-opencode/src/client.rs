@@ -1,0 +1,653 @@
+//! Thin HTTP client for the OpenCode 2.7.0 server API.
+
+use std::fmt;
+use std::path::Path;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use ghost_link_core::Redacted;
+use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use reqwest::redirect::Policy;
+use reqwest::{Client, RequestBuilder, StatusCode};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use url::{Host, Url};
+
+use crate::error::OpencodeError;
+use crate::sse::EventStream;
+use crate::types::{
+    CreateSessionRequest, InterruptResult, PINNED_OPENCODE_VERSION, PermissionDecision,
+    PromptInboxItem, PromptRequest, SavedPermission, ServerInfo, Session,
+};
+
+const USERNAME: &str = "opencode";
+
+/// Thin async client for the local OpenCode 2.7.0 HTTP API.
+///
+/// The client only accepts a loopback HTTP(S) base URL with a root path, no
+/// credentials, query, or fragment. It authenticates every request with Basic
+/// auth using username `opencode` and a [`Redacted`] password; redirects are
+/// disabled. Request errors are sanitized so `Display` and `Debug` never
+/// include the password, Basic auth header, or request URL.
+///
+/// Methods perform a single HTTP attempt; the client never retries or replays
+/// prompts automatically. The event stream is volatile and does not reconnect
+/// on its own.
+pub struct OpencodeClient {
+    base_url: Url,
+    password: Redacted<String>,
+    request_timeout: Duration,
+    http: Client,
+    scrubber: Scrubber,
+}
+
+impl fmt::Debug for OpencodeClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpencodeClient")
+            .field("password", &self.password)
+            .field("request_timeout", &self.request_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OpencodeClient {
+    /// Creates a client for a loopback OpenCode server base URL.
+    ///
+    /// `base_url` must use HTTP or HTTPS with a loopback host (`localhost`,
+    /// `127.0.0.0/8`, or `::1`), a root path `/`, and no credentials, query, or
+    /// fragment. `request_timeout` applies to regular HTTP requests and is also
+    /// used as the connect timeout; it must be greater than zero. The SSE
+    /// stream has no overall request timeout.
+    pub fn new(
+        base_url: Url,
+        password: Redacted<String>,
+        request_timeout: Duration,
+    ) -> Result<Self, OpencodeError> {
+        validate_base_url(&base_url)?;
+        if request_timeout.is_zero() {
+            return Err(OpencodeError::InvalidTimeout);
+        }
+        let scrubber = Scrubber::new(password.clone(), &base_url);
+        let http = Client::builder()
+            .redirect(Policy::none())
+            .connect_timeout(request_timeout)
+            .build()
+            .map_err(|error| scrubber.transport(error))?;
+        Ok(Self {
+            base_url,
+            password,
+            request_timeout,
+            http,
+            scrubber,
+        })
+    }
+
+    /// Calls `GET /api/info`, validates the JSON content type, and requires the
+    /// pinned OpenCode version.
+    ///
+    /// HTML or other non-JSON responses, even with HTTP 200, are rejected.
+    pub async fn health(&self) -> Result<ServerInfo, OpencodeError> {
+        let url = self.endpoint_url(&["api", "info"], &[])?;
+        let request = self.auth(self.http.get(url)).timeout(self.request_timeout);
+        let response = request
+            .send()
+            .await
+            .map_err(|error| self.scrubber.transport(error))?;
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| self.scrubber.transport(error))?;
+
+        if !status.is_success() {
+            return Err(parse_api_error(status, &bytes, &self.scrubber));
+        }
+        if !content_type.as_deref().is_some_and(is_json_media_type) {
+            return Err(OpencodeError::InvalidResponse(format!(
+                "GET /api/info returned a non-JSON response (HTTP {})",
+                status.as_u16()
+            )));
+        }
+        let info: ServerInfo = serde_json::from_slice(&bytes).map_err(|_| {
+            OpencodeError::InvalidResponse(format!(
+                "GET /api/info returned malformed JSON (HTTP {})",
+                status.as_u16()
+            ))
+        })?;
+        if info.version != PINNED_OPENCODE_VERSION {
+            return Err(OpencodeError::VersionMismatch {
+                expected: PINNED_OPENCODE_VERSION.to_owned(),
+                actual: self.scrubber.scrub(&info.version),
+            });
+        }
+        Ok(info)
+    }
+
+    /// Creates a session with `POST /api/session`.
+    ///
+    /// Supplying a client `id` makes the call idempotent on OpenCode; the
+    /// client only sends the provided value and never retries.
+    pub async fn create_session(
+        &self,
+        request: &CreateSessionRequest,
+    ) -> Result<Session, OpencodeError> {
+        let url = self.endpoint_url(&["api", "session"], &[])?;
+        let envelope: DataEnvelope<Session> = self
+            .send_json(self.auth(self.http.post(url)).json(request))
+            .await?;
+        Ok(envelope.data)
+    }
+
+    /// Sends a prompt with `POST /api/session/{id}/prompt` and returns the
+    /// inbox item accepted by OpenCode.
+    ///
+    /// This performs exactly one HTTP request: no automatic retries or prompt
+    /// replay happen inside the adapter.
+    pub async fn prompt(
+        &self,
+        session_id: &str,
+        request: &PromptRequest,
+    ) -> Result<PromptInboxItem, OpencodeError> {
+        ensure_non_empty("session_id", session_id)?;
+        let url = self.endpoint_url(&["api", "session", session_id, "prompt"], &[])?;
+        let envelope: DataEnvelope<PromptInboxItem> = self
+            .send_json(self.auth(self.http.post(url)).json(request))
+            .await?;
+        Ok(envelope.data)
+    }
+
+    /// Interrupts the active execution with
+    /// `POST /api/session/{id}/interrupt?resume=true|false`.
+    pub async fn interrupt(
+        &self,
+        session_id: &str,
+        resume: bool,
+    ) -> Result<InterruptResult, OpencodeError> {
+        ensure_non_empty("session_id", session_id)?;
+        let resume_value = if resume { "true" } else { "false" };
+        let url = self.endpoint_url(
+            &["api", "session", session_id, "interrupt"],
+            &[("resume", resume_value)],
+        )?;
+        self.send_json(self.auth(self.http.post(url))).await
+    }
+
+    /// Replies to a permission request with
+    /// `POST /api/session/{id}/permission/{requestID}/reply`.
+    ///
+    /// `reject` also cancels other pending permissions in the session; callers
+    /// must reflect that wider effect in their own state.
+    pub async fn reply_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        decision: PermissionDecision,
+    ) -> Result<(), OpencodeError> {
+        ensure_non_empty("session_id", session_id)?;
+        ensure_non_empty("request_id", request_id)?;
+        let url = self.endpoint_url(
+            &[
+                "api",
+                "session",
+                session_id,
+                "permission",
+                request_id,
+                "reply",
+            ],
+            &[],
+        )?;
+        #[derive(Serialize)]
+        struct PermissionReplyRequest {
+            decision: PermissionDecision,
+        }
+        let body = PermissionReplyRequest { decision };
+        self.send_no_content(self.auth(self.http.post(url)).json(&body))
+            .await
+    }
+
+    /// Lists saved permission rules for a project with
+    /// `GET /api/permission/saved?location[directory]=...`.
+    pub async fn saved_permissions(
+        &self,
+        directory: &Path,
+    ) -> Result<Vec<SavedPermission>, OpencodeError> {
+        let directory = directory.to_str().ok_or_else(|| {
+            OpencodeError::InvalidRequest("directory must be valid UTF-8".to_owned())
+        })?;
+        let url = self.endpoint_url(
+            &["api", "permission", "saved"],
+            &[("location[directory]", directory)],
+        )?;
+        let envelope: DataEnvelope<Vec<SavedPermission>> =
+            self.send_json(self.auth(self.http.get(url))).await?;
+        Ok(envelope.data)
+    }
+
+    /// Deletes a saved permission rule with
+    /// `DELETE /api/permission/saved/{id}`.
+    pub async fn delete_saved_permission(&self, permission_id: &str) -> Result<(), OpencodeError> {
+        ensure_non_empty("permission_id", permission_id)?;
+        let url = self.endpoint_url(&["api", "permission", "saved", permission_id], &[])?;
+        self.send_no_content(self.auth(self.http.delete(url))).await
+    }
+
+    /// Replies to a form with `POST /api/session/{id}/form/{formID}/reply`.
+    pub async fn reply_form(
+        &self,
+        session_id: &str,
+        form_id: &str,
+        answer: &Value,
+    ) -> Result<(), OpencodeError> {
+        ensure_non_empty("session_id", session_id)?;
+        ensure_non_empty("form_id", form_id)?;
+        let url = self.endpoint_url(
+            &["api", "session", session_id, "form", form_id, "reply"],
+            &[],
+        )?;
+        #[derive(Serialize)]
+        struct FormReplyRequest<'a> {
+            answer: &'a Value,
+        }
+        let body = FormReplyRequest { answer };
+        self.send_no_content(self.auth(self.http.post(url)).json(&body))
+            .await
+    }
+
+    /// Cancels a form with `DELETE /api/session/{id}/form/{formID}` and an
+    /// optional URL-encoded `message` query parameter.
+    pub async fn cancel_form(
+        &self,
+        session_id: &str,
+        form_id: &str,
+        message: Option<&str>,
+    ) -> Result<(), OpencodeError> {
+        ensure_non_empty("session_id", session_id)?;
+        ensure_non_empty("form_id", form_id)?;
+        let url = match message {
+            Some(message) => self.endpoint_url(
+                &["api", "session", session_id, "form", form_id],
+                &[("message", message)],
+            )?,
+            None => self.endpoint_url(&["api", "session", session_id, "form", form_id], &[])?,
+        };
+        self.send_no_content(self.auth(self.http.delete(url))).await
+    }
+
+    /// Opens the volatile SSE stream at `GET /api/event`.
+    ///
+    /// The request uses Basic auth and `Accept: text/event-stream` and has no
+    /// overall timeout. The returned [`EventStream`] yields parsed
+    /// [`ServerEvent`] values; it does not reconnect or replay missed events.
+    pub async fn event_stream(&self) -> Result<EventStream, OpencodeError> {
+        let url = self.endpoint_url(&["api", "event"], &[])?;
+        let response = self
+            .auth(self.http.get(url).header(ACCEPT, "text/event-stream"))
+            .send()
+            .await
+            .map_err(|error| self.scrubber.transport(error))?;
+        let status = response.status();
+        if !status.is_success() {
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|error| self.scrubber.transport(error))?;
+            return Err(parse_api_error(status, &bytes, &self.scrubber));
+        }
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        if !content_type.as_deref().is_some_and(is_sse_media_type) {
+            return Err(OpencodeError::InvalidResponse(format!(
+                "GET /api/event returned a non-SSE response (HTTP {})",
+                status.as_u16()
+            )));
+        }
+        Ok(EventStream::new(response, self.scrubber.clone()))
+    }
+
+    fn auth(&self, builder: RequestBuilder) -> RequestBuilder {
+        builder.basic_auth(USERNAME, Some(self.password.expose_secret()))
+    }
+
+    fn endpoint_url(
+        &self,
+        segments: &[&str],
+        query: &[(&str, &str)],
+    ) -> Result<Url, OpencodeError> {
+        if segments.iter().any(|segment| segment.is_empty()) {
+            return Err(OpencodeError::InvalidRequest(
+                "path identifier must not be empty".to_owned(),
+            ));
+        }
+        let mut url = self.base_url.clone();
+        {
+            let mut path = url
+                .path_segments_mut()
+                .map_err(|_| OpencodeError::InvalidBaseUrl)?;
+            path.clear();
+            path.extend(segments.iter().copied());
+        }
+        if !query.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            for (name, value) in query {
+                pairs.append_pair(name, value);
+            }
+        }
+        Ok(url)
+    }
+
+    async fn send_json<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+    ) -> Result<T, OpencodeError> {
+        let response = request
+            .timeout(self.request_timeout)
+            .send()
+            .await
+            .map_err(|error| self.scrubber.transport(error))?;
+        let status = response.status();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| self.scrubber.transport(error))?;
+        if !status.is_success() {
+            return Err(parse_api_error(status, &bytes, &self.scrubber));
+        }
+        serde_json::from_slice(&bytes).map_err(|_| {
+            OpencodeError::InvalidResponse(format!(
+                "expected JSON response (HTTP {})",
+                status.as_u16()
+            ))
+        })
+    }
+
+    async fn send_no_content(&self, request: RequestBuilder) -> Result<(), OpencodeError> {
+        let response = request
+            .timeout(self.request_timeout)
+            .send()
+            .await
+            .map_err(|error| self.scrubber.transport(error))?;
+        let status = response.status();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| self.scrubber.transport(error))?;
+        if status == StatusCode::NO_CONTENT {
+            return Ok(());
+        }
+        if !status.is_success() {
+            return Err(parse_api_error(status, &bytes, &self.scrubber));
+        }
+        Err(OpencodeError::InvalidResponse(format!(
+            "expected HTTP 204 No Content, got HTTP {}",
+            status.as_u16()
+        )))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DataEnvelope<T> {
+    data: T,
+}
+
+/// Removes the configured base URL, password, and Basic auth header value from text.
+#[derive(Clone)]
+pub(crate) struct Scrubber {
+    password: Redacted<String>,
+    base_url: String,
+}
+
+impl Scrubber {
+    fn new(password: Redacted<String>, base_url: &Url) -> Self {
+        Self {
+            password,
+            base_url: base_url.as_str().trim_end_matches('/').to_owned(),
+        }
+    }
+
+    fn scrub(&self, text: &str) -> String {
+        let mut result = text.to_owned();
+        if !self.base_url.is_empty() {
+            result = result.replace(&self.base_url, "[REDACTED]");
+        }
+        let password = self.password.expose_secret();
+        if password.is_empty() {
+            return result;
+        }
+        let pair = format!("{USERNAME}:{password}");
+        let encoded = STANDARD.encode(&pair);
+        result = result.replace(&pair, "[REDACTED]");
+        result = result.replace(&encoded, "[REDACTED]");
+        result = result.replace(password, "[REDACTED]");
+        result
+    }
+
+    pub(crate) fn transport(&self, error: reqwest::Error) -> OpencodeError {
+        OpencodeError::Transport(self.scrub(&error.without_url().to_string()))
+    }
+}
+
+fn validate_base_url(url: &Url) -> Result<(), OpencodeError> {
+    let scheme_ok = matches!(url.scheme(), "http" | "https");
+    let host_ok = url.host().is_some_and(host_is_loopback);
+    let no_credentials = url.username().is_empty() && url.password().is_none();
+    let root_path = url.path() == "/";
+    let no_query_or_fragment = url.query().is_none() && url.fragment().is_none();
+    if scheme_ok && host_ok && no_credentials && root_path && no_query_or_fragment {
+        Ok(())
+    } else {
+        Err(OpencodeError::InvalidBaseUrl)
+    }
+}
+
+fn host_is_loopback(host: Host<&str>) -> bool {
+    match host {
+        Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
+        Host::Ipv4(address) => address.is_loopback(),
+        Host::Ipv6(address) => address.is_loopback(),
+    }
+}
+
+fn ensure_non_empty(field: &'static str, value: &str) -> Result<(), OpencodeError> {
+    if value.is_empty() {
+        Err(OpencodeError::InvalidRequest(format!(
+            "{field} must not be empty"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn is_json_media_type(value: &str) -> bool {
+    let media_type = value
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    media_type == "application/json" || media_type.ends_with("+json")
+}
+
+fn is_sse_media_type(value: &str) -> bool {
+    value
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .eq_ignore_ascii_case("text/event-stream")
+}
+
+fn parse_api_error(status: StatusCode, body: &[u8], scrubber: &Scrubber) -> OpencodeError {
+    let payload: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let (tag, message) = extract_api_error(&payload);
+    OpencodeError::Api {
+        status: status.as_u16(),
+        tag: tag.map(|value| scrubber.scrub(&value)),
+        message: message.map(|value| scrubber.scrub(&value)),
+    }
+}
+
+fn extract_api_error(payload: &Value) -> (Option<String>, Option<String>) {
+    let Some(object) = payload.as_object() else {
+        return (None, None);
+    };
+    let mut tag = object
+        .get("_tag")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| object.get("tag").and_then(Value::as_str).map(str::to_owned));
+    let mut message = object
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if let Some(error) = object.get("error") {
+        match error {
+            Value::String(text) => {
+                if message.is_none() {
+                    message = Some(text.clone());
+                }
+            }
+            Value::Object(inner) => {
+                if tag.is_none() {
+                    tag = inner
+                        .get("_tag")
+                        .or_else(|| inner.get("type"))
+                        .or_else(|| inner.get("tag"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                }
+                if message.is_none() {
+                    message = inner
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                }
+            }
+            _ => {}
+        }
+    }
+    (tag, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use ghost_link_core::Redacted;
+    use serde_json::Value;
+
+    use super::{OpencodeClient, OpencodeError, Scrubber, StatusCode, parse_api_error};
+    use crate::PINNED_OPENCODE_VERSION;
+
+    fn fixture(name: &str) -> Value {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/spikes/2026-12-29-opencode-v2.7.0-api/fixtures")
+            .join(name);
+        let text = std::fs::read_to_string(path).expect("read fixture");
+        serde_json::from_str(&text).expect("parse fixture JSON")
+    }
+
+    #[test]
+    fn error_shape_fixtures_parse_into_typed_api_errors() {
+        let shapes = fixture("error-shapes.json");
+        let scrubber = Scrubber::new(
+            Redacted::new("not-a-real-password".to_owned()),
+            &crate::Url::parse("http://127.0.0.1:4096/").expect("base URL"),
+        );
+        let cases = [
+            (
+                "unauthorized_401",
+                StatusCode::UNAUTHORIZED,
+                "UnauthorizedError",
+                "Authentication required",
+            ),
+            (
+                "prompt_id_conflict_409",
+                StatusCode::CONFLICT,
+                "ConflictError",
+                "Prompt message ID conflicts with an existing durable record: msg_test_1",
+            ),
+            (
+                "permission_not_found_404",
+                StatusCode::NOT_FOUND,
+                "PermissionNotFoundError",
+                "Permission request not found: per_test_001",
+            ),
+            (
+                "form_already_settled_409",
+                StatusCode::CONFLICT,
+                "FormAlreadySettledError",
+                "Form already settled: frm_test_001",
+            ),
+        ];
+        for (key, status, expected_tag, expected_message) in cases {
+            let body = serde_json::to_vec(&shapes[key]).expect("serialize fixture shape");
+            let error = parse_api_error(status, &body, &scrubber);
+            match error {
+                OpencodeError::Api {
+                    status: actual_status,
+                    tag,
+                    message,
+                } => {
+                    assert_eq!(actual_status, status.as_u16());
+                    assert_eq!(tag.as_deref(), Some(expected_tag));
+                    assert_eq!(message.as_deref(), Some(expected_message));
+                }
+                other => panic!("unexpected error variant: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_error_shape_is_supported_and_scrubbed() {
+        let password = "not-a-real-password";
+        let base_url = crate::Url::parse("http://127.0.0.1:4096/").expect("base URL");
+        let scrubber = Scrubber::new(Redacted::new(password.to_owned()), &base_url);
+        let auth = format!("Basic {}", STANDARD.encode(format!("opencode:{password}")));
+        let body = format!(
+            r#"{{"error":{{"type":"BadRequestError","message":"bad {password} opencode:{password} {auth} http://127.0.0.1:4096/"}}}}"#
+        );
+        let error = parse_api_error(StatusCode::BAD_REQUEST, body.as_bytes(), &scrubber);
+        match error {
+            OpencodeError::Api {
+                status,
+                tag,
+                message,
+            } => {
+                assert_eq!(status, 400);
+                assert_eq!(tag.as_deref(), Some("BadRequestError"));
+                let message = message.expect("message");
+                for secret in [password, auth.as_str(), "http://127.0.0.1:4096"] {
+                    assert!(!message.contains(secret), "secret leaked: {message}");
+                }
+                assert!(message.contains("[REDACTED]"));
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pinned_version_constant_matches_spike_fixture() {
+        assert_eq!(PINNED_OPENCODE_VERSION, "2.7.0");
+        let info = fixture("server-info.json");
+        assert_eq!(info["version"], PINNED_OPENCODE_VERSION);
+        let _ = OpencodeClient::new(
+            crate::Url::parse("http://127.0.0.1:4096/").expect("base URL"),
+            Redacted::new("not-a-real-password".to_owned()),
+            Duration::from_secs(1),
+        )
+        .expect("client builds");
+    }
+}
