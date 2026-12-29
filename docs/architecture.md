@@ -16,8 +16,10 @@
 > multi-field durable state, free-text answers, Cancel, expiry cancellation, and settlement-event
 > cleanup, and trusted project/session/model context with config-only project selection,
 > project-scoped session listing/resume and model catalog/selection, and richer `/status` context
-> with project/session/model/pending counts, and Phase 4.1 throttled ephemeral streaming drafts
-> (`sendMessageDraft` private chats only) with short sanitized tool-call status lines, and Phase
+> with project/session/model/pending counts, Phase 4.1 throttled ephemeral streaming drafts
+> (`sendMessageDraft` private chats only, with native Stop flags) and short sanitized tool-call
+> status lines, Phase 3.3 native draft Stop handling (`stopped_message_generation` allowlisted
+> private-chat admission and one-shot interrupt), and Phase
 > 4.2 durable Telegram outbox delivery for replies, notices, and final answers with `retry_after`
 > handling on HTTP 429, bounded retry backoff for network/5xx failures, startup recovery, and
 > payload scrubbing, Phase 4.3a stale-message confirmation (`Send anyway` / `Discard`, full
@@ -25,7 +27,7 @@
 > offline gap reporting through the outbox with durable `runtime_state` polling markers, and
 > Phase 4.3.1 open-confirmation reconciliation with OpenCode (startup/SSE-reconnect reads of
 > pending permissions/forms, server-pending UI recovery, stale local confirmation cleanup,
-> fail-safe reads; mock-tested). Native draft Stop remains pending. `ghost-link-core`
+> fail-safe reads; mock-tested). `ghost-link-core`
 > has the pure run state machine and callback/command ingress rules, and the
 > `ghost-link-opencode` HTTP/SSE adapter with session/model read, pending permission/form read,
 > and model-selection methods is fixture/mock-tested. Phase 0 is
@@ -352,24 +354,53 @@ leave local forms untouched (fail-safe) and never trigger a cancel or answer.
    visible preview changed since the last attempt, coalesces intermediate updates, and enforces a
    minimum one-second interval between `sendMessageDraft` attempts (production default 1 second,
    configurable in tests). There is no unbounded send queue; pending state is only the latest
-   controller snapshot. Drafts use the positive run ID as a distinct positive `draft_id` and only
-   target the run owner's positive private chat. Send failures are logged with static error
-   kind/code only and never fail SSE handling, polling, or final delivery.
+   controller snapshot. Drafts send `can_stop: true` and `keep_on_stop: true` so Telegram shows a
+   Stop button and keeps the draft visible when pressed, use the positive run ID as a distinct
+   positive `draft_id`, and only target the run owner's positive private chat. Send failures are
+   logged with static error kind/code only and never fail SSE handling, polling, or final delivery.
 4. Drafts are ephemeral and exist only in memory (never written to SQLite, never logged). Pending
-   drafts are aborted and awaited before a terminal run's final answer/notice, on `/cancel` or
-   successful interrupt requests, before the next queued run starts, and stale streaming state is
-   dropped during reconciliation. The final answer invariant is unchanged: `sendMessageDraft` is
-   never a final answer; every completed run still delivers through normal `sendMessage` (safe
-   HTML/plain fallback, chunks) or `sendDocument` via the durable outbox final-answer rows from
-   `send_assistant_answer` (§5.8). Permission and form UI messages remain separate direct messages.
-   Native draft Stop (`can_stop` / `stopped_message_generation`) remains Phase 3.3 pending.
+   drafts are aborted and awaited before a terminal run's final answer/notice, on `/cancel`,
+   native draft Stop, or successful interrupt requests, before the next queued run starts, and
+   stale streaming state is dropped during reconciliation. Once drafts are stopped for a run they
+   are suppressed for that run ID until it is terminal, so late streaming events cannot respawn a
+   draft after a stop or finalization. The final answer invariant is unchanged:
+   `sendMessageDraft` is never a final answer; every completed run still delivers through normal
+   `sendMessage` (safe HTML/plain fallback, chunks) or `sendDocument` via the durable outbox
+   final-answer rows from `send_assistant_answer` (§5.8). Permission and form UI messages remain
+   separate direct messages.
+5. **Native draft Stop (Phase 3.3).** Telegram's `stopped_message_generation` update carries
+   `chat`, optional `message_thread_id`, and `draft_id`, but **no `from.id`**. The Telegram adapter
+   parses it into a typed update with identifiers and chat kind only (no raw payload, extra fields
+   ignored; malformed/missing fields stay absent or become `Unsupported`). Pure ingress admission
+   requires a positive numeric private `chat.id` present in the allowlist and a positive
+   `draft_id`; strangers, groups, supergroups, channels, missing/non-positive chat or draft IDs,
+   and invalid chat types are rejected silently before any handler or backend call. Rejected
+   updates advance the polling offset and increment the rejected count; `stopped_message_generation`
+   updates are never written to `inbox`. An admitted stop is handled by
+   `Dialogue::handle_stopped_generation(chat_id, draft_id)` before the offset is acknowledged and
+   increments `PollReport.stopped`. Only an active run whose `id == draft_id` and whose
+   `run.chat_id == chat_id` is eligible; unknown, inactive, and wrong-chat IDs are ignored. An
+   atomic per-run native-stop claim allows at most one OpenCode interrupt call
+   (`POST /api/session/{id}/interrupt?resume=false`) per run; duplicate or replayed stops do
+   nothing. The handler stops and suppresses drafts for that run, marks the session canceling
+   while awaiting the single interrupt request, and on success clears queued prompts for the
+   session (aligned with `/cancel`) without sending an immediate chat reply or callback answer;
+   the usual terminal `RUN_ABORTED_NOTICE` and cleanup still come from the interrupted SSE event
+   or reconciliation. On interrupt failure the handler logs only identifiers and static error
+   kind/status, leaves the run and queue unchanged, keeps drafts suppressed, enqueues one static
+   informational notice through the durable outbox, and never retries automatically; duplicate
+   stops cannot trigger another interrupt or notice. Schema stays v8; the interrupt decision is
+   interactive/direct and never queued in the outbox.
 
 ### 5.6 Cancellation
 
 `/cancel` (with `/stop` as an alias) requests interruption of the active run through OpenCode's
-interrupt endpoint. The run moves to `Aborted` only after the backend confirms or state
-reconciliation proves it stopped. Pending streaming drafts are stopped when cancellation succeeds
-and again on terminal finalization.
+interrupt endpoint and clears queued prompts for the session on success. The run moves to
+`Aborted` only after the backend confirms or state reconciliation proves it stopped. Pending
+streaming drafts are stopped when cancellation succeeds and again on terminal finalization.
+Native draft Stop uses the same interruption and draft-suppression semantics with a per-run
+one-interrupt claim, no immediate Telegram reply, and a static outbox notice on interrupt failure
+(§5.5 step 5).
 
 ### 5.7 Restart, sleep, and reconciliation
 
@@ -595,13 +626,13 @@ migrations: `inbox` landed in Phase 2.1b, `chat_state` and `runs` in Phase 2.3a,
 permission request context to `pending_actions`, Phase 3.2 adds `pending_forms` plus
 `pending_actions.form_id`/indexes, Phase 3.4a adds `chat_state.project_name` (selected trusted
 project name; schema v6), Phase 4.2 adds `outbox` (schema v7), and Phase 4.3a adds
-`runtime_state` (schema v8); Phase 4.3.1 adds no schema change (v1–v7 databases migrate in place
-without losing existing rows):
+`runtime_state` (schema v8); Phase 4.3.1 and Phase 3.3 native draft Stop add no schema change
+(v1–v7 databases migrate in place without losing existing rows):
 
 | Table | Purpose |
 | --- | --- |
 | `chat_state` | Implemented: `chat_id`, active `session_id` (nullable), selected trusted `project_name` (nullable, schema v6), `updated_at`; project selection and `/resume` update one column without clobbering the other, and project switch clears `session_id` atomically. Model selection lives in OpenCode session state and is not persisted in SQLite (no model fields in schema v8). |
-| `inbox` | Implemented: unique `update_id`, payload reference, status (`received`, `dispatching`, `done`), timestamps. Messages only; callbacks use their one-time pending action as the guard. Stale messages are marked `done` after the confirmation prompt/fail-closed path; the pending stale action holds the original text for confirmation. |
+| `inbox` | Implemented: unique `update_id`, payload reference, status (`received`, `dispatching`, `done`), timestamps. Messages only; callbacks use their one-time pending action as the guard, and `stopped_message_generation` updates are handled directly with the active-run/chat check and per-run native-stop claim. Stale messages are marked `done` after the confirmation prompt/fail-closed path; the pending stale action holds the original text for confirmation. |
 | `runs` | Implemented: `chat_id`, `session_id`, optional client `prompt_message_id`, `status` (`running`, `awaiting_input`, `done`, `failed`, `aborted`), timestamps; a partial unique index enforces one active run per session. Telegram status message ID and failure reason land later. |
 | `pending_actions` | Implemented: short random key, `kind` (`busy_choice`, `permission_choice`, `permission_always_confirm`, `form_choice`, `stale_message`), `chat_id`, bound `from_id`, nullable `session_id`, locally stored `prompt_text` (empty for permission/form actions; original message text for `stale_message`), Telegram `message_id`, permission `request_id`/`action`/`resources` (JSON)/`save` (JSON), nullable `form_id`, timestamps, nullable `consumed_at`; `Debug` redacts key, prompt text, and permission resources/save. One-time atomic take checks user/chat/TTL/expected kind; partial unique indexes allow one active permission action per request ID and one active form action per form ID; expiry claims and form invalidation consume actions atomically without touching busy-choice, permission, or stale rows unless explicitly targeted. Stale actions are listed/claimed on reconcile for expiry cleanup. |
 | `pending_forms` | Implemented: durable form context keyed by `form_id`, bound to `session_id`/`chat_id`/`from_id`, storing title, fields JSON, current field index, accumulated answers JSON, status (`active`/`submitting`/`settled`/`cancelled`), timestamps, and latest prompt `message_id`; `Debug` redacts title, fields/descriptions/options, and answers. Terminal/submitting transitions clear content; atomic option/text answer methods validate bindings and option indices, consume the current action, insert the next action, and claim a single submission; Cancel/expiry/event/session invalidation methods return consumed actions/forms for keyboard cleanup. |

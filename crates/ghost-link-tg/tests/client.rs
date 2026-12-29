@@ -1,9 +1,12 @@
 use std::future::Future;
 use std::time::Duration;
 
-use ghost_link_core::{CallbackQueryUpdate, ChatKind, MessageUpdate, Redacted};
+use ghost_link_core::{
+    CallbackQueryUpdate, ChatKind, MessageUpdate, Redacted, StoppedGenerationUpdate,
+};
 use ghost_link_tg::{
-    BotCommand, InlineButton, MAX_RETRY_AFTER_SECS, TelegramClient, TelegramError, Update, Url,
+    BotCommand, DraftOptions, InlineButton, MAX_RETRY_AFTER_SECS, TelegramClient, TelegramError,
+    Update, Url,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -527,7 +530,13 @@ async fn get_updates_without_offset_parses_messages_and_unsupported_updates() {
                 chat_kind: None,
                 data: Some("confirm".to_owned()),
             }),
-            Update::Unsupported { update_id: 109 },
+            Update::StoppedMessageGeneration(StoppedGenerationUpdate {
+                update_id: 109,
+                chat_id: Some(123_456_789),
+                chat_kind: Some(ChatKind::Private),
+                draft_id: Some(7),
+                message_thread_id: None,
+            }),
             Update::Unsupported { update_id: 110 },
             Update::Unsupported { update_id: 111 },
         ]
@@ -638,6 +647,156 @@ async fn get_updates_parses_callback_query_shapes_and_skips_missing_id() {
         ]
     );
     assert_eq!(finish_mock(server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn get_updates_parses_stopped_generation_tolerantly_without_raw_payloads() {
+    let wire_result = json!([
+        {
+            "update_id": 301,
+            "stopped_message_generation": {
+                "chat": {
+                    "id": 123_456_789,
+                    "type": "private",
+                    "first_name": "Owner",
+                    "username": "owner_username",
+                    "extra": { "ignored": true }
+                },
+                "message_thread_id": 55,
+                "draft_id": 7,
+                "from": { "id": 987_654_321 },
+                "extra": "SECRET_RAW_UPDATE"
+            }
+        },
+        {
+            "update_id": 302,
+            "stopped_message_generation": {
+                "chat": { "id": -100_123_456_789_i64, "type": "supergroup", "title": "Group" },
+                "draft_id": 3
+            }
+        },
+        {
+            "update_id": 303,
+            "stopped_message_generation": {
+                "chat": { "id": 123_456_789, "type": "channel" },
+                "draft_id": 3
+            }
+        },
+        {
+            "update_id": 304,
+            "stopped_message_generation": {
+                "chat": { "id": 123_456_789, "type": "private" }
+            }
+        },
+        {
+            "update_id": 305,
+            "stopped_message_generation": {
+                "chat": { "id": 123_456_789, "type": "private" },
+                "draft_id": 0
+            }
+        },
+        {
+            "update_id": 306,
+            "stopped_message_generation": {
+                "draft_id": 9
+            }
+        },
+        {
+            "update_id": 307,
+            "stopped_message_generation": {
+                "chat": { "id": 123_456_789, "type": "private" },
+                "draft_id": -4,
+                "message_thread_id": 0
+            }
+        },
+        {
+            "update_id": 308,
+            "stopped_message_generation": "malformed SECRET_STOPPED_PAYLOAD"
+        },
+        {
+            "update_id": 309,
+            "stopped_message_generation": {
+                "chat": { "id": "not-a-number", "type": "private" },
+                "draft_id": "also-not-a-number"
+            }
+        }
+    ]);
+    let (base_url, server) = start_mock(vec![MockResponse::ok(wire_result)]).await;
+    let client = test_client(base_url);
+
+    let updates = await_call(client.get_updates(None, 0, &["stopped_message_generation"]))
+        .await
+        .expect("getUpdates should parse stopped-generation updates");
+    assert_eq!(
+        updates,
+        vec![
+            Update::StoppedMessageGeneration(StoppedGenerationUpdate {
+                update_id: 301,
+                chat_id: Some(123_456_789),
+                chat_kind: Some(ChatKind::Private),
+                draft_id: Some(7),
+                message_thread_id: Some(55),
+            }),
+            Update::StoppedMessageGeneration(StoppedGenerationUpdate {
+                update_id: 302,
+                chat_id: Some(-100_123_456_789),
+                chat_kind: Some(ChatKind::Supergroup),
+                draft_id: Some(3),
+                message_thread_id: None,
+            }),
+            Update::StoppedMessageGeneration(StoppedGenerationUpdate {
+                update_id: 303,
+                chat_id: Some(123_456_789),
+                chat_kind: Some(ChatKind::Channel),
+                draft_id: Some(3),
+                message_thread_id: None,
+            }),
+            Update::StoppedMessageGeneration(StoppedGenerationUpdate {
+                update_id: 304,
+                chat_id: Some(123_456_789),
+                chat_kind: Some(ChatKind::Private),
+                draft_id: None,
+                message_thread_id: None,
+            }),
+            Update::StoppedMessageGeneration(StoppedGenerationUpdate {
+                update_id: 305,
+                chat_id: Some(123_456_789),
+                chat_kind: Some(ChatKind::Private),
+                draft_id: Some(0),
+                message_thread_id: None,
+            }),
+            Update::StoppedMessageGeneration(StoppedGenerationUpdate {
+                update_id: 306,
+                chat_id: None,
+                chat_kind: None,
+                draft_id: Some(9),
+                message_thread_id: None,
+            }),
+            Update::StoppedMessageGeneration(StoppedGenerationUpdate {
+                update_id: 307,
+                chat_id: Some(123_456_789),
+                chat_kind: Some(ChatKind::Private),
+                draft_id: Some(-4),
+                message_thread_id: None,
+            }),
+            Update::Unsupported { update_id: 308 },
+            Update::StoppedMessageGeneration(StoppedGenerationUpdate {
+                update_id: 309,
+                chat_id: None,
+                chat_kind: Some(ChatKind::Private),
+                draft_id: None,
+                message_thread_id: None,
+            }),
+        ]
+    );
+
+    for update in &updates {
+        let debug = format!("{update:?}");
+        assert!(!debug.contains("SECRET_RAW_UPDATE"), "{debug}");
+        assert!(!debug.contains("SECRET_STOPPED_PAYLOAD"), "{debug}");
+        assert!(!debug.contains("owner_username"), "{debug}");
+    }
+    assert!(finish_mock(server).await.len() == 1);
 }
 
 #[tokio::test]
@@ -1543,6 +1702,106 @@ async fn send_message_draft_posts_chat_draft_id_and_text_and_accepts_empty() {
             "text": ""
         })
     );
+}
+
+#[tokio::test]
+async fn send_message_draft_with_stop_options_serializes_flags_and_skips_false() {
+    let (base_url, server) = start_mock(vec![
+        MockResponse::ok(Value::Bool(true)),
+        MockResponse::ok(Value::Bool(true)),
+        MockResponse::ok(Value::Bool(true)),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    await_call(client.send_message_draft_with_options(
+        123_456_789,
+        7,
+        "Hello stoppable draft",
+        DraftOptions::stoppable(),
+    ))
+    .await
+    .expect("stoppable draft should succeed");
+    await_call(client.send_message_draft_with_options(
+        123_456_789,
+        8,
+        "only can stop",
+        DraftOptions {
+            can_stop: true,
+            keep_on_stop: false,
+        },
+    ))
+    .await
+    .expect("can_stop-only draft should succeed");
+    // Default options preserve the original JSON shape for compatibility.
+    await_call(client.send_message_draft_with_options(
+        123_456_789,
+        9,
+        "no options",
+        DraftOptions::default(),
+    ))
+    .await
+    .expect("default draft should succeed");
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        assert_json_post(request, "sendMessageDraft");
+    }
+    assert_eq!(
+        requests[0].body,
+        json!({
+            "chat_id": 123_456_789,
+            "draft_id": 7,
+            "text": "Hello stoppable draft",
+            "can_stop": true,
+            "keep_on_stop": true
+        })
+    );
+    assert_eq!(
+        requests[1].body,
+        json!({
+            "chat_id": 123_456_789,
+            "draft_id": 8,
+            "text": "only can stop",
+            "can_stop": true
+        })
+    );
+    assert_eq!(
+        requests[2].body,
+        json!({
+            "chat_id": 123_456_789,
+            "draft_id": 9,
+            "text": "no options"
+        })
+    );
+}
+
+#[tokio::test]
+async fn send_message_draft_with_options_validates_before_network() {
+    let (base_url, server) = start_mock(vec![]).await;
+    let client = test_client(base_url);
+    let too_long = "😀".repeat(2049);
+    for (chat_id, draft_id, text) in [
+        (0, 1, "text"),
+        (-5, 1, "text"),
+        (123, 0, "text"),
+        (123, -1, "text"),
+        (123, 1, too_long.as_str()),
+    ] {
+        let error = await_call(client.send_message_draft_with_options(
+            chat_id,
+            draft_id,
+            text,
+            DraftOptions::stoppable(),
+        ))
+        .await
+        .expect_err("invalid draft request must fail before network");
+        assert!(matches!(error, TelegramError::InvalidRequest(_)));
+        assert_error_is_sanitized(&error, &[text]);
+    }
+    let requests = finish_mock(server).await;
+    assert!(requests.is_empty());
 }
 
 #[tokio::test]

@@ -22,6 +22,16 @@
 //! redelivery cannot execute an action twice because the pending action is
 //! already consumed.
 //!
+//! Native draft-stop updates (`stopped_message_generation`) are also not
+//! inserted into `inbox`: they carry no sender or message text. They pass
+//! [`admit_stopped_generation`] first (private chat + allowlisted numeric
+//! `chat.id` + positive `draft_id`); rejected updates are acknowledged
+//! silently. An accepted stop is handed to
+//! [`Dialogue::handle_stopped_generation`] and only then is its offset
+//! acknowledged. Duplicate/replayed stops are safe because the dialogue only
+//! interrupts an active run whose ID equals `draft_id` and whose owner chat
+//! matches, and claims each native stop at most once.
+//!
 //! Telegram only confirms an offset when it is sent in the *next*
 //! `getUpdates` call; `poll_once` does not call `getUpdates` again after
 //! dispatching. Logs carry identifiers, statuses, and counts only; message
@@ -39,7 +49,10 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ghost_link_core::{Admission, CallbackAdmission, admit_callback, admit_update};
+use ghost_link_core::{
+    Admission, CallbackAdmission, StoppedGenerationAdmission, admit_callback,
+    admit_stopped_generation, admit_update,
+};
 use ghost_link_store::{NewInboxEntry, NewOutboxMessage, RUNTIME_STATE_LAST_POLL_AT};
 use ghost_link_tg::{TelegramClient, TelegramError, Update};
 use thiserror::Error;
@@ -76,8 +89,11 @@ pub struct PollReport {
     pub inserted: usize,
     /// Number of inbox rows dispatched successfully (marked `done`).
     pub dispatched: usize,
-    /// Number of messages and callbacks rejected by ingress admission.
+    /// Number of messages, callbacks, and stopped-generation updates rejected
+    /// by ingress admission.
     pub rejected: usize,
+    /// Number of admitted native draft-stop updates handed to the dialogue.
+    pub stopped: usize,
     /// Number of unsupported update types ignored.
     pub unsupported: usize,
 }
@@ -267,6 +283,46 @@ impl Poller {
                         }
                     }
                 }
+                Update::StoppedMessageGeneration(stopped) => {
+                    let update_id = stopped.update_id;
+                    match admit_stopped_generation(&stopped, &self.allowed_user_ids) {
+                        StoppedGenerationAdmission::Rejected(reason) => {
+                            tracing::debug!(
+                                reason = %reason,
+                                "Telegram stopped-generation update rejected by ingress"
+                            );
+                            self.acknowledge(update_id);
+                            report.rejected += 1;
+                        }
+                        StoppedGenerationAdmission::Accepted(accepted) => {
+                            match self
+                                .dialogue
+                                .handle_stopped_generation(accepted.chat_id(), accepted.draft_id())
+                                .await
+                            {
+                                Ok(()) => {
+                                    self.acknowledge(update_id);
+                                    report.stopped += 1;
+                                }
+                                Err(RuntimeError::Store(error)) => {
+                                    tracing::warn!(
+                                        update_id,
+                                        "stopped-generation handling failed; leaving offset unadvanced"
+                                    );
+                                    return Err(PollError::Store(error));
+                                }
+                                Err(RuntimeError::Telegram(error)) => {
+                                    tracing::warn!(
+                                        update_id,
+                                        error = %error,
+                                        "stopped-generation handling failed; leaving offset unadvanced"
+                                    );
+                                    return Err(PollError::Telegram(error));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -322,6 +378,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use ghost_link_core::RunStatus;
     use ghost_link_opencode::ServerEvent;
@@ -340,10 +397,11 @@ mod tests {
         CANCEL_FAILED_REPLY, CANCEL_NO_ACTIVE_REPLY, CANCEL_REQUESTED_REPLY, Dialogue,
         PROMPT_FAILED_REPLY, RUN_ABORTED_NOTICE, STALE_MESSAGE_DELIVERY_FAILED_DISCARDED_NOTICE,
         STALE_MESSAGE_DISCARD_BUTTON_TEXT, STALE_MESSAGE_SEND_BUTTON_TEXT, START_REPLY,
+        STOP_FAILED_NOTICE,
     };
     use crate::test_support::{
         LogCapture, MockOpencode, MockTelegram, TEST_TELEGRAM_TOKEN, TestClock, drain_outbox,
-        success_messages_for_prompt, unix_now_secs,
+        success_messages_for_prompt, unix_now_secs, wait_for,
     };
 
     const OWNER_ID: u64 = 123_456_789;
@@ -384,7 +442,8 @@ mod tests {
                     BTreeMap::from([("ghostlink".to_owned(), PathBuf::from(PROJECT_DIR))]),
                     300,
                 )
-                .with_clock(clock.reader()),
+                .with_clock(clock.reader())
+                .with_streaming_throttle(Duration::from_millis(10)),
             );
             let poller = Poller::new(telegram_client, Arc::clone(&dialogue), allowed)
                 .with_clock(clock.reader());
@@ -518,6 +577,38 @@ mod tests {
         .expect("parse ServerEvent")
     }
 
+    fn streaming_delta_event(event_id: &str, session_id: &str, delta: &str) -> ServerEvent {
+        serde_json::from_value(json!({
+            "id": event_id,
+            "type": "session.text.delta",
+            "data": {
+                "sessionID": session_id,
+                "assistantMessageID": "msg_poller_stream",
+                "ordinal": 0,
+                "delta": delta
+            }
+        }))
+        .expect("parse streaming ServerEvent")
+    }
+
+    fn stopped_update(
+        update_id: i64,
+        chat_id: i64,
+        chat_type: &str,
+        draft_id: Option<i64>,
+    ) -> Value {
+        let mut stopped = json!({
+            "chat": { "id": chat_id, "type": chat_type }
+        });
+        if let Some(draft_id) = draft_id {
+            stopped["draft_id"] = json!(draft_id);
+        }
+        json!({
+            "update_id": update_id,
+            "stopped_message_generation": stopped
+        })
+    }
+
     fn message_update(
         update_id: i64,
         from_id: u64,
@@ -578,6 +669,7 @@ mod tests {
                 inserted: 1,
                 dispatched: 1,
                 rejected: 0,
+                stopped: 0,
                 unsupported: 0,
             }
         );
@@ -589,6 +681,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 0,
+                stopped: 0,
                 unsupported: 0,
             }
         );
@@ -651,6 +744,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 1,
+                stopped: 0,
                 unsupported: 0,
             }
         );
@@ -679,6 +773,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 1,
+                stopped: 0,
                 unsupported: 0,
             }
         );
@@ -707,6 +802,7 @@ mod tests {
                 inserted: 1,
                 dispatched: 1,
                 rejected: 0,
+                stopped: 0,
                 unsupported: 0,
             }
         );
@@ -718,6 +814,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 0,
+                stopped: 0,
                 unsupported: 0,
             }
         );
@@ -765,6 +862,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 0,
+                stopped: 0,
                 unsupported: 0,
             }
         );
@@ -803,6 +901,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 1,
+                stopped: 0,
                 unsupported: 0,
             }
         );
@@ -830,6 +929,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 0,
+                stopped: 0,
                 unsupported: 1,
             }
         );
@@ -840,6 +940,358 @@ mod tests {
         let second = rig.poll_once().await.expect("second poll");
         assert_eq!(second.fetched, 0);
         assert_eq!(rig.get_updates_requests()[1].json()["offset"], json!(154));
+    }
+
+    #[tokio::test]
+    async fn native_stop_update_interrupts_once_clears_queue_stops_drafts_and_advances_offset() {
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let (session_id, _) = rig.start_active_run("slow native work").await;
+        lock_store(&rig.store)
+            .enqueue_prompt(&ghost_link_store::NewQueuedPrompt {
+                chat_id: CHAT_ID,
+                session_id: session_id.clone(),
+                prompt_text: "queued to clear".to_owned(),
+                prompt_message_id: "msg_queued_native_poller".to_owned(),
+                priority: 0,
+                created_at: MESSAGE_DATE,
+            })
+            .expect("enqueue queued prompt");
+
+        rig.dialogue
+            .handle_server_event(&streaming_delta_event(
+                "evt_poller_stop_first",
+                &session_id,
+                "Working",
+            ))
+            .await
+            .expect("delta handled");
+        wait_for(Duration::from_secs(2), || {
+            rig.telegram.sent_drafts().len() == 1
+        })
+        .await;
+        let draft = rig.telegram.sent_drafts().remove(0);
+        assert_eq!(draft["chat_id"], json!(CHAT_ID));
+        assert_eq!(draft["draft_id"], json!(1));
+        assert_eq!(draft["can_stop"], json!(true));
+        assert_eq!(draft["keep_on_stop"], json!(true));
+
+        rig.telegram
+            .push_updates(json!([stopped_update(400, CHAT_ID, "private", Some(1))]));
+        let report = rig.poll_once().await.expect("native stop poll");
+        assert_eq!(
+            report,
+            PollReport {
+                fetched: 1,
+                inserted: 0,
+                dispatched: 0,
+                rejected: 0,
+                stopped: 1,
+                unsupported: 0,
+            }
+        );
+        let interrupts = rig.opencode.interrupt_requests();
+        assert_eq!(interrupts.len(), 1);
+        assert_eq!(
+            interrupts[0].target,
+            format!("/api/session/{session_id}/interrupt?resume=false")
+        );
+        assert_eq!(
+            lock_store(&rig.store)
+                .queued_prompt_count(&session_id)
+                .expect("queue count"),
+            0
+        );
+        assert_eq!(rig.active_runs().len(), 1);
+        assert_eq!(rig.active_runs()[0].id, 1);
+        assert_eq!(rig.active_runs()[0].status, RunStatus::Running);
+        assert!(
+            rig.telegram.sent_texts().is_empty(),
+            "native stop must not send a chat reply or callback answer"
+        );
+        assert!(rig.telegram.answer_callback_requests().is_empty());
+        assert_eq!(rig.rows().len(), 1, "stopped update is not stored in inbox");
+
+        // Further streaming events for the stopped run cannot send drafts.
+        rig.dialogue
+            .handle_server_event(&streaming_delta_event(
+                "evt_poller_stop_after",
+                &session_id,
+                " after stop",
+            ))
+            .await
+            .expect("late delta ignored");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(rig.telegram.sent_drafts().len(), 1);
+
+        // Duplicate/replayed stop is admitted but cannot interrupt again.
+        rig.telegram
+            .push_updates(json!([stopped_update(401, CHAT_ID, "private", Some(1))]));
+        let duplicate = rig.poll_once().await.expect("duplicate stop poll");
+        assert_eq!(
+            duplicate,
+            PollReport {
+                fetched: 1,
+                inserted: 0,
+                dispatched: 0,
+                rejected: 0,
+                stopped: 1,
+                unsupported: 0,
+            }
+        );
+        assert_eq!(rig.opencode.interrupt_requests().len(), 1);
+        assert_eq!(rig.telegram.sent_drafts().len(), 1);
+
+        let probe = rig.poll_once().await.expect("offset probe");
+        assert_eq!(probe.fetched, 0);
+        assert_eq!(
+            rig.get_updates_requests()
+                .last()
+                .expect("probe request")
+                .json()["offset"],
+            json!(402)
+        );
+
+        rig.dialogue
+            .handle_server_event(&execution_event(
+                "session.execution.interrupted",
+                &session_id,
+            ))
+            .await
+            .expect("interrupted event");
+        rig.drain_outbox().await;
+        assert_eq!(
+            lock_store(&rig.store)
+                .get_run(1)
+                .expect("get run")
+                .expect("run exists")
+                .status,
+            RunStatus::Aborted
+        );
+        assert!(rig.active_runs().is_empty());
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![RUN_ABORTED_NOTICE.to_owned()]
+        );
+        assert_eq!(rig.telegram.sent_drafts().len(), 1);
+
+        // A stop for an inactive/terminal run is admitted and ignored safely.
+        rig.telegram
+            .push_updates(json!([stopped_update(402, CHAT_ID, "private", Some(1))]));
+        let inactive = rig.poll_once().await.expect("inactive stop poll");
+        assert_eq!(inactive.fetched, 1);
+        assert_eq!(inactive.stopped, 1);
+        assert_eq!(inactive.rejected, 0);
+        assert_eq!(rig.opencode.interrupt_requests().len(), 1);
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![RUN_ABORTED_NOTICE.to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_native_stop_updates_are_silent_and_advance_offset() {
+        let mut rig = TestRig::new(vec![OWNER_ID, OTHER_ALLOWED_ID]).await;
+        let (session_id, _) = rig.start_active_run("protected native work").await;
+        let capture = LogCapture::start();
+
+        rig.telegram.push_updates(json!([
+            stopped_update(500, STRANGER_CHAT_ID, "private", Some(1)),
+            stopped_update(501, GROUP_CHAT_ID, "group", Some(1)),
+            stopped_update(502, CHAT_ID, "group", Some(1)),
+            stopped_update(503, CHAT_ID, "private", None),
+            stopped_update(504, CHAT_ID, "private", Some(0)),
+            stopped_update(505, CHAT_ID, "private", Some(-1)),
+            json!({ "update_id": 506, "stopped_message_generation": { "draft_id": 1 } }),
+            stopped_update(507, 0, "private", Some(1)),
+            stopped_update(508, CHAT_ID, "channel", Some(1)),
+            json!({
+                "update_id": 509,
+                "stopped_message_generation": "SECRET_STOPPED_RAW_UPDATE"
+            }),
+        ]));
+        let report = rig.poll_once().await.expect("rejected stop batch");
+        assert_eq!(
+            report,
+            PollReport {
+                fetched: 10,
+                inserted: 0,
+                dispatched: 0,
+                rejected: 9,
+                stopped: 0,
+                unsupported: 1,
+            }
+        );
+        assert!(rig.opencode.interrupt_requests().is_empty());
+        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_drafts().is_empty());
+        assert!(rig.telegram.answer_callback_requests().is_empty());
+        assert_eq!(rig.rows().len(), 1);
+        assert_eq!(
+            lock_store(&rig.store)
+                .queued_prompt_count(&session_id)
+                .expect("queue count"),
+            0
+        );
+        assert_eq!(rig.active_runs().len(), 1);
+        assert_eq!(rig.active_runs()[0].id, 1);
+        assert_eq!(rig.active_runs()[0].status, RunStatus::Running);
+
+        let probe = rig.poll_once().await.expect("offset probe");
+        assert_eq!(probe.fetched, 0);
+        assert_eq!(
+            rig.get_updates_requests()
+                .last()
+                .expect("probe request")
+                .json()["offset"],
+            json!(510)
+        );
+
+        // Another allowlisted chat and an unknown draft id cannot stop this run.
+        rig.telegram.push_updates(json!([
+            stopped_update(510, OTHER_CHAT_ID, "private", Some(1)),
+            stopped_update(511, CHAT_ID, "private", Some(999)),
+        ]));
+        let accepted_but_ignored = rig.poll_once().await.expect("mismatched stop poll");
+        assert_eq!(
+            accepted_but_ignored,
+            PollReport {
+                fetched: 2,
+                inserted: 0,
+                dispatched: 0,
+                rejected: 0,
+                stopped: 2,
+                unsupported: 0,
+            }
+        );
+        assert!(
+            rig.opencode.interrupt_requests().is_empty(),
+            "wrong chat or unknown draft must never interrupt"
+        );
+        assert!(rig.telegram.sent_texts().is_empty());
+        assert_eq!(rig.active_runs().len(), 1);
+        assert_eq!(rig.active_runs()[0].id, 1);
+        assert_eq!(rig.active_runs()[0].status, RunStatus::Running);
+
+        let logs = capture.contents();
+        assert!(!logs.contains("SECRET_STOPPED_RAW_UPDATE"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn native_stop_failure_notifies_once_and_preserves_run_and_queue() {
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let (session_id, prompt_id) = rig.start_active_run("work failing stop").await;
+        lock_store(&rig.store)
+            .enqueue_prompt(&ghost_link_store::NewQueuedPrompt {
+                chat_id: CHAT_ID,
+                session_id: session_id.clone(),
+                prompt_text: "queued after failed stop".to_owned(),
+                prompt_message_id: "msg_queued_failed_stop".to_owned(),
+                priority: 0,
+                created_at: MESSAGE_DATE,
+            })
+            .expect("enqueue queued prompt");
+        rig.dialogue
+            .handle_server_event(&streaming_delta_event(
+                "evt_poller_fail_first",
+                &session_id,
+                "Still running",
+            ))
+            .await
+            .expect("delta handled");
+        wait_for(Duration::from_secs(2), || {
+            rig.telegram.sent_drafts().len() == 1
+        })
+        .await;
+        rig.opencode.fail_interrupt(503);
+
+        rig.telegram
+            .push_updates(json!([stopped_update(600, CHAT_ID, "private", Some(1))]));
+        let report = rig.poll_once().await.expect("failed stop poll");
+        assert_eq!(
+            report,
+            PollReport {
+                fetched: 1,
+                inserted: 0,
+                dispatched: 0,
+                rejected: 0,
+                stopped: 1,
+                unsupported: 0,
+            }
+        );
+        assert_eq!(rig.opencode.interrupt_requests().len(), 1);
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![STOP_FAILED_NOTICE.to_owned()]
+        );
+        assert_eq!(rig.active_runs().len(), 1);
+        assert_eq!(rig.active_runs()[0].id, 1);
+        assert_eq!(rig.active_runs()[0].status, RunStatus::Running);
+        assert_eq!(
+            lock_store(&rig.store)
+                .queued_prompt_count(&session_id)
+                .expect("queue count"),
+            1
+        );
+        assert_eq!(rig.telegram.sent_drafts().len(), 1);
+
+        rig.dialogue
+            .handle_server_event(&streaming_delta_event(
+                "evt_poller_fail_after",
+                &session_id,
+                " after failure",
+            ))
+            .await
+            .expect("late delta ignored");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(rig.telegram.sent_drafts().len(), 1);
+
+        // Duplicate stop does not interrupt or notify again.
+        rig.telegram
+            .push_updates(json!([stopped_update(601, CHAT_ID, "private", Some(1))]));
+        let duplicate = rig.poll_once().await.expect("duplicate failed stop");
+        assert_eq!(duplicate.stopped, 1);
+        assert_eq!(duplicate.rejected, 0);
+        assert_eq!(rig.opencode.interrupt_requests().len(), 1);
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![STOP_FAILED_NOTICE.to_owned()]
+        );
+        let probe = rig.poll_once().await.expect("offset probe");
+        assert_eq!(probe.fetched, 0);
+        assert_eq!(
+            rig.get_updates_requests()
+                .last()
+                .expect("probe request")
+                .json()["offset"],
+            json!(602)
+        );
+
+        // The failed stop leaves the run active; when it finishes normally the
+        // preserved queue starts once without any automatic interrupt retry.
+        rig.opencode
+            .set_messages(&session_id, success_messages_for_prompt(&prompt_id));
+        rig.dialogue
+            .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
+            .await
+            .expect("success event");
+        rig.drain_outbox().await;
+        assert_eq!(
+            lock_store(&rig.store)
+                .get_run(1)
+                .expect("get run")
+                .expect("run exists")
+                .status,
+            RunStatus::Done
+        );
+        let prompts = rig.opencode.prompt_requests();
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[1].json()["id"], json!("msg_queued_failed_stop"));
+        assert_eq!(prompts[1].json()["text"], json!("queued after failed stop"));
+        let active = rig.active_runs();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, 2);
+        assert_eq!(active[0].status, RunStatus::Running);
+        assert_eq!(rig.opencode.interrupt_requests().len(), 1);
     }
 
     #[tokio::test]
@@ -857,6 +1309,7 @@ mod tests {
                 inserted: 1,
                 dispatched: 1,
                 rejected: 0,
+                stopped: 0,
                 unsupported: 0,
             }
         );
@@ -961,6 +1414,7 @@ mod tests {
                 inserted: 2,
                 dispatched: 2,
                 rejected: 0,
+                stopped: 0,
                 unsupported: 0,
             }
         );
@@ -1023,6 +1477,7 @@ mod tests {
                 inserted: 1,
                 dispatched: 1,
                 rejected: 0,
+                stopped: 0,
                 unsupported: 0,
             }
         );
@@ -1066,6 +1521,7 @@ mod tests {
                 inserted: 2,
                 dispatched: 2,
                 rejected: 0,
+                stopped: 0,
                 unsupported: 0,
             }
         );
@@ -1148,6 +1604,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 0,
+                stopped: 0,
                 unsupported: 0,
             }
         );
@@ -1606,6 +2063,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 5,
+                stopped: 0,
                 unsupported: 1,
             }
         );
@@ -2085,6 +2543,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 2,
+                stopped: 0,
                 unsupported: 1,
             }
         );
@@ -2367,6 +2826,7 @@ mod tests {
                 inserted: 1,
                 dispatched: 1,
                 rejected: 0,
+                stopped: 0,
                 unsupported: 0,
             }
         );

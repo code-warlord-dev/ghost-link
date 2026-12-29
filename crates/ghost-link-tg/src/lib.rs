@@ -16,5 +16,5 @@ mod types;
 
 pub use client::{MAX_DRAFT_TEXT_UTF16_UNITS, MAX_RETRY_AFTER_SECS, TelegramClient};
 pub use error::TelegramError;
-pub use types::{BotCommand, InlineButton, Update};
+pub use types::{BotCommand, DraftOptions, InlineButton, Update};
 pub use url::Url;

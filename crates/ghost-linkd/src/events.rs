@@ -559,4 +559,37 @@ mod tests {
         task.abort();
         let _ = task.await;
     }
+
+    #[tokio::test]
+    async fn native_stop_then_sse_interrupted_event_delivers_aborted_notice() {
+        let rig = EventRig::new().await;
+        rig.send_prompt("slow work").await;
+        let session_id = rig.session_id();
+        assert_eq!(rig.opencode.prompt_requests().len(), 1);
+        assert_eq!(rig.run_status(1), RunStatus::Running);
+
+        rig.dialogue
+            .handle_stopped_generation(CHAT_ID, 1)
+            .await
+            .expect("native stop");
+        assert_eq!(rig.opencode.interrupt_requests().len(), 1);
+        assert!(rig.telegram.sent_texts().is_empty());
+
+        rig.opencode.set_active_sessions(&[session_id.as_str()]);
+        rig.opencode.push_sse_events(&[event(
+            "session.execution.interrupted",
+            json!({ "sessionID": session_id }),
+        )]);
+        let task = rig.start_runtime(Duration::from_millis(10), Duration::from_millis(40));
+        wait_for(Duration::from_secs(2), || {
+            rig.run_status(1) == RunStatus::Aborted
+                && rig.telegram.sent_texts() == vec![crate::dialogue::RUN_ABORTED_NOTICE.to_owned()]
+        })
+        .await;
+        assert_eq!(rig.active_runs_len(), 0);
+        assert_eq!(rig.opencode.prompt_requests().len(), 1);
+        assert_eq!(rig.opencode.interrupt_requests().len(), 1);
+        task.abort();
+        let _ = task.await;
+    }
 }

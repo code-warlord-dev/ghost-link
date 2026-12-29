@@ -1,45 +1,112 @@
 # STATE — GhostLink
 
 Обновлено: 2026-12-30
-Текущий этап: Phase 4.3 завершён (2026-12-30): recovery — Phase 4.3a (подтверждение stale
-Telegram update и отчёт о >24 ч offline gap) и Phase 4.3.1 (reconcile открытых подтверждений
-с OpenCode на startup/SSE reconnect), SQLite schema v8 (`runtime_state` с `last_poll_at`).
-Phase 4.3.1 сверяет pending permissions/forms с OpenCode для relevant-сессий (active runs,
-локальные unconsumed permission actions, active forms; safe session IDs, dedup, cap 64):
-server-pending, которых нет локально, показываются через обычный полный UI/документ до
-кнопок/TTL/fail-closed; локальные actions/forms, которых нет на сервере, атомарно
-инвалидируются/очищаются без backend decision/cancel; при ошибке/malformed любого из двух
-чтений сессия fail-safe сохраняет локальное состояние, логирует только статические ID/kind/
-status и не отправляет авторешений; локальный прогресс/Always/siblings/submitting/terminal
-сохраняются, seen/consumed не пересоздаются. Phase 4.2 (durable outbox, schema v7) и Phase 4.1
-(streaming drafts) остаются завершёнными; Phase 4.4 (laptop/systemd ops), native Stop (Phase
-3.3) и Gate G4 — pending.
+Текущий этап: Phase 3.3 native draft Stop завершён (2026-12-30, Issue #56, mock-tested):
+`can_stop`/`keep_on_stop` в streaming drafts, typed `stopped_message_generation` (без `from.id`,
+raw payload и с парсингом только идентификаторов/chat kind), pure admission по allowlisted
+private `chat.id` + положительному `draft_id`, один interrupt на run (per-run in-memory claim),
+остановка/подавление drafts, очистка очереди на успехе (как `/cancel`), статичный outbox notice
+на ошибке interrupt без авто-повтора; schema остаётся v8. Phase 4.3 завершён ранее 2026-12-30:
+recovery — Phase 4.3a (подтверждение stale Telegram update и отчёт о >24 ч offline gap) и
+Phase 4.3.1 (reconcile открытых подтверждений с OpenCode на startup/SSE reconnect), SQLite
+schema v8 (`runtime_state` с `last_poll_at`). Phase 4.3.1 сверяет pending permissions/forms с
+OpenCode для relevant-сессий (active runs, локальные unconsumed permission actions, active
+forms; safe session IDs, dedup, cap 64): server-pending, которых нет локально, показываются
+через обычный полный UI/документ до кнопок/TTL/fail-closed; локальные actions/forms, которых
+нет на сервере, атомарно инвалидируются/очищаются без backend decision/cancel; при ошибке/
+malformed любого из двух чтений сессия fail-safe сохраняет локальное состояние, логирует только
+статические ID/kind/status и не отправляет авторешений; локальный прогресс/Always/siblings/
+submitting/terminal сохраняются, seen/consumed не пересоздаются. Phase 4.2 (durable outbox,
+schema v7) и Phase 4.1 (streaming drafts) остаются завершёнными; Phase 4.4 (laptop/systemd ops)
+и Gate G4 — pending; native Stop (Phase 3.3) завершён 2026-12-30.
 Phase 4.1 (streaming drafts) завершён ранее 2026-12-30. Phase 3.4 (work context/models) и live
 redeploy на целевой хост выполнены 2026-12-29 (main `33445d4`, schema v6, startup smoke с mock
-provider; временный стек остановлен, units disabled; хост ещё не обновлён до Phase 4.1/4.2/
+provider; временный стек остановлен, units disabled; хост ещё не обновлён до Phase 3.3/4.1/4.2/
 4.3a/4.3.1 и остаётся на схеме v6).
 Статус проекта: pre-alpha; Cargo workspace, fail-fast TOML-конфигурация, редактируемое
 логирование, deploy-шаблоны sandbox/OpenCode/systemd, проверка baseline permissions в bubblewrap,
 pure ingress/парсинг команд включая `/cancel` (`/stop`), команды work context и models
-(`/models`, `/model`), token-safe Telegram Bot API клиент (включая `sendMessageDraft` и
-`retry_after` metadata), SQLite schema v8 (`inbox`, `chat_state` с выбранным проектом, `runs`,
-`pending_actions`, `pending_forms`, `queued_prompts`, `outbox`, `runtime_state`) с пошаговыми
+(`/models`, `/model`), token-safe Telegram Bot API клиент (включая `sendMessageDraft`,
+`can_stop`/`keep_on_stop`, `stopped_message_generation` и `retry_after` metadata), SQLite schema
+v8 (`inbox`, `chat_state` с выбранным проектом, `runs`, `pending_actions`, `pending_forms`,
+`queued_prompts`, `outbox`, `runtime_state`) с пошаговыми
 миграциями v1→v8, single-instance lock, long-polling runtime, OpenCode HTTP/SSE адаптер
 (включая list/get sessions, model catalog, выбор модели, session pending permissions/forms и
 streaming-декодеры text/tool событий), busy-кнопки/очередь, formatted output/документы через
 outbox, permission confirmations (Phase 3.1), form/questions (Phase 3.2), trusted project/
 session context (Phase 3.4a), models + status model line (Phase 3.4b), streaming drafts (Phase
-4.1), durable outbox worker (Phase 4.2), recovery part 1 (Phase 4.3a: stale confirmation + >24 ч
-gap) и open-confirmation reconciliation (Phase 4.3.1) готовы (mock-tested).
+4.1), native draft Stop (Phase 3.3), durable outbox worker (Phase 4.2), recovery part 1 (Phase
+4.3a: stale confirmation + >24 ч gap) и open-confirmation reconciliation (Phase 4.3.1) готовы
+(mock-tested).
 Live redeploy Phase 3.4 на целевой хост выполнен 2026-12-29 (main `33445d4`, schema v6, startup
 smoke с mock provider; временный стек остановлен, units disabled; см.
-`docs/isolation/2026-12-29-live-redeploy-3.4.md`). Phase 4.1/4.2/4.3a/4.3.1 на целевой хост не
-выкатывались (там `33445d4`, schema v6, units disabled); laptop ops (4.4) и native Stop ещё не
-выполнены; interactive owner-driven live smoke и production decisions остаются. Gate G1 закрыт,
+`docs/isolation/2026-12-29-live-redeploy-3.4.md`). Phase 3.3/4.1/4.2/4.3a/4.3.1 на целевой хост
+не выкатывались (там `33445d4`, schema v6, units disabled); laptop ops (4.4) ещё не выполнены;
+interactive owner-driven live smoke и production decisions остаются. Gate G1 закрыт,
 Phase 1 завершён (включая live-run Phase 1.3 с тестовым токеном и mock OpenCode); production
 caveats сохраняются.
 
 ## Сейчас
+
+- Phase 3.3 native draft Stop завершён (2026-12-30, Issue #56): реализован и покрыт loopback
+  mock-тестами; schema остаётся v8 (миграции нет), инварианты I1/I2/I5/I6/I7/I10/I11 сохранены.
+  - `ghost-link-tg`: добавлен `DraftOptions { can_stop, keep_on_stop }` (false-флаги не входят в
+    JSON) и `TelegramClient::send_message_draft_with_options`; существующий
+    `send_message_draft(chat_id, draft_id, text)` остаётся совместимым и шлёт прежний JSON.
+    Streaming worker использует `can_stop: true`, `keep_on_stop: true` (кнопка Stop и сохранение
+    draft при нажатии). Валидация положительных `chat_id`/`draft_id`, лимита 4096 UTF-16,
+    строгого `true`, sanitized/token-safe ошибок и single-attempt без retry сохранена.
+    `getUpdates` парсит `stopped_message_generation` в typed
+    `Update::StoppedMessageGeneration`: только `update_id`, optional `chat_id`/`chat_kind`,
+    `draft_id`, optional положительный `message_thread_id`; extra/`from` игнорируются, raw
+    payload не хранится/не логируется, malformed/missing поля остаются `None` или non-object →
+    `Unsupported`; groups/channels/strangers не исполняются.
+  - `ghost-link-core::ingress`: экспортированы `StoppedGenerationUpdate`,
+    `AcceptedStoppedGeneration`, `StoppedGenerationAdmission`,
+    `StoppedGenerationRejectReason`, `admit_stopped_generation`. Чистая проверка требует строго
+    private chat, положительный numeric `chat.id` в allowlist (в private chat это user ID) и
+    положительный `draft_id`; missing/invalid chat → MissingChat, не-private → NotPrivateChat,
+    stranger/empty allowlist → NotAllowlisted, missing/zero/negative draft → InvalidDraftId;
+    `from.id` отсутствует, ревью-причины без ID/контента. `admit_update`/`admit_callback` не
+    изменены.
+  - `ghost-linkd::poller`: `Update::StoppedMessageGeneration` проходит admission первым; rejected
+    молча продвигает offset, инкрементит `rejected`, не пишет inbox, не шлёт Telegram/не зовёт
+    backend. Accepted вызывает `Dialogue::handle_stopped_generation(chat_id, draft_id)` до
+    acknowledge, инкрементит `PollReport.stopped`; inbox-строки нет (нет from/date/текста).
+    `PollReport` получил поле `stopped`; лог батча его выводит; offset после accepted/rejected
+    проверен тестами.
+  - `ghost-linkd::dialogue`: `handle_stopped_generation(chat_id, draft_id)` валидирует
+    положительные ID, находит run по `id == draft_id`, требует active status и
+    `run.chat_id == chat_id`; unknown/inactive/wrong-chat игнорируются на debug без действий.
+    Per-run in-memory claim (`native_stop_runs`) гарантирует один interrupt
+    (`?resume=false`) на run; duplicate/replayed stop — no-op без второго interrupt/notice.
+    Перед interrupt drafts останавливаются и подавляются для run (`stop_streaming` +
+    `suppressed_draft_runs`), поздние streaming-события не пересоздают draft worker (проверка
+    под lock до/после await); `/cancel`, successful interrupt, финализация и reconcile также
+    очищают/прунят подавление. Успех: очищает `queued_prompts` сессии (как `/cancel`), не шлёт
+    немедленный reply/callback answer, терминальный `RUN_ABORTED_NOTICE`/cleanup приходят из
+    interrupted SSE event/reconcile. Ошибка interrupt: лог только run/session/chat ID + static
+    `error_kind`/`status` (без описания ошибки/контента), run и очередь не меняются, drafts
+    остаются подавлены, одно статичное informational notice `STOP_FAILED_NOTICE` через outbox,
+    без авто-повтора; повторный stop не шлёт второе notice. Claim/подавление in-memory,
+    очищаются при terminal transition/reconcile; schema v8 без изменений.
+  - Тесты: 481 тест + 1 doctest (core 46, opencode 80, store 49, tg 35, ghost-linkd 262 unit +
+    9 CLI); новые +14: core +3 (admission allowed/stranger/group/channel/missing/malformed/Debug),
+    tg +3 (stopped parsing tolerant/extra/no raw payload, stop flags JSON/omit false,
+    validation before network), ghost-linkd +8 (dialogue native stop success/queue/draft
+    suppression/duplicate/terminal notice, ignored IDs/wrong chat/inactive, interrupt failure
+    notice/no retry/queue preserved, static log fields; poller accepted stop offset/one interrupt/
+    queue clear/draft flags/no inbox, rejected batch silent+offset+no content logs, interrupt
+    failure notice/duplicate/offset/queue; SSE interrupted final notice). Валидация: fmt,
+    clippy -D warnings, workspace tests; повторные прогоны новых stop-тестов стабильны.
+    Реальная сеть/секреты/хост не использовались; новых крейтов нет (`deny.toml` не менялся);
+    целевой хост остаётся на `33445d4`/schema v6/units disabled.
+  - Ограничения Phase 3.3: per-run остановка/подавление in-memory — crash после успешного
+    interrupt до offset acknowledge может после рестарта привести к повторному interrupt по
+    redelivered stop; уже отправленный в сеть in-flight draft-запрос может дойти один раз;
+    stop во время нормального завершения может не отменить финальный ответ; failure notice идёт
+    через outbox (может быть отложен/повторён как informational); Phase 4.4, Gate G4 и live
+    redeploy Phase 3.3/4.1–4.3.1 pending.
 
 - Phase 4.3.1 завершён (2026-12-30, Issue #54): reconcile открытых подтверждений с OpenCode на
   startup и каждом SSE reconnect; schema остаётся v8 (миграции нет), инварианты I1/I2/I4/I5/I7/

@@ -204,6 +204,7 @@ async fn poll_loop(mut poller: poller::Poller) {
                         inserted = report.inserted,
                         dispatched = report.dispatched,
                         rejected = report.rejected,
+                        stopped = report.stopped,
                         unsupported = report.unsupported,
                         "poll batch processed"
                     );

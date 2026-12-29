@@ -1,6 +1,6 @@
 //! Public Bot API value types used by the thin Telegram client.
 
-use ghost_link_core::{CallbackQueryUpdate, MessageUpdate};
+use ghost_link_core::{CallbackQueryUpdate, MessageUpdate, StoppedGenerationUpdate};
 use serde::Serialize;
 
 /// A Telegram bot command menu entry used by `setMyCommands`.
@@ -61,6 +61,29 @@ impl InlineButton {
     }
 }
 
+/// Optional Bot API flags for `sendMessageDraft`.
+///
+/// The flags are omitted from the JSON request when `false`. `keep_on_stop`
+/// only has an effect when `can_stop` is `true`: it keeps the draft visible in
+/// the chat when the user presses the Stop button.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DraftOptions {
+    /// Show the user a Stop button for further drafts.
+    pub can_stop: bool,
+    /// Keep the draft visible in the chat when the Stop button is pressed.
+    pub keep_on_stop: bool,
+}
+
+impl DraftOptions {
+    /// Enables the native Stop button and keeps the draft visible on stop.
+    pub const fn stoppable() -> Self {
+        Self {
+            can_stop: true,
+            keep_on_stop: true,
+        }
+    }
+}
+
 /// One entry returned by `getUpdates`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
@@ -69,9 +92,11 @@ pub enum Update {
     /// A callback query update reduced to the fields needed for ingress
     /// admission and callback routing.
     CallbackQuery(CallbackQueryUpdate),
+    /// A native draft-stop update reduced to identifiers and chat kind. It has
+    /// no `from.id` or content; authorization uses the private `chat.id`.
+    StoppedMessageGeneration(StoppedGenerationUpdate),
     /// Any update type not handled yet, carrying only the identifier needed to
-    /// advance the polling offset. This includes `stopped_message_generation`
-    /// and `edited_message`.
+    /// advance the polling offset (for example `edited_message`).
     Unsupported {
         /// Telegram update identifier.
         update_id: i64,

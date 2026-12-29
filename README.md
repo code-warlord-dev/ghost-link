@@ -44,7 +44,10 @@
 > sets the model for the verified current session, and `/status` shows the session model with an
 > optional variant), **ephemeral streaming drafts** (throttled `sendMessageDraft` previews of
 > active-run assistant text with a short sanitized tool status line, private chats only, capped at
-> Telegram's UTF-16 limit and aborted before the final answer; native draft Stop remains pending),
+> Telegram's UTF-16 limit and aborted before the final answer) with **native draft Stop**
+> (`can_stop`/`keep_on_stop`; a `stopped_message_generation` update is authorized only from an
+> allowlisted private `chat.id`, interrupts the matching active run once, clears queued prompts,
+> and suppresses further drafts),
 > the **durable Telegram outbox** (schema v7; replies, notices, and final answers retried after
 > network loss/timeouts/5xx with bounded backoff and Telegram HTTP 429 `retry_after` honored,
 > startup recovery of interrupted sends, HTML plain fallback, document-to-chunk fallback,
@@ -77,10 +80,11 @@
 > Phase 4.3a (stale-update confirmation and >24-hour offline gap reporting; schema v8) is complete
 > and mock-tested, and Phase 4.3.1 (startup/SSE-reconnect reconciliation of pending permissions/
 > forms with stale local action/form cleanup and fail-safe reads; schema stays v8) is complete and
-> mock-tested. Remaining Phase 4.4 laptop/systemd operations, native draft Stop support, and Gate
-> G4 remain pending. The target host has not yet been redeployed with Phase 4.1–4.3.1 and still
-> runs the previous `33445d4` build with schema v6 (temporary stack stopped, units disabled). See
-> [the roadmap](docs/roadmap.md) for what comes next.
+> mock-tested. Phase 3.3 native draft Stop is complete and mock-tested (schema stays v8). Remaining
+> Phase 4.4 laptop/systemd operations and Gate G4 remain pending. The target host has not yet been
+> redeployed with Phase 3.3/4.1–4.3.1 and still runs the previous `33445d4` build with schema v6
+> (temporary stack stopped, units disabled). See [the roadmap](docs/roadmap.md) for what comes
+> next.
 
 **GhostLink** puts a local [OpenCode](https://opencode.ai/) coding agent behind a private Telegram bot.
 The daemon runs on your laptop, talks to Telegram using **outbound-only long polling**, and exposes no
@@ -153,7 +157,8 @@ vulnerability is covered by [SECURITY.md](SECURITY.md).
 
 ## Commands
 
-Implemented in Phase 2.1–4.3a: `/start`, `/help`, `/projects`, `/project <name>`, `/new`,
+Implemented in Phase 2.1–4.3.1 (including Phase 3.3 native draft Stop): `/start`, `/help`,
+`/projects`, `/project <name>`, `/new`,
 `/sessions`, `/resume <session-id>`, `/models`, `/model <provider/model>`, `/status`, `/cancel`
 (`/stop` alias), any text prompt, busy-session Queue / Interrupt and send inline buttons, permission
 confirmations (Once / Always / Deny with Always-rule preview), form questions (option buttons,
@@ -163,8 +168,10 @@ list/resume operate only on the current trusted project, and model listing/selec
 enabled chat models for that project; the selected model lives in OpenCode session state (schema v7
 added only the outbox and schema v8 adds only the numeric `runtime_state` table, no model fields).
 Active runs also emit throttled ephemeral `sendMessageDraft` previews in private chats with a short
-tool status line; final answers are delivered as normal `sendMessage`/document messages through the
-durable outbox.
+tool status line and native Stop (`can_stop`/`keep_on_stop`): pressing Stop sends
+`stopped_message_generation`, which is accepted only from an allowlisted private chat, interrupts
+the matching active run once, clears queued prompts, and suppresses further drafts; final answers
+are delivered as normal `sendMessage`/document messages through the durable outbox.
 
 A pre-alpha recovery note: admitted messages older than `timeouts.stale_message_secs` (default 300)
 are never executed silently. The bot shows the full original message (HTML-escaped, or as a
@@ -173,7 +180,7 @@ are never executed silently. The bot shows the full original message (HTML-escap
 and failed confirmations are discarded. If polling was unavailable for more than 24 hours, the next
 successful poll sends one notice per allowlisted private chat through the durable outbox that
 Telegram may have dropped updates; stale messages that still arrive are confirmed normally. This is
-mock-tested only; the target host has not been redeployed with these Phase 4.1–4.3a changes.
+mock-tested only; the target host has not been redeployed with these Phase 3.3/4.1–4.3a changes.
 
 | Command | Purpose |
 | --- | --- |
@@ -188,7 +195,7 @@ mock-tested only; the target host has not been redeployed with these Phase 4.1�
 | `/status` | Show backend health, current project name, current session, session model (`provider/model[#variant]`, `none`, or `unavailable`), active run, and pending confirmation/form counts. |
 | `/cancel` (`/stop`) | Interrupt the active run and clear queued prompts for the session. |
 | Any text | Send a prompt to the agent (busy sessions offer Queue or Interrupt and send) or answer a free-text form question while one awaits text. Stale messages (older than `timeouts.stale_message_secs`) require Send anyway / Discard first. |
-| Inline buttons | Queue / Interrupt and send for busy sessions; permission Once / Always / Deny with Always-rule preview; form option buttons and Cancel; Send anyway / Discard for stale messages. |
+| Inline buttons | Queue / Interrupt and send for busy sessions; permission Once / Always / Deny with Always-rule preview; form option buttons and Cancel; Send anyway / Discard for stale messages; Telegram's native draft Stop button for active streaming drafts (same interrupt/queue-clear semantics, only from the allowlisted private chat). |
 
 ## Roadmap
 
@@ -198,8 +205,8 @@ mock-tested only; the target host has not been redeployed with these Phase 4.1�
 | **0. Research & decisions** | Decisions D1–D4 accepted (ADR-0002–0005); OpenCode 2.7.0 API spike and sanitized fixtures. | Done — D1–D4 accepted; OpenCode 2.7.0 API spike and fixtures published (Gate G0 closed) |
 | **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | Done — Gate G1 closed; Phase 1.3 live bot run passed (test token + mock OpenCode provider); replace mock provider before production |
 | **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | Done — Phase 2.1–2.4 complete (dialogue, busy controls, formatted output/documents; mock-tested) |
-| **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | In progress — Phase 3.1 permissions, Phase 3.2 forms/questions, and Phase 3.4 trusted project/session/model context done; target-host redeploy to `33445d4` and v6 startup smoke passed with mock provider (temporary stack stopped; interactive smoke pending); native Stop (3.3) pending; Phase 4.1/4.2 done |
-| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | In progress — Phase 4.1 streaming drafts, Phase 4.2 durable outbox, and Phase 4.3a stale-message confirmation + >24h offline gap reporting done (mock-tested; schema v8; native draft Stop pending); Phase 4.3.1 confirmation reconciliation and Phase 4.4 laptop/systemd ops pending; Gate G4 pending |
+| **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | Implementation done (mock-tested) — Phase 3.1 permissions, Phase 3.2 forms/questions, Phase 3.3 `/cancel` + native draft Stop, and Phase 3.4 trusted project/session/model context done; target-host redeploy/live smoke pending |
+| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | In progress — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale-message confirmation + >24h offline gap reporting, and Phase 4.3.1 confirmation reconciliation done (mock-tested; schema v8); Phase 4.4 laptop/systemd ops pending; Gate G4 pending |
 | **5. Heartbeat (optional)** | External offline alert via Cloudflare Worker, Cron, D1. | Optional |
 | **6. Verification & release** | Tests, attack scenarios, security checklist, runbook, release. | Planned |
 
