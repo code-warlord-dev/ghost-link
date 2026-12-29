@@ -2,10 +2,11 @@
 
 > **Status:** target design, pre-alpha. The daemon runtime now has configuration, redacted logging,
 > the Telegram Bot API adapter, SQLite schema v2 persistence (`inbox`, `chat_state`, `runs`), a
-> single-instance lock, and a basic long-polling loop with stub command replies; `ghost-link-core`
-> has the pure run state machine, and the `ghost-link-opencode` HTTP/SSE adapter with read methods
-> for reconciliation exists and is fixture/mock-tested, but the daemon is not wired to OpenCode yet.
-> Phase 0 is
+> single-instance lock, and concurrent Telegram long polling plus OpenCode SSE subscription with
+> reconnect/reconciliation for `/new`, plain-text prompts, `/status`, and final answer delivery
+> (mock-tested); busy-session buttons, cancellation, streaming, and permission confirmations remain
+> pending. `ghost-link-core` has the pure run state machine, and the `ghost-link-opencode` HTTP/SSE
+> adapter with read methods is fixture/mock-tested. Phase 0 is
 > complete (Gate G0 closed 2026-12-29): all Phase 0 planning decisions D1–D4 are accepted and
 > recorded in [the ADR index](adr/README.md):
 > [ADR-0002](adr/0002-toolchain-and-dependency-policy.md) (D4),
@@ -116,6 +117,10 @@ The crates are in place as skeletons since Phase 1.1 (root `Cargo.toml`, edition
 8. On completion the run moves to `Done`, `Failed`, or `Aborted`; the final answer is sent as a normal
    message and the chat returns to idle.
 
+Phase 2.3b implements this flow for commands and prompts without step 4–5's buttons (busy sessions
+receive a text reply until Phase 2.3c) and without streaming drafts or documents (final assistant
+text is sent as plain messages split at 4096 characters).
+
 ### 5.2 Agent permission request
 
 1. The OpenCode event stream emits a permission request containing the action, command, working
@@ -192,9 +197,13 @@ phases:
 | `outbox` | Outbound Telegram messages, retry state, next attempt time, idempotency metadata. |
 
 Run transitions are defined by the pure state machine in `ghost-link-core::run` and enforced by the
-store on update. Startup inbox replay, run recovery, pending action persistence, and the outbox are
-later-phase work: on a `sendMessage` failure the inbox row stays `dispatching` until recovery support
-lands, and the daemon is not yet wired to the run state machine (Phase 2.3b).
+store on update. Phase 2.3b wires the daemon to the run state machine for `/new`, prompts, SSE
+completion/failure/interruption events, and reconciliation on every SSE connect/reconnect. Startup
+inbox replay, pending action persistence, and the outbox are later-phase work: on a `sendMessage`
+failure the inbox row stays `dispatching` until recovery support lands. If Telegram delivery of a
+final answer fails, the run stays active and delivery is retried by the next reconciliation; a crash
+after a final answer is sent but before the run is marked `done` can resend that informational answer
+on reconciliation (outbox/idempotency lands in Phase 4).
 
 The database lives in a service-user-only directory (`0700` directory, `0600` database file). No
 message text is written to logs; storage of conversation content is limited to what is required to

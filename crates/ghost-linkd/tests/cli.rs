@@ -40,6 +40,7 @@ fn command(args: &[&str]) -> Command {
         .env_remove("XDG_STATE_HOME")
         .env_remove("CREDENTIALS_DIRECTORY")
         .env_remove("TELEGRAM_BOT_TOKEN")
+        .env_remove("OPENCODE_PASSWORD")
         .env_remove("RUST_LOG");
     command
 }
@@ -256,6 +257,35 @@ fn state_dir_env_fallback_is_used_without_flag() {
         state_dir.is_dir(),
         "GHOSTLINK_STATE_DIR state directory should be created"
     );
+    assert!(state_dir.join("ghost-link.db").is_file());
+    assert!(state_dir.join("ghost-link.lock").is_file());
+}
+
+#[test]
+fn non_check_run_fails_cleanly_without_opencode_password() {
+    let project_dir = tempdir().expect("create project tempdir");
+    let (_config_dir, config_path) = write_config(project_dir.path(), "http://127.0.0.1:4096");
+    let state_parent = tempdir().expect("create state parent tempdir");
+    let state_dir = state_parent.path().join("state");
+
+    let output = command(&[
+        "--config",
+        config_path.to_str().expect("config path is UTF-8"),
+        "--state-dir",
+        state_dir.to_str().expect("state dir path is UTF-8"),
+    ])
+    .env("TELEGRAM_BOT_TOKEN", "test-token")
+    .output()
+    .expect("run ghost-linkd");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("daemon stopped with error"), "{stderr}");
+    assert!(stderr.contains("OPENCODE_PASSWORD"), "{stderr}");
+    assert!(stderr.contains("not set or empty"), "{stderr}");
+    assert!(!stderr.contains("test-token"), "{stderr}");
+
+    assert!(state_dir.is_dir(), "state directory should be created");
     assert!(state_dir.join("ghost-link.db").is_file());
     assert!(state_dir.join("ghost-link.lock").is_file());
 }

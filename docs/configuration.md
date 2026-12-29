@@ -27,11 +27,14 @@ cargo run -p ghost-linkd -- --config config/ghost-link.local.toml
 ```
 
 Without `--check-config`, the daemon prepares the state directory (`0700`), acquires the
-single-instance lock, opens the SQLite inbox, loads the Telegram bot token, calls `deleteWebhook` and
-`setMyCommands`, and runs the long-polling loop. The OpenCode backend is not connected yet, so `/new`,
-`/status`, and plain-text prompts receive honest stub replies. `--check-config` remains side-effect
-free: it validates the configuration and logs the safe summary without touching the state directory,
-lock, token, or network.
+single-instance lock, opens the SQLite store, loads the Telegram bot token and OpenCode password,
+calls `deleteWebhook` and `setMyCommands`, and runs Telegram long polling alongside an OpenCode SSE
+subscription with reconnect and reconciliation. `/new`, plain-text prompts, and `/status` use the
+OpenCode backend; it is not required to be reachable at startup, and honest errors are returned
+while it is offline. Busy-session inline buttons, cancellation, streaming, and permission
+confirmations are not implemented yet. `--check-config` remains side-effect free: it validates the
+configuration and logs the safe summary without touching the state directory, lock, credentials, or
+network.
 
 The example file itself keeps placeholder values and fails `--check-config` until its project path
 exists; copy it locally and edit it for testing.
@@ -106,6 +109,8 @@ instead of being silently ignored.
 - Each value must be an absolute path to an existing directory (not a file) and must not be the
   filesystem root `/` or resolve to it.
 - Only projects listed here are trusted; user-supplied paths are never accepted by commands.
+- Until `/project` exists, `/new` uses the first project in this map in sorted-name order
+  (`BTreeMap` order) for OpenCode session creation.
 
 ### `timeouts`
 
@@ -133,7 +138,9 @@ otherwise it defaults to `info`. Debug verbosity is opt-in through `RUST_LOG`.
 
 This configuration file holds no secrets. The Telegram bot token and OpenCode password are delivered
 through the environment for local development or systemd `LoadCredential=` in production; see
-[Secrets](secrets.md). The daemon runtime now loads the Telegram token from
-`$CREDENTIALS_DIRECTORY/telegram_bot_token` when `CREDENTIALS_DIRECTORY` is set, falling back to
-`TELEGRAM_BOT_TOKEN` for local development. OpenCode password loading remains future work (Phase
-2.2/2.3); the configuration loader itself only reads the non-secret TOML file.
+[Secrets](secrets.md). The daemon runtime loads the Telegram token from
+`$CREDENTIALS_DIRECTORY/telegram_bot_token` when `CREDENTIALS_DIRECTORY` is set (falling back to
+`TELEGRAM_BOT_TOKEN` for local development) and the OpenCode password from
+`$CREDENTIALS_DIRECTORY/opencode_password` (falling back to `OPENCODE_PASSWORD`); missing or invalid
+credentials stop startup cleanly. The configuration loader itself only reads the non-secret TOML
+file.

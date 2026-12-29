@@ -14,17 +14,20 @@ workspace = true
 clap = { version = "4.6.10", features = ["derive", "env"] }
 fs4 = "1.1.1"
 ghost-link-core = { version = "0.1.0-alpha.0", path = "../ghost-link-core" }
+ghost-link-opencode = { version = "0.1.0-alpha.0", path = "../ghost-link-opencode" }
 ghost-link-store = { version = "0.1.0-alpha.0", path = "../ghost-link-store" }
 ghost-link-tg = { version = "0.1.0-alpha.0", path = "../ghost-link-tg" }
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 thiserror = "2.0.27"
 tokio = { version = "1.55.1", features = ["macros", "rt-multi-thread", "time", "signal"] }
 toml = "1.2.3"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
 url = { version = "2.5.9", features = ["serde"] }
+uuid = { version = "1.30.0", features = ["v4"] }
 
 [dev-dependencies]
-serde_json = "1.0.157"
+base64 = "0.23.1"
 tempfile = "3.27.0"
 tokio = { version = "1.55.1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }

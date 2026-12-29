@@ -7,9 +7,9 @@
 //! interrupts, permissions, forms, read endpoints for reconciliation session
 //! messages and active sessions, and an incremental SSE event stream.
 //!
-//! The daemon is not wired to this adapter yet (Phase 2.3b); the adapter is
-//! covered by contract tests from the Phase 0.2 sanitized fixtures and local
-//! loopback mock-server tests.
+//! The daemon wires this adapter for dialogue, SSE events, and reconciliation;
+//! the adapter is covered by contract tests from the Phase 0.2 sanitized
+//! fixtures and local loopback mock-server tests.
 
 mod client;
 mod error;

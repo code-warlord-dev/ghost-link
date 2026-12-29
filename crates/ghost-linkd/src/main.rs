@@ -2,28 +2,41 @@
 
 //! Daemon composition root for GhostLink.
 //!
-//! Phase 2.1b wires fail-fast configuration, redacted structured logging,
-//! state-directory preparation, a single-instance lock, the SQLite inbox,
-//! Telegram token loading, and the long-polling loop with basic command
-//! dispatch. The OpenCode backend adapter is not connected yet, so commands
-//! and plain text receive honest stub replies.
+//! `ghost-linkd` assembles fail-fast configuration, redacted structured
+//! logging, state-directory preparation, a single-instance lock, the SQLite
+//! store, Telegram and OpenCode clients, the OpenCode-aware dialogue handler,
+//! and two concurrent loops: Telegram long polling for inbound updates and an
+//! OpenCode SSE subscription with reconnect and reconciliation. Final answers
+//! and run notices are delivered through the Telegram client.
 
 mod config;
 mod credentials;
+mod dialogue;
+#[cfg(test)]
+mod dialogue_tests;
+mod events;
 mod lock;
 mod logging;
 mod poller;
 mod state_dir;
+#[cfg(test)]
+#[allow(dead_code)]
+mod test_support;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::Parser;
+use ghost_link_opencode::OpencodeClient;
+use ghost_link_store::Store;
 use ghost_link_tg::{BotCommand, TelegramClient};
 use thiserror::Error;
 
 use crate::config::Config;
+use crate::dialogue::Dialogue;
+use crate::events::EventRuntime;
 
 /// Initial polling retry delay after a failed iteration.
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
@@ -51,7 +64,7 @@ struct Cli {
     check_config: bool,
 }
 
-/// Errors that stop daemon startup or the runtime loop.
+/// Errors that stop daemon startup.
 #[derive(Debug, Error)]
 enum DaemonError {
     /// State directory resolution or preparation failed.
@@ -66,12 +79,15 @@ enum DaemonError {
     /// Credential loading failed.
     #[error(transparent)]
     Credentials(#[from] credentials::CredentialError),
+    /// OpenCode client construction failed.
+    #[error(transparent)]
+    Opencode(#[from] ghost_link_opencode::OpencodeError),
     /// Telegram startup call or client construction failed.
     #[error(transparent)]
     Telegram(#[from] ghost_link_tg::TelegramError),
-    /// Polling iteration failed.
-    #[error(transparent)]
-    Poll(#[from] poller::PollError),
+    /// No trusted project directory was configured.
+    #[error("configuration does not contain a trusted project")]
+    MissingProject,
 }
 
 #[tokio::main]
@@ -114,27 +130,58 @@ async fn run_daemon(cli: &Cli, config: &Config) -> Result<(), DaemonError> {
     let _instance_lock = lock::InstanceLock::acquire(&lock_path)?;
 
     let database_path = state_directory.join(state_dir::DB_FILE_NAME);
-    let store = ghost_link_store::Store::open(&database_path)?;
-    tracing::info!("state directory ready, instance lock acquired, inbox opened");
+    let store = Arc::new(Mutex::new(Store::open(&database_path)?));
+    tracing::info!("state directory ready, instance lock acquired, store opened");
 
     let token = credentials::load_telegram_token()?;
     tracing::info!("Telegram bot token loaded");
-    let client = TelegramClient::new(token)?;
+    let opencode_password = credentials::load_opencode_password()?;
+    tracing::info!("OpenCode password loaded");
 
-    client.delete_webhook().await?;
+    let default_project = config
+        .projects
+        .values()
+        .next()
+        .cloned()
+        .ok_or(DaemonError::MissingProject)?;
+
+    let telegram = Arc::new(TelegramClient::new(token)?);
+    let opencode = Arc::new(OpencodeClient::new(
+        config.opencode.url.clone(),
+        opencode_password,
+        Duration::from_secs(config.timeouts.http_request_secs),
+    )?);
+    let dialogue = Arc::new(Dialogue::new(
+        Arc::clone(&telegram),
+        opencode,
+        Arc::clone(&store),
+        default_project,
+    ));
+
+    telegram.delete_webhook().await?;
     tracing::info!("Telegram webhook disabled for long polling");
 
-    client
+    telegram
         .set_my_commands(&BotCommand::default_commands())
         .await?;
     tracing::info!("Telegram bot commands registered");
 
-    let mut poller = poller::Poller::new(client, store, config.telegram.allowed_user_ids.clone());
+    let poller = poller::Poller::new(
+        Arc::clone(&telegram),
+        Arc::clone(&dialogue),
+        config.telegram.allowed_user_ids.clone(),
+    );
+    let event_runtime = EventRuntime::new(dialogue);
     tracing::info!(
         poll_timeout_secs = poller::DEFAULT_POLL_TIMEOUT_SECS,
-        "starting Telegram long-polling loop"
+        "starting Telegram long-polling and OpenCode event loops"
     );
 
+    tokio::join!(poll_loop(poller), event_runtime.run_loop());
+    Ok(())
+}
+
+async fn poll_loop(mut poller: poller::Poller) {
     let mut backoff = INITIAL_BACKOFF;
     loop {
         match poller.poll_once().await {

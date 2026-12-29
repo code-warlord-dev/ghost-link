@@ -60,8 +60,8 @@ Notes:
 
 - `LoadCredential=` reads source files as root and exposes a read-only copy under
   `$CREDENTIALS_DIRECTORY` to the unit's user. The root-only credential files are never read directly
-  by `ghost-linkd` or `opencode`; the daemon reads only its exposed copy
-  (`$CREDENTIALS_DIRECTORY/telegram_bot_token`; OpenCode password loading remains later).
+  by `ghost-linkd` or `opencode`; the daemon reads only its exposed copies
+  (`$CREDENTIALS_DIRECTORY/telegram_bot_token` and `$CREDENTIALS_DIRECTORY/opencode_password`).
 - The OpenCode agent process learns its own server password, which is expected. It must not be able
   to read the Telegram bot token, the daemon's credential copy, `/etc/ghostlink`, or
   `/var/lib/ghostlink`.
@@ -113,9 +113,9 @@ Templates live under [`deploy/systemd/`](../deploy/systemd/):
   and `LoadCredential=opencode_password:/etc/ghostlink/credentials/opencode_password`, and applies
   hardening (`NoNewPrivileges`, `PrivateTmp`, `PrivateDevices`, `ProtectSystem=strict`,
   `ProtectHome`, kernel/control-group protections, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`,
-  empty capability sets). The daemon runtime reads `$CREDENTIALS_DIRECTORY/telegram_bot_token`
-  (OpenCode password loading remains Phase 2.2/2.3). Keep the `LoadCredential=` lines in the deployed
-  unit and create the credential files before starting it; systemd refuses to start when a source is
+  empty capability sets). The daemon runtime reads `$CREDENTIALS_DIRECTORY/telegram_bot_token` and
+  `$CREDENTIALS_DIRECTORY/opencode_password`. Keep the `LoadCredential=` lines in the deployed unit
+  and create the credential files before starting it; systemd refuses to start when a source is
   missing.
 - [`opencode.service`](../deploy/systemd/opencode.service) runs as `agent:agent` in
   `/var/lib/opencode` with isolated `HOME`/XDG paths (`XDG_CONFIG_HOME=/etc/opencode`), runs
@@ -199,8 +199,8 @@ sudo install -o root -g root -m 0600 /dev/null /etc/opencode/credentials/opencod
 
 Generate the OpenCode password locally with a high-entropy random source. Keep the two
 `opencode_password` copies identical; rotate both together. Do not start the units before the files
-exist. Telegram token loading in `ghost-linkd` is implemented; OpenCode password loading remains
-Phase 2.2/2.3, but the unit contract is already wired for both.
+exist. Telegram token and OpenCode password loading in `ghost-linkd` are implemented and the unit
+contract is wired for both.
 
 ### 5. Grant access to allowed projects only
 
@@ -226,12 +226,13 @@ sudo systemctl enable --now ghost-linkd.service
 sudo systemctl status opencode.service ghost-linkd.service
 ```
 
-At Phase 2.1b `ghost-linkd --config ...` prepares `/var/lib/ghostlink`, acquires the single-instance
-lock, opens the SQLite inbox, loads its Telegram token, registers commands, and runs long polling;
-the OpenCode backend is not wired yet, so `/new` and plain-text prompts return stub replies. Gate G1,
-Phase 1.3, and real target-host credential delivery remain pending, so do not expose real projects
-until those checks and the OpenCode integration are complete. `opencode.service` can run
-independently for isolation checks.
+At Phase 2.3b `ghost-linkd --config ...` prepares `/var/lib/ghostlink`, acquires the single-instance
+lock, opens the SQLite store, loads its Telegram token and OpenCode password, registers commands, and
+runs Telegram long polling alongside an OpenCode SSE subscription with reconciliation. `/new`,
+plain-text prompts, and `/status` work against loopback mocks; busy-session buttons, cancellation,
+streaming, and permission confirmations are not implemented yet. Gate G1, Phase 1.3, and real
+target-host credential delivery remain pending, so do not expose real projects until those checks
+are complete. `opencode.service` can run independently for isolation checks.
 
 ## Verification on the target host (Gate G1)
 

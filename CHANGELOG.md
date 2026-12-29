@@ -147,6 +147,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     unchanged. `ghost-linkd` and `ghost-link-tg` were not changed and the daemon is still not
     wired to OpenCode.
 
+- Phase 2.3b daemon dialogue wiring, SSE reconnect/reconciliation, and final delivery:
+  OpenCode password loading in `ghost-linkd` from `$CREDENTIALS_DIRECTORY/opencode_password`
+  (fallback `OPENCODE_PASSWORD`) into `Redacted<String>` with clean startup failure when missing or
+  invalid, and `OpencodeClient` construction with the configured timeout; `/new` creates an OpenCode
+  session with a client `ses_<uuid>` ID in the deterministic trusted project (first sorted
+  `[projects]` entry until `/project` exists), stores `chat_state`, is blocked while the current
+  session has an active run, and replies honestly on failure; plain text auto-creates a session when
+  needed, enforces one active run per session (busy text reply, no inline buttons yet), creates a
+  `running` run with a client `msg_<uuid>` prompt ID, sends exactly one `delivery: queue`,
+  `resume: true` prompt, marks the run `failed` with an honest reply on prompt API error, and never
+  replays automatically; `/start`/`/help` static texts updated; `/status` reports backend
+  health/version or offline plus active run state and works when OpenCode is offline. Concurrent
+  OpenCode SSE loop subscribes to `/api/event`, handles `session.execution.succeeded`, `.failed`,
+  and `.interrupted`, fetches `session_messages` to deliver final assistant text (split at 4096
+  characters at UTF-8 char boundaries) or concise failure/interruption notices, ignores unknown
+  events, and reconciles active runs on every connect/reconnect via `active_sessions` and
+  `session_messages` with bounded 1s–30s exponential backoff and jitter. Reconciliation verifies the
+  newest user message ID against the run's prompt ID (older turns are never reused) and never calls
+  `prompt`. Added `Store::active_runs`, `uuid` 1.30.0, and loopback mock Telegram/OpenCode test
+  suites covering `/new`, prompts, busy handling, prompt failures, duplicate updates, SSE events,
+  disconnect/reconnect, restart-like reconciliation, chunked final delivery, and backoff/jitter;
+  workspace total 222 tests (no real network or credentials; `deny.toml` unchanged).
+
 ### Changed
 
 - Adopted ADR-0002: D4 selects Rust with the latest stable toolchain (currently 1.101.0) and edition
@@ -193,3 +216,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for reconciliation are complete and mock/fixture-tested; Phase 2.3b daemon wiring (commands,
   prompts, SSE reconnect/reconcile, busy UX) is next, the daemon still returns stub replies, and
   Gate G1 / Phase 1.3 target-host verification remain pending.
+- Updated roadmap, README, architecture, configuration, secrets, isolation (targeted credential and
+  daemon status wording), `.env.example`, systemd unit comments, STATE, NEXT, and CHANGELOG for
+  Phase 2.3b: the daemon now reads the OpenCode password and runs basic Telegram↔OpenCode dialogue
+  with SSE reconnect/reconciliation and final delivery (mock-tested); Phase 2.3c (busy buttons,
+  callbacks, `/cancel`) is next, and Gate G1 / Phase 1.3 target-host verification remain pending.

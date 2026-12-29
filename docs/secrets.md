@@ -27,11 +27,10 @@ This document defines how secrets are handled in development, CI, and production
 
 Non-secret runtime settings live in the TOML configuration described in
 [Configuration](configuration.md) and [`config/ghost-link.example.toml`](../config/ghost-link.example.toml).
-Telegram bot token loading is implemented (Phase 2.1b): the daemon reads
-`$CREDENTIALS_DIRECTORY/telegram_bot_token` when `CREDENTIALS_DIRECTORY` is set, falling back to
-`TELEGRAM_BOT_TOKEN` for local development. OpenCode password loading remains future work (Phase
-2.2/2.3); the variable names in `.env.example` remain provisional for local development, and the
-handling rules above do not depend on the names.
+Credential loading is implemented: the daemon reads `$CREDENTIALS_DIRECTORY/telegram_bot_token`
+and `$CREDENTIALS_DIRECTORY/opencode_password` when `CREDENTIALS_DIRECTORY` is set, falling back to
+`TELEGRAM_BOT_TOKEN` and `OPENCODE_PASSWORD` for local development. The variable names in
+`.env.example` document those local fallbacks, and the handling rules above do not depend on them.
 
 ## Local development
 
@@ -96,10 +95,10 @@ LoadCredential=opencode_password:/etc/ghostlink/credentials/opencode_password
 ```
 
 systemd reads these files as root and exposes read-only copies to the service under
-`$CREDENTIALS_DIRECTORY`, readable only by the service user. The daemon runtime now reads
-`$CREDENTIALS_DIRECTORY/telegram_bot_token` (falling back to `TELEGRAM_BOT_TOKEN` only for local
-development); OpenCode password loading remains future work (Phase 2.2/2.3). The daemon does not
-read the root-only credential files directly and never logs the values. The unit template keeps
+`$CREDENTIALS_DIRECTORY`, readable only by the service user. The daemon runtime reads
+`$CREDENTIALS_DIRECTORY/telegram_bot_token` and `$CREDENTIALS_DIRECTORY/opencode_password` (falling
+back to `TELEGRAM_BOT_TOKEN` and `OPENCODE_PASSWORD` only for local development). The daemon does
+not read the root-only credential files directly and never logs the values. The unit template keeps
 both `LoadCredential=` lines while the files must already exist before systemd starts the unit.
 
 The OpenCode service runs as a **different** OS user and must not be able to read `/etc/ghostlink`,
@@ -114,8 +113,8 @@ Non-secret configuration (allowlist, project list, backend URL, timeouts) lives 
 documented in [Configuration](configuration.md) and
 [`config/ghost-link.example.toml`](../config/ghost-link.example.toml). It must not contain
 credentials. The configuration loader never reads credentials; the daemon runtime loads the Telegram
-token from the systemd credential directory or `TELEGRAM_BOT_TOKEN`, while the OpenCode password is
-not loaded yet (Phase 2.2/2.3).
+token and OpenCode password from the systemd credential directory or the local-development
+`TELEGRAM_BOT_TOKEN` / `OPENCODE_PASSWORD` fallbacks.
 
 ## GitHub repository settings
 
