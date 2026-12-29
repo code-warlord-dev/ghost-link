@@ -90,7 +90,8 @@ mock provider в `/etc/opencode/opencode.json` нужно заменить пе�
   calls, 42/42 OS isolation read tests, `LoadCredential=`, rollback, cleanup 27/27), обновлены
   isolation, roadmap, README, docs/README, STATE, NEXT и CHANGELOG; Gate G1 закрыт на целевом
   хосте, Phase 1.3 live-запуск с реальным тестовым токеном и заменой mock provider остаётся
-  открытым ([Issue #25](https://github.com/code-warlord-dev/ghost-link/issues/25)).
+  открытым ([Issue #25](https://github.com/code-warlord-dev/ghost-link/issues/25),
+  [PR #26](https://github.com/code-warlord-dev/ghost-link/pull/26)).
 
 ## Блокеры
 
