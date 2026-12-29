@@ -38,10 +38,9 @@ UMask=0077
 
 # Daemon credentials are read by systemd as root and exposed read-only to the
 # unit under $CREDENTIALS_DIRECTORY (never in the repository or environment
-# files). The daemon reads $CREDENTIALS_DIRECTORY/telegram_bot_token at startup;
-# OpenCode password loading remains future work (Phase 2.2/2.3). Keep these
-# lines in the deployment unit so the credential contract is in place, and
-# create the files beforehand.
+# files). The daemon reads $CREDENTIALS_DIRECTORY/telegram_bot_token and
+# $CREDENTIALS_DIRECTORY/opencode_password at startup. Keep these lines in the
+# deployment unit and create the files beforehand.
 LoadCredential=telegram_bot_token:/etc/ghostlink/credentials/telegram_bot_token
 LoadCredential=opencode_password:/etc/ghostlink/credentials/opencode_password
 

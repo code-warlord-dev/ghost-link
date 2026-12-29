@@ -562,6 +562,36 @@ impl Store {
         raw.map(RawRunRow::into_record).transpose()
     }
 
+    /// Returns all active runs (`running` or `awaiting_input`) ordered by ID.
+    ///
+    /// Used by the daemon event loop to reconcile active runs after a
+    /// reconnect or restart. Terminal runs are never returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the query fails or stored data is invalid.
+    pub fn active_runs(&self) -> Result<Vec<RunRecord>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT id, chat_id, session_id, prompt_message_id, status, created_at, updated_at
+                 FROM runs
+                 WHERE status IN ('running','awaiting_input')
+                 ORDER BY id ASC",
+            )
+            .map_err(StoreError::Read)?;
+        let mut rows = statement.query([]).map_err(StoreError::Read)?;
+        let mut runs = Vec::new();
+        while let Some(row) = rows.next().map_err(StoreError::Read)? {
+            runs.push(
+                RawRunRow::from_row(row)
+                    .map_err(StoreError::Read)?
+                    .into_record()?,
+            );
+        }
+        Ok(runs)
+    }
+
     /// Returns one run by ID, if present.
     ///
     /// # Errors

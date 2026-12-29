@@ -846,3 +846,44 @@ fn run_record_debug_lists_safe_metadata_only() {
         );
     }
 }
+
+#[test]
+fn active_runs_lists_all_active_sessions_and_excludes_terminal_runs() {
+    let store = Store::open_in_memory().expect("open store");
+    let running = store
+        .create_run(CHAT_ID, "ses_running", Some("msg_1"), 100)
+        .expect("create running run");
+    let awaiting = store
+        .create_run(CHAT_ID + 1, "ses_awaiting", Some("msg_2"), 200)
+        .expect("create second run");
+    assert!(
+        store
+            .transition_run(awaiting.id, RunStatus::AwaitingInput, 201)
+            .expect("move to awaiting input")
+    );
+    let done = store
+        .create_run(CHAT_ID + 2, "ses_done", Some("msg_3"), 300)
+        .expect("create third run");
+    assert!(
+        store
+            .transition_run(done.id, RunStatus::Done, 301)
+            .expect("finish third run")
+    );
+
+    let active = store.active_runs().expect("list active runs");
+    assert_eq!(active.len(), 2);
+    assert_eq!(active[0].id, running.id);
+    assert_eq!(active[0].status, RunStatus::Running);
+    assert_eq!(active[1].id, awaiting.id);
+    assert_eq!(active[1].status, RunStatus::AwaitingInput);
+    assert_eq!(active[1].chat_id, CHAT_ID + 1);
+    assert!(active.iter().all(|run| run.status.is_active()));
+
+    store
+        .transition_run(running.id, RunStatus::Failed, 400)
+        .expect("finish running run");
+    store
+        .transition_run(awaiting.id, RunStatus::Aborted, 401)
+        .expect("finish awaiting run");
+    assert!(store.active_runs().expect("list active runs").is_empty());
+}

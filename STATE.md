@@ -1,73 +1,78 @@
 # STATE — GhostLink
 
 Обновлено: 2026-12-29
-Текущий этап: Phase 2.3a завершён; следующий — Phase 2.3b (wire daemon: `/new`, prompts, SSE
-reconnect/reconcile, busy UX).
+Текущий этап: Phase 2.3b завершён; следующий — Phase 2.3c (busy buttons, callback routing, `/cancel`).
 Статус проекта: pre-alpha; Cargo workspace, fail-fast TOML-конфигурация, редактируемое логирование,
 deploy-шаблоны sandbox/OpenCode/systemd, проверка baseline permissions в bubblewrap, pure ingress
 filter/парсинг команд, token-safe Telegram Bot API клиент, SQLite schema v2 (`inbox`, `chat_state`,
-`runs`) с миграциями, single-instance lock, long-polling runtime со stub-ответами, pure run state
-machine и тонкий OpenCode HTTP/SSE адаптер с read-методами для reconcile (mock/fixture-tested)
-готовы; демон ещё не подключён к OpenCode, Gate G1/Phase 1.3 ждут целевой хост; решения D1–D4
-приняты.
+`runs`) с миграциями, single-instance lock, long-polling runtime и OpenCode HTTP/SSE адаптер
+готовы; демон подключён к OpenCode для `/new`, текстовых промптов и `/status`, подписан на SSE с
+reconnect/backoff+jitter и reconcile, доставляет финальные ответы и уведомления о сбоях
+(mock-tested); busy UX/confirmations/streaming ещё нет; Gate G1/Phase 1.3 ждут целевой хост;
+решения D1–D4 приняты.
 
 ## Сейчас
 
-- Phase 2.3a завершён (2026-12-29): заложены основы для безопасной доставки prompt и reconcile.
-  - `ghost-link-core::run` (pure, без I/O и внешних зависимостей): `RunStatus`
-    (`running`/`awaiting_input`/`done`/`failed`/`aborted`), `is_active`/`is_terminal`,
-    `can_transition_to`/`transition` (Running → AwaitingInput/Done/Failed/Aborted; AwaitingInput →
-    Running/Failed/Aborted; self-переходы запрещены, terminal не возрождается),
-    `RunTransitionError`, lowercase `as_str`/`Display`/`FromStr`/`TryFrom<&str>`;
-    `BusyChoice`/`PromptAction`/`decide_prompt_action` (нет активного run → `StartNow`; активный run
-    без выбора → `BusyChoiceRequired`; с выбором → `Queue`/`InterruptAndSend`);
-    `DispatchState::{NotSent, Uncertain, Accepted}` с `automatic_retry_allowed()` только для
-    `NotSent`. 12 unit-тестов, всего в core 29 тестов.
-  - `ghost-link-store`: `SCHEMA_VERSION = 2`; пошаговая миграция `v1 → v2` в транзакции сохраняет
-    существующие строки `inbox`; неподдерживаемая версия > 2 отклоняется.
-    - `chat_state`: `chat_id PRIMARY KEY`, nullable `session_id`, `updated_at`;
-      `get_session`/`set_session`/`clear_session` (очистка ставит `NULL`, возвращает `true` только
-      если сессия была; пустой/пробельный session ID → `StoreError::InvalidInput`).
-    - `runs`: `id INTEGER PRIMARY KEY AUTOINCREMENT`, `chat_id`, `session_id`, nullable
-      `prompt_message_id`, `status` с CHECK по пяти статусам, `created_at`/`updated_at`; частичный
-      уникальный индекс `runs_one_active_per_session` на `session_id` WHERE status IN
-      (`running`,`awaiting_input`). `RunRecord` с безопасным ручным `Debug`, `active_run`,
-      `get_run`, `create_run` (дубликат активного run → `StoreError::ActiveRunExists { session_id }`),
-      `transition_run` (валидация через core, недопустимый переход →
-      `StoreError::InvalidRunTransition { from, to }`, отсутствующий run → `Ok(false)`, terminal не
-      возрождается). 8 новых тестов в `tests/store.rs` (всего 17); проверены миграция v1 с
-      сохранением inbox, уникальность на уровне SQLite, CHECK-ограничение и персистентность.
-  - `ghost-link-opencode`: read-методы для reconcile.
-    - `session_messages(session_id)` — `GET /api/session/{id}/message`, реальный формат
-      `{data, cursor}` (fixtures `messages-text.json`, `messages-permission-once.json`,
-      `messages-form-reply.json`; OpenAPI `SessionMessagesResponse`), типизированные
-      `SessionMessage`/`MessageContent`/`MessageTime`/`MessageError`, проверка непустого `id`
-      сообщения, `cursor` пока игнорируется (пагинация — при необходимости в 2.3b).
-      `SessionMessage::assistant_text()`/`text()` и `assistant_text(&[SessionMessage])`
-      конкатенируют text-части assistant `content` (reasoning/tool игнорируются, пустые partial
-      пропускаются, берётся самый свежий непустой ответ в newest-first списке).
-    - `active_sessions()` — `GET /api/session/active`: `{data: {}}` при idle и
-      `{data: {"ses...": {"type": "running"}}}` при активных сессиях (OpenAPI `SessionActive`,
-      `restart-reconcile.json`); возвращает отсортированные ID, неизвестное состояние —
-      `InvalidResponse`.
-    - Оба метода: один HTTP-запрос без retry, Basic auth, санитизированные ошибки. Добавлено 8
-      тестов (3 fixture contract, 5 loopback mock); в `ghost-link-opencode` теперь 57 тестов
-      (3 unit, 19 contract, 31 mock, 4 validation). Всего в workspace 180 тестов.
-  - Ограничения: `ghost-linkd` по-прежнему не подключён к OpenCode и отвечает stub-сообщениями;
-    SSE reconnect/backoff/jitter, reconcile-цикл, привязка run state machine к демону, busy UX,
-    `/new`/`/status`, pending actions/outbox и permission/form UX — Phase 2.3b+.
-- Phase 2.2 (OpenCode HTTP/SSE адаптер, 49 тестов) и Phase 2.1 (Telegram polling/inbox,
-  single-instance lock) завершены ранее; Gate G1 и Phase 1.3 ждут целевой хост с root и тестовым
-  ботом.
+- Phase 2.3b завершён (2026-12-29): базовая связка Telegram ↔ OpenCode.
+  - `ghost-linkd::credentials`: загрузка пароля OpenCode из
+    `$CREDENTIALS_DIRECTORY/opencode_password` (приоритет при заданном `CREDENTIALS_DIRECTORY`)
+    или `OPENCODE_PASSWORD`, обрезка trailing whitespace, отклонение отсутствующего/пустого/не
+    UTF-8 значения, возврат `Redacted<String>` без логирования значения; Telegram token loading
+    без изменений. В `run_daemon` оба credential загружаются до сетевых вызовов, при ошибке
+    старт завершается чисто; `OpencodeClient` создаётся с `config.opencode.url` и
+    `timeouts.http_request_secs`; недоступность OpenCode на старте не требуется.
+  - Команды и диалог (`dialogue.rs`): `/start` и `/help` — статические тексты; `/new` создаёт
+    сессию с клиентским `ses_<uuid>` ID в детерминированном первом по имени проекте из
+    `[projects]` (временная замена `/project`), `location.directory`, title `"GhostLink"`,
+    сохраняет `chat_state`; при активном run текущей сессии отвечает отказом, при ошибке
+    OpenCode — честным сообщением без сохранения mapping. Plain text автосоздаёт сессию при
+    необходимости, проверяет активный run (busy-текст без inline-кнопок), создаёт run `running`
+    с клиентским `msg_<uuid>` prompt ID, отправляет ровно один prompt (`delivery: queue`,
+    `resume: true`); при ошибке prompt API переводит run в `failed`, отвечает честно и никогда не
+    повторяет prompt автоматически; при успехе сразу ничего не пишет. `/status` проверяет
+    `health()` с таймаутом, показывает `connected (version …)` или `unavailable` и статус
+    активного run; работает при недоступном OpenCode.
+  - SSE и reconcile (`events.rs`, `dialogue.rs`): параллельный цикл подписки на `/api/event` с
+    bounded exponential backoff 1s→30s и jitter (`ReconnectBackoff`, unit-тестируемо); на каждом
+    (пере)подключении reconcile активных run через `active_sessions()` и `session_messages()`.
+    События `session.execution.succeeded` / `.failed` / `.interrupted` завершают run: финальный
+    текст assistant извлекается из сообщений и отправляется в Telegram чанками до 4096 символов
+    по UTF-8 границам, затем run переходит в `done` (для `awaiting_input` через `running`);
+    failure/interrupted переводят в `failed`/`aborted` и шлют краткое уведомление без сырого
+    текста ошибки; пустой ответ — fallback-уведомление и `failed`; неизвестные события и события
+    без активного run игнорируются. Reconcile проверяет ID последнего user-сообщения против
+    `prompt_message_id`, чтобы не выдать старый ответ за новый, и никогда не вызывает `prompt`;
+    частичный ответ после падения OpenCode помечается `failed` с уведомлением без replay.
+    `Store::active_runs()` добавлен для обхода активных run.
+  - Тесты: 222 в workspace (рост с 180): `ghost-linkd` 96 unit + 9 CLI, новые loopback mock
+    Telegram/OpenCode серверы на ephemeral-портах с проверкой Basic auth; покрыты credentials,
+    `/new`, plain text/автосоздание сессии, busy, prompt failure без retry, дубликаты Telegram
+    update, SSE success/failure/interrupted, fallback, chunking, disconnect/reconnect reconcile,
+    restart-like reconcile без prompt, backoff/jitter; реальная сеть/секреты не использовались.
+  - Зависимости: добавлен `uuid` 1.30.0 (feature `v4`); `deny.toml` не менялся, `cargo deny check`
+    проходит. `ghost-link-opencode` подключён к `ghost-linkd`.
+  - Ограничения: busy-session inline-кнопки Queue/Interrupt-and-send, `callback_query`, pending
+    actions с TTL и `/cancel` — Phase 2.3c; streaming/documents/rich formatting и permission/form
+    confirmations — Phase 2.3c/2.4. При ошибке отправки финального ответа run остаётся активным и
+    доставка повторяется только при следующем reconcile (outbox — Phase 4); crash после успешной
+    отправки финального ответа, но до перехода run в `done`, может привести к повторной отправке
+    информационного сообщения при reconcile. `/new` использует первый проект из `[projects]` до
+    появления `/project`.
+- Phase 2.3a завершён (2026-12-29): `ghost-link-core::run` (статусы, переходы, busy/prompt
+  решения, dispatch certainty), schema v2 (`chat_state`/`runs`, partial unique index один активный
+  run на сессию), OpenCode read-методы `session_messages`/`active_sessions` (см. CHANGELOG).
+- Phase 2.2 (OpenCode HTTP/SSE адаптер) и Phase 2.1 (Telegram polling/inbox, single-instance lock)
+  завершены ранее; Gate G1 и Phase 1.3 ждут целевой хост с root и тестовым ботом.
 
 ## Последний значимый шаг
 
-- 2026-12-29 — Phase 2.3a: добавлены core run state machine, SQLite schema v2
-  (`chat_state`/`runs` + миграция v1→v2) и OpenCode read-методы (`session_messages`,
-  `active_sessions`); обновлены roadmap, README, architecture §6, STATE, NEXT и CHANGELOG
-  ([Issue #21](https://github.com/code-warlord-dev/ghost-link/issues/21),
-  [PR #22](https://github.com/code-warlord-dev/ghost-link/pull/22)); демон ещё не
-  подключён к OpenCode; Gate G1 остаётся открыт до проверки на целевом хосте.
+- 2026-12-29 — Phase 2.3b: подключение демона к OpenCode (`/new`, промпты, `/status`), SSE
+  reconnect/backoff+jitter и reconcile, доставка финальных ответов, загрузка пароля OpenCode;
+  обновлены roadmap, README, architecture, configuration, secrets, isolation (точечно), systemd
+  unit comment, `.env.example`, STATE, NEXT и CHANGELOG
+  ([Issue #23](https://github.com/code-warlord-dev/ghost-link/issues/23),
+  [PR #24](https://github.com/code-warlord-dev/ghost-link/pull/24)); Gate G1/Phase 1.3 остаются
+  открыты до проверки на целевом хосте.
 
 ## Блокеры
 

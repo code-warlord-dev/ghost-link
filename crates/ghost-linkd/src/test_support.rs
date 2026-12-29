@@ -1,0 +1,695 @@
+//! Shared loopback mock servers and fixtures for `ghost-linkd` unit tests.
+//!
+//! All mock servers bind ephemeral loopback ports, require only fake
+//! credentials, and never touch real Telegram or OpenCode networks.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use ghost_link_core::Redacted;
+use ghost_link_opencode::{OpencodeClient, PINNED_OPENCODE_VERSION, Url};
+use ghost_link_tg::TelegramClient;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+
+/// Fake Telegram token used by the mock Bot API.
+pub const TEST_TELEGRAM_TOKEN: &str = "test-token";
+/// Fake OpenCode password used by the mock server.
+pub const TEST_OPENCODE_PASSWORD: &str = "not-a-real-password";
+
+/// One HTTP request captured by a mock server.
+#[derive(Clone, Debug)]
+pub struct MockRequest {
+    /// HTTP method.
+    pub method: String,
+    /// Request target including any query string.
+    pub target: String,
+    /// Lowercase header map.
+    pub headers: HashMap<String, String>,
+    /// Raw request body.
+    pub body: Vec<u8>,
+}
+
+impl MockRequest {
+    /// Parses the request body as JSON.
+    pub fn json(&self) -> Value {
+        if self.body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&self.body).expect("JSON request body")
+        }
+    }
+
+    /// Returns a header value by case-insensitive name.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    /// Returns the request path without any query string.
+    pub fn path(&self) -> &str {
+        self.target
+            .split('?')
+            .next()
+            .unwrap_or(self.target.as_str())
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+async fn bind_loopback() -> (TcpListener, Url) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback mock listener");
+    let address = listener.local_addr().expect("mock listener address");
+    let url = Url::parse(&format!("http://{address}/")).expect("parse mock base URL");
+    (listener, url)
+}
+
+async fn read_request(stream: &mut TcpStream) -> Option<MockRequest> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let read = stream.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(position) = find_bytes(&buffer, b"\r\n\r\n") {
+            break position + 4;
+        }
+        if buffer.len() > 64 * 1024 {
+            return None;
+        }
+    };
+
+    let header_text = std::str::from_utf8(&buffer[..header_end - 4]).ok()?;
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next()?;
+    let mut request_parts = request_line.split_whitespace();
+    let method = request_parts.next()?.to_owned();
+    let target = request_parts.next()?.to_owned();
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+        }
+    }
+    let content_length = headers
+        .get("content-length")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+
+    let total = header_end + content_length;
+    while buffer.len() < total {
+        let read = stream.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+    let body = buffer[header_end..total].to_vec();
+
+    Some(MockRequest {
+        method,
+        target,
+        headers,
+        body,
+    })
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        409 => "Conflict",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+async fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) {
+    let head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        reason_phrase(status),
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes()).await;
+    if !body.is_empty() {
+        let _ = stream.write_all(body).await;
+    }
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+}
+
+struct TelegramMockState {
+    requests: Vec<MockRequest>,
+    updates: VecDeque<Value>,
+    next_message_id: i64,
+    send_errors: VecDeque<(u16, String)>,
+}
+
+/// Loopback Telegram Bot API mock with ephemeral port and fake token.
+pub struct MockTelegram {
+    url: Url,
+    state: Arc<Mutex<TelegramMockState>>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for MockTelegram {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl MockTelegram {
+    /// Starts the mock server.
+    pub async fn start() -> Self {
+        let (listener, url) = bind_loopback().await;
+        let state = Arc::new(Mutex::new(TelegramMockState {
+            requests: Vec::new(),
+            updates: VecDeque::new(),
+            next_message_id: 100,
+            send_errors: VecDeque::new(),
+        }));
+        let task_state = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let state = Arc::clone(&task_state);
+                tokio::spawn(async move { handle_telegram(stream, state).await });
+            }
+        });
+        Self { url, state, task }
+    }
+
+    /// Base URL of the mock Bot API.
+    pub fn url(&self) -> Url {
+        self.url.clone()
+    }
+
+    /// Builds a Telegram client pointed at this mock.
+    pub fn client(&self) -> TelegramClient {
+        TelegramClient::with_base_url(
+            Redacted::new(TEST_TELEGRAM_TOKEN.to_owned()),
+            self.url.clone(),
+        )
+        .expect("build mock Telegram client")
+    }
+
+    /// Queues one `getUpdates` result array.
+    pub fn push_updates(&self, updates: Value) {
+        lock(&self.state).updates.push_back(updates);
+    }
+
+    /// Makes the next `sendMessage` call return a Telegram API error.
+    pub fn fail_next_send(&self, status: u16, description: &str) {
+        lock(&self.state)
+            .send_errors
+            .push_back((status, description.to_owned()));
+    }
+
+    /// Returns all captured requests, in arrival order.
+    pub fn requests(&self) -> Vec<MockRequest> {
+        lock(&self.state).requests.clone()
+    }
+
+    /// Returns the JSON bodies of all `sendMessage` calls.
+    pub fn sent_messages(&self) -> Vec<Value> {
+        self.requests()
+            .into_iter()
+            .filter(|request| request.path() == "/bottest-token/sendMessage")
+            .map(|request| request.json())
+            .collect()
+    }
+
+    /// Returns the text of all `sendMessage` calls.
+    pub fn sent_texts(&self) -> Vec<String> {
+        self.sent_messages()
+            .into_iter()
+            .filter_map(|body| body.get("text").and_then(Value::as_str).map(str::to_owned))
+            .collect()
+    }
+}
+
+async fn handle_telegram(mut stream: TcpStream, state: Arc<Mutex<TelegramMockState>>) {
+    let Some(request) = read_request(&mut stream).await else {
+        return;
+    };
+    let (status, body) = {
+        let mut state = lock(&state);
+        state.requests.push(request.clone());
+        let path = request.path();
+        if request.method == "POST" && path == "/bottest-token/getUpdates" {
+            let result = state.updates.pop_front().unwrap_or_else(|| json!([]));
+            (200, json!({ "ok": true, "result": result }))
+        } else if request.method == "POST" && path == "/bottest-token/sendMessage" {
+            if let Some((status, description)) = state.send_errors.pop_front() {
+                (
+                    status,
+                    json!({
+                        "ok": false,
+                        "error_code": status,
+                        "description": description
+                    }),
+                )
+            } else {
+                state.next_message_id += 1;
+                (
+                    200,
+                    json!({
+                        "ok": true,
+                        "result": { "message_id": state.next_message_id }
+                    }),
+                )
+            }
+        } else {
+            (200, json!({ "ok": true, "result": true }))
+        }
+    };
+    write_response(
+        &mut stream,
+        status,
+        "application/json",
+        body.to_string().as_bytes(),
+    )
+    .await;
+}
+
+struct OpencodeMockState {
+    requests: Vec<MockRequest>,
+    health_status: u16,
+    health_body: Value,
+    session_create_error: Option<u16>,
+    prompt_error: Option<u16>,
+    messages: HashMap<String, Value>,
+    active: Vec<String>,
+    active_error: Option<u16>,
+    sse_bodies: VecDeque<String>,
+    expected_authorization: String,
+    next_id: u64,
+}
+
+/// Loopback OpenCode 2.7.0 API mock with ephemeral port and Basic auth.
+pub struct MockOpencode {
+    url: Url,
+    state: Arc<Mutex<OpencodeMockState>>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for MockOpencode {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl MockOpencode {
+    /// Starts the mock server with healthy `/api/info` and ping-pong id
+    /// generation.
+    pub async fn start() -> Self {
+        let (listener, url) = bind_loopback().await;
+        let expected_authorization = format!(
+            "Basic {}",
+            STANDARD.encode(format!("opencode:{TEST_OPENCODE_PASSWORD}"))
+        );
+        let state = Arc::new(Mutex::new(OpencodeMockState {
+            requests: Vec::new(),
+            health_status: 200,
+            health_body: json!({
+                "version": PINNED_OPENCODE_VERSION,
+                "pid": 12345,
+                "hostname": "mock",
+                "urls": [],
+                "capabilities": {}
+            }),
+            session_create_error: None,
+            prompt_error: None,
+            messages: HashMap::new(),
+            active: Vec::new(),
+            active_error: None,
+            sse_bodies: VecDeque::new(),
+            expected_authorization,
+            next_id: 0,
+        }));
+        let task_state = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let state = Arc::clone(&task_state);
+                tokio::spawn(async move { handle_opencode(stream, state).await });
+            }
+        });
+        Self { url, state, task }
+    }
+
+    /// Base URL of the mock OpenCode API.
+    pub fn url(&self) -> Url {
+        self.url.clone()
+    }
+
+    /// Builds an OpenCode client pointed at this mock.
+    pub fn client(&self) -> OpencodeClient {
+        OpencodeClient::new(
+            self.url.clone(),
+            Redacted::new(TEST_OPENCODE_PASSWORD.to_owned()),
+            Duration::from_secs(2),
+        )
+        .expect("build mock OpenCode client")
+    }
+
+    /// Marks `/api/info` healthy.
+    pub fn set_health_ok(&self) {
+        lock(&self.state).health_status = 200;
+    }
+
+    /// Makes `/api/info` fail with an HTTP error.
+    pub fn set_health_error(&self, status: u16) {
+        lock(&self.state).health_status = status;
+    }
+
+    /// Makes `POST /api/session` fail with an HTTP error.
+    pub fn fail_session_create(&self, status: u16) {
+        lock(&self.state).session_create_error = Some(status);
+    }
+
+    /// Restores successful `POST /api/session`.
+    pub fn allow_session_create(&self) {
+        lock(&self.state).session_create_error = None;
+    }
+
+    /// Makes `POST /api/session/{id}/prompt` fail with an HTTP error.
+    pub fn fail_prompt(&self, status: u16) {
+        lock(&self.state).prompt_error = Some(status);
+    }
+
+    /// Restores successful prompts.
+    pub fn allow_prompt(&self) {
+        lock(&self.state).prompt_error = None;
+    }
+
+    /// Sets the `data` array returned by `GET /api/session/{id}/message`.
+    pub fn set_messages(&self, session_id: &str, messages: Value) {
+        lock(&self.state)
+            .messages
+            .insert(session_id.to_owned(), messages);
+    }
+
+    /// Sets the session IDs returned by `GET /api/session/active`.
+    pub fn set_active_sessions(&self, sessions: &[&str]) {
+        lock(&self.state).active = sessions.iter().map(|id| (*id).to_owned()).collect();
+    }
+
+    /// Makes `GET /api/session/active` fail with an HTTP error.
+    pub fn set_active_error(&self, status: u16) {
+        lock(&self.state).active_error = Some(status);
+    }
+
+    /// Appends one raw SSE body to the `/api/event` queue.
+    pub fn push_sse_body(&self, body: String) {
+        lock(&self.state).sse_bodies.push_back(body);
+    }
+
+    /// Appends an SSE response containing the given JSON event envelopes.
+    pub fn push_sse_events(&self, events: &[Value]) {
+        let mut body = String::new();
+        for event in events {
+            body.push_str("data: ");
+            body.push_str(&event.to_string());
+            body.push_str("\n\n");
+        }
+        lock(&self.state).sse_bodies.push_back(body);
+    }
+
+    /// Returns all captured requests, in arrival order.
+    pub fn requests(&self) -> Vec<MockRequest> {
+        lock(&self.state).requests.clone()
+    }
+
+    /// Returns requests matching `method` and a path predicate.
+    pub fn requests_matching(
+        &self,
+        method: &str,
+        path_predicate: impl Fn(&str) -> bool,
+    ) -> Vec<MockRequest> {
+        self.requests()
+            .into_iter()
+            .filter(|request| request.method == method && path_predicate(request.path()))
+            .collect()
+    }
+
+    /// Returns all prompt requests.
+    pub fn prompt_requests(&self) -> Vec<MockRequest> {
+        self.requests_matching("POST", |path| {
+            path.starts_with("/api/session/") && path.ends_with("/prompt")
+        })
+    }
+
+    /// Returns all session creation requests.
+    pub fn session_create_requests(&self) -> Vec<MockRequest> {
+        self.requests_matching("POST", |path| path == "/api/session")
+    }
+
+    /// Returns all event-stream connection requests.
+    pub fn event_stream_requests(&self) -> Vec<MockRequest> {
+        self.requests_matching("GET", |path| path == "/api/event")
+    }
+}
+
+async fn handle_opencode(mut stream: TcpStream, state: Arc<Mutex<OpencodeMockState>>) {
+    let Some(request) = read_request(&mut stream).await else {
+        return;
+    };
+    let (status, content_type, body): (u16, &'static str, Vec<u8>) = {
+        let mut state = lock(&state);
+        state.requests.push(request.clone());
+        let path = request.path().to_owned();
+        let authorization = request.header("authorization").unwrap_or_default();
+        if path.starts_with("/api/") && authorization != state.expected_authorization {
+            (
+                401,
+                "application/json",
+                json!({
+                    "_tag": "UnauthorizedError",
+                    "message": "Authentication required"
+                })
+                .to_string()
+                .into_bytes(),
+            )
+        } else {
+            let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+            match (request.method.as_str(), segments.as_slice()) {
+                ("GET", ["api", "info"]) => {
+                    if state.health_status == 200 {
+                        (
+                            200,
+                            "application/json",
+                            state.health_body.to_string().into_bytes(),
+                        )
+                    } else {
+                        (
+                            state.health_status,
+                            "application/json",
+                            json!({
+                                "_tag": "InternalError",
+                                "message": "health check failed"
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    }
+                }
+                ("POST", ["api", "session"]) => {
+                    if let Some(status) = state.session_create_error {
+                        (
+                            status,
+                            "application/json",
+                            json!({
+                                "_tag": "InternalError",
+                                "message": "session creation failed"
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    } else {
+                        let payload = request.json();
+                        let id = payload
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| {
+                                state.next_id += 1;
+                                format!("ses_mock_{}", state.next_id)
+                            });
+                        let response = json!({
+                            "data": {
+                                "id": id,
+                                "title": payload.get("title").cloned().unwrap_or(Value::Null),
+                                "location": payload.get("location").cloned().unwrap_or(Value::Null),
+                                "time": { "created": 1, "updated": 1 }
+                            }
+                        });
+                        (200, "application/json", response.to_string().into_bytes())
+                    }
+                }
+                ("POST", ["api", "session", session_id, "prompt"]) => {
+                    let session_id = *session_id;
+                    if let Some(status) = state.prompt_error {
+                        (
+                            status,
+                            "application/json",
+                            json!({
+                                "_tag": "InternalError",
+                                "message": "prompt failed"
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    } else {
+                        let payload = request.json();
+                        let id = payload
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| {
+                                state.next_id += 1;
+                                format!("msg_mock_{}", state.next_id)
+                            });
+                        let response = json!({
+                            "data": {
+                                "id": id,
+                                "sessionID": session_id,
+                                "type": "user",
+                                "payload": {
+                                    "text": payload.get("text").cloned().unwrap_or(Value::Null)
+                                },
+                                "delivery": payload.get("delivery").cloned().unwrap_or(Value::Null)
+                            }
+                        });
+                        (200, "application/json", response.to_string().into_bytes())
+                    }
+                }
+                ("GET", ["api", "session", "active"]) => {
+                    if let Some(status) = state.active_error {
+                        (
+                            status,
+                            "application/json",
+                            json!({
+                                "_tag": "InternalError",
+                                "message": "active sessions failed"
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    } else {
+                        let mut data = serde_json::Map::new();
+                        for session_id in &state.active {
+                            data.insert(session_id.clone(), json!({ "type": "running" }));
+                        }
+                        let response = json!({ "data": Value::Object(data) });
+                        (200, "application/json", response.to_string().into_bytes())
+                    }
+                }
+                ("GET", ["api", "session", session_id, "message"]) => {
+                    let session_id = *session_id;
+                    let messages = state
+                        .messages
+                        .get(session_id)
+                        .cloned()
+                        .unwrap_or_else(|| json!([]));
+                    let response = json!({ "data": messages, "cursor": {} });
+                    (200, "application/json", response.to_string().into_bytes())
+                }
+                ("GET", ["api", "event"]) => {
+                    if let Some(sse_body) = state.sse_bodies.pop_front() {
+                        (200, "text/event-stream", sse_body.into_bytes())
+                    } else {
+                        (
+                            503,
+                            "application/json",
+                            json!({
+                                "_tag": "ServiceUnavailableError",
+                                "message": "no scripted event stream"
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    }
+                }
+                _ => (
+                    404,
+                    "application/json",
+                    json!({
+                        "_tag": "NotFoundError",
+                        "message": "unknown mock route"
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+            }
+        }
+    };
+    write_response(&mut stream, status, content_type, &body).await;
+}
+
+/// Loads the `messages-text.json` data array with its user message ID
+/// rewritten to `prompt_id` so it matches a run's client prompt ID.
+pub fn success_messages_for_prompt(prompt_id: &str) -> Value {
+    let mut messages = fixture_json("messages-text.json")["data"].clone();
+    for message in messages.as_array_mut().expect("messages array") {
+        if message.get("type").and_then(Value::as_str) == Some("user") {
+            message["id"] = json!(prompt_id);
+        }
+    }
+    messages
+}
+
+/// Loads a JSON fixture from the pinned OpenCode 2.7.0 API spike.
+pub fn fixture_json(name: &str) -> Value {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/spikes/2026-12-29-opencode-v2.7.0-api/fixtures")
+        .join(name);
+    let text = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read fixture {}: {error}", path.display()));
+    serde_json::from_str(&text).unwrap_or_else(|error| panic!("parse fixture {name}: {error}"))
+}
+
+/// Polls `predicate` until it returns `true` or the timeout elapses.
+pub async fn wait_for(timeout: Duration, mut predicate: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if predicate() {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("condition was not satisfied within {timeout:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
