@@ -1,39 +1,37 @@
 # STATE — GhostLink
 
 Обновлено: 2026-12-29
-Текущий этап: Phase 0 завершён (Gate G0 закрыт); следующий — Phase 1.1: Cargo workspace + Rust CI.
-Статус проекта: pre-alpha, кода демона ещё нет; решения D1–D4 приняты.
+Текущий этап: Phase 1.1 — Cargo workspace + Rust CI завершён; следующий — конфиг и логирование.
+Статус проекта: pre-alpha; скелет Cargo workspace существует, функциональности демона ещё нет; решения D1–D4 приняты.
 
 ## Сейчас
 
-- Phase 0.2 API spike выполнен на изолированном официальном OpenCode 2.7.0 (Linux x64, SHA256
-  `da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60`): временные XDG-каталоги,
-  `env -i`, порты `127.0.0.1:14096` (OpenCode) и `127.0.0.1:14097` (локальный mock-провайдер), без
-  реальных секретов, проектов и вызовов Telegram. Существующий рабочий CLI 2.6.7 и его state не
-  изменялись — использовался отдельный бинарник 2.7.0.
-- Подтверждено live: health требует JSON + `version` (старые V1-пути отдают HTML 200);
-  идемпотентность `POST /api/session` и prompt по клиентским `id` (конфликт 409), `resume:false`
-  только ставит в очередь, `steer`/`queue`; SSE `/api/event` волатилен и не replay'ит пропущенное
-  (heartbeat ~15 с), experimental log на дефолтном `serve` отдаёт только `log.synced`
-  (`events.persist=false`); permissions `once`/`always`/`reject` (включая отмену всех pending в
-  сессии при `reject`); `opencode_api` allow/ask/deny и запрет self-approval через `opencode://`
-  (POST permission reply и PATCH session permissions заблокированы); `external_directory`
-  срабатывает для файловых инструментов, но не для shell `cat` вне репозитория; формы
-  (`question`), interrupt; foreground `opencode serve` не возобновляет run после SIGKILL.
-- Gate G0 закрыт; baseline permissions в `docs/security.md` обновлён (`opencode_api` и `execute`
-  в `deny`, пометки про `external_directory`, `reject`, `resources[0]`/`save[0]`), обновлены
-  architecture, ADR-0004 (addendum), roadmap, README, CHANGELOG и NEXT.
-- Публичный отчёт и 36 санитизированных фикстур:
-  `docs/spikes/2026-12-29-opencode-v2.7.0-api/`.
-- Ветка `main` защищена ruleset без bypass; обязательные проверки: `Repository hygiene`,
-  `Markdown lint`, `Secret scan`, `PR title`.
+- Phase 1.1 (workspace + Rust CI): в корне создан Cargo workspace (`resolver = "3"`) с крейтами
+  `ghost-link-core`, `ghost-link-tg`, `ghost-link-opencode`, `ghost-link-store` и бинарём
+  `ghost-linkd`; edition 2024, последний стабильный Rust (1.101.0), `unsafe_code = "forbid"`,
+  внешних зависимостей пока нет.
+- `Cargo.lock` закоммичен; `deny.toml` настроен под cargo-deny 0.22.3 (advisories, bans, allowlist
+  лицензий, только crates.io); `rust-toolchain.toml` выбирает `stable` с `rustfmt` и `clippy`.
+- В CI добавлен job `rust` с именем проверки `Rust checks`: `cargo fmt --all -- --check`,
+  `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`,
+  `cargo test --workspace --all-features --locked`, `cargo deny check`; cargo-deny 0.22.3 ставится
+  через `taiki-e/install-action`, закреплённый по полному SHA.
+- Включён Cargo Dependabot: еженедельно (понедельник 06:00 UTC), сгруппированные обновления,
+  метка `dependencies`, префикс коммита `build(deps)`.
+- `Rust checks` добавлена в `.github/rulesets/main.json` и применена в live-ruleset `Protect main`
+  (ID `30784027`): 5 обязательных контекстов, strict, без bypass.
+- Ветка `main` защищена ruleset без bypass; сейчас обязательны проверки: `Repository hygiene`,
+  `Markdown lint`, `Secret scan`, `PR title`, `Rust checks`.
+- Phase 0 закрыт (Gate G0): API spike OpenCode 2.7.0, 36 санитизированных фикстур и baseline
+  permissions — `docs/spikes/2026-12-29-opencode-v2.7.0-api/`.
 
 ## Последний значимый шаг
 
-- 2026-12-29 — Phase 0.2 spike опубликован (Issue #7,
-  [PR #8](https://github.com/code-warlord-dev/ghost-link/pull/8), отчёт
-  `docs/spikes/2026-12-29-opencode-v2.7.0-api/README.md`), Gate G0 и Phase 0 закрыты; обновлены
-  security/architecture/ADR-0004/roadmap/README/STATE/NEXT/CHANGELOG.
+- 2026-12-29 — Phase 1.1: Cargo workspace и Rust CI (Issue #9,
+  [PR #10](https://github.com/code-warlord-dev/ghost-link/pull/10)); добавлены скелеты пяти крейтов,
+  `Cargo.lock`, `deny.toml`, job `Rust checks`, Cargo Dependabot; live-ruleset `Protect main`
+  (ID `30784027`) обновлён и применён: 5 обязательных контекстов, strict, без bypass; обновлены
+  architecture, roadmap, repository settings, README, CONTRIBUTING, skills, STATE, NEXT и CHANGELOG.
 
 ## Блокеры
 

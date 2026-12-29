@@ -20,5 +20,20 @@ updates:
         patterns:
           - "*"
 
-  # Enable the Cargo ecosystem here as part of Phase 1.1, once the Cargo
-  # workspace and Cargo.lock exist.
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: build
+      include: scope
+    labels:
+      - dependencies
+    groups:
+      cargo:
+        patterns:
+          - "*"

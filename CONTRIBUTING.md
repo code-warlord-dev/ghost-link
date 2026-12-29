@@ -44,8 +44,8 @@ request with green CI and a squash merge.
 3. **Make focused commits** following Conventional Commits.
 4. **Open a pull request** using the template, link the issue with `Closes #N`, and fill in testing
    and security sections honestly.
-5. **Pass CI.** The required checks are `Repository hygiene`, `Markdown lint`, `Secret scan`, and
-   `PR title`. Fix failures on the same branch.
+5. **Pass CI.** The required checks are `Repository hygiene`, `Markdown lint`, `Secret scan`,
+   `PR title`, and `Rust checks`. Fix failures on the same branch.
 6. **Review.** Resolve every review thread. Agent-authored work passes the `review-result` step with
    an explicit verdict before the maintainer merges.
 7. **Squash merge** after approval and green checks; the branch is deleted automatically.
@@ -144,12 +144,15 @@ npx --yes markdownlint-cli2@0.25.0
 gitleaks git --config .gitleaks.toml --redact --verbose .
 ```
 
-When the Rust workspace lands in Phase 1.1, the Rust checks become mandatory as well:
+Rust checks are mandatory as well. The workspace crates live under `crates/`
+(`ghost-link-core`, `ghost-link-tg`, `ghost-link-opencode`, `ghost-link-store`, and the
+`ghost-linkd` binary):
 
 ```bash
+# Formatting, lint, tests, and dependency policy (latest stable Rust; CI uses cargo-deny 0.22.3)
 cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --all-features --locked
 cargo deny check
 ```
 
@@ -161,8 +164,11 @@ toolchain and fresh dependencies:
 - **Rust:** latest stable Rust (currently 1.101.0) and latest stable edition (currently 2024); no MSRV
   pinning and no nightly features in product code or CI. `rust-toolchain.toml` selects the `stable`
   channel with the `clippy` and `rustfmt` components.
+- **Workspace:** the Cargo workspace at the repository root has five skeleton crates under
+  `crates/`, uses edition 2024, and forbids `unsafe_code` workspace-wide. Commit `Cargo.lock`;
+  dependency policy (advisories, bans, licenses, sources) is enforced by `deny.toml`.
 - **Dependencies:** use the newest compatible releases when adding a dependency, commit `Cargo.lock`,
-  and keep dependencies fresh with Dependabot once the Cargo workspace exists.
+  and keep dependencies fresh with weekly grouped Dependabot updates.
 - **Tools:** latest stable or LTS releases only, never alpha or nightly. GitHub Actions stay pinned by
   full commit SHA and are updated by Dependabot.
 - **Compatibility exceptions:** only when an upstream dependency or tool genuinely does not support
@@ -176,7 +182,8 @@ A PR is ready to merge when:
 
 - [ ] The linked issue's acceptance criteria are met; unrelated changes are split out.
 - [ ] Behavior changes have tests; bug fixes have a regression test where practical.
-- [ ] Formatting, linting, tests, and repository checks pass locally and in CI.
+- [ ] Formatting, linting (`clippy -D warnings`), Rust tests, `cargo deny check`, and repository
+      checks pass locally and in CI.
 - [ ] No secrets, real user IDs, private message contents, or runtime database files are included.
 - [ ] Security invariants are preserved or an accepted ADR covers the change.
 - [ ] Public documentation is updated in English; ADRs are added or updated for decisions.

@@ -33,6 +33,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/spikes/2026-12-29-opencode-v2.7.0-api/`: auth and JSON health, idempotent session/prompt
   calls, volatile SSE, permissions (`once`/`always`/`reject`, `opencode_api`, `external_directory`),
   Code Mode, forms, interrupt, and restart/reconciliation of the isolated v2.7.0 binary.
+- Phase 1.1 Cargo workspace and Rust CI: workspace `resolver = "3"` with skeleton crates
+  `ghost-link-core`, `ghost-link-tg`, `ghost-link-opencode`, `ghost-link-store`, and the
+  `ghost-linkd` binary (latest stable Rust, edition 2024, `unsafe_code = "forbid"`, no external
+  dependencies yet); committed `Cargo.lock` and `deny.toml` for cargo-deny 0.22.3; `Rust checks` CI
+  job running `cargo fmt`, `cargo clippy -D warnings`, `cargo test`, and `cargo deny check` with
+  cargo-deny 0.22.3 pinned in CI; weekly grouped Cargo Dependabot updates; the live `Protect main`
+  ruleset now enforces `Rust checks` (five required status checks).
 
 ### Changed
 
@@ -51,3 +58,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   permission baseline (`opencode_api` live-verified; `execute` deny via the documented Code Mode
   gate; `external_directory` shell caveat; `reject` semantics), and updated architecture, ADR-0004
   addendum, roadmap, README, and project state.
+- Updated repository settings, contributing guide, roadmap, architecture, README, agent PR skill,
+  ruleset payload and live `Protect main` ruleset, and project state for the Cargo workspace and the
+  fifth required check (`Rust checks`).

@@ -1,9 +1,10 @@
 # Roadmap
 
-> **Current stage:** **Phase 0 — Research and decisions** is complete (2026-12-29): D1–D4 are
-> accepted, the [OpenCode 2.7.0 API spike](spikes/2026-12-29-opencode-v2.7.0-api/README.md) and
-> fixtures are published, and **Gate G0 is closed**. Next is **Phase 1.1: Cargo workspace + Rust
-> CI**.
+> **Current stage:** **Phase 1 — Foundation and isolation**, Phase 1.1 in progress: the Cargo
+> workspace and Rust CI are done (2026-12-29); fail-fast configuration, redacted logging, and the
+> agent sandbox are next. Phase 0 is complete (2026-12-29): D1–D4 are accepted, the
+> [OpenCode 2.7.0 API spike](spikes/2026-12-29-opencode-v2.7.0-api/README.md) and fixtures are
+> published, and **Gate G0 is closed**.
 >
 > This roadmap follows the Russian development plan and turns it into phase outcomes, gates, and
 > exit criteria. Phase sizes are relative (`S`, `M`, `L`), not calendar promises.
@@ -25,7 +26,7 @@
 | --- | --- | --- | --- |
 | Bootstrap | S | Public repository, governance, CI baseline, security hygiene, agent workspace. | Done |
 | 0. Research and decisions | S | Planning decisions D1–D4 accepted as ADRs; OpenCode 2.7.0 API fixtures captured. | Done — Gate G0 closed |
-| 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | Next |
+| 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | In progress — Cargo workspace + Rust CI done; config/logging next |
 | 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | Planned |
 | 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | Planned |
 | 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Planned |
@@ -82,11 +83,13 @@ findings verified and documented; build decision made (D1).
 
 **Goal:** a safe skeleton before any chat feature works.
 
-- **1.1 Repository and workspace — next.** Cargo workspace matching the planned crates on the latest stable
-  Rust and edition 2024 with the newest compatible dependencies, per
-  [ADR-0002](adr/0002-toolchain-and-dependency-policy.md); CI runs `fmt`, `clippy -D warnings`, `test`,
-  and `cargo deny` (or `cargo audit` until `cargo-deny` is configured); Cargo Dependabot enabled. TOML
-  configuration with fail-fast validation for allowlist, project list, and backend URL. `tracing` logs
+- **1.1 Repository and workspace — in progress.** Done (2026-12-29): Cargo workspace matching the
+  planned crates (`ghost-link-core`, `ghost-link-tg`, `ghost-link-opencode`, `ghost-link-store`,
+  `ghost-linkd`) on the latest stable Rust (1.101.0) and edition 2024, per
+  [ADR-0002](adr/0002-toolchain-and-dependency-policy.md), with `Cargo.lock` and `deny.toml` for
+  cargo-deny 0.22.3; CI runs `fmt`, `clippy -D warnings`, `test`, and `cargo deny`; Cargo Dependabot
+  enabled; `Rust checks` enforced in the live `main` ruleset. Remaining: TOML configuration with
+  fail-fast validation for allowlist, project list, and backend URL, plus `tracing` logs that record
   identifiers and statuses only — never message text or tokens.
 - **1.2 Agent sandbox.** Separate OS user for `opencode serve`; access only to allowed projects via
   ACL or container bind mounts. Daemon runs as another user and cannot be read by the agent. Apply

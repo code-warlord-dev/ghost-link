@@ -80,6 +80,41 @@ jobs:
       - name: Scan Git history for secrets
         run: gitleaks git --config .gitleaks.toml --redact --no-banner --verbose .
 
+  rust:
+    name: Rust checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install latest stable Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add --toolchain stable rustfmt clippy
+          rustc --version
+          cargo --version
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint with Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace --all-features --locked
+
+      - name: Install cargo-deny (pinned)
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: cargo-deny@0.22.3
+
+      - name: Check dependency policy
+        run: cargo deny check
+
   pr-title:
     name: PR title
     if: github.event_name == 'pull_request'
