@@ -1,5 +1,6 @@
 //! Wire types and event payload decoders for the OpenCode 2.7.0 API.
 
+use std::fmt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -540,6 +541,159 @@ pub struct FormCancelled {
     pub session_id: String,
 }
 
+/// Payload of a `session.text.started` event.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionTextStarted {
+    /// Session ID.
+    pub session_id: String,
+    /// Assistant message ID, when reported.
+    pub assistant_message_id: Option<String>,
+    /// Ordinal of this text part within the assistant message.
+    pub ordinal: u64,
+}
+
+impl fmt::Debug for SessionTextStarted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionTextStarted")
+            .field("session_id", &self.session_id)
+            .field("assistant_message_id", &self.assistant_message_id)
+            .field("ordinal", &self.ordinal)
+            .finish()
+    }
+}
+
+/// Payload of a `session.text.delta` event.
+///
+/// The streaming text is redacted in `Debug` so accidental logging never
+/// exposes assistant content.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionTextDelta {
+    /// Session ID.
+    pub session_id: String,
+    /// Assistant message ID, when reported.
+    pub assistant_message_id: Option<String>,
+    /// Ordinal of this text part within the assistant message.
+    pub ordinal: u64,
+    /// Incremental assistant text.
+    pub delta: String,
+}
+
+impl fmt::Debug for SessionTextDelta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionTextDelta")
+            .field("session_id", &self.session_id)
+            .field("assistant_message_id", &self.assistant_message_id)
+            .field("ordinal", &self.ordinal)
+            .field(
+                "delta",
+                &format_args!(
+                    "<redacted {} UTF-16 units>",
+                    self.delta.encode_utf16().count()
+                ),
+            )
+            .finish()
+    }
+}
+
+/// Payload of a `session.text.ended` event.
+///
+/// The accumulated text is redacted in `Debug` so accidental logging never
+/// exposes assistant content.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionTextEnded {
+    /// Session ID.
+    pub session_id: String,
+    /// Assistant message ID, when reported.
+    pub assistant_message_id: Option<String>,
+    /// Ordinal of this text part within the assistant message.
+    pub ordinal: u64,
+    /// Authoritative text of this text part.
+    pub text: String,
+}
+
+impl fmt::Debug for SessionTextEnded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionTextEnded")
+            .field("session_id", &self.session_id)
+            .field("assistant_message_id", &self.assistant_message_id)
+            .field("ordinal", &self.ordinal)
+            .field(
+                "text",
+                &format_args!(
+                    "<redacted {} UTF-16 units>",
+                    self.text.encode_utf16().count()
+                ),
+            )
+            .finish()
+    }
+}
+
+/// Lifecycle status carried by a `session.tool.*` streaming event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolEventStatus {
+    /// Tool input is being assembled (`session.tool.input.started`).
+    InputStarted,
+    /// Tool input assembly ended (`session.tool.input.ended`).
+    InputEnded,
+    /// Tool execution was invoked (`session.tool.called`).
+    Called,
+    /// Tool reported progress (`session.tool.progress`).
+    Progress,
+    /// Tool succeeded (`session.tool.success`).
+    Success,
+    /// Tool failed (`session.tool.failed`).
+    Failed,
+}
+
+impl ToolEventStatus {
+    /// Short stable status label for display.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InputStarted | Self::InputEnded | Self::Called | Self::Progress => "running",
+            Self::Success => "completed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Minimal decoded payload of a `session.tool.*` streaming event.
+///
+/// Raw tool input, arguments, commands, progress details, and error messages
+/// are deliberately not decoded or stored; only the session, optional call ID
+/// and name, and lifecycle status are exposed. `Debug` redacts the raw name
+/// because payload fields are untrusted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionToolEvent {
+    /// Session ID.
+    pub session_id: String,
+    /// Assistant message ID, when reported.
+    pub assistant_message_id: Option<String>,
+    /// Tool call ID, when reported.
+    pub tool_call_id: Option<String>,
+    /// Tool name, when reported as a string field.
+    pub name: Option<String>,
+    /// Tool lifecycle status.
+    pub status: ToolEventStatus,
+}
+
+impl fmt::Debug for SessionToolEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionToolEvent")
+            .field("session_id", &self.session_id)
+            .field("assistant_message_id", &self.assistant_message_id)
+            .field("tool_call_id", &self.tool_call_id)
+            .field(
+                "name",
+                &self
+                    .name
+                    .as_ref()
+                    .map(|name| format!("<redacted {} bytes>", name.len())),
+            )
+            .field("status", &self.status)
+            .finish()
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct FormCreatedData {
     form: FormInfo,
@@ -584,4 +738,145 @@ pub fn decode_form_replied(event: &ServerEvent) -> Result<FormReplied, OpencodeE
 /// Decodes the payload of a `form.cancelled` event.
 pub fn decode_form_cancelled(event: &ServerEvent) -> Result<FormCancelled, OpencodeError> {
     decode_data(event, "form.cancelled", "form.cancelled")
+}
+
+fn stream_data_object<'a>(
+    event: &'a ServerEvent,
+    expected_kind: &str,
+    payload_name: &str,
+) -> Result<&'a Map<String, Value>, OpencodeError> {
+    if event.kind != expected_kind {
+        return Err(OpencodeError::InvalidResponse(format!(
+            "expected {expected_kind} event"
+        )));
+    }
+    event.data.as_object().ok_or_else(|| {
+        OpencodeError::InvalidResponse(format!("invalid {payload_name} event payload"))
+    })
+}
+
+fn required_stream_session_id(
+    data: &Map<String, Value>,
+    payload_name: &str,
+) -> Result<String, OpencodeError> {
+    data.get("sessionID")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|session_id| !session_id.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            OpencodeError::InvalidResponse(format!("invalid {payload_name} event payload"))
+        })
+}
+
+fn optional_nonempty_string(data: &Map<String, Value>, key: &str) -> Option<String> {
+    data.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 256)
+        .map(str::to_owned)
+}
+
+fn stream_ordinal(data: &Map<String, Value>) -> u64 {
+    data.get("ordinal").and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// Decodes a `session.text.started` event with minimal tolerant fields.
+pub fn decode_session_text_started(
+    event: &ServerEvent,
+) -> Result<SessionTextStarted, OpencodeError> {
+    let payload_name = "session.text.started";
+    let data = stream_data_object(event, payload_name, payload_name)?;
+    Ok(SessionTextStarted {
+        session_id: required_stream_session_id(data, payload_name)?,
+        assistant_message_id: optional_nonempty_string(data, "assistantMessageID"),
+        ordinal: stream_ordinal(data),
+    })
+}
+
+/// Decodes a `session.text.delta` event.
+///
+/// `sessionID` and string `delta` are required; optional fields tolerate
+/// absent or differently typed values. Errors are static and never include
+/// event text.
+pub fn decode_session_text_delta(event: &ServerEvent) -> Result<SessionTextDelta, OpencodeError> {
+    let payload_name = "session.text.delta";
+    let data = stream_data_object(event, payload_name, payload_name)?;
+    let session_id = required_stream_session_id(data, payload_name)?;
+    let delta = data.get("delta").and_then(Value::as_str).ok_or_else(|| {
+        OpencodeError::InvalidResponse(format!("invalid {payload_name} event payload"))
+    })?;
+    Ok(SessionTextDelta {
+        session_id,
+        assistant_message_id: optional_nonempty_string(data, "assistantMessageID"),
+        ordinal: stream_ordinal(data),
+        delta: delta.to_owned(),
+    })
+}
+
+/// Decodes a `session.text.ended` event.
+///
+/// `sessionID` and string `text` are required; optional fields tolerate
+/// absent or differently typed values. Errors are static and never include
+/// event text.
+pub fn decode_session_text_ended(event: &ServerEvent) -> Result<SessionTextEnded, OpencodeError> {
+    let payload_name = "session.text.ended";
+    let data = stream_data_object(event, payload_name, payload_name)?;
+    let session_id = required_stream_session_id(data, payload_name)?;
+    let text = data.get("text").and_then(Value::as_str).ok_or_else(|| {
+        OpencodeError::InvalidResponse(format!("invalid {payload_name} event payload"))
+    })?;
+    Ok(SessionTextEnded {
+        session_id,
+        assistant_message_id: optional_nonempty_string(data, "assistantMessageID"),
+        ordinal: stream_ordinal(data),
+        text: text.to_owned(),
+    })
+}
+
+fn tool_name_from_data(data: &Map<String, Value>) -> Option<String> {
+    let raw = data
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| data.get("toolName").and_then(Value::as_str))
+        .or_else(|| data.get("tool").and_then(Value::as_str))
+        .or_else(|| {
+            data.get("tool")
+                .and_then(Value::as_object)
+                .and_then(|tool| tool.get("name"))
+                .and_then(Value::as_str)
+        })?;
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 128 {
+        None
+    } else {
+        Some(raw.to_owned())
+    }
+}
+
+/// Decodes a `session.tool.*` lifecycle event without exposing tool inputs,
+/// arguments, commands, progress payloads, or error messages.
+pub fn decode_session_tool_event(event: &ServerEvent) -> Result<SessionToolEvent, OpencodeError> {
+    let status = match event.kind.as_str() {
+        "session.tool.input.started" => ToolEventStatus::InputStarted,
+        "session.tool.input.ended" => ToolEventStatus::InputEnded,
+        "session.tool.called" => ToolEventStatus::Called,
+        "session.tool.progress" => ToolEventStatus::Progress,
+        "session.tool.success" => ToolEventStatus::Success,
+        "session.tool.failed" => ToolEventStatus::Failed,
+        _ => {
+            return Err(OpencodeError::InvalidResponse(
+                "expected session.tool event".to_owned(),
+            ));
+        }
+    };
+    let payload_name = "session.tool event";
+    let data = stream_data_object(event, event.kind.as_str(), payload_name)?;
+    Ok(SessionToolEvent {
+        session_id: required_stream_session_id(data, payload_name)?,
+        assistant_message_id: optional_nonempty_string(data, "assistantMessageID"),
+        tool_call_id: optional_nonempty_string(data, "id"),
+        name: tool_name_from_data(data),
+        status,
+    })
 }

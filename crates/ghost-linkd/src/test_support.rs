@@ -188,6 +188,7 @@ struct TelegramMockState {
     next_message_id: i64,
     send_errors: VecDeque<(u16, String)>,
     document_errors: VecDeque<(u16, String)>,
+    draft_errors: VecDeque<(u16, String)>,
     answer_callback_errors: VecDeque<(u16, String)>,
     edit_errors: VecDeque<(u16, String)>,
 }
@@ -216,6 +217,7 @@ impl MockTelegram {
             next_message_id: 100,
             send_errors: VecDeque::new(),
             document_errors: VecDeque::new(),
+            draft_errors: VecDeque::new(),
             answer_callback_errors: VecDeque::new(),
             edit_errors: VecDeque::new(),
         }));
@@ -262,6 +264,13 @@ impl MockTelegram {
     pub fn fail_next_document(&self, status: u16, description: &str) {
         lock(&self.state)
             .document_errors
+            .push_back((status, description.to_owned()));
+    }
+
+    /// Makes the next `sendMessageDraft` call return a Telegram API error.
+    pub fn fail_next_draft(&self, status: u16, description: &str) {
+        lock(&self.state)
+            .draft_errors
             .push_back((status, description.to_owned()));
     }
 
@@ -312,6 +321,15 @@ impl MockTelegram {
             .into_iter()
             .filter(|request| request.path() == "/bottest-token/sendDocument")
             .map(|request| parse_document_request(&request))
+            .collect()
+    }
+
+    /// Returns the JSON bodies of all `sendMessageDraft` calls.
+    pub fn sent_drafts(&self) -> Vec<Value> {
+        self.requests()
+            .into_iter()
+            .filter(|request| request.path() == "/bottest-token/sendMessageDraft")
+            .map(|request| request.json())
             .collect()
     }
 
@@ -381,6 +399,19 @@ async fn handle_telegram(mut stream: TcpStream, state: Arc<Mutex<TelegramMockSta
                         "result": { "message_id": state.next_message_id }
                     }),
                 )
+            }
+        } else if request.method == "POST" && path == "/bottest-token/sendMessageDraft" {
+            if let Some((status, description)) = state.draft_errors.pop_front() {
+                (
+                    status,
+                    json!({
+                        "ok": false,
+                        "error_code": status,
+                        "description": description
+                    }),
+                )
+            } else {
+                (200, json!({ "ok": true, "result": true }))
             }
         } else if request.method == "POST" && path == "/bottest-token/sendDocument" {
             if let Some((status, description)) = state.document_errors.pop_front() {

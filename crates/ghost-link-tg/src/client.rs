@@ -24,6 +24,8 @@ const MAX_PARSE_MODE_BYTES: usize = 32;
 const MAX_DOCUMENT_FILENAME_BYTES: usize = 255;
 const MAX_DOCUMENT_BYTES: usize = 50 * 1024 * 1024;
 const MAX_DOCUMENT_CAPTION_CHARS: usize = 1024;
+/// Maximum text length accepted by `sendMessageDraft`, in UTF-16 code units.
+pub const MAX_DRAFT_TEXT_UTF16_UNITS: usize = 4096;
 
 /// Thin async client for the outbound Telegram Bot API methods used by GhostLink.
 ///
@@ -176,6 +178,59 @@ impl TelegramClient {
             .post_json("sendMessage", &body, DEFAULT_REQUEST_TIMEOUT)
             .await?;
         validate_sent_message(result, "sendMessage")
+    }
+
+    /// Sends an ephemeral draft preview with `sendMessageDraft` to a private chat.
+    ///
+    /// `chat_id` and `draft_id` must be positive; the same non-zero `draft_id`
+    /// animates/replaces the same ephemeral draft bubble. `text` may be empty
+    /// and is limited to 4096 UTF-16 code units. The Bot API returns the
+    /// boolean `true` on success; any other result is rejected. Drafts are
+    /// ephemeral and never replace the final message, which callers must still
+    /// send with [`Self::send_message`] or [`Self::send_formatted_message`].
+    pub async fn send_message_draft(
+        &self,
+        chat_id: i64,
+        draft_id: i64,
+        text: &str,
+    ) -> Result<(), TelegramError> {
+        if chat_id <= 0 {
+            return Err(TelegramError::InvalidRequest(
+                "chat_id must be positive".to_owned(),
+            ));
+        }
+        if draft_id <= 0 {
+            return Err(TelegramError::InvalidRequest(
+                "draft_id must be positive".to_owned(),
+            ));
+        }
+        if utf16_len(text) > MAX_DRAFT_TEXT_UTF16_UNITS {
+            return Err(TelegramError::InvalidRequest(format!(
+                "draft text must be at most {MAX_DRAFT_TEXT_UTF16_UNITS} UTF-16 code units"
+            )));
+        }
+
+        #[derive(Serialize)]
+        struct SendMessageDraftRequest<'a> {
+            chat_id: i64,
+            draft_id: i64,
+            text: &'a str,
+        }
+
+        let body = SendMessageDraftRequest {
+            chat_id,
+            draft_id,
+            text,
+        };
+        let result: bool = self
+            .post_json("sendMessageDraft", &body, DEFAULT_REQUEST_TIMEOUT)
+            .await?;
+        if !result {
+            return Err(TelegramError::InvalidResponse(
+                "sendMessageDraft returned false".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// Uploads a document to `chat_id` with `sendDocument` multipart/form-data.
@@ -530,6 +585,10 @@ fn validate_sent_message_id(result: MessageResult, method: &str) -> Result<i64, 
         )));
     }
     Ok(result.message_id)
+}
+
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
 }
 
 fn validate_parse_mode(parse_mode: &str) -> Result<(), TelegramError> {

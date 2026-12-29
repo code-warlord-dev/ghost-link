@@ -5,9 +5,10 @@ use ghost_link_opencode::{
     CreateSessionRequest, Delivery, FormCancelled, FormField, FormInfo, FormOption, FormReplied,
     InterruptResult, MessageContent, MessageError, ModelInfo, ModelRef, PINNED_OPENCODE_VERSION,
     PermissionDecision, PermissionReplied, PermissionRequest, PromptInboxItem, SavedPermission,
-    ServerEvent, ServerInfo, Session, SessionInfo, SessionMessage, SseParser, assistant_text,
-    decode_form_cancelled, decode_form_created, decode_form_replied, decode_permission_asked,
-    decode_permission_replied,
+    ServerEvent, ServerInfo, Session, SessionInfo, SessionMessage, SseParser, ToolEventStatus,
+    assistant_text, decode_form_cancelled, decode_form_created, decode_form_replied,
+    decode_permission_asked, decode_permission_replied, decode_session_text_delta,
+    decode_session_text_ended, decode_session_text_started, decode_session_tool_event,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -742,4 +743,169 @@ fn session_list_response_fixture_parses_session_info_entries() {
         sessions[1].time.expect("time").updated,
         Some(1_798_542_339_680)
     );
+}
+
+#[test]
+fn streaming_text_fixture_events_decode_typed_fields_and_redact_debug() {
+    let text = fixture_text("sse-text-events.jsonl");
+    let events: Vec<ServerEvent> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("decode JSONL event"))
+        .collect();
+
+    let started_event = events
+        .iter()
+        .find(|event| event.kind == "session.text.started")
+        .expect("session.text.started fixture");
+    let started = decode_session_text_started(started_event).expect("decode text started");
+    assert_eq!(started.session_id, "ses_test_1");
+    assert_eq!(started.assistant_message_id.as_deref(), Some("msg_gen_001"));
+    assert_eq!(started.ordinal, 0);
+
+    let delta_event = events
+        .iter()
+        .find(|event| event.kind == "session.text.delta")
+        .expect("session.text.delta fixture");
+    let delta = decode_session_text_delta(delta_event).expect("decode text delta");
+    assert_eq!(delta.session_id, "ses_test_1");
+    assert_eq!(delta.assistant_message_id.as_deref(), Some("msg_gen_001"));
+    assert_eq!(delta.ordinal, 0);
+    assert_eq!(delta.delta, "MOCK_TEXT: hello from mock");
+    let debug = format!("{delta:?}");
+    assert!(!debug.contains("MOCK_TEXT"), "{debug}");
+    assert!(debug.contains("redacted"), "{debug}");
+
+    let ended_event = events
+        .iter()
+        .find(|event| event.kind == "session.text.ended")
+        .expect("session.text.ended fixture");
+    let ended = decode_session_text_ended(ended_event).expect("decode text ended");
+    assert_eq!(ended.session_id, "ses_test_1");
+    assert_eq!(ended.ordinal, 0);
+    assert_eq!(ended.text, "MOCK_TEXT: hello from mock");
+    let debug = format!("{ended:?}");
+    assert!(!debug.contains("MOCK_TEXT"), "{debug}");
+    assert!(debug.contains("redacted"), "{debug}");
+
+    let malformed_delta: ServerEvent = serde_json::from_value(json!({
+        "type": "session.text.delta",
+        "data": { "sessionID": "ses_test_1", "delta": 123, "secret": "do not echo" }
+    }))
+    .unwrap();
+    let error = decode_session_text_delta(&malformed_delta).expect_err("non-string delta");
+    let rendered = format!("{error} {error:?}");
+    assert!(!rendered.contains("do not echo"), "{rendered}");
+
+    let missing_session: ServerEvent = serde_json::from_value(json!({
+        "type": "session.text.ended",
+        "data": { "text": "secret text" }
+    }))
+    .unwrap();
+    let error = decode_session_text_ended(&missing_session).expect_err("missing session id");
+    let rendered = format!("{error} {error:?}");
+    assert!(!rendered.contains("secret text"), "{rendered}");
+
+    let wrong_kind = decode_session_text_started(delta_event).expect_err("wrong kind");
+    assert!(matches!(
+        wrong_kind,
+        ghost_link_opencode::OpencodeError::InvalidResponse(_)
+    ));
+}
+
+#[test]
+fn streaming_tool_fixture_events_decode_status_without_error_or_input_payload() {
+    let fixture = fixture_json("permission-two-pending-reject-sequence.json");
+    let events: Vec<ServerEvent> = serde_json::from_value(fixture).expect("decode events");
+    let failures: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "session.tool.failed")
+        .map(|event| decode_session_tool_event(event).expect("decode tool.failed"))
+        .collect();
+    assert_eq!(failures.len(), 2);
+    assert_eq!(failures[0].session_id, "ses_perm_2");
+    assert_eq!(
+        failures[0].assistant_message_id.as_deref(),
+        Some("msg_gen_020")
+    );
+    assert_eq!(failures[0].tool_call_id.as_deref(), Some("call_test_005"));
+    assert_eq!(failures[0].status, ToolEventStatus::Failed);
+    assert_eq!(failures[0].name, None);
+    assert_eq!(failures[1].tool_call_id.as_deref(), Some("call_test_006"));
+    let debug = format!("{:?}", failures[0]);
+    assert!(!debug.contains("declined"), "{debug}");
+    assert!(!debug.contains("printf"), "{debug}");
+    assert_eq!(ToolEventStatus::Failed.as_str(), "failed");
+
+    let called: ServerEvent = serde_json::from_value(json!({
+        "type": "session.tool.called",
+        "data": {
+            "sessionID": "ses_perm_2",
+            "assistantMessageID": "msg_gen_020",
+            "id": "call_test_005",
+            "name": "shell",
+            "input": { "command": "printf secret-command" },
+            "error": { "message": "secret error" }
+        }
+    }))
+    .unwrap();
+    let decoded = decode_session_tool_event(&called).expect("decode tool.called");
+    assert_eq!(decoded.status, ToolEventStatus::Called);
+    assert_eq!(decoded.tool_call_id.as_deref(), Some("call_test_005"));
+    assert_eq!(decoded.name.as_deref(), Some("shell"));
+    let debug = format!("{decoded:?}");
+    assert!(!debug.contains("secret-command"), "{debug}");
+    assert!(!debug.contains("secret error"), "{debug}");
+    assert!(!debug.contains("shell"), "{debug}");
+
+    let tool_string: ServerEvent = serde_json::from_value(json!({
+        "type": "session.tool.progress",
+        "data": { "sessionID": "ses_perm_2", "id": "call_1", "tool": "read" }
+    }))
+    .unwrap();
+    let decoded = decode_session_tool_event(&tool_string).expect("decode tool string name");
+    assert_eq!(decoded.status, ToolEventStatus::Progress);
+    assert_eq!(decoded.name.as_deref(), Some("read"));
+    assert_eq!(decoded.status.as_str(), "running");
+
+    let tool_object: ServerEvent = serde_json::from_value(json!({
+        "type": "session.tool.called",
+        "data": { "sessionID": "ses_perm_2", "id": "call_2", "tool": { "name": "grep" } }
+    }))
+    .unwrap();
+    let decoded = decode_session_tool_event(&tool_object).expect("decode tool object name");
+    assert_eq!(decoded.name.as_deref(), Some("grep"));
+
+    for (kind, expected) in [
+        ("session.tool.input.started", ToolEventStatus::InputStarted),
+        ("session.tool.input.ended", ToolEventStatus::InputEnded),
+        ("session.tool.called", ToolEventStatus::Called),
+        ("session.tool.progress", ToolEventStatus::Progress),
+        ("session.tool.success", ToolEventStatus::Success),
+        ("session.tool.failed", ToolEventStatus::Failed),
+    ] {
+        let event: ServerEvent = serde_json::from_value(json!({
+            "type": kind,
+            "data": { "sessionID": "ses_tool", "id": "call_x", "name": "shell" }
+        }))
+        .unwrap();
+        assert_eq!(decode_session_tool_event(&event).unwrap().status, expected);
+    }
+    assert_eq!(ToolEventStatus::Success.as_str(), "completed");
+
+    let malformed: ServerEvent = serde_json::from_value(json!({
+        "type": "session.tool.failed",
+        "data": { "id": "call_x", "error": { "message": "leak this command" } }
+    }))
+    .unwrap();
+    let error = decode_session_tool_event(&malformed).expect_err("missing session id");
+    let rendered = format!("{error} {error:?}");
+    assert!(!rendered.contains("leak this command"), "{rendered}");
+
+    let unsupported: ServerEvent = serde_json::from_value(json!({
+        "type": "session.tool.unknown",
+        "data": { "sessionID": "ses_tool" }
+    }))
+    .unwrap();
+    assert!(decode_session_tool_event(&unsupported).is_err());
 }

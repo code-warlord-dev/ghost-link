@@ -15,7 +15,10 @@
 > multi-field durable state, free-text answers, Cancel, expiry cancellation, and settlement-event
 > cleanup, and trusted project/session/model context with config-only project selection,
 > project-scoped session listing/resume and model catalog/selection, and richer `/status` context
-> with project/session/model/pending counts (mock-tested). Streaming remains pending. `ghost-link-core`
+> with project/session/model/pending counts, and Phase 4.1 throttled ephemeral streaming drafts
+> (`sendMessageDraft` private chats only) with short sanitized tool-call status lines; final
+> answers remain normal `sendMessage`/document deliveries (mock-tested). Native draft Stop remains
+> pending. `ghost-link-core`
 > has the pure run state machine and callback/command ingress rules, and the
 > `ghost-link-opencode` HTTP/SSE adapter with session/model read and model-selection methods is
 > fixture/mock-tested. Phase 0 is
@@ -72,7 +75,7 @@ These may be reconsidered only after Phase 6.
 ```text
 Telegram (owner's phone)
       ▲
-      │ outbound only: getUpdates / sendMessage / editMessageDraft / sendDocument
+      │ outbound only: getUpdates / sendMessage / sendMessageDraft / sendDocument
 ┌─────┴────────────────────── laptop ────────────────────────────┐
 │ ghost-linkd                                  [service OS user] │
 │   tg transport ──▶ core ──▶ opencode backend ──▶ SQLite store  │
@@ -126,11 +129,12 @@ The crates are in place as skeletons since Phase 1.1 (root `Cargo.toml`, edition
 5. If a run is already active for the session, the user is offered **Queue** or **Interrupt and send**
    buttons; the core never starts a second concurrent run for the session.
 6. Otherwise a run is persisted as `Running` and the prompt is sent to the OpenCode session.
-7. Progress is rendered to Telegram (streaming drafts remain Phase 4). Large diffs, logs, and final
-   answers above the document threshold are sent as documents.
-8. On completion the run moves to `Done`, `Failed`, or `Aborted`; the final answer is delivered with
-   safe HTML formatting in budgeted chunks, or as a Markdown document for very long answers, and the
-   chat returns to idle.
+7. While the run is active, OpenCode streaming text/tool events update a throttled ephemeral
+   Telegram draft preview (Phase 4.1, §5.5). Large diffs, logs, and final answers above the
+   document threshold are sent as documents.
+8. On completion the run moves to `Done`, `Failed`, or `Aborted`; pending draft updates are aborted
+   and discarded before the final answer is delivered with safe HTML formatting in budgeted chunks,
+   or as a Markdown document for very long answers, and the chat returns to idle.
 
 Phase 2.3c implements steps 1–8 for text commands and prompts, including busy-session inline
 buttons (Queue / Interrupt and send) backed by one-time TTL `pending_actions`, separate callback
@@ -145,8 +149,8 @@ across chunks), converted chunk by chunk into Telegram's supported HTML subset, 
 chunk and the remaining chunks are sent once as plain text without retrying HTML. Answers over
 12,000 UTF-16 units are sent as `ghostlink-response.md` with a short caption; if the upload fails,
 delivery falls back to chunked formatting. Phase 3.1 implements the permission confirmation flow
-in §5.2, form handling in §5.3, and Phase 3.4a–3.4b implement trusted project/session/model
-context in §5.4; streaming drafts and the outbox remain later work.
+in §5.2, form handling in §5.3, Phase 3.4a–3.4b implement trusted project/session/model context in
+§5.4, and Phase 4.1 implements streaming drafts in §5.5; the outbox remains Phase 4.2 work.
 
 ### 5.2 Agent permission request
 
@@ -280,13 +284,43 @@ The confirmation UI and state must reflect those effects. See
    written to SQLite: the selection lives in the OpenCode session, so the schema stays v6 and
    `/status` reads it back via `GET /api/session/{id}`.
 
-### 5.5 Cancellation
+### 5.5 Streaming drafts
+
+1. The OpenCode SSE loop decodes `session.text.started`/`delta`/`ended` and `session.tool.*`
+   events tolerantly without logging payloads. Only events whose `sessionID` maps to the single
+   active GhostLink run for that session produce drafts; malformed, unknown, duplicate, stale, and
+   unrelated-session events are ignored at debug level without content.
+2. A per-run draft controller accumulates assistant text parts (authoritative `ended` text replaces
+   deltas; late deltas after `ended` are ignored), remembers bounded tool call IDs/names, and
+   renders a preview with an optional short tool line (`Tool: <name> — running/completed/failed`,
+   or a generic `Tool — <status>` line when no safe ASCII identifier name is available). Raw tool
+   JSON, inputs, arguments, commands, progress details, and error messages are never decoded into
+   the preview. Preview control characters are flattened and the result is truncated on a Unicode
+   scalar boundary to at most 4096 UTF-16 code units with an ellipsis.
+3. A single background sender task per active run reads the latest preview, sends only when the
+   visible preview changed since the last attempt, coalesces intermediate updates, and enforces a
+   minimum one-second interval between `sendMessageDraft` attempts (production default 1 second,
+   configurable in tests). There is no unbounded send queue; pending state is only the latest
+   controller snapshot. Drafts use the positive run ID as a distinct positive `draft_id` and only
+   target the run owner's positive private chat. Send failures are logged with static error
+   kind/code only and never fail SSE handling, polling, or final delivery.
+4. Drafts are ephemeral and exist only in memory (never written to SQLite, never logged). Pending
+   drafts are aborted and awaited before a terminal run's final answer/notice, on `/cancel` or
+   successful interrupt requests, before the next queued run starts, and stale streaming state is
+   dropped during reconciliation. The final answer invariant is unchanged: `sendMessageDraft` is
+   never a final answer; every completed run still delivers through normal `sendMessage` (safe
+   HTML/plain fallback, chunks) or `sendDocument` via `send_assistant_answer`. Permission and form
+   UI messages remain separate normal messages. Native draft Stop (`can_stop` /
+   `stopped_message_generation`) remains Phase 3.3 pending.
+
+### 5.6 Cancellation
 
 `/cancel` (with `/stop` as an alias) requests interruption of the active run through OpenCode's
 interrupt endpoint. The run moves to `Aborted` only after the backend confirms or state
-reconciliation proves it stopped.
+reconciliation proves it stopped. Pending streaming drafts are stopped when cancellation succeeds
+and again on terminal finalization.
 
-### 5.6 Restart, sleep, and reconciliation
+### 5.7 Restart, sleep, and reconciliation
 
 - On startup the daemon reconciles active runs and open confirmations with the OpenCode API before
   serving new work. The event stream is not assumed to replay missed events: `/api/event` is
@@ -349,7 +383,9 @@ immediately. Startup inbox replay and the outbox are later-phase work: on a `sen
 the inbox row stays `dispatching` until recovery support lands. If Telegram delivery of a final
 answer fails, the run stays active and delivery is retried by the next reconciliation; a crash
 after a final answer is sent but before the run is marked `done` can resend that informational answer
-on reconciliation (outbox/idempotency lands in Phase 4). Final-answer delivery marks the run `done`
+on reconciliation (outbox/idempotency lands in Phase 4.2). Streaming draft previews are ephemeral
+in-memory state only: they are never stored in SQLite, never logged, and are dropped on terminal
+finalization, cancellation, or restart reconciliation. Final-answer delivery marks the run `done`
 only after every chunk or the document has been accepted by Telegram: an HTML parse/entity rejection
 falls back to plain text for that and subsequent chunks without retrying HTML, and a failed document
 upload falls back to chunked text. Message and document content is sent only to Telegram and is never
@@ -417,6 +453,9 @@ auto-resume after a crash; `--service` auto-resume remains unverified. See
 | Form option/free-text answer | Callback keys are one-time, TTL-bounded, kind/user/chat/session/form-checked, and option indices are validated against stored options; free text is accepted only for the owner-bound active field that allows it; option-only text gets a reminder; final answers call `reply_form` once with no automatic retry. |
 | Form cancel / TTL expiry | Atomic claim consumes the form and all form actions in one transaction; `cancel_form` is sent once with no retry, stale keyboards are removed best-effort, and the chat is notified. |
 | `form.replied` / `form.cancelled` event | Invalidates local pending form state/actions for that form ID and removes stale keyboards without calling OpenCode. |
+| Streaming text/tool event | Active-run sessions update an in-memory preview throttled to >= 1 second with a short safe tool line and <= 4096 UTF-16 truncation; malformed/unknown/other-session/duplicate/stale events are ignored without content logs. |
+| Draft send failure | Non-fatal: logged with static error kind/code only; the run continues, pending previews are not retried until content changes, and final delivery is unaffected. |
+| Run terminal / cancel / next run / reconcile | Pending draft task is aborted and awaited so it cannot race the final normal message or next run; drafts are ephemeral and never persisted. |
 | `/cancel` (`/stop`) | Requests OpenCode interrupt (`resume=false`), clears queued prompts on success, and marks the run `aborted` only after the interrupted event or reconciliation confirms it; terminal finalization clears pending permission and form UI. |
 | `/project <name>` with unknown/path-like name | Safe reply pointing to `/projects`; no path echoed, no state change, and no OpenCode call. |
 | `/project <name>` during active run | Blocked with a `/cancel` hint; selected project and session mapping unchanged; no OpenCode call. |

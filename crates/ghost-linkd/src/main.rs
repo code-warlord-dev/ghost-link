@@ -20,6 +20,7 @@ mod lock;
 mod logging;
 mod poller;
 mod state_dir;
+mod streaming;
 #[cfg(test)]
 #[allow(dead_code)]
 mod test_support;

@@ -24,7 +24,10 @@ pub use types::{
     FormState, InterruptResult, MessageContent, MessageError, MessageTime, ModelInfo, ModelRef,
     PINNED_OPENCODE_VERSION, PermissionDecision, PermissionReplied, PermissionRequest,
     PromptInboxItem, PromptRequest, RecordTime, SavedPermission, ServerEvent, ServerInfo, Session,
-    SessionInfo, SessionLocation, SessionMessage, assistant_text, decode_form_cancelled,
+    SessionInfo, SessionLocation, SessionMessage, SessionTextDelta, SessionTextEnded,
+    SessionTextStarted, SessionToolEvent, ToolEventStatus, assistant_text, decode_form_cancelled,
     decode_form_created, decode_form_replied, decode_permission_asked, decode_permission_replied,
+    decode_session_text_delta, decode_session_text_ended, decode_session_text_started,
+    decode_session_tool_event,
 };
 pub use url::Url;

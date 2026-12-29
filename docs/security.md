@@ -123,6 +123,22 @@ Additional limits:
   are displayed only to the allowlisted owner in Telegram control replies; logs carry chat
   identifiers, counts, and static statuses only. Model list/set calls perform one HTTP attempt with
   no automatic retry (no prompt replay or mid-run mutation).
+- Streaming drafts: `sendMessageDraft` is used only in positive private chats for an active
+  GhostLink run, with a distinct positive per-run `draft_id` (the positive run ID), and never for
+  groups, inactive/other sessions, or unauthorized users. Drafts are ephemeral (private chats
+  only, ~30 s) and never persisted in SQLite; previews are capped at 4096 UTF-16 code units with
+  scalar-boundary truncation, throttled to at least one second, changed-only/coalesced, and never
+  queued unboundedly. Tool progress is reduced to a short sanitized ASCII name/status line
+  (`Tool: <name> — running/completed/failed`, generic fallback) with no raw JSON, arguments,
+  commands, progress details, or error messages. Streaming text/tool payloads and previews are
+  never logged; decoder/preview `Debug` output is redacted, malformed/unknown/other-session/
+  duplicate/stale events are ignored at debug level without content, and draft send failures are
+  non-fatal and logged with static error kind/code only. Pending drafts are aborted before final
+  normal-message delivery, terminal notices, cancellation/interrupt, queued next runs, and stale
+  drafts are dropped during reconciliation; the final answer invariant is unchanged and still uses
+  the normal `sendMessage`/document pipeline. The Telegram client validates positive private
+  `chat_id`, positive `draft_id`, UTF-16 text length, strict `true` result, and single-attempt
+  sanitized errors. Native draft Stop (`can_stop` / `stopped_message_generation`) remains pending.
 - Responses may duplicate after an ambiguous `sendMessage` timeout; actions and approvals must not.
 - Outbox retries respect Telegram `retry_after` on HTTP 429 and use backoff.
 
@@ -140,7 +156,8 @@ Additional limits:
 | Agent tries to read bot token, `~/.ssh`, or other projects | Separate OS users, file modes, ACLs or container mounts, sanitized environment, `external_directory` deny, `*.env`/`*.env.*` read deny, `git push` deny | Requires `isolation-check` on the real host; container/host misconfiguration can break the boundary. |
 | Agent uses Code Mode or `opencode_api` to call the OpenCode server or widen its own access | `opencode_api` deny, `execute` deny gate, curated `opencode://` allowlist (no permission-reply or session-permission mutations), OS isolation | If the operator enables `opencode_api`, curated routes (including form replies and session prompts) remain reachable; no permission self-approval was observed. |
 | Secret committed to Git or pasted into an issue/PR | `.gitignore`, pre-commit hook, gitleaks CI, GitHub secret scanning and push protection; private reporting | If a secret was ever pushed, treat it as compromised and rotate it. |
-| Secret appears in logs or outbound messages | I10, I11; structured logging allowlist; redaction; review of error paths | Debug modes must be opt-in and still redact tokens. |
+| Secret appears in logs or outbound messages | I10, I11; structured logging allowlist; redaction; review of error paths; streaming drafts are ephemeral, private-chat/active-run only, capped, and never log assistant text/tool payloads | Debug modes must be opt-in and still redact tokens. |
+| Malformed or foreign streaming event leaks content or targets another chat | Active-run session lookup plus positive private chat ID; tolerant decoders with redacted `Debug`; strict tool-name allowlist and short status-only line; malformed/unknown/other-session/duplicate events ignored without content logs; draft send failures non-fatal; final answer remains normal message | A compromised local OpenCode process can emit events for its own active sessions within the existing trust boundary. |
 | Duplicate Telegram update or redelivery | I9; unique `update_id`; inbox status transitions | Telegram may redeliver on slow acknowledgement; duplicates are ignored. |
 | Crash or timeout while sending a prompt | I6; persist `dispatching`; reconcile with OpenCode; ask user | Reconciliation cannot always prove the prompt was not accepted; asking is the safe default. |
 | Laptop sleeps for hours and wakes | I12; check `message.date`; report gaps over 24 hours; reconcile active runs | Telegram retention may drop older updates; the gap is reported. |

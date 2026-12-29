@@ -9,6 +9,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Phase 4.1 throttled Telegram streaming drafts (2026-12-30): `ghost-link-tg` adds
+  `send_message_draft` for Bot API `sendMessageDraft` with validation before network (positive
+  private `chat_id`, positive `draft_id`, text <= 4096 UTF-16 code units, empty text allowed),
+  strict `true` result parsing, token-safe sanitized errors, and single-attempt no-retry behavior.
+  `ghost-link-opencode` adds minimal tolerant decoders for `session.text.started`,
+  `session.text.delta`, `session.text.ended`, and `session.tool.*` lifecycle events
+  (`SessionTextStarted`, `SessionTextDelta`, `SessionTextEnded`, `SessionToolEvent`,
+  `ToolEventStatus`) with redacting `Debug` implementations and no raw input/argument/command/error
+  decoding. `ghost-linkd` adds a per-active-run streaming draft controller and background sender:
+  accumulates assistant text (authoritative `ended` parts, stale late deltas ignored), shows only
+  a short sanitized tool name/status line (`Tool: <name> — running/completed/failed`, generic
+  fallback; strict ASCII identifier <= 32 chars), flattens control characters, truncates safely on
+  Unicode scalar boundaries to 4096 UTF-16 units with an ellipsis, sends changed-only coalesced
+  previews throttled to at least 1 second (production default 1s, configurable in tests), uses the
+  positive run ID as a distinct positive `draft_id`, targets only positive private chats for
+  sessions with an active GhostLink run, ignores malformed/unknown/other-session/duplicate/stale
+  events without content logs, and treats draft send failures as non-fatal with static error
+  kind/code debug logs. Pending draft tasks are aborted and awaited before final normal-message
+  delivery, terminal notices, `/cancel` or successful interrupts, queued next runs, and
+  reconciliation stale cleanup; drafts are ephemeral and never persisted in SQLite (schema
+  remains v6) or logged. Final answer delivery, permissions, forms, queue, recovery semantics, and
+  `send_assistant_answer` remain unchanged. Loopback mock/unit tests cover the Telegram client
+  payload/validation/true-only/error redaction/no-retry, OpenCode fixture decoders and Debug
+  redaction, pure controller throttling/coalescing/changed-only/truncation/tool line/dedup,
+  text+tool draft integration, malformed/other-session/non-private ignore, non-fatal draft
+  failures, final normal send after drafts, abort-before-final, cancel/queued next-run distinct
+  draft IDs, per-chat/session isolation, reconcile cleanup, and no-content log capture; workspace
+  total 393 tests plus 1 doctest (new +19: Telegram client +3, OpenCode contract +2, daemon +14);
+  no new dependencies (`deny.toml` unchanged), no real network/secrets, and no target-host
+  redeploy for Phase 4.1 yet (host remains `33445d4` schema v6, temporary stack stopped, units
+  disabled). Native draft Stop (`can_stop`/`stopped_message_generation`) remains pending.
 - Phase 3.4 live redeploy evidence report (2026-12-29): documented the target-host redeploy of
   main `33445d4` — `ghost-linkd` rebuilt (SHA256
   `f7990f16663586330916580b26bbe2190ee485a39dcfe6e8a938768edfd779e3`) and installed as
