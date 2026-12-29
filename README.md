@@ -23,26 +23,29 @@
 > [!NOTE]
 > **Pre-alpha.** Repository governance, security baseline, documentation, CI, fail-fast
 > configuration, redacted logging, sandbox templates with bubblewrap dev-sandbox checks, a
-> long-polling Telegram runtime with SQLite schema v5 persistence (inbox, chat state, runs, pending
-> actions, pending forms, queued prompts) and a single-instance lock, a pure run state machine, and
-> a thin OpenCode HTTP/SSE adapter are in place. The daemon connects to OpenCode for `/new`,
-> plain-text prompts, `/status`, and `/cancel` (`/stop`), with busy-session Queue /
-> Interrupt-and-send inline buttons, one-time TTL pending actions, local queued prompts, SSE
-> reconnect/reconciliation, final answer delivery with safe Markdown→HTML formatting,
+> long-polling Telegram runtime with SQLite schema v6 persistence (inbox, chat state including the
+> selected trusted project, runs, pending actions, pending forms, queued prompts) and a
+> single-instance lock, a pure run state machine, and a thin OpenCode HTTP/SSE adapter are in
+> place. The daemon connects to OpenCode for `/projects`, `/project <name>`, `/new`, `/sessions`,
+> `/resume <session-id>`, plain-text prompts, `/status`, and `/cancel` (`/stop`), with busy-session
+> Queue / Interrupt-and-send inline buttons, one-time TTL pending actions, local queued prompts,
+> SSE reconnect/reconciliation, final answer delivery with safe Markdown→HTML formatting,
 > code-fence-preserving splitting, and `sendDocument` fallback for very long output, plus
 > **OpenCode permission confirmations with one-time TTL buttons** (Once / Always / Deny, exact
 > Always-rule preview, full command/document-before-buttons, reject sibling clearing, expiry
-> auto-deny, and stale keyboard cleanup) and **OpenCode form/question handling** (full form
-> content as escaped HTML or a document before controls, option buttons, multi-field durable
-> state, free-text answers, Cancel, one-time TTL actions, expiry `cancel_form` once, settlement
-> event cleanup, and stale keyboard removal) — all mock-tested. Gate G1 isolation is closed on the
-> target host and Phase 1 is complete: a real Telegram dialogue with the test bot and a mock
-> OpenCode backend (`/start`, `/new`, `/status`, prompt → reply) was verified on 2026-12-29.
-> Replace the mock provider with a real trusted provider before production; the systemd units are
-> disabled at boot. The live target-host runtime still runs an earlier build until the next
-> redeploy. Phase 3.2 is done; work context commands are next, Phase 3.3 native Stop support
-> remains pending, and streaming remains pending. See [the roadmap](docs/roadmap.md) for what comes
-> next.
+> auto-deny, and stale keyboard cleanup), **OpenCode form/question handling** (full form content as
+> escaped HTML or a document before controls, option buttons, multi-field durable state, free-text
+> answers, Cancel, one-time TTL actions, expiry `cancel_form` once, settlement event cleanup, and
+> stale keyboard removal), and **trusted work context** (project names only from `[projects]`
+> config, selected-project `/new` and auto-create sessions, project-scoped `/sessions` and
+> `/resume`, and richer `/status` with project/session/pending counts) — all mock-tested. Gate G1
+> isolation is closed on the target host and Phase 1 is complete: a real Telegram dialogue with
+> the test bot and a mock OpenCode backend (`/start`, `/new`, `/status`, prompt → reply) was
+> verified on 2026-12-29. Replace the mock provider with a real trusted provider before
+> production; the systemd units are disabled at boot. The live target-host runtime still runs an
+> earlier build until the next redeploy. Phase 3.4a is done; Phase 3.4b model selection and the
+> model line in `/status` are next, Phase 3.3 native Stop support remains pending, and streaming
+> remains pending. See [the roadmap](docs/roadmap.md) for what comes next.
 
 **GhostLink** puts a local [OpenCode](https://opencode.ai/) coding agent behind a private Telegram bot.
 The daemon runs on your laptop, talks to Telegram using **outbound-only long polling**, and exposes no
@@ -89,7 +92,7 @@ Cloudflare Worker + Cron + D1 ──▶ alert if the laptop goes silent
 | **Telegram adapter** | Long polling, allowlist filter, commands, inline confirmations, message rendering. |
 | **OpenCode adapter** | Typed HTTP client, SSE event subscription, permission and question responses. |
 | **Core** | Run state machine and ports; independent of Telegram, OpenCode, and SQLite. |
-| **SQLite store** | `chat_state`, `inbox`, `runs`, `pending_actions`, `queued_prompts`, `outbox`. |
+| **SQLite store** | `chat_state` (session and selected trusted project), `inbox`, `runs`, `pending_actions`, `pending_forms`, `queued_prompts`, `outbox`. |
 | **Optional heartbeat** | Cloudflare Worker, Cron, and D1 for "laptop is offline" alerts without inbound ports. |
 
 More detail: [Architecture](docs/architecture.md) and [Security model](docs/security.md).
@@ -115,19 +118,24 @@ vulnerability is covered by [SECURITY.md](SECURITY.md).
 
 ## Commands
 
-Implemented in Phase 2.1–3.2: `/start`, `/help`, `/new`, `/status`, `/cancel` (`/stop` alias),
-any text prompt, busy-session Queue / Interrupt and send inline buttons, permission confirmations
-(Once / Always / Deny with Always-rule preview), and form questions (option buttons, free-text
-answers, multi-field forms, Cancel). The remaining work-context commands below are planned.
+Implemented in Phase 2.1–3.4a: `/start`, `/help`, `/projects`, `/project <name>`, `/new`,
+`/sessions`, `/resume <session-id>`, `/status`, `/cancel` (`/stop` alias), any text prompt,
+busy-session Queue / Interrupt and send inline buttons, permission confirmations (Once / Always /
+Deny with Always-rule preview), form questions (option buttons, free-text answers, multi-field
+forms, Cancel), and trusted project/session context. `/models` and `/model` are planned for Phase
+3.4b. Commands accept only trusted `[projects]` names (never raw paths), and session list/resume
+operate only on the current trusted project.
 
 | Command | Purpose |
 | --- | --- |
 | `/start`, `/help` | Register an allowed user and show available commands. |
-| `/new` | Start a fresh OpenCode session. |
-| `/status` | Show backend health and active run (pending confirmations, project, and model later). |
-| `/projects`, `/project` | Switch between projects listed in the trusted config. |
-| `/sessions`, `/resume` | Inspect and resume existing sessions. |
-| `/models`, `/model` | Switch the model for the current session. |
+| `/projects` | List trusted project names in sorted order and mark the current selection. |
+| `/project <name>` | Select a trusted project by config key; clears the current session mapping and is blocked during an active run. |
+| `/new` | Start a fresh OpenCode session in the current trusted project. |
+| `/sessions` | List recent root sessions for the current trusted project (sanitized titles, current marker). |
+| `/resume <session-id>` | Resume a session verified to belong to the current trusted project; blocked during an active run or active target. |
+| `/status` | Show backend health, current project name, current session, active run, and pending confirmation/form counts (model line in Phase 3.4b). |
+| `/models`, `/model` | Planned for Phase 3.4b: switch the model for the current session. |
 | `/cancel` (`/stop`) | Interrupt the active run and clear queued prompts for the session. |
 | Any text | Send a prompt to the agent (busy sessions offer Queue or Interrupt and send) or answer a free-text form question while one awaits text. |
 | Inline buttons | Queue / Interrupt and send for busy sessions; permission Once / Always / Deny with Always-rule preview; form option buttons and Cancel. |
@@ -140,7 +148,7 @@ answers, multi-field forms, Cancel). The remaining work-context commands below a
 | **0. Research & decisions** | Decisions D1–D4 accepted (ADR-0002–0005); OpenCode 2.7.0 API spike and sanitized fixtures. | Done — D1–D4 accepted; OpenCode 2.7.0 API spike and fixtures published (Gate G0 closed) |
 | **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | Done — Gate G1 closed; Phase 1.3 live bot run passed (test token + mock OpenCode provider); replace mock provider before production |
 | **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | Done — Phase 2.1–2.4 complete (dialogue, busy controls, formatted output/documents; mock-tested) |
-| **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | In progress — Phase 3.1 permissions and Phase 3.2 forms/questions done (schema v5); native Stop (3.3) pending; Phase 3.4 work context next |
+| **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | In progress — Phase 3.1 permissions, Phase 3.2 forms/questions, and Phase 3.4a trusted project/session context done (schema v6); native Stop (3.3) pending; Phase 3.4b models next |
 | **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Planned |
 | **5. Heartbeat (optional)** | External offline alert via Cloudflare Worker, Cron, D1. | Optional |
 | **6. Verification & release** | Tests, attack scenarios, security checklist, runbook, release. | Planned |

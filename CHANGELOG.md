@@ -9,6 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Phase 3.4a trusted project and session context: `ghost-link-core` extends command parsing with
+  argument-aware `/projects`, `/project <name>`, `/sessions`, and `/resume <session-id>` commands
+  while keeping existing no-argument commands strict; optional bot suffixes and whitespace remain
+  supported, project-name arguments reject path-like/traversal strings, session IDs are bounded
+  safe path segments, malformed/unknown slash commands return content-free diagnostics with
+  redacted `Debug` arguments, and argument validators are exported for adapters. `ghost-link-store`
+  schema v6 adds `chat_state.project_name` via a stepwise v5→v6 migration preserving all existing
+  rows, `get_project`/`set_project`/`set_project_and_clear_session` with bounded non-blank
+  validation, and session/project updates that never clobber each other. `ghost-link-opencode` adds
+  `SessionInfo` plus `list_sessions` (`GET /api/session` with exact URL-encoded trusted
+  `directory`, bounded `limit`, `order=desc`, `parentID=null`) and `get_session`
+  (`GET /api/session/{id}`), validates directories (non-root absolute UTF-8 without `..`), limits
+  (1–50), and safe session-ID path segments across session endpoints, rejects empty/mismatched
+  session responses, validates `create_session` location, and scrubs configured directories from
+  API errors. `ghost-linkd` implements config-key-only `/projects`/`/project` (sorted trusted names,
+  current marker, active-run block, atomic project switch clearing the session, same-project no-op,
+  stale stored project repaired to the sorted default), selected-project `/new` and plain-text
+  auto-create (`location.directory` from trusted config only), read-only `/sessions` (recent root
+  sessions for the exact trusted project path, location filtering, sanitized/truncated titles,
+  current marker, concise none/error replies), `/resume` (safe ID, active-run/active-target blocks,
+  exact session-location match, fail-closed active verification, no prompt/retry), richer `/status`
+  (backend health/version or offline, project name without path, session, active run, per-chat
+  pending confirmation and active form counts, graceful store/backend errors), and updated `/help`
+  plus Telegram command menu. No project names, paths, titles, or raw arguments are logged;
+  loopback mock tests cover parsing, v6 migration/CRUD, list/get request/response/sanitization,
+  project/session/resume flows, active-run blocks, status counts, and malformed commands;
+  workspace total 359 tests plus 1 doctest (no real network or secrets; `deny.toml` unchanged; no
+  new dependencies).
 - Phase 3.2 OpenCode form and agent-question handling: `ghost-link-core` extends `CallbackAction`
   with compact form callbacks `fo:<key>:<index>` (option choice, canonical 0–9999 index) and
   `fc:<key>` (Cancel), all within the 64-byte callback-data limit with strict parsing, option-index
@@ -319,6 +347,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     remain.
 
 ### Changed
+
+- Phase 3.4a updates `/status` to include the current project name (never a path), current session,
+  active run, and pending confirmation/form counts alongside backend health/version or offline,
+  updates `/help` and the Telegram command menu with the new work-context commands, updates `/new`
+  and plain-text auto-create to use the selected trusted project instead of a hardcoded first
+  project, and migrates SQLite state to schema v6. `README.md`, `docs/roadmap.md`,
+  `docs/architecture.md`, `docs/security.md`, and `docs/configuration.md` document trusted
+  project/session context, exact-path session verification, and Phase 3.4b (`/models`/`/model` and
+  model line) as next.
 
 - Phase 3.2 documentation and state: README, roadmap, architecture, security model,
   STATE/NEXT/CHANGELOG, and `/help` describe form/question handling (option buttons, free text,

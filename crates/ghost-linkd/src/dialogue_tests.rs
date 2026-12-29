@@ -1,5 +1,6 @@
 //! Dialogue, run finalization, reconciliation, and message-splitting tests.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -36,17 +37,24 @@ use crate::dialogue::{
     FORM_REQUEST_DOCUMENT_FAILED_CANCELLED_NOTICE, FORM_REQUEST_DOCUMENT_PREFIX,
     FORM_SUBMIT_FAILED_NOTICE, FORM_SUBMITTING_RECONCILE_NOTICE, FORMATTED_PARSE_MODE, HELP_REPLY,
     INTERRUPT_BUTTON_TEXT, NEW_BLOCKED_ACTIVE_RUN_REPLY, NEW_SESSION_FAILED_REPLY,
-    NEW_SESSION_REPLY, ONLY_TEXT_SUPPORTED_REPLY, PERMISSION_ALWAYS_BUTTON_TEXT,
-    PERMISSION_CONFIRM_ALWAYS_BUTTON_TEXT, PERMISSION_CONFIRM_DENY_BUTTON_TEXT,
-    PERMISSION_DENY_BUTTON_TEXT, PERMISSION_EXPIRED_NOTICE, PERMISSION_ONCE_BUTTON_TEXT,
-    PERMISSION_REQUEST_DOCUMENT_CAPTION, PERMISSION_REQUEST_DOCUMENT_FAILED_DENIED_NOTICE,
-    PERMISSION_REQUEST_DOCUMENT_PREFIX, PERMISSION_REQUEST_DOCUMENT_PROMPT,
-    PERMISSION_RULE_DOCUMENT_CAPTION, PERMISSION_RULE_DOCUMENT_FAILED_DENIED_NOTICE,
-    PERMISSION_RULE_DOCUMENT_PREFIX, PERMISSION_RULE_DOCUMENT_PROMPT, PROMPT_FAILED_REPLY,
+    NEW_SESSION_REPLY, NO_PROJECTS_REPLY, NO_SESSIONS_PREFIX, ONLY_TEXT_SUPPORTED_REPLY,
+    PERMISSION_ALWAYS_BUTTON_TEXT, PERMISSION_CONFIRM_ALWAYS_BUTTON_TEXT,
+    PERMISSION_CONFIRM_DENY_BUTTON_TEXT, PERMISSION_DENY_BUTTON_TEXT, PERMISSION_EXPIRED_NOTICE,
+    PERMISSION_ONCE_BUTTON_TEXT, PERMISSION_REQUEST_DOCUMENT_CAPTION,
+    PERMISSION_REQUEST_DOCUMENT_FAILED_DENIED_NOTICE, PERMISSION_REQUEST_DOCUMENT_PREFIX,
+    PERMISSION_REQUEST_DOCUMENT_PROMPT, PERMISSION_RULE_DOCUMENT_CAPTION,
+    PERMISSION_RULE_DOCUMENT_FAILED_DENIED_NOTICE, PERMISSION_RULE_DOCUMENT_PREFIX,
+    PERMISSION_RULE_DOCUMENT_PROMPT, PROJECT_ALREADY_SELECTED_PREFIX,
+    PROJECT_BLOCKED_ACTIVE_RUN_REPLY, PROJECT_INVALID_ARGUMENT_REPLY, PROJECT_SELECTED_PREFIX,
+    PROJECT_UNKNOWN_REPLY, PROJECT_USAGE_REPLY, PROJECTS_HEADER, PROMPT_FAILED_REPLY,
     PROMPT_SESSION_FAILED_REPLY, QUEUE_BUTTON_TEXT, RESPONSE_DOCUMENT_CAPTION,
-    RESPONSE_DOCUMENT_FILENAME, RUN_ABORTED_NOTICE, RUN_ENDED_WITHOUT_FINAL_ANSWER_NOTICE,
-    RUN_FAILED_NOTICE, RUN_NO_ANSWER_NOTICE, RunOutcome, START_REPLY, classify_turn, lock_store,
-    split_message,
+    RESPONSE_DOCUMENT_FILENAME, RESUME_ACTIVE_CHECK_FAILED_REPLY, RESUME_BLOCKED_ACTIVE_RUN_REPLY,
+    RESUME_INVALID_ARGUMENT_REPLY, RESUME_SESSION_ACTIVE_REPLY, RESUME_SESSION_FAILED_REPLY,
+    RESUME_SESSION_NOT_FOUND_REPLY, RESUME_USAGE_REPLY, RESUME_WRONG_PROJECT_REPLY,
+    RESUMED_SESSION_PREFIX, RUN_ABORTED_NOTICE, RUN_ENDED_WITHOUT_FINAL_ANSWER_NOTICE,
+    RUN_FAILED_NOTICE, RUN_NO_ANSWER_NOTICE, RunOutcome, SESSIONS_ERROR_REPLY,
+    SESSIONS_HEADER_PREFIX, START_REPLY, UNEXPECTED_ARGUMENTS_REPLY, UNKNOWN_COMMAND_REPLY,
+    classify_turn, lock_store, split_message,
 };
 use crate::format::{DOCUMENT_THRESHOLD_UTF16_UNITS, TELEGRAM_SAFE_MESSAGE_UTF16_UNITS, utf16_len};
 use crate::test_support::{MockOpencode, MockTelegram, success_messages_for_prompt, wait_for};
@@ -56,6 +64,9 @@ const CHAT_ID: i64 = 123_456_789;
 const OTHER_CHAT_ID: i64 = 987_654_321;
 const MESSAGE_DATE: i64 = 1_767_000_000;
 const PROJECT_DIR: &str = "/tmp/ghostlink-test-project";
+const PROJECT_NAME: &str = "ghostlink";
+const SECOND_PROJECT_DIR: &str = "/tmp/ghostlink-test-project-two";
+const SECOND_PROJECT_NAME: &str = "second";
 const FINAL_ANSWER: &str = "MOCK_TEXT: hello from mock";
 
 struct DialogueRig {
@@ -65,12 +76,43 @@ struct DialogueRig {
     dialogue: Arc<Dialogue>,
 }
 
+fn default_projects() -> BTreeMap<String, PathBuf> {
+    BTreeMap::from([(PROJECT_NAME.to_owned(), PathBuf::from(PROJECT_DIR))])
+}
+
+fn status_text(
+    backend: &str,
+    project: &str,
+    session: &str,
+    run: &str,
+    confirmations: usize,
+    forms: usize,
+) -> String {
+    format!(
+        "GhostLink is running.\n{backend}\nProject: {project}\nSession: {session}\nActive run: {run}\nPending confirmations: {confirmations}\nPending forms: {forms}"
+    )
+}
+
+fn two_projects() -> BTreeMap<String, PathBuf> {
+    BTreeMap::from([
+        (PROJECT_NAME.to_owned(), PathBuf::from(PROJECT_DIR)),
+        (
+            SECOND_PROJECT_NAME.to_owned(),
+            PathBuf::from(SECOND_PROJECT_DIR),
+        ),
+    ])
+}
+
 impl DialogueRig {
     async fn new() -> Self {
         Self::with_ttl(300).await
     }
 
     async fn with_ttl(ttl_secs: u64) -> Self {
+        Self::with_projects(default_projects(), ttl_secs).await
+    }
+
+    async fn with_projects(projects: BTreeMap<String, PathBuf>, ttl_secs: u64) -> Self {
         let telegram = MockTelegram::start().await;
         let opencode = MockOpencode::start().await;
         let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
@@ -78,7 +120,7 @@ impl DialogueRig {
             Arc::new(telegram.client()),
             Arc::new(opencode.client()),
             Arc::clone(&store),
-            PathBuf::from(PROJECT_DIR),
+            projects,
             ttl_secs,
         ));
         Self {
@@ -259,7 +301,18 @@ async fn start_and_help_replies_are_static_and_do_not_touch_opencode() {
         rig.telegram.sent_texts(),
         vec![START_REPLY.to_owned(), HELP_REPLY.to_owned()]
     );
-    for command in ["/start", "/help", "/new", "/status", "/cancel", "/stop"] {
+    for command in [
+        "/start",
+        "/help",
+        "/projects",
+        "/project",
+        "/new",
+        "/sessions",
+        "/resume",
+        "/status",
+        "/cancel",
+        "/stop",
+    ] {
         assert!(HELP_REPLY.contains(command), "{HELP_REPLY}");
     }
     assert!(HELP_REPLY.contains("prompt"));
@@ -1125,14 +1178,19 @@ async fn status_online_reports_version_and_active_run_states() {
     rig.handle(50, Some("/status")).await;
     assert_eq!(
         rig.telegram.sent_texts(),
-        vec![
-            "GhostLink is running.\nOpenCode: connected (version 2.7.0)\nActive run: none"
-                .to_owned()
-        ]
+        vec![status_text(
+            "OpenCode: connected (version 2.7.0)",
+            PROJECT_NAME,
+            "none",
+            "none",
+            0,
+            0
+        )]
     );
     assert!(rig.opencode.session_create_requests().is_empty());
 
     rig.handle(51, Some("work")).await;
+    let session_id = rig.session().expect("session created");
     rig.handle(52, Some("/status")).await;
     let run = rig.active_runs()[0].clone();
     assert!(
@@ -1153,13 +1211,14 @@ async fn status_online_reports_version_and_active_run_states() {
     );
     rig.handle(54, Some("/status")).await;
 
+    let backend = "OpenCode: connected (version 2.7.0)";
     assert_eq!(
         rig.telegram.sent_texts(),
         vec![
-            "GhostLink is running.\nOpenCode: connected (version 2.7.0)\nActive run: none".to_owned(),
-            "GhostLink is running.\nOpenCode: connected (version 2.7.0)\nActive run: running".to_owned(),
-            "GhostLink is running.\nOpenCode: connected (version 2.7.0)\nActive run: awaiting input".to_owned(),
-            "GhostLink is running.\nOpenCode: connected (version 2.7.0)\nActive run: none".to_owned(),
+            status_text(backend, PROJECT_NAME, "none", "none", 0, 0),
+            status_text(backend, PROJECT_NAME, &session_id, "running", 0, 0),
+            status_text(backend, PROJECT_NAME, &session_id, "awaiting input", 0, 0),
+            status_text(backend, PROJECT_NAME, &session_id, "none", 0, 0),
         ]
     );
     let health_requests = rig
@@ -1175,7 +1234,14 @@ async fn status_reports_unavailable_on_health_error() {
     rig.handle(55, Some("/status")).await;
     assert_eq!(
         rig.telegram.sent_texts(),
-        vec!["GhostLink is running.\nOpenCode: unavailable\nActive run: none".to_owned()]
+        vec![status_text(
+            "OpenCode: unavailable",
+            PROJECT_NAME,
+            "none",
+            "none",
+            0,
+            0
+        )]
     );
 }
 
@@ -1199,7 +1265,7 @@ async fn status_works_when_opencode_is_offline_and_shows_active_run() {
         Arc::new(telegram.client()),
         Arc::new(opencode),
         Arc::clone(&store),
-        PathBuf::from(PROJECT_DIR),
+        default_projects(),
         300,
     ));
     {
@@ -1217,7 +1283,14 @@ async fn status_works_when_opencode_is_offline_and_shows_active_run() {
 
     assert_eq!(
         telegram.sent_texts(),
-        vec!["GhostLink is running.\nOpenCode: unavailable\nActive run: running".to_owned()]
+        vec![status_text(
+            "OpenCode: unavailable",
+            PROJECT_NAME,
+            "ses_offline",
+            "running",
+            0,
+            0
+        )]
     );
 }
 
@@ -5280,4 +5353,507 @@ async fn next_form_field_delivery_failure_cancels_form_fail_safe() {
         let text = message["text"].as_str().unwrap_or_default();
         assert!(!text.contains("Question 2 of 2"), "{text}");
     }
+}
+
+fn mock_session(id: &str, title: &str, directory: Option<&str>) -> Value {
+    let mut session = json!({
+        "id": id,
+        "title": title,
+        "time": { "created": 1, "updated": 2 }
+    });
+    if let Some(directory) = directory {
+        session["location"] = json!({ "directory": directory });
+    }
+    session
+}
+
+fn query_params(target: &str) -> HashMap<String, String> {
+    let url = Url::parse(&format!("http://127.0.0.1:1{target}")).expect("parse request target");
+    url.query_pairs().into_owned().collect()
+}
+
+#[tokio::test]
+async fn projects_lists_sorted_trusted_names_and_project_validates_unknown_and_paths() {
+    let rig = DialogueRig::with_projects(two_projects(), 300).await;
+    rig.handle(1, Some("/projects")).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![format!(
+            "{PROJECTS_HEADER}\n- ghostlink (current)\n- second"
+        )]
+    );
+    assert!(rig.opencode.requests().is_empty());
+
+    rig.handle(2, Some("/project second")).await;
+    assert_eq!(
+        lock_store(&rig.store)
+            .get_project(CHAT_ID)
+            .expect("project"),
+        Some(SECOND_PROJECT_NAME.to_owned())
+    );
+    rig.handle(3, Some("/projects")).await;
+    assert_eq!(
+        rig.telegram.sent_texts()[2],
+        "Trusted projects:\n- ghostlink\n- second (current)"
+    );
+
+    rig.handle(4, Some("/project nope")).await;
+    rig.handle(5, Some("/project ../../etc")).await;
+    rig.handle(6, Some("/project /etc")).await;
+    rig.handle(7, Some("/project ../other")).await;
+    rig.handle(8, Some("/project")).await;
+    rig.handle(9, Some("/project second extra")).await;
+    rig.handle(10, Some("/PROJECT second")).await;
+    rig.handle(11, Some("/projects extra")).await;
+
+    let sent = rig.telegram.sent_texts();
+    assert_eq!(sent[3], PROJECT_UNKNOWN_REPLY);
+    assert_eq!(sent[4], PROJECT_INVALID_ARGUMENT_REPLY);
+    assert_eq!(sent[5], PROJECT_INVALID_ARGUMENT_REPLY);
+    assert_eq!(sent[6], PROJECT_INVALID_ARGUMENT_REPLY);
+    assert_eq!(sent[7], PROJECT_USAGE_REPLY);
+    assert_eq!(sent[8], PROJECT_USAGE_REPLY);
+    assert_eq!(sent[9], UNKNOWN_COMMAND_REPLY);
+    assert_eq!(sent[10], UNEXPECTED_ARGUMENTS_REPLY);
+    for reply in &sent {
+        assert!(!reply.contains("../../etc"), "{reply}");
+        assert!(!reply.contains("/etc"), "{reply}");
+        assert!(!reply.contains(PROJECT_DIR), "{reply}");
+        assert!(!reply.contains(SECOND_PROJECT_DIR), "{reply}");
+    }
+    assert_eq!(
+        lock_store(&rig.store)
+            .get_project(CHAT_ID)
+            .expect("project"),
+        Some(SECOND_PROJECT_NAME.to_owned())
+    );
+    assert!(rig.opencode.requests().is_empty());
+}
+
+#[tokio::test]
+async fn project_switch_clears_session_blocks_active_run_and_same_project_is_noop() {
+    let rig = DialogueRig::with_projects(two_projects(), 300).await;
+    rig.handle(1, Some("/new")).await;
+    let first_session = rig.session().expect("session in default project");
+    assert_eq!(rig.opencode.session_create_requests().len(), 1);
+    assert_eq!(
+        rig.opencode.session_create_requests()[0].json()["location"]["directory"],
+        json!(PROJECT_DIR)
+    );
+
+    rig.handle(2, Some("/project ghostlink")).await;
+    assert_eq!(
+        rig.telegram.sent_texts()[1],
+        format!("{PROJECT_ALREADY_SELECTED_PREFIX}{PROJECT_NAME}.")
+    );
+    assert_eq!(rig.session().as_deref(), Some(first_session.as_str()));
+    assert_eq!(rig.opencode.session_create_requests().len(), 1);
+
+    rig.handle(3, Some("/project second")).await;
+    let selected_reply = &rig.telegram.sent_texts()[2];
+    assert!(
+        selected_reply.starts_with(&format!("{PROJECT_SELECTED_PREFIX}{SECOND_PROJECT_NAME}")),
+        "{selected_reply}"
+    );
+    assert!(!selected_reply.contains(PROJECT_DIR));
+    assert!(!selected_reply.contains(SECOND_PROJECT_DIR));
+    assert_eq!(rig.session(), None);
+    assert_eq!(
+        lock_store(&rig.store)
+            .get_project(CHAT_ID)
+            .expect("project"),
+        Some(SECOND_PROJECT_NAME.to_owned())
+    );
+    assert_eq!(rig.opencode.session_create_requests().len(), 1);
+
+    rig.handle(4, Some("/new")).await;
+    let second_session = rig.session().expect("session in selected project");
+    assert_ne!(second_session, first_session);
+    let creates = rig.opencode.session_create_requests();
+    assert_eq!(creates.len(), 2);
+    assert_eq!(
+        creates[1].json()["location"]["directory"],
+        json!(SECOND_PROJECT_DIR)
+    );
+
+    rig.prepare_active_run(CHAT_ID, &second_session, "msg_project_active");
+    rig.handle(5, Some("/project ghostlink")).await;
+    assert_eq!(
+        rig.telegram.sent_texts()[4],
+        PROJECT_BLOCKED_ACTIVE_RUN_REPLY
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .get_project(CHAT_ID)
+            .expect("project"),
+        Some(SECOND_PROJECT_NAME.to_owned())
+    );
+    assert_eq!(rig.session().as_deref(), Some(second_session.as_str()));
+    assert_eq!(rig.opencode.session_create_requests().len(), 2);
+}
+
+#[tokio::test]
+async fn plain_text_auto_create_and_new_use_selected_trusted_project() {
+    let rig = DialogueRig::with_projects(two_projects(), 300).await;
+    rig.handle(1, Some("/project second")).await;
+    rig.handle(2, Some("hello selected project")).await;
+
+    let creates = rig.opencode.session_create_requests();
+    assert_eq!(creates.len(), 1);
+    let body = creates[0].json();
+    assert_eq!(body["location"]["directory"], json!(SECOND_PROJECT_DIR));
+    let session_id = body["id"].as_str().expect("session id");
+    assert_eq!(rig.session().as_deref(), Some(session_id));
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(
+        prompts[0].path(),
+        format!("/api/session/{session_id}/prompt")
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .get_project(CHAT_ID)
+            .expect("project"),
+        Some(SECOND_PROJECT_NAME.to_owned())
+    );
+
+    let second = DialogueRig::with_projects(two_projects(), 300).await;
+    second.handle(1, Some("/project second")).await;
+    second.handle(2, Some("/new")).await;
+    let creates = second.opencode.session_create_requests();
+    assert_eq!(creates.len(), 1);
+    assert_eq!(
+        creates[0].json()["location"]["directory"],
+        json!(SECOND_PROJECT_DIR)
+    );
+    assert_eq!(
+        lock_store(&second.store)
+            .get_project(CHAT_ID)
+            .expect("project"),
+        Some(SECOND_PROJECT_NAME.to_owned())
+    );
+}
+
+#[tokio::test]
+async fn stale_stored_project_falls_back_to_default_and_is_repaired() {
+    let rig = DialogueRig::new().await;
+    {
+        let store = lock_store(&rig.store);
+        store.set_session(CHAT_ID, "ses_stale").expect("session");
+        store
+            .set_project(CHAT_ID, "removed-project")
+            .expect("stale project");
+    }
+
+    rig.handle(1, Some("/projects")).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec!["Trusted projects:\n- ghostlink (current)".to_owned()]
+    );
+    {
+        let store = lock_store(&rig.store);
+        assert_eq!(
+            store.get_project(CHAT_ID).expect("repaired project"),
+            Some(PROJECT_NAME.to_owned())
+        );
+        assert_eq!(store.get_session(CHAT_ID).expect("cleared session"), None);
+    }
+    assert!(rig.opencode.requests().is_empty());
+
+    rig.handle(2, Some("/status")).await;
+    assert!(rig.telegram.sent_texts()[1].contains("Project: ghostlink"));
+    assert!(!rig.telegram.sent_texts()[1].contains("removed-project"));
+    assert!(!rig.telegram.sent_texts()[1].contains(PROJECT_DIR));
+}
+
+#[tokio::test]
+async fn sessions_lists_filtered_sanitized_current_and_handles_empty_error_and_active_run() {
+    let rig = DialogueRig::new().await;
+    lock_store(&rig.store)
+        .set_session(CHAT_ID, "ses_current")
+        .expect("session");
+    let long_title = "L".repeat(120);
+    rig.opencode.set_sessions(&[
+        mock_session("ses_current", "Current\n  Task\tTitle", Some(PROJECT_DIR)),
+        mock_session(
+            "ses_other",
+            "Secret other title",
+            Some("/tmp/other-project"),
+        ),
+        mock_session("ses_long", &long_title, Some(PROJECT_DIR)),
+        mock_session("ses_noloc", "No location title", None),
+        mock_session("bad/id", "Unsafe id", Some(PROJECT_DIR)),
+    ]);
+
+    rig.handle(1, Some("/sessions")).await;
+    let replies = rig.telegram.sent_texts();
+    assert_eq!(replies.len(), 1);
+    let reply = &replies[0];
+    assert!(
+        reply.starts_with(&format!("{SESSIONS_HEADER_PREFIX}{PROJECT_NAME}:")),
+        "{reply}"
+    );
+    assert!(
+        reply.contains("- ses_current — Current Task Title (current)"),
+        "{reply}"
+    );
+    assert!(reply.contains("- ses_long — "), "{reply}");
+    assert!(reply.contains(&format!("{}…", "L".repeat(80))), "{reply}");
+    assert!(!reply.contains(&"L".repeat(81)), "{reply}");
+    assert!(reply.contains("- ses_noloc — No location title"), "{reply}");
+    assert!(!reply.contains("ses_other"), "{reply}");
+    assert!(!reply.contains("Secret other title"), "{reply}");
+    assert!(!reply.contains("bad/id"), "{reply}");
+    assert!(!reply.contains(PROJECT_DIR), "{reply}");
+    assert!(!reply.contains("/tmp/other-project"), "{reply}");
+
+    let requests = rig.opencode.session_list_requests();
+    assert_eq!(requests.len(), 1);
+    let params = query_params(&requests[0].target);
+    assert_eq!(
+        params.get("directory").map(String::as_str),
+        Some(PROJECT_DIR)
+    );
+    assert_eq!(params.get("limit").map(String::as_str), Some("10"));
+    assert_eq!(params.get("order").map(String::as_str), Some("desc"));
+    assert_eq!(params.get("parentID").map(String::as_str), Some("null"));
+    assert!(rig.opencode.session_create_requests().is_empty());
+    assert!(rig.opencode.prompt_requests().is_empty());
+
+    // Read-only listing still works while the current session has an active run.
+    rig.prepare_active_run(CHAT_ID, "ses_current", "msg_active_list");
+    rig.handle(2, Some("/sessions")).await;
+    assert_eq!(rig.opencode.session_list_requests().len(), 2);
+    assert!(rig.telegram.sent_texts()[1].starts_with(SESSIONS_HEADER_PREFIX));
+
+    rig.opencode.fail_session_list(503);
+    rig.handle(3, Some("/sessions")).await;
+    assert_eq!(rig.telegram.sent_texts()[2], SESSIONS_ERROR_REPLY);
+
+    rig.opencode.allow_session_list();
+    rig.opencode.set_sessions(&[]);
+    rig.handle(4, Some("/sessions")).await;
+    let empty_reply = &rig.telegram.sent_texts()[3];
+    assert!(
+        empty_reply.starts_with(&format!("{NO_SESSIONS_PREFIX}{PROJECT_NAME}")),
+        "{empty_reply}"
+    );
+    assert!(empty_reply.contains("/new"), "{empty_reply}");
+}
+
+#[tokio::test]
+async fn resume_verifies_project_idle_and_sets_session_with_safe_errors() {
+    let rig = DialogueRig::with_projects(two_projects(), 300).await;
+    rig.opencode.set_sessions(&[
+        mock_session("ses_good", "Good\n  Title", Some(PROJECT_DIR)),
+        mock_session("ses_other", "Other", Some("/tmp/other-project")),
+        mock_session("ses_noloc", "No location", None),
+        mock_session("ses_busy", "Busy", Some(PROJECT_DIR)),
+    ]);
+
+    rig.handle(1, Some("/resume ses_good")).await;
+    let reply = &rig.telegram.sent_texts()[0];
+    assert!(
+        reply.starts_with(&format!("{RESUMED_SESSION_PREFIX}ses_good")),
+        "{reply}"
+    );
+    assert!(reply.contains("Good Title"), "{reply}");
+    assert!(!reply.contains(PROJECT_DIR), "{reply}");
+    assert_eq!(rig.session().as_deref(), Some("ses_good"));
+    assert_eq!(
+        rig.opencode
+            .requests_matching("GET", |path| path == "/api/session/ses_good")
+            .len(),
+        1
+    );
+    assert_eq!(
+        rig.opencode
+            .requests_matching("GET", |path| path == "/api/session/active")
+            .len(),
+        1
+    );
+    assert!(rig.opencode.session_create_requests().is_empty());
+    assert!(rig.opencode.prompt_requests().is_empty());
+
+    rig.handle(2, Some("/resume ses_other")).await;
+    assert_eq!(rig.telegram.sent_texts()[1], RESUME_WRONG_PROJECT_REPLY);
+    rig.handle(3, Some("/resume ses_noloc")).await;
+    assert_eq!(rig.telegram.sent_texts()[2], RESUME_WRONG_PROJECT_REPLY);
+    rig.handle(4, Some("/resume ses_missing")).await;
+    assert_eq!(rig.telegram.sent_texts()[3], RESUME_SESSION_NOT_FOUND_REPLY);
+    assert_eq!(rig.session().as_deref(), Some("ses_good"));
+
+    rig.opencode.set_active_sessions(&["ses_busy"]);
+    rig.handle(5, Some("/resume ses_busy")).await;
+    assert_eq!(rig.telegram.sent_texts()[4], RESUME_SESSION_ACTIVE_REPLY);
+    assert_eq!(rig.session().as_deref(), Some("ses_good"));
+    rig.opencode.set_active_sessions(&[]);
+
+    rig.opencode.fail_session_get(500);
+    rig.handle(6, Some("/resume ses_good")).await;
+    assert_eq!(rig.telegram.sent_texts()[5], RESUME_SESSION_FAILED_REPLY);
+    rig.opencode.allow_session_get();
+
+    rig.handle(7, Some("/resume bad/id")).await;
+    rig.handle(8, Some("/resume ../etc")).await;
+    rig.handle(9, Some("/resume")).await;
+    rig.handle(10, Some("/resume a b")).await;
+    let sent = rig.telegram.sent_texts();
+    assert_eq!(sent[6], RESUME_INVALID_ARGUMENT_REPLY);
+    assert_eq!(sent[7], RESUME_INVALID_ARGUMENT_REPLY);
+    assert_eq!(sent[8], RESUME_USAGE_REPLY);
+    assert_eq!(sent[9], RESUME_USAGE_REPLY);
+    for reply in &sent {
+        assert!(!reply.contains("../etc"), "{reply}");
+        assert!(!reply.contains("/tmp/other-project"), "{reply}");
+    }
+
+    rig.opencode.set_active_error(503);
+    rig.handle(11, Some("/resume ses_good")).await;
+    assert_eq!(
+        rig.telegram.sent_texts()[10],
+        RESUME_ACTIVE_CHECK_FAILED_REPLY
+    );
+    assert_eq!(rig.session().as_deref(), Some("ses_good"));
+
+    let run = rig.prepare_active_run(CHAT_ID, "ses_good", "msg_resume_active");
+    let get_requests_before = rig.opencode.session_get_requests().len();
+    rig.handle(12, Some("/resume ses_good")).await;
+    assert_eq!(
+        rig.telegram.sent_texts()[11],
+        RESUME_BLOCKED_ACTIVE_RUN_REPLY
+    );
+    assert_eq!(
+        rig.opencode.session_get_requests().len(),
+        get_requests_before
+    );
+    lock_store(&rig.store)
+        .transition_run(run.id, RunStatus::Done, MESSAGE_DATE + 1)
+        .expect("finish run");
+}
+
+#[tokio::test]
+async fn status_shows_project_session_pending_counts_without_paths_or_contents() {
+    let rig = DialogueRig::with_projects(two_projects(), 300).await;
+    rig.handle(1, Some("/project second")).await;
+    rig.handle(2, Some("/new")).await;
+    let session_id = rig.session().expect("session in selected project");
+
+    {
+        let store = lock_store(&rig.store);
+        store
+            .create_pending_action(&NewPendingAction {
+                key: "ababababababababababababababab01".to_owned(),
+                kind: PENDING_ACTION_KIND_PERMISSION_CHOICE.to_owned(),
+                chat_id: CHAT_ID,
+                from_id: OWNER_ID,
+                session_id: Some(session_id.clone()),
+                prompt_text: String::new(),
+                message_id: Some(10),
+                permission: Some(PendingPermission {
+                    request_id: "per_status".to_owned(),
+                    action: "shell".to_owned(),
+                    resources: vec!["sensitive command".to_owned()],
+                    save: vec!["sensitive *".to_owned()],
+                }),
+                form_id: None,
+                created_at: 100,
+                expires_at: 9_999_999_999,
+            })
+            .expect("pending permission");
+        store
+            .create_pending_form(&NewPendingForm {
+                form_id: "frm_status".to_owned(),
+                session_id: session_id.clone(),
+                chat_id: CHAT_ID,
+                from_id: OWNER_ID,
+                title: "Sensitive form title".to_owned(),
+                fields: vec![PendingFormField {
+                    key: "q0".to_owned(),
+                    title: "Question".to_owned(),
+                    description: None,
+                    kind: "string".to_owned(),
+                    options: Vec::new(),
+                    custom: true,
+                }],
+                created_at: 100,
+                expires_at: 9_999_999_999,
+            })
+            .expect("pending form");
+    }
+    rig.prepare_active_run(CHAT_ID, &session_id, "msg_status_active");
+
+    rig.handle(3, Some("/status")).await;
+    let expected = status_text(
+        "OpenCode: connected (version 2.7.0)",
+        SECOND_PROJECT_NAME,
+        &session_id,
+        "running",
+        1,
+        1,
+    );
+    assert_eq!(rig.telegram.sent_texts()[2], expected);
+    let reply = &rig.telegram.sent_texts()[2];
+    assert!(!reply.contains(SECOND_PROJECT_DIR), "{reply}");
+    assert!(!reply.contains(PROJECT_DIR), "{reply}");
+    assert!(!reply.contains("sensitive"), "{reply}");
+    assert!(!reply.contains("Sensitive form title"), "{reply}");
+}
+
+#[tokio::test]
+async fn malformed_unknown_and_extra_argument_commands_are_rejected_without_prompt_or_backend() {
+    let rig = DialogueRig::new().await;
+    let cases = [
+        ("/unknown", UNKNOWN_COMMAND_REPLY),
+        ("/START", UNKNOWN_COMMAND_REPLY),
+        ("/start extra", UNEXPECTED_ARGUMENTS_REPLY),
+        ("/help me", UNEXPECTED_ARGUMENTS_REPLY),
+        ("/new now", UNEXPECTED_ARGUMENTS_REPLY),
+        ("/status all", UNEXPECTED_ARGUMENTS_REPLY),
+        ("/cancel now", UNEXPECTED_ARGUMENTS_REPLY),
+        ("/stop now", UNEXPECTED_ARGUMENTS_REPLY),
+        ("/projects extra", UNEXPECTED_ARGUMENTS_REPLY),
+        ("/sessions extra", UNEXPECTED_ARGUMENTS_REPLY),
+        ("/project", PROJECT_USAGE_REPLY),
+        ("/project a b", PROJECT_USAGE_REPLY),
+        ("/project /etc", PROJECT_INVALID_ARGUMENT_REPLY),
+        ("/resume", RESUME_USAGE_REPLY),
+        ("/resume ses_a ses_b", RESUME_USAGE_REPLY),
+        ("/resume ../etc", RESUME_INVALID_ARGUMENT_REPLY),
+    ];
+    for (index, (text, expected)) in cases.into_iter().enumerate() {
+        rig.handle(index as i64 + 1, Some(text)).await;
+        assert_eq!(
+            rig.telegram.sent_texts()[index],
+            expected,
+            "unexpected reply for {text:?}"
+        );
+    }
+    assert!(rig.opencode.requests().is_empty());
+    assert!(rig.active_runs().is_empty());
+    assert_eq!(rig.session(), None);
+}
+
+#[tokio::test]
+async fn empty_trusted_project_map_replies_safely_without_paths_or_backend_mutation() {
+    let rig = DialogueRig::with_projects(BTreeMap::new(), 300).await;
+    for (index, command) in [
+        "/projects",
+        "/project ghostlink",
+        "/sessions",
+        "/resume ses_x",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rig.handle(index as i64 + 1, Some(command)).await;
+        assert_eq!(
+            rig.telegram.sent_texts()[index],
+            NO_PROJECTS_REPLY,
+            "unexpected reply for {command}"
+        );
+    }
+    assert!(rig.opencode.session_create_requests().is_empty());
+    assert!(rig.opencode.session_list_requests().is_empty());
+    assert!(rig.opencode.session_get_requests().is_empty());
 }

@@ -29,7 +29,11 @@ impl BotCommand {
         vec![
             Self::new("start", "Start using GhostLink"),
             Self::new("help", "Show available commands"),
+            Self::new("projects", "List trusted projects"),
+            Self::new("project", "Select a trusted project"),
             Self::new("new", "Start a new OpenCode session"),
+            Self::new("sessions", "List sessions in the current project"),
+            Self::new("resume", "Resume a session from the current project"),
             Self::new("status", "Show GhostLink status"),
             Self::new("cancel", "Cancel the active run"),
         ]

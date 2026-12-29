@@ -72,7 +72,7 @@ fn in_memory_migration_creates_schema_and_user_version() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(version, 5);
+    assert_eq!(SCHEMA_VERSION, 6);
 
     let mut statement = conn
         .prepare(
@@ -457,7 +457,7 @@ fn migrates_v1_database_in_place_preserving_inbox_rows() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(version, 5);
+    assert_eq!(SCHEMA_VERSION, 6);
     let inbox_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM inbox", [], |row| row.get(0))
         .expect("count inbox rows");
@@ -534,6 +534,117 @@ fn chat_state_get_set_clear_and_validation() {
         store.get_session(CHAT_ID).expect("get after clear"),
         Some("ses_test_3".to_owned())
     );
+}
+
+#[test]
+fn project_selection_crud_is_bounded_and_preserves_session_and_vice_versa() {
+    let store = Store::open_in_memory().expect("open in-memory store");
+
+    assert_eq!(
+        store.get_project(CHAT_ID).expect("get missing project"),
+        None
+    );
+    store
+        .set_session(CHAT_ID, "ses_one")
+        .expect("set session before project");
+    store
+        .set_project(CHAT_ID, "ghostlink")
+        .expect("set project");
+    assert_eq!(
+        store.get_project(CHAT_ID).expect("get project"),
+        Some("ghostlink".to_owned())
+    );
+    assert_eq!(
+        store.get_session(CHAT_ID).expect("session preserved"),
+        Some("ses_one".to_owned())
+    );
+
+    store
+        .set_session(CHAT_ID, "ses_two")
+        .expect("replace session");
+    assert_eq!(
+        store
+            .get_project(CHAT_ID)
+            .expect("project not clobbered by session"),
+        Some("ghostlink".to_owned())
+    );
+    assert!(store.clear_session(CHAT_ID).expect("clear session"));
+    assert_eq!(store.get_session(CHAT_ID).expect("session cleared"), None);
+    assert_eq!(
+        store
+            .get_project(CHAT_ID)
+            .expect("project not clobbered by clear"),
+        Some("ghostlink".to_owned())
+    );
+
+    store
+        .set_session(CHAT_ID, "ses_three")
+        .expect("set session");
+    store
+        .set_project(CHAT_ID, "other-project")
+        .expect("replace project preserves session");
+    assert_eq!(
+        store
+            .get_session(CHAT_ID)
+            .expect("session preserved on project replace"),
+        Some("ses_three".to_owned())
+    );
+    assert_eq!(
+        store.get_project(CHAT_ID).expect("project replaced"),
+        Some("other-project".to_owned())
+    );
+
+    store
+        .set_project_and_clear_session(CHAT_ID, "third-project")
+        .expect("switch project and clear session atomically");
+    assert_eq!(
+        store.get_project(CHAT_ID).expect("project switched"),
+        Some("third-project".to_owned())
+    );
+    assert_eq!(store.get_session(CHAT_ID).expect("session cleared"), None);
+    assert_eq!(
+        store.get_project(CHAT_ID + 1).expect("other chat project"),
+        None
+    );
+
+    let max_name = "a".repeat(64);
+    store
+        .set_project_and_clear_session(CHAT_ID, &max_name)
+        .expect("64-character project name accepted");
+    assert_eq!(
+        store.get_project(CHAT_ID).expect("max project"),
+        Some(max_name)
+    );
+    for invalid in [
+        "",
+        "   ",
+        "\t\n",
+        "bad name",
+        "bad\tname",
+        "bad\nname",
+        "bad\u{0007}name",
+        &"a".repeat(65),
+    ] {
+        let error = store
+            .set_project(CHAT_ID, invalid)
+            .expect_err("invalid project name must be rejected");
+        assert!(
+            matches!(error, StoreError::InvalidInput(_)),
+            "unexpected error for {invalid:?}: {error:?}"
+        );
+        let error = store
+            .set_project_and_clear_session(CHAT_ID, invalid)
+            .expect_err("invalid project switch must be rejected");
+        assert!(
+            matches!(error, StoreError::InvalidInput(_)),
+            "unexpected error for {invalid:?}: {error:?}"
+        );
+    }
+    assert_eq!(
+        store.get_project(CHAT_ID).expect("project unchanged"),
+        Some("a".repeat(64))
+    );
+    assert_eq!(store.get_session(CHAT_ID).expect("session unchanged"), None);
 }
 
 #[test]
@@ -1110,7 +1221,7 @@ fn migrates_v2_database_in_place_preserving_all_rows_and_adds_v3_tables() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(version, 5);
+    assert_eq!(SCHEMA_VERSION, 6);
     let mut statement = conn
         .prepare(
             "SELECT name FROM sqlite_master
@@ -1542,7 +1653,7 @@ fn migrates_v3_database_in_place_preserving_busy_pending_actions_and_queued_prom
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(version, 5);
+    assert_eq!(SCHEMA_VERSION, 6);
     let mut statement = conn
         .prepare(
             "SELECT name FROM sqlite_master
@@ -2342,6 +2453,167 @@ fn sample_form(form_id: &str, session_id: &str, expires_at: i64) -> NewPendingFo
     }
 }
 
+const V5_SCHEMA: &str = r"
+ALTER TABLE pending_actions ADD COLUMN form_id TEXT NULL;
+CREATE INDEX pending_actions_form_id
+    ON pending_actions(form_id);
+CREATE UNIQUE INDEX pending_actions_one_active_form
+    ON pending_actions(form_id)
+    WHERE form_id IS NOT NULL AND consumed_at IS NULL;
+CREATE TABLE pending_forms (
+    form_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    chat_id INTEGER NOT NULL,
+    from_id INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    fields_json TEXT NOT NULL,
+    current_field INTEGER NOT NULL DEFAULT 0,
+    answers_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL CHECK(status IN ('active','submitting','settled','cancelled')),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    settled_at INTEGER NULL,
+    message_id INTEGER NULL
+);
+CREATE INDEX pending_forms_session
+    ON pending_forms(session_id);
+CREATE INDEX pending_forms_expires_at
+    ON pending_forms(expires_at);
+";
+
+#[test]
+fn migrates_v5_database_in_place_preserving_chat_state_and_rows_and_adds_project_column() {
+    const BUSY_KEY: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcd01";
+    let dir = tempdir().expect("create tempdir");
+    let path = dir.path().join("ghost-link.db");
+    {
+        let conn = Connection::open(&path).expect("create v5 database");
+        conn.execute_batch(V3_SCHEMA).expect("apply v3 schema");
+        conn.execute_batch(V4_SCHEMA).expect("apply v4 migration");
+        conn.execute_batch(V5_SCHEMA).expect("apply v5 migration");
+        conn.execute(
+            "INSERT INTO chat_state (chat_id, session_id, updated_at)
+             VALUES (?1, 'ses_v5_existing', 100)",
+            [CHAT_ID],
+        )
+        .expect("insert chat_state");
+        conn.execute(
+            "INSERT INTO inbox (
+                 update_id, from_id, chat_id, message_text, message_date, status,
+                 received_at, updated_at
+             ) VALUES (20, ?1, ?2, 'legacy v5 text', ?3, 'done', 100, 110)",
+            params![
+                i64::try_from(ALLOWED_ID).expect("id fits"),
+                CHAT_ID,
+                MESSAGE_DATE
+            ],
+        )
+        .expect("insert inbox");
+        conn.execute(
+            "INSERT INTO runs (chat_id, session_id, prompt_message_id, status, created_at, updated_at)
+             VALUES (?1, 'ses_v5_existing', 'msg_v5', 'done', 100, 110)",
+            [CHAT_ID],
+        )
+        .expect("insert run");
+        conn.execute(
+            "INSERT INTO pending_actions (
+                 key, kind, chat_id, from_id, session_id, prompt_text, created_at,
+                 expires_at, consumed_at, message_id, permission_request_id,
+                 permission_action, permission_resources, permission_save, form_id
+             ) VALUES (?1, 'busy_choice', ?2, ?3, 'ses_v5_existing', 'legacy busy prompt',
+                       100, 500, NULL, 81, NULL, NULL, NULL, NULL, NULL)",
+            params![
+                BUSY_KEY,
+                CHAT_ID,
+                i64::try_from(ALLOWED_ID).expect("id fits")
+            ],
+        )
+        .expect("insert busy action");
+        conn.execute(
+            "INSERT INTO pending_forms (
+                 form_id, session_id, chat_id, from_id, title, fields_json,
+                 current_field, answers_json, status, created_at, expires_at,
+                 settled_at, message_id
+             ) VALUES ('frm_v5', 'ses_v5_existing', ?1, ?2, 'Legacy form',
+                       '[]', 0, '{}', 'active', 100, 500, NULL, NULL)",
+            params![CHAT_ID, i64::try_from(ALLOWED_ID).expect("id fits")],
+        )
+        .expect("insert pending form");
+        conn.pragma_update(None, "user_version", 5_i64)
+            .expect("set v5 user_version");
+    }
+
+    let store = Store::open(&path).expect("migrate v5 to v6");
+    assert_eq!(
+        store.get_session(CHAT_ID).expect("session preserved"),
+        Some("ses_v5_existing".to_owned())
+    );
+    assert_eq!(
+        store.get_project(CHAT_ID).expect("project defaults null"),
+        None
+    );
+    assert_eq!(store.list_all().expect("inbox").len(), 1, "inbox preserved");
+    assert_eq!(
+        store.list_active_forms().expect("forms").len(),
+        1,
+        "pending form preserved"
+    );
+    let busy = store
+        .get_pending_action(BUSY_KEY)
+        .expect("action lookup")
+        .expect("pending action preserved");
+    assert_eq!(busy.prompt_text, "legacy busy prompt");
+    assert_eq!(
+        store
+            .list_all()
+            .expect("inbox")
+            .first()
+            .and_then(|entry| entry.text.as_deref()),
+        Some("legacy v5 text")
+    );
+
+    store
+        .set_project(CHAT_ID, "ghostlink")
+        .expect("project column usable after migration");
+    assert_eq!(
+        store.get_project(CHAT_ID).expect("project stored"),
+        Some("ghostlink".to_owned())
+    );
+    assert_eq!(
+        store.get_session(CHAT_ID).expect("session still preserved"),
+        Some("ses_v5_existing".to_owned())
+    );
+    drop(store);
+
+    let store = Store::open(&path).expect("reopen migrated database");
+    assert_eq!(
+        store.get_project(CHAT_ID).expect("project persisted"),
+        Some("ghostlink".to_owned())
+    );
+    assert_eq!(
+        store.get_session(CHAT_ID).expect("session persisted"),
+        Some("ses_v5_existing".to_owned())
+    );
+    drop(store);
+
+    let conn = Connection::open(&path).expect("open migrated raw database");
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("read user_version");
+    assert_eq!(version, SCHEMA_VERSION);
+    let columns: Vec<String> = conn
+        .prepare("PRAGMA table_info(chat_state)")
+        .expect("prepare table_info")
+        .query_map([], |row| row.get::<_, String>(1))
+        .expect("query table_info")
+        .collect::<Result<_, _>>()
+        .expect("collect columns");
+    assert_eq!(
+        columns,
+        ["chat_id", "session_id", "updated_at", "project_name"]
+    );
+}
+
 #[test]
 fn migrates_v4_database_in_place_preserving_permission_rows_and_adds_form_schema() {
     const BUSY_KEY: &str = "ababababababababababababababab01";
@@ -2464,7 +2736,7 @@ fn migrates_v4_database_in_place_preserving_permission_rows_and_adds_form_schema
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
-    assert_eq!(version, 5);
+    assert_eq!(version, SCHEMA_VERSION);
     let mut statement = conn
         .prepare(
             "SELECT name FROM sqlite_master

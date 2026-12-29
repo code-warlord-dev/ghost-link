@@ -5,7 +5,8 @@
 //! and `queued_prompts` (schema v3), Phase 3.1 extended `pending_actions`
 //! with Telegram message IDs and permission request context (schema v4), and
 //! Phase 3.2 adds durable form state (`pending_forms`) plus form pending
-//! actions (schema v5), all with stepwise in-place migrations that preserve
+//! actions (schema v5), Phase 3.4a adds the per-chat selected trusted project
+//! name to `chat_state` (schema v6), all with stepwise in-place migrations that preserve
 //! existing rows. Later phases add the outbox. The store is synchronous and opens database files with
 //! restrictive `0600` permissions on Unix; the daemon creates the parent state
 //! directory with mode `0700`.
@@ -23,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// Kind value for pending actions that offer Queue / Interrupt-and-send choice.
 pub const PENDING_ACTION_KIND_BUSY_CHOICE: &str = "busy_choice";
@@ -148,6 +149,10 @@ CREATE INDEX pending_forms_session
 
 CREATE INDEX pending_forms_expires_at
     ON pending_forms(expires_at);
+";
+
+const SCHEMA_V6: &str = r"
+ALTER TABLE chat_state ADD COLUMN project_name TEXT NULL;
 ";
 
 /// Durable SQLite store for GhostLink.
@@ -953,6 +958,11 @@ impl Store {
                     .execute_batch(SCHEMA_V5)
                     .map_err(StoreError::Initialize)?;
             }
+            if version < 6 {
+                transaction
+                    .execute_batch(SCHEMA_V6)
+                    .map_err(StoreError::Initialize)?;
+            }
             transaction
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(StoreError::Initialize)?;
@@ -1163,6 +1173,83 @@ impl Store {
             )
             .map_err(StoreError::Write)?;
         Ok(changed == 1)
+    }
+
+    /// Returns the explicitly selected trusted project name for a chat, if set.
+    ///
+    /// Returns `Ok(None)` when the chat has no row or `project_name` is
+    /// `NULL`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the query fails.
+    pub fn get_project(&self, chat_id: i64) -> Result<Option<String>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT project_name FROM chat_state
+                 WHERE chat_id = ?1 AND project_name IS NOT NULL",
+                [chat_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(StoreError::Read)
+    }
+
+    /// Stores or replaces the selected trusted project name for a chat.
+    ///
+    /// This preserves any existing session mapping for the chat. Project names
+    /// are bounded and must not contain whitespace or control characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a blank, overlong, or
+    /// whitespace/control-containing project name, or [`StoreError`] if the
+    /// upsert fails.
+    pub fn set_project(&self, chat_id: i64, project_name: &str) -> Result<(), StoreError> {
+        validate_project_name(project_name)?;
+        let updated_at = unix_now();
+        self.conn
+            .execute(
+                "INSERT INTO chat_state (chat_id, project_name, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(chat_id) DO UPDATE SET
+                     project_name = excluded.project_name,
+                     updated_at = excluded.updated_at",
+                params![chat_id, project_name, updated_at],
+            )
+            .map_err(StoreError::Write)?;
+        Ok(())
+    }
+
+    /// Stores the selected trusted project name and clears the session mapping
+    /// for a chat in one atomic statement.
+    ///
+    /// Used when switching projects so the next `/new` or prompt creates a
+    /// session in the newly selected trusted project.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for an invalid project name, or
+    /// [`StoreError`] if the upsert fails.
+    pub fn set_project_and_clear_session(
+        &self,
+        chat_id: i64,
+        project_name: &str,
+    ) -> Result<(), StoreError> {
+        validate_project_name(project_name)?;
+        let updated_at = unix_now();
+        self.conn
+            .execute(
+                "INSERT INTO chat_state (chat_id, project_name, session_id, updated_at)
+                 VALUES (?1, ?2, NULL, ?3)
+                 ON CONFLICT(chat_id) DO UPDATE SET
+                     project_name = excluded.project_name,
+                     session_id = NULL,
+                     updated_at = excluded.updated_at",
+                params![chat_id, project_name, updated_at],
+            )
+            .map_err(StoreError::Write)?;
+        Ok(())
     }
 
     /// Returns the active run (`running` or `awaiting_input`) for a session.
@@ -3654,6 +3741,24 @@ impl RawQueuedPromptRow {
             created_at: self.created_at,
         })
     }
+}
+
+fn validate_project_name(project_name: &str) -> Result<(), StoreError> {
+    if project_name.trim().is_empty() {
+        return Err(StoreError::InvalidInput("project name must not be empty"));
+    }
+    if project_name.chars().count() > 64 {
+        return Err(StoreError::InvalidInput("project name is too long"));
+    }
+    if project_name
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(StoreError::InvalidInput(
+            "project name must not contain whitespace or control characters",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_session_id(session_id: &str) -> Result<(), StoreError> {

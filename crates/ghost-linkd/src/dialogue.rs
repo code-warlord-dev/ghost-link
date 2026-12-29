@@ -12,19 +12,20 @@
 //! `.await`, so the Telegram polling loop and the OpenCode event loop can run
 //! concurrently on the same runtime without blocking each other.
 
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ghost_link_core::{
-    AcceptedCallback, AcceptedUpdate, CallbackAction, Command, PermissionDecisionChoice, RunStatus,
+    AcceptedCallback, AcceptedUpdate, CallbackAction, Command, CommandError, CommandKind,
+    CommandParse, PermissionDecisionChoice, RunStatus, is_valid_session_id,
 };
 use ghost_link_opencode::{
     CreateSessionRequest, Delivery, FormInfo, OpencodeClient, OpencodeError, PermissionDecision,
-    PermissionRequest, PromptRequest, ServerEvent, SessionLocation, SessionMessage, assistant_text,
-    decode_form_cancelled, decode_form_created, decode_form_replied, decode_permission_asked,
-    decode_permission_replied,
+    PermissionRequest, PromptRequest, ServerEvent, Session, SessionLocation, SessionMessage,
+    assistant_text, decode_form_cancelled, decode_form_created, decode_form_replied,
+    decode_permission_asked, decode_permission_replied,
 };
 use ghost_link_store::{
     ClaimedForm, FormCancelOutcome, FormInvalidation, FormOptionOutcome, FormTextOutcome,
@@ -187,10 +188,69 @@ pub const FORM_OPTION_ONLY_REMINDER: &str =
 pub const FORM_SUBMITTING_RECONCILE_NOTICE: &str =
     "A form answer could not be confirmed after restart; it was not resubmitted automatically.";
 
+/// Maximum number of recent root sessions requested by `/sessions`.
+pub const SESSION_LIST_LIMIT: u32 = 10;
+/// Maximum characters of an OpenCode session title shown in Telegram replies.
+pub const SESSION_TITLE_MAX_CHARS: usize = 80;
+/// Heading for the `/projects` reply.
+pub const PROJECTS_HEADER: &str = "Trusted projects:";
+/// Reply when no trusted projects are configured.
+pub const NO_PROJECTS_REPLY: &str = "No trusted projects are configured.";
+/// Reply when `/project` names a project not present in trusted configuration.
+pub const PROJECT_UNKNOWN_REPLY: &str = "Unknown project. Use /projects to list trusted projects.";
+/// Reply when `/project` receives a malformed or path-like argument.
+pub const PROJECT_INVALID_ARGUMENT_REPLY: &str =
+    "Invalid project name. Use /projects to list trusted projects.";
+/// Usage reply for `/project` without a valid single argument.
+pub const PROJECT_USAGE_REPLY: &str =
+    "Usage: /project <name>. Use /projects to list trusted projects.";
+/// Reply when `/project` is requested while the current session has an active run.
+pub const PROJECT_BLOCKED_ACTIVE_RUN_REPLY: &str =
+    "A run is active for the current session. Cancel it with /cancel before switching projects.";
+/// Reply prefix when `/project` selects a different trusted project.
+pub const PROJECT_SELECTED_PREFIX: &str = "Project selected: ";
+/// Reply prefix when `/project` names the already selected project.
+pub const PROJECT_ALREADY_SELECTED_PREFIX: &str = "Project already selected: ";
+/// Reply when `/sessions` cannot list sessions from OpenCode.
+pub const SESSIONS_ERROR_REPLY: &str =
+    "Could not load sessions from OpenCode. Please try again later.";
+/// Reply prefix when `/sessions` finds no sessions for the current project.
+pub const NO_SESSIONS_PREFIX: &str = "No sessions found for project ";
+/// Reply prefix when a session list is rendered.
+pub const SESSIONS_HEADER_PREFIX: &str = "Sessions in project ";
+/// Usage reply for `/resume` without a valid single argument.
+pub const RESUME_USAGE_REPLY: &str = "Usage: /resume <session-id>. Use /sessions to list sessions.";
+/// Reply when `/resume` receives an invalid session ID.
+pub const RESUME_INVALID_ARGUMENT_REPLY: &str =
+    "Invalid session ID. Use /sessions to list sessions.";
+/// Reply when `/resume` is requested while the current session has an active run.
+pub const RESUME_BLOCKED_ACTIVE_RUN_REPLY: &str = "A run is active for the current session. Cancel it with /cancel before resuming another session.";
+/// Reply when `/resume` target does not exist in OpenCode.
+pub const RESUME_SESSION_NOT_FOUND_REPLY: &str =
+    "That session was not found in OpenCode. Use /sessions to list sessions.";
+/// Reply when `/resume` cannot load the target session.
+pub const RESUME_SESSION_FAILED_REPLY: &str =
+    "Could not load that session from OpenCode. Please try again later.";
+/// Reply when `/resume` target belongs to a different project or has no location.
+pub const RESUME_WRONG_PROJECT_REPLY: &str = "That session does not belong to the current project. Use /sessions to list sessions for this project.";
+/// Reply when `/resume` target currently has an active run in OpenCode.
+pub const RESUME_SESSION_ACTIVE_REPLY: &str =
+    "That session has an active run in OpenCode. Wait for it to finish or cancel it first.";
+/// Reply when `/resume` cannot verify whether the target session is idle.
+pub const RESUME_ACTIVE_CHECK_FAILED_REPLY: &str =
+    "Could not verify whether that session is idle in OpenCode. Please try again later.";
+/// Reply prefix when a session is resumed.
+pub const RESUMED_SESSION_PREFIX: &str = "Resumed session ";
+/// Reply for an unknown slash command.
+pub const UNKNOWN_COMMAND_REPLY: &str = "Unknown command. Use /help to see available commands.";
+/// Reply when a no-argument command receives extra tokens.
+pub const UNEXPECTED_ARGUMENTS_REPLY: &str =
+    "This command does not take arguments. Use /help to see available commands.";
+
 /// Static greeting for `/start`.
 pub const START_REPLY: &str = "GhostLink is running. Use /help to see available commands.";
 /// Static help text for `/help`.
-pub const HELP_REPLY: &str = "/start — show greeting\n/help — show this help\n/new — start a new OpenCode session\n/status — show GhostLink status\n/cancel — interrupt the active run (/stop alias)\nSend any text to prompt the current session or answer a free-text form question; use option buttons or Cancel on form questions.";
+pub const HELP_REPLY: &str = "/start — show greeting\n/help — show this help\n/projects — list trusted projects\n/project <name> — select a trusted project\n/new — start a new OpenCode session in the current project\n/sessions — list sessions in the current project\n/resume <session-id> — resume a session from the current project\n/status — show GhostLink status\n/cancel — interrupt the active run (/stop alias)\nSend any text to prompt the current session or answer a free-text form question; use option buttons or Cancel on form questions.";
 /// Confirmation after `/new` creates and stores a session.
 pub const NEW_SESSION_REPLY: &str = "New OpenCode session created.";
 /// Reply when `/new` is requested while the current session has an active run.
@@ -279,7 +339,7 @@ pub struct Dialogue {
     telegram: Arc<TelegramClient>,
     opencode: Arc<OpencodeClient>,
     store: Arc<Mutex<Store>>,
-    default_project: PathBuf,
+    projects: BTreeMap<String, PathBuf>,
     confirmation_ttl_secs: i64,
     in_flight_prompts: Mutex<HashSet<String>>,
     queue_start_lock: Mutex<()>,
@@ -291,21 +351,22 @@ pub struct Dialogue {
 impl Dialogue {
     /// Creates dialogue state around the shared adapters and store.
     ///
-    /// `default_project` is the trusted project directory used for `/new`
-    /// until project selection commands exist. `confirmation_ttl_secs` is the
-    /// lifetime of busy-session pending actions (and later confirmations).
+    /// `projects` is the trusted configuration map of project names to
+    /// absolute directories. Only these names can be selected and only their
+    /// paths are ever passed to OpenCode. `confirmation_ttl_secs` is the
+    /// lifetime of busy-session pending actions (and confirmations).
     pub fn new(
         telegram: Arc<TelegramClient>,
         opencode: Arc<OpencodeClient>,
         store: Arc<Mutex<Store>>,
-        default_project: PathBuf,
+        projects: BTreeMap<String, PathBuf>,
         confirmation_ttl_secs: u64,
     ) -> Self {
         Self {
             telegram,
             opencode,
             store,
-            default_project,
+            projects,
             confirmation_ttl_secs: i64::try_from(confirmation_ttl_secs).unwrap_or(i64::MAX),
             in_flight_prompts: Mutex::new(HashSet::new()),
             queue_start_lock: Mutex::new(()),
@@ -333,13 +394,22 @@ impl Dialogue {
         accepted: &AcceptedUpdate,
     ) -> Result<(), RuntimeError> {
         let chat_id = accepted.chat_id();
-        match accepted.command() {
-            Some(Command::Start) => self.reply(chat_id, START_REPLY).await,
-            Some(Command::Help) => self.reply(chat_id, HELP_REPLY).await,
-            Some(Command::New) => self.handle_new(chat_id).await,
-            Some(Command::Status) => self.handle_status(chat_id).await,
-            Some(Command::Cancel) => self.handle_cancel(chat_id).await,
-            None => self.handle_plain_text(accepted).await,
+        match accepted.command_parse() {
+            CommandParse::Command(Command::Start) => self.reply(chat_id, START_REPLY).await,
+            CommandParse::Command(Command::Help) => self.reply(chat_id, HELP_REPLY).await,
+            CommandParse::Command(Command::New) => self.handle_new(chat_id).await,
+            CommandParse::Command(Command::Projects) => self.handle_projects(chat_id).await,
+            CommandParse::Command(Command::Project(name)) => {
+                self.handle_project(chat_id, &name).await
+            }
+            CommandParse::Command(Command::Status) => self.handle_status(chat_id).await,
+            CommandParse::Command(Command::Sessions) => self.handle_sessions(chat_id).await,
+            CommandParse::Command(Command::Resume(session_id)) => {
+                self.handle_resume(chat_id, &session_id).await
+            }
+            CommandParse::Command(Command::Cancel) => self.handle_cancel(chat_id).await,
+            CommandParse::Invalid(error) => self.reply(chat_id, command_error_reply(error)).await,
+            CommandParse::PlainText => self.handle_plain_text(accepted).await,
         }
     }
 
@@ -454,60 +524,319 @@ impl Dialogue {
         }
     }
 
-    /// Creates a new OpenCode session with a client-generated ID and stores
-    /// the chat mapping. Returns `Ok(None)` when OpenCode fails or returns an
-    /// unusable ID; the failure is logged without secrets.
+    /// Resolves the current trusted project (name, path) for a chat.
+    ///
+    /// A stored project name is used only when it still exists in trusted
+    /// configuration. A stored name removed from configuration is repaired to
+    /// the deterministic first sorted trusted project; its session mapping is
+    /// cleared unless that session still has an active run.
+    fn current_project(&self, chat_id: i64) -> Result<Option<(String, PathBuf)>, StoreError> {
+        let Some(default_name) = self.projects.keys().next().cloned() else {
+            return Ok(None);
+        };
+        let name = {
+            let store = lock_store(&self.store);
+            match store.get_project(chat_id)? {
+                Some(stored) if self.projects.contains_key(&stored) => stored,
+                Some(_) => {
+                    tracing::info!(
+                        chat_id,
+                        "stored project is no longer trusted; falling back to default"
+                    );
+                    let session_active = match store.get_session(chat_id)? {
+                        Some(session) => store.active_run(&session)?.is_some(),
+                        None => false,
+                    };
+                    if session_active {
+                        store.set_project(chat_id, &default_name)?;
+                    } else {
+                        store.set_project_and_clear_session(chat_id, &default_name)?;
+                    }
+                    default_name.clone()
+                }
+                None => default_name.clone(),
+            }
+        };
+        Ok(self.projects.get(&name).cloned().map(|path| (name, path)))
+    }
+
+    async fn handle_projects(&self, chat_id: i64) -> Result<(), RuntimeError> {
+        let Some((current, _)) = self.current_project(chat_id)? else {
+            return self.reply(chat_id, NO_PROJECTS_REPLY).await;
+        };
+        let mut lines = vec![PROJECTS_HEADER.to_owned()];
+        for name in self.projects.keys() {
+            if name == &current {
+                lines.push(format!("- {name} (current)"));
+            } else {
+                lines.push(format!("- {name}"));
+            }
+        }
+        self.reply(chat_id, &lines.join("\n")).await
+    }
+
+    async fn handle_project(&self, chat_id: i64, name: &str) -> Result<(), RuntimeError> {
+        let active = {
+            let store = lock_store(&self.store);
+            match store.get_session(chat_id)? {
+                Some(session) => store.active_run(&session)?.is_some(),
+                None => false,
+            }
+        };
+        if active {
+            return self.reply(chat_id, PROJECT_BLOCKED_ACTIVE_RUN_REPLY).await;
+        }
+        let Some((current, _)) = self.current_project(chat_id)? else {
+            return self.reply(chat_id, NO_PROJECTS_REPLY).await;
+        };
+        if !self.projects.contains_key(name) {
+            return self.reply(chat_id, PROJECT_UNKNOWN_REPLY).await;
+        }
+        if name == current {
+            return self
+                .reply(
+                    chat_id,
+                    &format!("{PROJECT_ALREADY_SELECTED_PREFIX}{name}."),
+                )
+                .await;
+        }
+        {
+            let store = lock_store(&self.store);
+            store.set_project_and_clear_session(chat_id, name)?;
+        }
+        tracing::info!(chat_id, "selected trusted project changed");
+        let reply = format!(
+            "{PROJECT_SELECTED_PREFIX}{name}. The current session was cleared; use /new or send a message to start a session in this project."
+        );
+        self.reply(chat_id, &reply).await
+    }
+
+    async fn handle_sessions(&self, chat_id: i64) -> Result<(), RuntimeError> {
+        let Some((project_name, project_path)) = self.current_project(chat_id)? else {
+            return self.reply(chat_id, NO_PROJECTS_REPLY).await;
+        };
+        let sessions = match self
+            .opencode
+            .list_sessions(&project_path, SESSION_LIST_LIMIT)
+            .await
+        {
+            Ok(sessions) => sessions,
+            Err(_) => {
+                tracing::warn!(chat_id, "OpenCode session listing failed");
+                return self.reply(chat_id, SESSIONS_ERROR_REPLY).await;
+            }
+        };
+        let current_session = { lock_store(&self.store).get_session(chat_id)? };
+        let mut lines = Vec::new();
+        for session in sessions.into_iter().take(SESSION_LIST_LIMIT as usize) {
+            if !is_valid_session_id(&session.id)
+                || !session_in_list_for_project(&session, &project_path)
+            {
+                continue;
+            }
+            let title = sanitize_session_title(session.title.as_deref());
+            let mut line = format!("- {} — {}", session.id, title);
+            if current_session.as_deref() == Some(session.id.as_str()) {
+                line.push_str(" (current)");
+            }
+            lines.push(line);
+        }
+        if lines.is_empty() {
+            let reply = format!("{NO_SESSIONS_PREFIX}{project_name}. Use /new to create one.");
+            return self.reply(chat_id, &reply).await;
+        }
+        let text = format!(
+            "{SESSIONS_HEADER_PREFIX}{project_name}:\n{}",
+            lines.join("\n")
+        );
+        self.reply(chat_id, &text).await
+    }
+
+    async fn handle_resume(&self, chat_id: i64, session_id: &str) -> Result<(), RuntimeError> {
+        if !is_valid_session_id(session_id) {
+            return self.reply(chat_id, RESUME_INVALID_ARGUMENT_REPLY).await;
+        }
+        let active = {
+            let store = lock_store(&self.store);
+            match store.get_session(chat_id)? {
+                Some(session) => store.active_run(&session)?.is_some(),
+                None => false,
+            }
+        };
+        if active {
+            return self.reply(chat_id, RESUME_BLOCKED_ACTIVE_RUN_REPLY).await;
+        }
+        let Some((_project_name, project_path)) = self.current_project(chat_id)? else {
+            return self.reply(chat_id, NO_PROJECTS_REPLY).await;
+        };
+        let session = match self.opencode.get_session(session_id).await {
+            Ok(session) => session,
+            Err(OpencodeError::Api { status: 404, .. }) => {
+                tracing::info!(chat_id, "resume target session not found");
+                return self.reply(chat_id, RESUME_SESSION_NOT_FOUND_REPLY).await;
+            }
+            Err(_) => {
+                tracing::warn!(chat_id, "OpenCode session lookup failed during resume");
+                return self.reply(chat_id, RESUME_SESSION_FAILED_REPLY).await;
+            }
+        };
+        if !session_matches_project(&session, &project_path) {
+            tracing::info!(chat_id, "resume target rejected: project mismatch");
+            return self.reply(chat_id, RESUME_WRONG_PROJECT_REPLY).await;
+        }
+        let active_sessions = match self.opencode.active_sessions().await {
+            Ok(sessions) => sessions,
+            Err(_) => {
+                tracing::warn!(
+                    chat_id,
+                    "OpenCode active-session check failed during resume"
+                );
+                return self.reply(chat_id, RESUME_ACTIVE_CHECK_FAILED_REPLY).await;
+            }
+        };
+        if active_sessions.iter().any(|id| id == session_id) {
+            return self.reply(chat_id, RESUME_SESSION_ACTIVE_REPLY).await;
+        }
+        let local_active = {
+            let store = lock_store(&self.store);
+            if store.active_run(session_id)?.is_some() {
+                true
+            } else {
+                store.set_session(chat_id, session_id)?;
+                false
+            }
+        };
+        if local_active {
+            return self.reply(chat_id, RESUME_SESSION_ACTIVE_REPLY).await;
+        }
+        let title = sanitize_session_title(session.title.as_deref());
+        let reply = if title == UNTITLED_SESSION_TITLE {
+            format!("{RESUMED_SESSION_PREFIX}{session_id}.")
+        } else {
+            format!("{RESUMED_SESSION_PREFIX}{session_id} ({title}).")
+        };
+        tracing::info!(chat_id, "session resumed from current trusted project");
+        self.reply(chat_id, &reply).await
+    }
+
+    /// Creates a new OpenCode session with a client-generated ID in the
+    /// selected trusted project and stores the chat mapping. Returns `Ok(None)`
+    /// when OpenCode fails or returns an unusable ID; failures are logged
+    /// without paths, titles, or secrets.
     async fn ensure_new_session(&self, chat_id: i64) -> Result<Option<String>, StoreError> {
+        let Some((project_name, project_path)) = self.current_project(chat_id)? else {
+            tracing::warn!(
+                chat_id,
+                "no trusted project configured for session creation"
+            );
+            return Ok(None);
+        };
+        {
+            let store = lock_store(&self.store);
+            if store.get_project(chat_id)?.as_deref() != Some(project_name.as_str()) {
+                store.set_project(chat_id, &project_name)?;
+            }
+        }
         let session_id = format!("ses_{}", Uuid::new_v4().simple());
         let request = CreateSessionRequest {
             id: Some(session_id),
             location: SessionLocation {
-                directory: self.default_project.clone(),
+                directory: project_path.clone(),
             },
             title: Some("GhostLink".to_owned()),
         };
         let created = match self.opencode.create_session(&request).await {
             Ok(session) => session,
-            Err(error) => {
-                tracing::warn!(chat_id, error = %error, "OpenCode session creation failed");
+            Err(_) => {
+                tracing::warn!(chat_id, "OpenCode session creation failed");
                 return Ok(None);
             }
         };
-        if created.id.trim().is_empty() {
-            tracing::warn!(chat_id, "OpenCode returned a session with an empty id");
+        if !is_valid_session_id(&created.id) {
+            tracing::warn!(chat_id, "OpenCode returned an unusable session id");
             return Ok(None);
         }
-        match lock_store(&self.store).set_session(chat_id, &created.id) {
-            Ok(()) => Ok(Some(created.id)),
-            Err(StoreError::InvalidInput(_)) => {
-                tracing::warn!(chat_id, "OpenCode returned an invalid session id");
-                Ok(None)
-            }
-            Err(error) => Err(error),
+        if let Some(location) = &created.location
+            && location.directory.as_os_str() != project_path.as_os_str()
+        {
+            tracing::warn!(
+                chat_id,
+                "OpenCode returned a session in an unexpected location"
+            );
+            return Ok(None);
         }
+        lock_store(&self.store).set_session(chat_id, &created.id)?;
+        Ok(Some(created.id))
     }
 
     async fn handle_status(&self, chat_id: i64) -> Result<(), RuntimeError> {
         let health = self.opencode.health().await;
-        let active_status = {
-            let store = lock_store(&self.store);
-            match store.get_session(chat_id)? {
-                Some(session) => store.active_run(&session)?.map(|run| run.status),
-                None => None,
-            }
-        };
         let backend_line = match health {
             Ok(info) => format!("OpenCode: connected (version {})", info.version),
-            Err(error) => {
-                tracing::debug!(chat_id, error = %error, "OpenCode health check failed");
+            Err(_) => {
+                tracing::debug!(chat_id, "OpenCode health check failed");
                 "OpenCode: unavailable".to_owned()
             }
         };
-        let run_line = match active_status {
-            Some(status) => format!("Active run: {}", status_label(status)),
-            None => "Active run: none".to_owned(),
+        let project_line = match self.current_project(chat_id) {
+            Ok(Some((name, _))) => format!("Project: {name}"),
+            Ok(None) => "Project: none".to_owned(),
+            Err(_) => {
+                tracing::warn!(chat_id, "status project lookup failed");
+                "Project: unavailable".to_owned()
+            }
         };
-        let text = format!("GhostLink is running.\n{backend_line}\n{run_line}");
+        let snapshot = {
+            let store = lock_store(&self.store);
+            (|| -> Result<(Option<String>, Option<RunStatus>, usize, usize), StoreError> {
+                let session = store.get_session(chat_id)?;
+                let active = match session.as_deref() {
+                    Some(session_id) => store.active_run(session_id)?.map(|run| run.status),
+                    None => None,
+                };
+                let permissions = store
+                    .list_unconsumed_permission_actions()?
+                    .into_iter()
+                    .filter(|action| action.chat_id == chat_id)
+                    .count();
+                let forms = store
+                    .list_active_forms()?
+                    .into_iter()
+                    .filter(|form| form.chat_id == chat_id)
+                    .count();
+                Ok((session, active, permissions, forms))
+            })()
+        };
+        let (session_line, run_line, confirmations_line, forms_line) = match snapshot {
+            Ok((session, active, permissions, forms)) => {
+                let session_line = match session {
+                    Some(session_id) => format!("Session: {session_id}"),
+                    None => "Session: none".to_owned(),
+                };
+                let run_line = match active {
+                    Some(status) => format!("Active run: {}", status_label(status)),
+                    None => "Active run: none".to_owned(),
+                };
+                (
+                    session_line,
+                    run_line,
+                    format!("Pending confirmations: {permissions}"),
+                    format!("Pending forms: {forms}"),
+                )
+            }
+            Err(_) => {
+                tracing::warn!(chat_id, "status store lookup failed");
+                (
+                    "Session: unavailable".to_owned(),
+                    "Active run: unavailable".to_owned(),
+                    "Pending confirmations: unavailable".to_owned(),
+                    "Pending forms: unavailable".to_owned(),
+                )
+            }
+        };
+        let text = format!(
+            "GhostLink is running.\n{backend_line}\n{project_line}\n{session_line}\n{run_line}\n{confirmations_line}\n{forms_line}"
+        );
         self.reply(chat_id, &text).await
     }
 
@@ -4061,6 +4390,68 @@ pub fn split_message(text: &str, max_chars: usize) -> Vec<String> {
         remaining = &remaining[split_at..];
     }
     chunks
+}
+
+/// Placeholder title for a session without a usable title.
+const UNTITLED_SESSION_TITLE: &str = "(untitled)";
+
+fn command_error_reply(error: CommandError) -> &'static str {
+    match error {
+        CommandError::UnknownCommand => UNKNOWN_COMMAND_REPLY,
+        CommandError::UnexpectedArguments(CommandKind::Project)
+        | CommandError::MissingArgument(CommandKind::Project) => PROJECT_USAGE_REPLY,
+        CommandError::InvalidArgument(CommandKind::Project) => PROJECT_INVALID_ARGUMENT_REPLY,
+        CommandError::UnexpectedArguments(CommandKind::Resume)
+        | CommandError::MissingArgument(CommandKind::Resume) => RESUME_USAGE_REPLY,
+        CommandError::InvalidArgument(CommandKind::Resume) => RESUME_INVALID_ARGUMENT_REPLY,
+        CommandError::UnexpectedArguments(_) => UNEXPECTED_ARGUMENTS_REPLY,
+        CommandError::MissingArgument(_) | CommandError::InvalidArgument(_) => {
+            UNKNOWN_COMMAND_REPLY
+        }
+    }
+}
+
+fn session_matches_project(session: &Session, project_path: &Path) -> bool {
+    session
+        .location
+        .as_ref()
+        .is_some_and(|location| location.directory.as_os_str() == project_path.as_os_str())
+}
+
+fn session_in_list_for_project(session: &Session, project_path: &Path) -> bool {
+    match &session.location {
+        Some(location) => location.directory.as_os_str() == project_path.as_os_str(),
+        // The list query is already directory-filtered by OpenCode; a missing
+        // location is shown in the list but never accepted by /resume.
+        None => true,
+    }
+}
+
+fn sanitize_session_title(title: Option<&str>) -> String {
+    let Some(raw) = title else {
+        return UNTITLED_SESSION_TITLE.to_owned();
+    };
+    let cleaned: String = raw
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return UNTITLED_SESSION_TITLE.to_owned();
+    }
+    if collapsed.chars().count() <= SESSION_TITLE_MAX_CHARS {
+        return collapsed;
+    }
+    let mut truncated: String = collapsed.chars().take(SESSION_TITLE_MAX_CHARS).collect();
+    truncated = truncated.trim_end().to_owned();
+    truncated.push('…');
+    truncated
 }
 
 fn unix_now() -> i64 {

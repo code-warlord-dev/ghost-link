@@ -553,6 +553,9 @@ struct OpencodeMockState {
     health_status: u16,
     health_body: Value,
     session_create_error: Option<u16>,
+    session_list_error: Option<u16>,
+    session_get_error: Option<u16>,
+    sessions: Vec<Value>,
     prompt_error: Option<u16>,
     interrupt_error: Option<u16>,
     permission_reply_error: Option<u16>,
@@ -599,6 +602,9 @@ impl MockOpencode {
                 "capabilities": {}
             }),
             session_create_error: None,
+            session_list_error: None,
+            session_get_error: None,
+            sessions: Vec::new(),
             prompt_error: None,
             interrupt_error: None,
             permission_reply_error: None,
@@ -657,6 +663,56 @@ impl MockOpencode {
     /// Restores successful `POST /api/session`.
     pub fn allow_session_create(&self) {
         lock(&self.state).session_create_error = None;
+    }
+
+    /// Replaces sessions returned by `GET /api/session` and `GET /api/session/{id}`.
+    pub fn set_sessions(&self, sessions: &[Value]) {
+        lock(&self.state).sessions = sessions.to_vec();
+    }
+
+    /// Inserts or replaces a session returned by `GET /api/session` and
+    /// `GET /api/session/{id}`.
+    pub fn put_session(&self, session: Value) {
+        let mut state = lock(&self.state);
+        let id = session.get("id").cloned().unwrap_or(Value::Null);
+        state
+            .sessions
+            .retain(|existing| existing.get("id") != Some(&id));
+        state.sessions.insert(0, session);
+    }
+
+    /// Makes `GET /api/session` fail with an HTTP error.
+    pub fn fail_session_list(&self, status: u16) {
+        lock(&self.state).session_list_error = Some(status);
+    }
+
+    /// Restores successful `GET /api/session`.
+    pub fn allow_session_list(&self) {
+        lock(&self.state).session_list_error = None;
+    }
+
+    /// Makes `GET /api/session/{id}` fail with an HTTP error.
+    pub fn fail_session_get(&self, status: u16) {
+        lock(&self.state).session_get_error = Some(status);
+    }
+
+    /// Restores successful `GET /api/session/{id}`.
+    pub fn allow_session_get(&self) {
+        lock(&self.state).session_get_error = None;
+    }
+
+    /// Returns all session list requests.
+    pub fn session_list_requests(&self) -> Vec<MockRequest> {
+        self.requests_matching("GET", |path| path == "/api/session")
+    }
+
+    /// Returns all single-session GET requests.
+    pub fn session_get_requests(&self) -> Vec<MockRequest> {
+        self.requests_matching("GET", |path| {
+            path.starts_with("/api/session/")
+                && path != "/api/session/active"
+                && !path.ends_with("/message")
+        })
     }
 
     /// Makes `POST /api/session/{id}/prompt` fail with an HTTP error.
@@ -881,6 +937,11 @@ async fn handle_opencode(mut stream: TcpStream, state: Arc<Mutex<OpencodeMockSta
                                 "time": { "created": 1, "updated": 1 }
                             }
                         });
+                        let session = response["data"].clone();
+                        state
+                            .sessions
+                            .retain(|existing| existing.get("id") != session.get("id"));
+                        state.sessions.insert(0, session);
                         (200, "application/json", response.to_string().into_bytes())
                     }
                 }
@@ -1010,6 +1071,26 @@ async fn handle_opencode(mut stream: TcpStream, state: Arc<Mutex<OpencodeMockSta
                         (200, "application/json", response.to_string().into_bytes())
                     }
                 }
+                ("GET", ["api", "session"]) => {
+                    if let Some(status) = state.session_list_error {
+                        (
+                            status,
+                            "application/json",
+                            json!({
+                                "_tag": "InternalError",
+                                "message": "session list failed"
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    } else {
+                        let response = json!({
+                            "data": state.sessions,
+                            "cursor": { "previous": null, "next": null }
+                        });
+                        (200, "application/json", response.to_string().into_bytes())
+                    }
+                }
                 ("GET", ["api", "session", "active"]) => {
                     if let Some(status) = state.active_error {
                         (
@@ -1029,6 +1110,37 @@ async fn handle_opencode(mut stream: TcpStream, state: Arc<Mutex<OpencodeMockSta
                         }
                         let response = json!({ "data": Value::Object(data) });
                         (200, "application/json", response.to_string().into_bytes())
+                    }
+                }
+                ("GET", ["api", "session", session_id]) => {
+                    let session_id = *session_id;
+                    if let Some(status) = state.session_get_error {
+                        (
+                            status,
+                            "application/json",
+                            json!({
+                                "_tag": "InternalError",
+                                "message": "session lookup failed"
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    } else if let Some(session) = state.sessions.iter().find(|session| {
+                        session.get("id").and_then(Value::as_str) == Some(session_id)
+                    }) {
+                        let response = json!({ "data": session });
+                        (200, "application/json", response.to_string().into_bytes())
+                    } else {
+                        (
+                            404,
+                            "application/json",
+                            json!({
+                                "_tag": "SessionNotFoundError",
+                                "message": "session not found"
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
                     }
                 }
                 ("GET", ["api", "session", session_id, "message"]) => {

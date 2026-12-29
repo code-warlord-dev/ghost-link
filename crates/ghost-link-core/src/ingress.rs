@@ -129,9 +129,27 @@ impl AcceptedUpdate {
         self.message_date
     }
 
-    /// Parses a Phase 2.1 command from the admitted message text.
+    /// Parses a supported slash command from the admitted message text.
+    ///
+    /// Returns `None` for malformed, unknown, or plain-text input. Use
+    /// [`Self::command_parse`] when the caller must distinguish an invalid
+    /// command from ordinary plain text.
     pub fn command(&self) -> Option<Command> {
-        self.text().and_then(parse_command)
+        match self.command_parse() {
+            CommandParse::Command(command) => Some(command),
+            CommandParse::Invalid(_) | CommandParse::PlainText => None,
+        }
+    }
+
+    /// Parses admitted message text into a command, an invalid command, or
+    /// plain text.
+    ///
+    /// This never returns raw message text in errors.
+    pub fn command_parse(&self) -> CommandParse {
+        match self.text() {
+            Some(text) => parse_command_input(text),
+            None => CommandParse::PlainText,
+        }
     }
 }
 
@@ -585,8 +603,8 @@ pub fn admit_callback(query: &CallbackQueryUpdate, allowed_user_ids: &[u64]) -> 
     })
 }
 
-/// Commands supported in Phase 2.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Commands supported by the dialogue handler.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Command {
     /// `/start`
     Start,
@@ -594,29 +612,168 @@ pub enum Command {
     Help,
     /// `/new`
     New,
+    /// `/projects`
+    Projects,
+    /// `/project <name>` with a syntactically valid project-name argument.
+    Project(String),
     /// `/status`
     Status,
+    /// `/sessions`
+    Sessions,
+    /// `/resume <session-id>` with a syntactically valid session ID.
+    Resume(String),
     /// `/cancel` (with `/stop` as an alias)
     Cancel,
 }
 
+impl fmt::Debug for Command {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.argument().is_some() {
+            write!(f, "{}([REDACTED])", self.kind().as_str())
+        } else {
+            f.write_str(self.kind().as_str())
+        }
+    }
+}
+
 impl Command {
-    /// Returns the slash-prefixed command text.
+    /// Returns the canonical slash-prefixed command text.
+    pub const fn as_str(&self) -> &'static str {
+        self.kind().as_str()
+    }
+
+    /// Returns the validated command argument for commands that take one.
+    pub fn argument(&self) -> Option<&str> {
+        match self {
+            Self::Project(name) | Self::Resume(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Returns the argument-free command kind.
+    pub const fn kind(&self) -> CommandKind {
+        match self {
+            Self::Start => CommandKind::Start,
+            Self::Help => CommandKind::Help,
+            Self::New => CommandKind::New,
+            Self::Projects => CommandKind::Projects,
+            Self::Project(_) => CommandKind::Project,
+            Self::Status => CommandKind::Status,
+            Self::Sessions => CommandKind::Sessions,
+            Self::Resume(_) => CommandKind::Resume,
+            Self::Cancel => CommandKind::Cancel,
+        }
+    }
+}
+
+/// Argument-free command kind used for diagnostics and usage replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandKind {
+    /// `/start`
+    Start,
+    /// `/help`
+    Help,
+    /// `/new`
+    New,
+    /// `/projects`
+    Projects,
+    /// `/project`
+    Project,
+    /// `/status`
+    Status,
+    /// `/sessions`
+    Sessions,
+    /// `/resume`
+    Resume,
+    /// `/cancel` / `/stop`
+    Cancel,
+}
+
+impl CommandKind {
+    /// Returns the canonical slash-prefixed command text.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Start => "/start",
             Self::Help => "/help",
             Self::New => "/new",
+            Self::Projects => "/projects",
+            Self::Project => "/project",
             Self::Status => "/status",
+            Self::Sessions => "/sessions",
+            Self::Resume => "/resume",
             Self::Cancel => "/cancel",
         }
     }
 }
 
+/// Reason command-like text could not be parsed into a valid [`Command`].
+///
+/// Errors never carry raw arguments or message text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandError {
+    /// The command token is not a supported lowercase command.
+    UnknownCommand,
+    /// A no-argument command or a one-argument command received extra tokens.
+    UnexpectedArguments(CommandKind),
+    /// A command that requires an argument received none.
+    MissingArgument(CommandKind),
+    /// A command argument failed syntax validation.
+    InvalidArgument(CommandKind),
+}
+
+/// Result of parsing admitted message text as a command or plain text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandParse {
+    /// A valid supported command with optional validated argument.
+    Command(Command),
+    /// The message is command-like but malformed, unknown, or has invalid arguments.
+    Invalid(CommandError),
+    /// The message is ordinary plain text, not slash-command input.
+    PlainText,
+}
+
+/// Maximum accepted `/resume` session-ID length in characters.
+pub const MAX_SESSION_ID_CHARS: usize = 128;
+
+/// Maximum accepted `/project` project-name argument length in characters.
+pub const MAX_PROJECT_ARG_CHARS: usize = 64;
+
+/// Returns whether `value` is a syntactically safe session ID.
+///
+/// Safe session IDs are 1-128 ASCII alphanumeric, underscore, or hyphen
+/// characters. They are safe as a single URL path segment and never contain
+/// path separators or dots.
+pub fn is_valid_session_id(value: &str) -> bool {
+    let length = value.len();
+    (1..=MAX_SESSION_ID_CHARS).contains(&length)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// Returns whether `value` is a syntactically acceptable `/project` argument.
+///
+/// Project names are 1-64 non-whitespace characters and must not look like a
+/// filesystem path or traversal sequence. Trusted configuration lookup happens
+/// separately; this check only rejects malformed input before lookup.
+pub fn is_valid_project_name_arg(value: &str) -> bool {
+    let length = value.chars().count();
+    if !(1..=MAX_PROJECT_ARG_CHARS).contains(&length) {
+        return false;
+    }
+    if value.starts_with('.') || value.contains("..") {
+        return false;
+    }
+    !value.chars().any(|character| {
+        character.is_whitespace() || character.is_control() || character == '/' || character == '\\'
+    })
+}
+
 /// Parses one of the supported slash commands from message text.
 ///
 /// `/stop` is accepted as an alias for `/cancel` and parses to
-/// [`Command::Cancel`].
+/// [`Command::Cancel`]. `/project` and `/resume` require exactly one validated
+/// argument; all other supported commands are no-argument commands.
 ///
 /// The parser is deliberately strict:
 ///
@@ -625,43 +782,103 @@ impl Command {
 /// - An optional Telegram bot suffix is accepted on the command token, such
 ///   as `/start@ghost_link_bot`; the suffix must be non-empty ASCII
 ///   alphanumeric or underscore characters.
-/// - Any trailing arguments or additional tokens make the input non-command
-///   text for these no-argument commands.
+/// - Trailing arguments make no-argument commands invalid; `/project` and
+///   `/resume` accept exactly one syntactically validated token.
 /// - Unknown commands, plain text, empty input, and prefixes such as
 ///   `/startle` return `None`.
 ///
 /// Callers must only invoke this for updates admitted by [`admit_update`];
 /// [`AcceptedUpdate::command`] enforces that path.
 pub fn parse_command(text: &str) -> Option<Command> {
-    let mut tokens = text.split_whitespace();
-    let token = tokens.next()?;
-    if tokens.next().is_some() {
-        return None;
+    match parse_command_input(text) {
+        CommandParse::Command(command) => Some(command),
+        CommandParse::Invalid(_) | CommandParse::PlainText => None,
     }
+}
 
-    let command = token.strip_prefix('/')?;
-    let name = match command.split_once('@') {
+/// Parses admitted message text into a command, an invalid command, or plain
+/// text with argument-aware validation.
+///
+/// Unlike [`parse_command`], this lets callers reject malformed or unknown
+/// slash commands with a safe reply instead of treating them as prompts. No
+/// raw argument is included in [`CommandError`].
+pub fn parse_command_input(text: &str) -> CommandParse {
+    let mut tokens = text.split_whitespace();
+    let Some(token) = tokens.next() else {
+        return CommandParse::PlainText;
+    };
+    let Some(command_token) = token.strip_prefix('/') else {
+        return CommandParse::PlainText;
+    };
+    let Some(name) = parse_command_name(command_token) else {
+        return CommandParse::Invalid(CommandError::UnknownCommand);
+    };
+
+    match name {
+        "start" => no_argument_command(&mut tokens, Command::Start, CommandKind::Start),
+        "help" => no_argument_command(&mut tokens, Command::Help, CommandKind::Help),
+        "new" => no_argument_command(&mut tokens, Command::New, CommandKind::New),
+        "projects" => no_argument_command(&mut tokens, Command::Projects, CommandKind::Projects),
+        "status" => no_argument_command(&mut tokens, Command::Status, CommandKind::Status),
+        "sessions" => no_argument_command(&mut tokens, Command::Sessions, CommandKind::Sessions),
+        "cancel" | "stop" => no_argument_command(&mut tokens, Command::Cancel, CommandKind::Cancel),
+        "project" => argument_command(
+            &mut tokens,
+            CommandKind::Project,
+            Command::Project,
+            is_valid_project_name_arg,
+        ),
+        "resume" => argument_command(
+            &mut tokens,
+            CommandKind::Resume,
+            Command::Resume,
+            is_valid_session_id,
+        ),
+        _ => CommandParse::Invalid(CommandError::UnknownCommand),
+    }
+}
+
+fn parse_command_name(command: &str) -> Option<&str> {
+    match command.split_once('@') {
         Some((name, bot_name)) => {
             let valid_bot_name = !bot_name.is_empty()
                 && bot_name
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-            if !valid_bot_name {
-                return None;
-            }
-            name
+            if valid_bot_name { Some(name) } else { None }
         }
-        None => command,
-    };
-
-    match name {
-        "start" => Some(Command::Start),
-        "help" => Some(Command::Help),
-        "new" => Some(Command::New),
-        "status" => Some(Command::Status),
-        "cancel" | "stop" => Some(Command::Cancel),
-        _ => None,
+        None => Some(command),
     }
+}
+
+fn no_argument_command(
+    tokens: &mut std::str::SplitWhitespace<'_>,
+    command: Command,
+    kind: CommandKind,
+) -> CommandParse {
+    if tokens.next().is_some() {
+        CommandParse::Invalid(CommandError::UnexpectedArguments(kind))
+    } else {
+        CommandParse::Command(command)
+    }
+}
+
+fn argument_command(
+    tokens: &mut std::str::SplitWhitespace<'_>,
+    kind: CommandKind,
+    build: fn(String) -> Command,
+    validate: fn(&str) -> bool,
+) -> CommandParse {
+    let Some(argument) = tokens.next() else {
+        return CommandParse::Invalid(CommandError::MissingArgument(kind));
+    };
+    if tokens.next().is_some() {
+        return CommandParse::Invalid(CommandError::UnexpectedArguments(kind));
+    }
+    if !validate(argument) {
+        return CommandParse::Invalid(CommandError::InvalidArgument(kind));
+    }
+    CommandParse::Command(build(argument.to_owned()))
 }
 
 #[cfg(test)]
@@ -812,16 +1029,204 @@ mod tests {
             ("/new", Command::New),
             ("/status", Command::Status),
             ("/cancel", Command::Cancel),
+            ("/projects", Command::Projects),
+            ("/sessions", Command::Sessions),
         ] {
             let update = message(Some(ALLOWED_USER), ChatKind::Private, Some(text));
             let accepted = expect_accepted(admit_update(&update, ALLOWED));
 
-            assert_eq!(accepted.command(), Some(expected));
-            assert_eq!(parse_command(text), Some(expected));
             assert_eq!(expected.as_str(), text);
+            assert_eq!(accepted.command(), Some(expected.clone()));
+            assert_eq!(parse_command(text), Some(expected));
         }
         assert_eq!(parse_command("/stop"), Some(Command::Cancel));
         assert_eq!(Command::Cancel.as_str(), "/cancel");
+    }
+
+    #[test]
+    fn parse_command_accepts_validated_arguments_bot_suffix_and_whitespace() {
+        for (text, expected) in [
+            (
+                "/project ghostlink",
+                Command::Project("ghostlink".to_owned()),
+            ),
+            (
+                "  /project@ghost_link_bot  my-project_2 \n",
+                Command::Project("my-project_2".to_owned()),
+            ),
+            ("/project repo.v2", Command::Project("repo.v2".to_owned())),
+            ("/resume ses_abc", Command::Resume("ses_abc".to_owned())),
+            (
+                "\t/resume@my_bot ses-ABC_123\n",
+                Command::Resume("ses-ABC_123".to_owned()),
+            ),
+        ] {
+            assert_eq!(parse_command(text), Some(expected.clone()), "{text:?}");
+            assert_eq!(
+                parse_command_input(text),
+                CommandParse::Command(expected.clone()),
+                "{text:?}"
+            );
+            let update = message(Some(ALLOWED_USER), ChatKind::Private, Some(text));
+            let accepted = expect_accepted(admit_update(&update, ALLOWED));
+            assert_eq!(accepted.command(), Some(expected.clone()));
+            assert_eq!(
+                accepted.command_parse(),
+                CommandParse::Command(expected.clone())
+            );
+            let command = accepted.command().expect("command");
+            assert_eq!(command.kind(), expected.kind());
+            assert_eq!(command.argument(), expected.argument());
+            assert!(!format!("{command:?}").contains(expected.argument().unwrap()));
+        }
+        assert_eq!(
+            Command::Project("ghostlink".to_owned()).as_str(),
+            "/project"
+        );
+        assert_eq!(Command::Resume("ses_abc".to_owned()).as_str(), "/resume");
+        assert_eq!(
+            Command::Resume("ses_abc".to_owned()).argument(),
+            Some("ses_abc")
+        );
+        assert_eq!(Command::Start.argument(), None);
+    }
+
+    #[test]
+    fn parse_command_rejects_missing_extra_and_invalid_arguments_without_echoing_them() {
+        for (text, expected_error) in [
+            (
+                "/project",
+                CommandError::MissingArgument(CommandKind::Project),
+            ),
+            (
+                "/project@ghost_link_bot",
+                CommandError::MissingArgument(CommandKind::Project),
+            ),
+            (
+                "/project one two",
+                CommandError::UnexpectedArguments(CommandKind::Project),
+            ),
+            (
+                "/resume",
+                CommandError::MissingArgument(CommandKind::Resume),
+            ),
+            (
+                "/resume ses_a ses_b",
+                CommandError::UnexpectedArguments(CommandKind::Resume),
+            ),
+            (
+                "/project ../../etc",
+                CommandError::InvalidArgument(CommandKind::Project),
+            ),
+            (
+                "/project /etc",
+                CommandError::InvalidArgument(CommandKind::Project),
+            ),
+            (
+                "/project ..",
+                CommandError::InvalidArgument(CommandKind::Project),
+            ),
+            (
+                "/project .",
+                CommandError::InvalidArgument(CommandKind::Project),
+            ),
+            (
+                "/project ../secret",
+                CommandError::InvalidArgument(CommandKind::Project),
+            ),
+            (
+                "/project C:\\Windows",
+                CommandError::InvalidArgument(CommandKind::Project),
+            ),
+            (
+                "/project a/b",
+                CommandError::InvalidArgument(CommandKind::Project),
+            ),
+            (
+                "/resume ../../etc",
+                CommandError::InvalidArgument(CommandKind::Resume),
+            ),
+            (
+                "/resume ses/bad",
+                CommandError::InvalidArgument(CommandKind::Resume),
+            ),
+            (
+                "/resume ses.bad",
+                CommandError::InvalidArgument(CommandKind::Resume),
+            ),
+            (
+                "/resume bad id",
+                CommandError::UnexpectedArguments(CommandKind::Resume),
+            ),
+            (
+                "/resume ses_ok@bot",
+                CommandError::InvalidArgument(CommandKind::Resume),
+            ),
+            (
+                "/projects extra",
+                CommandError::UnexpectedArguments(CommandKind::Projects),
+            ),
+            (
+                "/sessions all",
+                CommandError::UnexpectedArguments(CommandKind::Sessions),
+            ),
+            ("/project@bad-name ghostlink", CommandError::UnknownCommand),
+            ("/unknown", CommandError::UnknownCommand),
+            ("/START", CommandError::UnknownCommand),
+        ] {
+            assert_eq!(parse_command(text), None, "{text:?}");
+            let parsed = parse_command_input(text);
+            assert_eq!(parsed, CommandParse::Invalid(expected_error), "{text:?}");
+            let rendered = format!("{parsed:?}");
+            assert!(!rendered.contains("../../etc"), "{rendered}");
+            assert!(!rendered.contains("/etc"), "{rendered}");
+        }
+        assert_eq!(parse_command_input("plain text"), CommandParse::PlainText);
+        assert_eq!(parse_command_input("   "), CommandParse::PlainText);
+        assert_eq!(
+            Command::Project("../../etc".to_owned()).argument(),
+            Some("../../etc")
+        );
+    }
+
+    #[test]
+    fn argument_validators_enforce_safe_bounded_syntax() {
+        assert!(is_valid_session_id("ses_abc-123"));
+        assert!(is_valid_session_id(&"a".repeat(MAX_SESSION_ID_CHARS)));
+        for invalid in [
+            "",
+            " ",
+            "ses.bad",
+            "ses/bad",
+            "..",
+            "ses bad",
+            "ses@bad",
+            "ses\n",
+            &"a".repeat(MAX_SESSION_ID_CHARS + 1),
+        ] {
+            assert!(!is_valid_session_id(invalid), "{invalid:?}");
+        }
+        assert!(is_valid_project_name_arg("ghostlink"));
+        assert!(is_valid_project_name_arg("my.repo-2_test"));
+        assert!(is_valid_project_name_arg(
+            &"a".repeat(MAX_PROJECT_ARG_CHARS)
+        ));
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "../etc",
+            "/etc",
+            "a/b",
+            "a\\b",
+            ".hidden",
+            "a b",
+            "a\tb",
+            "a\nb",
+            &"a".repeat(MAX_PROJECT_ARG_CHARS + 1),
+        ] {
+            assert!(!is_valid_project_name_arg(invalid), "{invalid:?}");
+        }
     }
 
     #[test]

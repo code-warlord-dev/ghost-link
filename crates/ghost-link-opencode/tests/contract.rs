@@ -5,8 +5,9 @@ use ghost_link_opencode::{
     CreateSessionRequest, Delivery, FormCancelled, FormField, FormInfo, FormOption, FormReplied,
     InterruptResult, MessageContent, MessageError, PINNED_OPENCODE_VERSION, PermissionDecision,
     PermissionReplied, PermissionRequest, PromptInboxItem, SavedPermission, ServerEvent,
-    ServerInfo, Session, SessionMessage, SseParser, assistant_text, decode_form_cancelled,
-    decode_form_created, decode_form_replied, decode_permission_asked, decode_permission_replied,
+    ServerInfo, Session, SessionInfo, SessionMessage, SseParser, assistant_text,
+    decode_form_cancelled, decode_form_created, decode_form_replied, decode_permission_asked,
+    decode_permission_replied,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -607,4 +608,31 @@ fn wire_enums_serialize_to_protocol_values() {
     assert_eq!(PermissionDecision::Once.as_str(), "once");
     assert_eq!(PermissionDecision::Always.as_str(), "always");
     assert_eq!(PermissionDecision::Reject.as_str(), "reject");
+}
+
+#[test]
+fn session_list_response_fixture_parses_session_info_entries() {
+    let fixture = fixture_json("session-list-response.json");
+    let sessions: Vec<SessionInfo> =
+        serde_json::from_value(fixture["data"].clone()).expect("decode Session.Info list");
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0].id, "ses_test_2");
+    assert_eq!(sessions[0].project_id.as_deref(), Some("proj_test_1"));
+    assert_eq!(sessions[0].title.as_deref(), Some("Spike session 2"));
+    assert_eq!(
+        sessions[0]
+            .location
+            .as_ref()
+            .map(|location| location.directory.as_path()),
+        Some(std::path::Path::new("/home/test/project"))
+    );
+    assert_eq!(
+        sessions[0].time.expect("time").updated,
+        Some(1_798_542_394_790)
+    );
+    assert_eq!(sessions[1].id, "ses_test_1");
+    assert_eq!(
+        sessions[1].time.expect("time").updated,
+        Some(1_798_542_339_680)
+    );
 }
