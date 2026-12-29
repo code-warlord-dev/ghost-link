@@ -245,7 +245,7 @@ outbox, native Stop и live redeploy на целевой хост ещё не в
 ## Последний значимый шаг
 
 - 2026-12-29 — Phase 3.4b: `/models`, `/model <provider/model>` и строка `Model:` в `/status`
-  (завершает Phase 3.4; schema остаётся v6), тесты и документация (Issue #44, PR #TBD).
+  (завершает Phase 3.4; schema остаётся v6), тесты и документация (Issue #44, PR #45).
 - 2026-12-29 — Phase 3.4a: trusted project/session context (`/projects`, `/project <name>`,
   `/sessions`, `/resume <session-id>`, selected-project `/new`/auto-create, richer `/status`,
   schema v6), тесты и документация (Issue #42, PR #43).
