@@ -60,6 +60,7 @@ required_files=(
   scripts/check-repo.sh
   scripts/check-pr-title.sh
   scripts/isolation-check.sh
+  scripts/telegram-report.py
 )
 
 for file in "${required_files[@]}"; do

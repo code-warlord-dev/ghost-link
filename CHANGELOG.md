@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Parallel Telegram reporting for the orchestrator: `scripts/telegram-report.py` sends plain-text
+  reports through the Bot API using local agent-only secret files (or path environment overrides),
+  splits messages into chunks of at most 4000 characters, supports `--dry-run`, and never prints
+  tokens, chat IDs, request URLs, or response bodies; the new `telegram-report` agent skill, an
+  `AGENTS.md` rule, and `.agents/README.md` entry require mirroring every TUI report to Telegram
+  without secrets or hardcoded chat IDs.
+
 - Initial repository bootstrap for GhostLink: MIT license, logo, badges, English public
   documentation (architecture, roadmap, security model, secrets handling, repository settings,
   contributing, security policy, code of conduct, support), and ADR scaffold with ADR-0001 for the
