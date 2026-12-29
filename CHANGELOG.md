@@ -194,6 +194,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   complete and Gate G1 remains closed; the test-only mock provider/test credentials must be replaced
   before production, unit enablement is a separate decision, and no secrets or numeric IDs are
   recorded.
+- Phase 2.3c busy-session inline controls, callback admission, one-time pending actions, local
+  queued prompts, and `/cancel` (`/stop`):
+  - `ghost-link-tg`: parses `callback_query` updates into typed `CallbackQueryUpdate` (missing
+    callback id becomes `Unsupported` without failing the poll batch; missing sender is carried as
+    `None` for ingress rejection), adds `send_message_with_keyboard` with `InlineButton` and
+    `reply_markup.inline_keyboard` serialization plus 1–64 byte callback-data validation, and adds
+    `answer_callback_query` requiring boolean `true`; removes no existing `sendMessage` behavior,
+    adds sanitized `InvalidRequest`, and registers `/cancel` in the default command menu.
+  - `ghost-link-core::ingress`: adds independent `admit_callback` (numeric `from.id` allowlist
+    first, then private chat/chat id, then compact `q:<key>` / `x:<key>` data with a 16–32 character
+    lowercase hex key and 64-byte maximum), `CallbackAction` builder/parser, `AcceptedCallback` with
+    redacted `Debug`, and `Command::Cancel` parsing `/cancel` and `/stop` (optional `@botname`, no
+    arguments; canonical `as_str()` is `/cancel`).
+  - `ghost-link-store` schema v3 (`SCHEMA_VERSION = 3`) with stepwise in-place v1/v2→v3 migrations
+    preserving existing rows: `pending_actions` (atomic one-time `take_pending_action` bound to
+    `from_id` and `chat_id`; valid while `expires_at > now`; wrong user/chat and used keys return
+    `NotFoundOrUnauthorized` without mutation; expired returns `Expired` without consuming; redacted
+    `Debug`) and `queued_prompts` (priority descending then FIFO id, atomic claim/delete
+    `dequeue_next_prompt`, `clear_queued_prompts`, count/list, validation and redacted `Debug`).
+  - `ghost-linkd`: `Dialogue::new` now takes `confirmation_ttl_secs`; busy prompts store a
+    `busy_choice` pending action and send Queue / Interrupt-and-send buttons with `q:<key>` /
+    `x:<key>` callback data, never starting a second run; the poller rejects invalid callbacks
+    silently, handles admitted callbacks and only then advances the offset, and deliberately does
+    not insert callbacks into `inbox`; Queue enqueues priority 0, Interrupt-and-send enqueues
+    priority 1 and requests OpenCode interrupt (`resume=false`), waiting for the old run's terminal
+    event/reconciliation before the queued prompt starts; after terminal runs (SSE or reconcile) the
+    next queued prompt is atomically dequeued and sent once with its reserved `msg_<uuid>` client id
+    and `delivery: queue`, `resume: true`; a queued prompt API failure marks the run failed, notifies
+    the user, is never retried, and stops the chain leaving remaining prompts queued; `/cancel`
+    (`/stop`) interrupts an active run and clears the queue on success, is a no-op reply without an
+    active run, and leaves state unchanged on interrupt failure; callback answers are best-effort
+    and sanitized; help text and `/cancel` command registration updated. Loopback mock tests cover
+    busy buttons/pending TTL, queue and interrupt-and-send sequencing, double-click/redelivery,
+    wrong-user/expired/unknown callbacks, cancel success/failure, concurrent finalize/start
+    idempotence, reconcile continuation, and queued prompt failure; workspace total 265 tests plus
+    1 doctest (no real network or secrets; `deny.toml` unchanged).
+  - Updated `README.md`, `docs/architecture.md`, `docs/configuration.md`, `docs/roadmap.md`,
+    `STATE.md`, `NEXT.md`, and `CHANGELOG.md` for Phase 2.3c: Phase 2.3 dialogue control is
+    complete, Phase 2.4/3.1 output and permission confirmations are next, and production caveats
+    (mock provider, disabled units, test credential rotation decision, unredeployed live stack)
+    remain.
 
 ### Changed
 
@@ -257,6 +298,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Phase 1.3 live verification: recorded the real Telegram run with a test bot token and mock OpenCode
   provider, marked Phase 1 complete, and kept production caveats (replace mock provider, unit
   enablement decision, test credential retention/rotation).
+- Updated `README.md`, `docs/architecture.md`, `docs/configuration.md`, `docs/roadmap.md`,
+  `STATE.md`, `NEXT.md`, and `CHANGELOG.md` for Phase 2.3c: schema v3 persistence, busy-session
+  Queue / Interrupt-and-send buttons, callback admission and one-time pending actions, local queued
+  prompts, `/cancel` (`/stop`), and the next steps (Phase 2.4/3.1 output and permission
+  confirmations, production readiness, live redeploy).
 
 ### Fixed
 

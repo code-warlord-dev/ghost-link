@@ -156,6 +156,7 @@ async fn run_daemon(cli: &Cli, config: &Config) -> Result<(), DaemonError> {
         opencode,
         Arc::clone(&store),
         default_project,
+        config.timeouts.confirmation_ttl_secs,
     ));
 
     telegram.delete_webhook().await?;

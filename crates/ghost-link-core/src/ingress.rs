@@ -2,11 +2,20 @@
 //!
 //! This module performs no I/O and has no external dependencies. Every
 //! incoming message update must pass through [`admit_update`] before its text
-//! is parsed as a command or handed to any backend. Admission checks the
-//! allowlist by numeric `from.id` first and requires a personal chat; message
-//! text is never stored in a rejection reason and never logged here.
+//! is parsed as a command or handed to any backend. Every callback query must
+//! pass through [`admit_callback`] before its callback data is parsed or
+//! acted upon. Both checks the allowlist by numeric `from.id` first and
+//! require a personal chat; message text and callback data are never stored in
+//! rejection reasons and never logged here.
 
 use std::fmt;
+
+/// Maximum Telegram `callback_data` length in bytes.
+pub const CALLBACK_DATA_MAX_BYTES: usize = 64;
+/// Minimum length of a pending-action key embedded in callback data.
+pub const PENDING_ACTION_KEY_MIN_LEN: usize = 16;
+/// Maximum length of a pending-action key embedded in callback data.
+pub const PENDING_ACTION_KEY_MAX_LEN: usize = 32;
 
 /// Kind of Telegram chat an update came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,7 +188,268 @@ pub fn admit_update(update: &MessageUpdate, allowed_user_ids: &[u64]) -> Admissi
     })
 }
 
-/// Commands supported in Phase 2.1.
+/// Callback action selectable from an inline keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallbackAction {
+    /// Queue the prompt behind the currently active run.
+    Queue,
+    /// Interrupt the active run and send the prompt next.
+    InterruptAndSend,
+}
+
+/// Error returned when a pending-action key cannot be encoded in callback data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallbackDataError;
+
+impl fmt::Display for CallbackDataError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("callback data requires a 16-32 character lowercase hex key")
+    }
+}
+
+impl std::error::Error for CallbackDataError {}
+
+impl CallbackAction {
+    /// Compact callback data prefix for this action.
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            Self::Queue => "q",
+            Self::InterruptAndSend => "x",
+        }
+    }
+
+    /// Builds compact callback data (`q:<key>` or `x:<key>`).
+    ///
+    /// The key must be 16–32 lowercase ASCII hex characters, so the resulting
+    /// callback data is at most 34 bytes and always within Telegram's 64-byte
+    /// limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallbackDataError`] when `key` is not valid lowercase hex of
+    /// the required length.
+    pub fn callback_data(self, key: &str) -> Result<String, CallbackDataError> {
+        validate_pending_key(key)?;
+        Ok(format!("{}:{key}", self.prefix()))
+    }
+
+    /// Parses compact callback data produced by [`Self::callback_data`].
+    ///
+    /// Returns `None` for malformed data, unknown action prefixes, uppercase
+    /// keys, wrong key lengths, or data longer than
+    /// [`CALLBACK_DATA_MAX_BYTES`].
+    pub fn parse_callback_data(data: &str) -> Option<(Self, String)> {
+        if data.is_empty() || data.len() > CALLBACK_DATA_MAX_BYTES {
+            return None;
+        }
+        let (prefix, key) = data.split_once(':')?;
+        validate_pending_key(key).ok()?;
+        let action = match prefix {
+            "q" => Self::Queue,
+            "x" => Self::InterruptAndSend,
+            _ => return None,
+        };
+        Some((action, key.to_owned()))
+    }
+}
+
+fn validate_pending_key(key: &str) -> Result<(), CallbackDataError> {
+    let valid_length =
+        (PENDING_ACTION_KEY_MIN_LEN..=PENDING_ACTION_KEY_MAX_LEN).contains(&key.len());
+    let valid_chars = key
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if valid_length && valid_chars {
+        Ok(())
+    } else {
+        Err(CallbackDataError)
+    }
+}
+
+/// Callback query update reduced to the fields needed for ingress admission.
+///
+/// `from_id` and the message location fields are optional because Telegram
+/// callback queries may omit a message or sender. The manual [`fmt::Debug`]
+/// implementation redacts `data` so callback payloads cannot leak through
+/// formatting.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CallbackQueryUpdate {
+    /// Telegram update identifier.
+    pub update_id: i64,
+    /// Telegram callback query identifier used for `answerCallbackQuery`.
+    pub callback_query_id: String,
+    /// Numeric Telegram sender identifier, when present and valid.
+    pub from_id: Option<u64>,
+    /// Numeric chat identifier from the callback message, when present.
+    pub chat_id: Option<i64>,
+    /// Telegram message identifier carrying the inline keyboard, when present.
+    pub message_id: Option<i64>,
+    /// Chat kind from the callback message, when present.
+    pub chat_kind: Option<ChatKind>,
+    /// Opaque callback data, when present; never included in rejection reasons.
+    pub data: Option<String>,
+}
+
+impl fmt::Debug for CallbackQueryUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallbackQueryUpdate")
+            .field("update_id", &self.update_id)
+            .field("callback_query_id", &self.callback_query_id)
+            .field("from_id", &self.from_id)
+            .field("chat_id", &self.chat_id)
+            .field("message_id", &self.message_id)
+            .field("chat_kind", &self.chat_kind)
+            .field("data", &self.data.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// Reason an incoming callback query was rejected by ingress admission.
+///
+/// Rejection reasons never include callback data, keys, or user/chat IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallbackRejectReason {
+    /// The callback query had no usable numeric sender (`from.id`).
+    MissingSender,
+    /// The numeric sender is not in the configured allowlist.
+    NotAllowlisted,
+    /// The callback query did not come from a personal chat.
+    NotPrivateChat,
+    /// The callback query had no associated chat/message.
+    MissingChat,
+    /// The callback data is missing, too long, or not a valid `q:`/`x:` action.
+    MalformedData,
+}
+
+impl fmt::Display for CallbackRejectReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MissingSender => "callback query has no sender",
+            Self::NotAllowlisted => "sender is not allowlisted",
+            Self::NotPrivateChat => "callback chat is not a private chat",
+            Self::MissingChat => "callback query has no chat",
+            Self::MalformedData => "callback data is malformed",
+        })
+    }
+}
+
+/// A callback query that passed ingress admission.
+///
+/// Fields are private so values can only be produced by [`admit_callback`]
+/// within this crate. The manual [`fmt::Debug`] implementation redacts the
+/// pending-action key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AcceptedCallback {
+    callback_query_id: String,
+    from_id: u64,
+    chat_id: i64,
+    message_id: Option<i64>,
+    action: CallbackAction,
+    key: String,
+}
+
+impl AcceptedCallback {
+    /// Telegram callback query identifier for `answerCallbackQuery`.
+    pub fn callback_query_id(&self) -> &str {
+        &self.callback_query_id
+    }
+
+    /// Numeric Telegram sender identifier confirmed by the allowlist.
+    pub const fn from_id(&self) -> u64 {
+        self.from_id
+    }
+
+    /// Numeric Telegram private-chat identifier.
+    pub const fn chat_id(&self) -> i64 {
+        self.chat_id
+    }
+
+    /// Telegram message identifier carrying the keyboard, when present.
+    pub const fn message_id(&self) -> Option<i64> {
+        self.message_id
+    }
+
+    /// Parsed user choice from the callback data.
+    pub const fn action(&self) -> CallbackAction {
+        self.action
+    }
+
+    /// Pending-action key from the callback data.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+}
+
+impl fmt::Debug for AcceptedCallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcceptedCallback")
+            .field("callback_query_id", &self.callback_query_id)
+            .field("from_id", &self.from_id)
+            .field("chat_id", &self.chat_id)
+            .field("message_id", &self.message_id)
+            .field("action", &self.action)
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Result of checking a callback query against ingress policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallbackAdmission {
+    /// The callback is from an allowlisted user in a private chat with valid data.
+    Accepted(AcceptedCallback),
+    /// The callback must be dropped silently.
+    Rejected(CallbackRejectReason),
+}
+
+/// Applies allowlist, private-chat, and callback-data admission to a callback query.
+///
+/// Rules, in order:
+///
+/// 1. Missing `from_id` is rejected with [`CallbackRejectReason::MissingSender`].
+/// 2. A sender not present in `allowed_user_ids` is rejected with
+///    [`CallbackRejectReason::NotAllowlisted`]. This is checked before chat or
+///    callback data so unknown senders learn nothing and never reach parsing.
+/// 3. A callback without `chat_id` is rejected with
+///    [`CallbackRejectReason::MissingChat`]; a non-private chat is rejected with
+///    [`CallbackRejectReason::NotPrivateChat`].
+/// 4. Missing, empty, overlong (more than [`CALLBACK_DATA_MAX_BYTES`] bytes), or
+///    malformed callback data is rejected with
+///    [`CallbackRejectReason::MalformedData`].
+/// 5. Otherwise the parsed action and pending-action key are returned in
+///    [`AcceptedCallback`].
+///
+/// This function does not log or inspect any secret/prompt content.
+pub fn admit_callback(query: &CallbackQueryUpdate, allowed_user_ids: &[u64]) -> CallbackAdmission {
+    let Some(from_id) = query.from_id else {
+        return CallbackAdmission::Rejected(CallbackRejectReason::MissingSender);
+    };
+    if !allowed_user_ids.contains(&from_id) {
+        return CallbackAdmission::Rejected(CallbackRejectReason::NotAllowlisted);
+    }
+    let Some(chat_id) = query.chat_id else {
+        return CallbackAdmission::Rejected(CallbackRejectReason::MissingChat);
+    };
+    if query.chat_kind != Some(ChatKind::Private) {
+        return CallbackAdmission::Rejected(CallbackRejectReason::NotPrivateChat);
+    }
+    let Some(data) = query.data.as_deref() else {
+        return CallbackAdmission::Rejected(CallbackRejectReason::MalformedData);
+    };
+    let Some((action, key)) = CallbackAction::parse_callback_data(data) else {
+        return CallbackAdmission::Rejected(CallbackRejectReason::MalformedData);
+    };
+    CallbackAdmission::Accepted(AcceptedCallback {
+        callback_query_id: query.callback_query_id.clone(),
+        from_id,
+        chat_id,
+        message_id: query.message_id,
+        action,
+        key,
+    })
+}
+
+/// Commands supported in Phase 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     /// `/start`
@@ -190,6 +460,8 @@ pub enum Command {
     New,
     /// `/status`
     Status,
+    /// `/cancel` (with `/stop` as an alias)
+    Cancel,
 }
 
 impl Command {
@@ -200,11 +472,15 @@ impl Command {
             Self::Help => "/help",
             Self::New => "/new",
             Self::Status => "/status",
+            Self::Cancel => "/cancel",
         }
     }
 }
 
-/// Parses one of the Phase 2.1 commands from message text.
+/// Parses one of the supported slash commands from message text.
+///
+/// `/stop` is accepted as an alias for `/cancel` and parses to
+/// [`Command::Cancel`].
 ///
 /// The parser is deliberately strict:
 ///
@@ -247,6 +523,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
         "help" => Some(Command::Help),
         "new" => Some(Command::New),
         "status" => Some(Command::Status),
+        "cancel" | "stop" => Some(Command::Cancel),
         _ => None,
     }
 }
@@ -398,6 +675,7 @@ mod tests {
             ("/help", Command::Help),
             ("/new", Command::New),
             ("/status", Command::Status),
+            ("/cancel", Command::Cancel),
         ] {
             let update = message(Some(ALLOWED_USER), ChatKind::Private, Some(text));
             let accepted = expect_accepted(admit_update(&update, ALLOWED));
@@ -406,6 +684,8 @@ mod tests {
             assert_eq!(parse_command(text), Some(expected));
             assert_eq!(expected.as_str(), text);
         }
+        assert_eq!(parse_command("/stop"), Some(Command::Cancel));
+        assert_eq!(Command::Cancel.as_str(), "/cancel");
     }
 
     #[test]
@@ -417,6 +697,11 @@ mod tests {
         assert_eq!(parse_command("\n/help@my_bot\t"), Some(Command::Help));
         assert_eq!(parse_command("/new@bot_123"), Some(Command::New));
         assert_eq!(parse_command("/status@A_B"), Some(Command::Status));
+        assert_eq!(
+            parse_command(" /cancel@ghost_link_bot\n"),
+            Some(Command::Cancel)
+        );
+        assert_eq!(parse_command("/stop@ghost_link_bot"), Some(Command::Cancel));
     }
 
     #[test]
@@ -426,9 +711,14 @@ mod tests {
             "/help me",
             "/new now",
             "/status all",
+            "/cancel now",
+            "/stop now",
             "/start@ghost_link_bot extra",
+            "/cancel@ghost_link_bot extra",
             "/START",
             "/Help",
+            "/Cancel",
+            "/STOP",
             "/start@",
             "/start@@bot",
             "/start@bad-name",
@@ -442,8 +732,17 @@ mod tests {
     #[test]
     fn parse_command_rejects_unknown_commands_and_plain_text() {
         for text in [
-            "", "   ", "hello", "start", "/unknown", "//start", "/ start", "/startle", "/helpme",
-            "/cancel", "/stop",
+            "",
+            "   ",
+            "hello",
+            "start",
+            "/unknown",
+            "//start",
+            "/ start",
+            "/startle",
+            "/helpme",
+            "/cancelnow",
+            "/stopper",
         ] {
             assert_eq!(parse_command(text), None, "expected None for {text:?}");
         }
@@ -455,5 +754,228 @@ mod tests {
         let accepted = expect_accepted(admit_update(&update, ALLOWED));
 
         assert_eq!(accepted.command(), None);
+    }
+
+    const KEY_32: &str = "0123456789abcdef0123456789abcdef";
+    const KEY_16: &str = "0123456789abcdef";
+
+    fn callback(
+        from_id: Option<u64>,
+        chat_id: Option<i64>,
+        chat_kind: Option<ChatKind>,
+        data: Option<&str>,
+    ) -> CallbackQueryUpdate {
+        CallbackQueryUpdate {
+            update_id: 77,
+            callback_query_id: "callback-77".to_owned(),
+            from_id,
+            chat_id,
+            message_id: Some(55),
+            chat_kind,
+            data: data.map(str::to_owned),
+        }
+    }
+
+    fn expect_callback_accepted(admission: CallbackAdmission) -> AcceptedCallback {
+        match admission {
+            CallbackAdmission::Accepted(accepted) => accepted,
+            CallbackAdmission::Rejected(reason) => {
+                panic!("expected accepted callback, got rejection: {reason}")
+            }
+        }
+    }
+
+    fn expect_callback_rejected(admission: CallbackAdmission, expected: CallbackRejectReason) {
+        assert_eq!(admission, CallbackAdmission::Rejected(expected));
+    }
+
+    #[test]
+    fn callback_action_data_round_trips_and_respects_64_byte_limit() {
+        for (action, prefix) in [
+            (CallbackAction::Queue, "q"),
+            (CallbackAction::InterruptAndSend, "x"),
+        ] {
+            for key in [KEY_16, KEY_32] {
+                let data = action.callback_data(key).expect("valid callback data");
+                assert_eq!(data, format!("{prefix}:{key}"));
+                assert!(data.len() <= CALLBACK_DATA_MAX_BYTES);
+                assert_eq!(
+                    CallbackAction::parse_callback_data(&data),
+                    Some((action, key.to_owned()))
+                );
+            }
+            assert_eq!(
+                action.callback_data(KEY_32).expect("max key fits").len(),
+                34
+            );
+        }
+
+        for invalid in [
+            "",
+            "0123456789abcde",
+            "0123456789abcdef0123456789abcdef0",
+            "ABCDEF0123456789",
+            "0123456789abcdeg",
+            "0123456789abcde ",
+        ] {
+            assert_eq!(
+                CallbackAction::Queue.callback_data(invalid),
+                Err(CallbackDataError),
+                "{invalid:?}"
+            );
+        }
+        assert_eq!(
+            CallbackDataError.to_string(),
+            "callback data requires a 16-32 character lowercase hex key"
+        );
+    }
+
+    #[test]
+    fn callback_admission_accepts_valid_actions_and_exposes_safe_fields() {
+        for (action, data) in [
+            (CallbackAction::Queue, format!("q:{KEY_32}")),
+            (CallbackAction::InterruptAndSend, format!("x:{KEY_16}")),
+        ] {
+            let query = callback(
+                Some(ALLOWED_USER),
+                Some(PRIVATE_CHAT),
+                Some(ChatKind::Private),
+                Some(&data),
+            );
+            let accepted = expect_callback_accepted(admit_callback(&query, ALLOWED));
+            assert_eq!(accepted.callback_query_id(), "callback-77");
+            assert_eq!(accepted.from_id(), ALLOWED_USER);
+            assert_eq!(accepted.chat_id(), PRIVATE_CHAT);
+            assert_eq!(accepted.message_id(), Some(55));
+            assert_eq!(accepted.action(), action);
+            assert!(data.ends_with(accepted.key()));
+            assert!(!format!("{accepted:?}").contains(accepted.key()));
+        }
+    }
+
+    #[test]
+    fn callback_admission_enforces_allowlist_before_chat_or_data() {
+        let valid = format!("q:{KEY_32}");
+
+        let missing_sender = callback(
+            None,
+            Some(PRIVATE_CHAT),
+            Some(ChatKind::Private),
+            Some(&valid),
+        );
+        expect_callback_rejected(
+            admit_callback(&missing_sender, ALLOWED),
+            CallbackRejectReason::MissingSender,
+        );
+
+        for kind in [Some(ChatKind::Private), Some(ChatKind::Group), None] {
+            let stranger = callback(Some(STRANGER), Some(PRIVATE_CHAT), kind, Some(&valid));
+            expect_callback_rejected(
+                admit_callback(&stranger, ALLOWED),
+                CallbackRejectReason::NotAllowlisted,
+            );
+        }
+
+        let stranger_malformed = callback(Some(STRANGER), None, None, Some("not-valid"));
+        expect_callback_rejected(
+            admit_callback(&stranger_malformed, ALLOWED),
+            CallbackRejectReason::NotAllowlisted,
+        );
+    }
+
+    #[test]
+    fn callback_admission_rejects_missing_chat_and_non_private_chats() {
+        let valid = format!("q:{KEY_32}");
+        let missing_chat = callback(
+            Some(ALLOWED_USER),
+            None,
+            Some(ChatKind::Private),
+            Some(&valid),
+        );
+        expect_callback_rejected(
+            admit_callback(&missing_chat, ALLOWED),
+            CallbackRejectReason::MissingChat,
+        );
+
+        for kind in [
+            Some(ChatKind::Group),
+            Some(ChatKind::Supergroup),
+            Some(ChatKind::Channel),
+            Some(ChatKind::Unknown),
+            None,
+        ] {
+            let query = callback(Some(ALLOWED_USER), Some(-100), kind, Some(&valid));
+            expect_callback_rejected(
+                admit_callback(&query, ALLOWED),
+                CallbackRejectReason::NotPrivateChat,
+            );
+        }
+    }
+
+    #[test]
+    fn callback_admission_rejects_missing_overlong_and_malformed_data() {
+        let too_long = format!("q:{KEY_32}extra");
+        let malformed = [
+            None,
+            Some(""),
+            Some("q"),
+            Some("q:"),
+            Some("c:0123456789abcdef"),
+            Some("Q:0123456789abcdef"),
+            Some("q:0123456789abcde"),
+            Some("q:0123456789abcdef0123456789abcdef0"),
+            Some("q:0123456789ABCDEF"),
+            Some("q:0123456789abcdeg"),
+            Some("q:0123456789abcdef:extra"),
+            Some(too_long.as_str()),
+        ];
+        for data in malformed {
+            let query = callback(
+                Some(ALLOWED_USER),
+                Some(PRIVATE_CHAT),
+                Some(ChatKind::Private),
+                data,
+            );
+            expect_callback_rejected(
+                admit_callback(&query, ALLOWED),
+                CallbackRejectReason::MalformedData,
+            );
+        }
+
+        let long_data = "a".repeat(CALLBACK_DATA_MAX_BYTES + 1);
+        let query = callback(
+            Some(ALLOWED_USER),
+            Some(PRIVATE_CHAT),
+            Some(ChatKind::Private),
+            Some(&long_data),
+        );
+        expect_callback_rejected(
+            admit_callback(&query, ALLOWED),
+            CallbackRejectReason::MalformedData,
+        );
+    }
+
+    #[test]
+    fn callback_debug_outputs_redact_data_and_keys() {
+        let data = format!("x:{KEY_32}");
+        let query = callback(
+            Some(ALLOWED_USER),
+            Some(PRIVATE_CHAT),
+            Some(ChatKind::Private),
+            Some(&data),
+        );
+        let rendered = format!("{query:?}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        assert!(!rendered.contains(KEY_32), "{rendered}");
+        assert!(!rendered.contains(&data), "{rendered}");
+
+        let accepted = expect_callback_accepted(admit_callback(&query, ALLOWED));
+        let rendered = format!("{accepted:?}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        assert!(!rendered.contains(KEY_32), "{rendered}");
+
+        let reason = CallbackRejectReason::MalformedData;
+        assert_eq!(reason.to_string(), "callback data is malformed");
+        assert!(!format!("{reason:?}").contains(KEY_32));
     }
 }

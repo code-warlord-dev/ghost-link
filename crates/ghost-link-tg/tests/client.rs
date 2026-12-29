@@ -1,8 +1,8 @@
 use std::future::Future;
 use std::time::Duration;
 
-use ghost_link_core::{ChatKind, MessageUpdate, Redacted};
-use ghost_link_tg::{BotCommand, TelegramClient, TelegramError, Update, Url};
+use ghost_link_core::{CallbackQueryUpdate, ChatKind, MessageUpdate, Redacted};
+use ghost_link_tg::{BotCommand, InlineButton, TelegramClient, TelegramError, Update, Url};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -226,7 +226,7 @@ async fn set_my_commands_serializes_commands() {
         .iter()
         .map(|command| command.command.as_str())
         .collect();
-    assert_eq!(names, ["start", "help", "new", "status"]);
+    assert_eq!(names, ["start", "help", "new", "status", "cancel"]);
     assert!(
         commands
             .iter()
@@ -415,7 +415,15 @@ async fn get_updates_without_offset_parses_messages_and_unsupported_updates() {
                 text: None,
                 message_date: 1_767_000_006,
             }),
-            Update::Unsupported { update_id: 108 },
+            Update::CallbackQuery(CallbackQueryUpdate {
+                update_id: 108,
+                callback_query_id: "callback-1".to_owned(),
+                from_id: Some(OWNER_ID),
+                chat_id: None,
+                message_id: None,
+                chat_kind: None,
+                data: Some("confirm".to_owned()),
+            }),
             Update::Unsupported { update_id: 109 },
             Update::Unsupported { update_id: 110 },
             Update::Unsupported { update_id: 111 },
@@ -433,6 +441,292 @@ async fn get_updates_without_offset_parses_messages_and_unsupported_updates() {
     let body = requests[0].body.as_object().expect("JSON object body");
     assert!(!body.contains_key("offset"));
     assert_eq!(body.len(), 2);
+}
+
+#[tokio::test]
+async fn get_updates_parses_callback_query_shapes_and_skips_missing_id() {
+    let wire_result = json!([
+        {
+            "update_id": 201,
+            "callback_query": {
+                "id": "callback-with-message",
+                "from": { "id": OWNER_ID, "is_bot": false, "first_name": "Owner" },
+                "message": {
+                    "message_id": 42,
+                    "chat": { "id": 123_456_789, "type": "private" },
+                    "date": 1_767_000_000
+                },
+                "chat_instance": "instance",
+                "data": "q:0123456789abcdef0123456789abcdef"
+            }
+        },
+        {
+            "update_id": 202,
+            "callback_query": {
+                "id": "callback-missing-from",
+                "message": {
+                    "message_id": 43,
+                    "chat": { "id": -100_123, "type": "group" }
+                },
+                "data": "x:0123456789abcdef"
+            }
+        },
+        {
+            "update_id": 203,
+            "callback_query": {
+                "id": "callback-missing-data",
+                "from": { "id": OWNER_ID },
+                "message": {
+                    "message_id": 44,
+                    "chat": { "id": 123_456_789, "type": "private" }
+                }
+            }
+        },
+        {
+            "update_id": 204,
+            "callback_query": {
+                "from": { "id": OWNER_ID },
+                "message": {
+                    "message_id": 45,
+                    "chat": { "id": 123_456_789, "type": "private" }
+                },
+                "data": "q:0123456789abcdef"
+            }
+        }
+    ]);
+    let (base_url, server) = start_mock(vec![MockResponse::ok(wire_result)]).await;
+    let client = test_client(base_url);
+
+    let updates = await_call(client.get_updates(None, 0, &["callback_query"]))
+        .await
+        .expect("getUpdates should parse callbacks");
+
+    assert_eq!(
+        updates,
+        vec![
+            Update::CallbackQuery(CallbackQueryUpdate {
+                update_id: 201,
+                callback_query_id: "callback-with-message".to_owned(),
+                from_id: Some(OWNER_ID),
+                chat_id: Some(123_456_789),
+                message_id: Some(42),
+                chat_kind: Some(ChatKind::Private),
+                data: Some("q:0123456789abcdef0123456789abcdef".to_owned()),
+            }),
+            Update::CallbackQuery(CallbackQueryUpdate {
+                update_id: 202,
+                callback_query_id: "callback-missing-from".to_owned(),
+                from_id: None,
+                chat_id: Some(-100_123),
+                message_id: Some(43),
+                chat_kind: Some(ChatKind::Group),
+                data: Some("x:0123456789abcdef".to_owned()),
+            }),
+            Update::CallbackQuery(CallbackQueryUpdate {
+                update_id: 203,
+                callback_query_id: "callback-missing-data".to_owned(),
+                from_id: Some(OWNER_ID),
+                chat_id: Some(123_456_789),
+                message_id: Some(44),
+                chat_kind: Some(ChatKind::Private),
+                data: None,
+            }),
+            Update::Unsupported { update_id: 204 },
+        ]
+    );
+    assert_eq!(finish_mock(server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn malformed_callback_query_does_not_echo_payload_or_token() {
+    let (base_url, server) = start_mock(vec![MockResponse::ok(json!([
+        {
+            "update_id": 210,
+            "callback_query": {
+                "id": "callback-bad-message",
+                "from": { "id": OWNER_ID },
+                "message": "sensitive callback payload",
+                "data": "q:0123456789abcdef"
+            }
+        }
+    ]))])
+    .await;
+    let base_url_text = base_url.as_str().to_owned();
+    let client = test_client(base_url);
+
+    let error = await_call(client.get_updates(None, 0, &["callback_query"]))
+        .await
+        .expect_err("malformed callback message must fail");
+    assert!(matches!(error, TelegramError::InvalidResponse(_)));
+    assert_error_is_sanitized(&error, &[&base_url_text, "sensitive callback payload"]);
+    assert!(finish_mock(server).await.len() == 1);
+}
+
+#[tokio::test]
+async fn send_message_with_keyboard_serializes_inline_keyboard() {
+    let (base_url, server) = start_mock(vec![MockResponse::ok(json!({ "message_id": 51 }))]).await;
+    let client = test_client(base_url);
+    let buttons = vec![
+        vec![InlineButton::new("Queue", "q:0123456789abcdef")],
+        vec![InlineButton::new(
+            "Interrupt and send",
+            "x:0123456789abcdef",
+        )],
+    ];
+
+    await_call(client.send_message_with_keyboard(123_456_789, "Choose", &buttons))
+        .await
+        .expect("sendMessage with keyboard should succeed");
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_json_post(&requests[0], "sendMessage");
+    assert_eq!(
+        requests[0].body,
+        json!({
+            "chat_id": 123_456_789,
+            "text": "Choose",
+            "reply_markup": {
+                "inline_keyboard": [
+                    [{ "text": "Queue", "callback_data": "q:0123456789abcdef" }],
+                    [{ "text": "Interrupt and send", "callback_data": "x:0123456789abcdef" }]
+                ]
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn send_message_with_keyboard_api_error_is_sanitized() {
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        400,
+        json!({
+            "ok": false,
+            "error_code": 400,
+            "description": "Bad Request: message is too long"
+        }),
+    )])
+    .await;
+    let client = test_client(base_url);
+    let buttons = vec![vec![InlineButton::new("Queue", "q:0123456789abcdef")]];
+
+    let error = await_call(client.send_message_with_keyboard(123_456_789, "Choose", &buttons))
+        .await
+        .expect_err("keyboard send error should be preserved");
+    assert_error_is_sanitized(&error, &[]);
+    match error {
+        TelegramError::Api {
+            error_code,
+            description,
+            ..
+        } => {
+            assert_eq!(error_code, 400);
+            assert_eq!(description, "Bad Request: message is too long");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_json_post(&requests[0], "sendMessage");
+}
+
+#[tokio::test]
+async fn keyboard_validation_rejects_oversized_callback_data_without_network() {
+    let (base_url, server) = start_mock(Vec::new()).await;
+    let client = test_client(base_url);
+
+    let too_long = "q".repeat(65);
+    let cases = [
+        vec![vec![InlineButton::new("Too long", too_long.as_str())]],
+        vec![vec![InlineButton::new("Empty data", "")]],
+        vec![vec![InlineButton::new("   ", "q:0123456789abcdef")]],
+        vec![Vec::new()],
+    ];
+    for buttons in cases {
+        let error = await_call(client.send_message_with_keyboard(123, "text", &buttons))
+            .await
+            .expect_err("invalid keyboard must be rejected");
+        assert!(matches!(error, TelegramError::InvalidRequest(_)));
+        assert_error_is_sanitized(&error, &[too_long.as_str()]);
+        assert!(!format!("{error:?}").contains(&"q".repeat(64)));
+    }
+    assert!(finish_mock(server).await.is_empty());
+}
+
+#[tokio::test]
+async fn answer_callback_query_posts_id_and_optional_text() {
+    let (base_url, server) = start_mock(vec![
+        MockResponse::ok(Value::Bool(true)),
+        MockResponse::ok(Value::Bool(true)),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    await_call(client.answer_callback_query("cb-1", Some("Queued.")))
+        .await
+        .expect("answer with text");
+    await_call(client.answer_callback_query("cb-2", None))
+        .await
+        .expect("answer without text");
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 2);
+    assert_json_post(&requests[0], "answerCallbackQuery");
+    assert_eq!(
+        requests[0].body,
+        json!({ "callback_query_id": "cb-1", "text": "Queued." })
+    );
+    assert_json_post(&requests[1], "answerCallbackQuery");
+    assert_eq!(requests[1].body, json!({ "callback_query_id": "cb-2" }));
+}
+
+#[tokio::test]
+async fn answer_callback_query_handles_false_result_api_error_and_empty_id() {
+    let (base_url, server) = start_mock(vec![
+        MockResponse::ok(Value::Bool(false)),
+        MockResponse::json(
+            400,
+            json!({
+                "ok": false,
+                "error_code": 400,
+                "description": "Bad Request: query is too old"
+            }),
+        ),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    let false_result = await_call(client.answer_callback_query("cb-1", None))
+        .await
+        .expect_err("false result must be invalid");
+    assert!(matches!(false_result, TelegramError::InvalidResponse(_)));
+    assert_error_is_sanitized(&false_result, &[]);
+
+    let api_error = await_call(client.answer_callback_query("cb-2", Some("text")))
+        .await
+        .expect_err("API error must be preserved");
+    assert_error_is_sanitized(&api_error, &[]);
+    match api_error {
+        TelegramError::Api {
+            error_code,
+            description,
+            ..
+        } => {
+            assert_eq!(error_code, 400);
+            assert_eq!(description, "Bad Request: query is too old");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(finish_mock(server).await.len(), 2);
+
+    let (base_url, server) = start_mock(Vec::new()).await;
+    let client = test_client(base_url);
+    let empty = await_call(client.answer_callback_query("   ", None))
+        .await
+        .expect_err("empty callback id must be rejected");
+    assert!(matches!(empty, TelegramError::InvalidRequest(_)));
+    assert_error_is_sanitized(&empty, &[]);
+    assert!(finish_mock(server).await.is_empty());
 }
 
 #[tokio::test]

@@ -21,15 +21,16 @@
 > [!NOTE]
 > **Pre-alpha.** Repository governance, security baseline, documentation, CI, fail-fast
 > configuration, redacted logging, sandbox templates with bubblewrap dev-sandbox checks, a
-> long-polling Telegram runtime with SQLite schema v2 persistence (inbox, chat state, runs) and a
-> single-instance lock, a pure run state machine, and a thin OpenCode HTTP/SSE adapter are in place.
-> The daemon now connects to OpenCode for `/new`, plain-text prompts, and `/status`, with SSE
-> reconnect/reconciliation and final answer delivery (mock-tested). Gate G1 isolation is closed on
-> the target host and Phase 1 is complete: a real Telegram dialogue with the test bot and a mock
-> OpenCode backend (`/start`, `/new`, `/status`, prompt → reply) was verified on 2026-12-29. Replace
-> the mock provider with a real trusted provider before production; the systemd units are disabled
-> at boot. Busy-session buttons, streaming, and permission confirmations are still pending. See
-> [the roadmap](docs/roadmap.md) for what comes next.
+> long-polling Telegram runtime with SQLite schema v3 persistence (inbox, chat state, runs, pending
+> actions, queued prompts) and a single-instance lock, a pure run state machine, and a thin OpenCode
+> HTTP/SSE adapter are in place. The daemon now connects to OpenCode for `/new`, plain-text prompts,
+> `/status`, and `/cancel` (`/stop`), with busy-session Queue / Interrupt-and-send inline buttons,
+> one-time TTL pending actions, local queued prompts, SSE reconnect/reconciliation, and final answer
+> delivery (mock-tested). Gate G1 isolation is closed on the target host and Phase 1 is complete: a
+> real Telegram dialogue with the test bot and a mock OpenCode backend (`/start`, `/new`, `/status`,
+> prompt → reply) was verified on 2026-12-29. Replace the mock provider with a real trusted provider
+> before production; the systemd units are disabled at boot. Streaming, rich output, and permission
+> confirmations are still pending. See [the roadmap](docs/roadmap.md) for what comes next.
 
 **GhostLink** puts a local [OpenCode](https://opencode.ai/) coding agent behind a private Telegram bot.
 The daemon runs on your laptop, talks to Telegram using **outbound-only long polling**, and exposes no
@@ -61,7 +62,7 @@ Phone (Telegram)
 ┌─────┴──────────────────── laptop ─────────────────────┐
 │ ghost-linkd                         [service OS user] │
 │   transport ──▶ core ──▶ backend                      │
-│                  └──▶ SQLite (inbox, runs, outbox)    │
+│                  └──▶ SQLite (inbox, runs, queues)    │
 │         │ 127.0.0.1 + HTTP Basic auth                 │
 │ opencode serve                      [agent OS user]   │
 └─────┬─────────────────────────────────────────────────┘
@@ -76,7 +77,7 @@ Cloudflare Worker + Cron + D1 ──▶ alert if the laptop goes silent
 | **Telegram adapter** | Long polling, allowlist filter, commands, inline confirmations, message rendering. |
 | **OpenCode adapter** | Typed HTTP client, SSE event subscription, permission and question responses. |
 | **Core** | Run state machine and ports; independent of Telegram, OpenCode, and SQLite. |
-| **SQLite store** | `chat_state`, `inbox`, `runs`, `pending_actions`, `outbox`. |
+| **SQLite store** | `chat_state`, `inbox`, `runs`, `pending_actions`, `queued_prompts`, `outbox`. |
 | **Optional heartbeat** | Cloudflare Worker, Cron, and D1 for "laptop is offline" alerts without inbound ports. |
 
 More detail: [Architecture](docs/architecture.md) and [Security model](docs/security.md).
@@ -102,20 +103,21 @@ vulnerability is covered by [SECURITY.md](SECURITY.md).
 
 ## Commands
 
-Implemented in Phase 2.1–2.3b: `/start`, `/help`, `/new`, `/status`, and any text prompt. The
-remaining commands below are planned.
+Implemented in Phase 2.1–2.3c: `/start`, `/help`, `/new`, `/status`, `/cancel` (`/stop` alias),
+any text prompt, and busy-session Queue / Interrupt and send inline buttons. The remaining commands
+and confirmation buttons below are planned.
 
 | Command | Purpose |
 | --- | --- |
 | `/start`, `/help` | Register an allowed user and show available commands. |
 | `/new` | Start a fresh OpenCode session. |
-| `/status` | Show backend health, active run, pending confirmations, project, and model. |
+| `/status` | Show backend health and active run (pending confirmations, project, and model later). |
 | `/projects`, `/project` | Switch between projects listed in the trusted config. |
 | `/sessions`, `/resume` | Inspect and resume existing sessions. |
 | `/models`, `/model` | Switch the model for the current session. |
-| `/cancel` (`/stop`) | Interrupt the active run. |
-| Any text | Send a prompt to the agent. |
-| Inline buttons | Approve, deny, choose, or answer an agent question. |
+| `/cancel` (`/stop`) | Interrupt the active run and clear queued prompts for the session. |
+| Any text | Send a prompt to the agent; busy sessions offer Queue or Interrupt and send. |
+| Inline buttons | Queue / Interrupt and send for busy sessions; approve, deny, choose, or answer agent questions later. |
 
 ## Roadmap
 
@@ -124,7 +126,7 @@ remaining commands below are planned.
 | **Bootstrap** | Repository, governance, CI baseline, security hygiene, agent workspace. | Done |
 | **0. Research & decisions** | Decisions D1–D4 accepted (ADR-0002–0005); OpenCode 2.7.0 API spike and sanitized fixtures. | Done — D1–D4 accepted; OpenCode 2.7.0 API spike and fixtures published (Gate G0 closed) |
 | **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | Done — Gate G1 closed; Phase 1.3 live bot run passed (test token + mock OpenCode provider); replace mock provider before production |
-| **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | In progress — basic Telegram↔OpenCode dialogue via mock OpenCode done; busy UX/callbacks/cancel (2.3c) and output polish next |
+| **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | In progress — Phase 2.3 dialogue control done (busy buttons/queue/`/cancel`, mock-tested); output polish + permission confirmations next |
 | **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | Planned |
 | **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Planned |
 | **5. Heartbeat (optional)** | External offline alert via Cloudflare Worker, Cron, D1. | Optional |

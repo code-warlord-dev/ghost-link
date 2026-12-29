@@ -2,7 +2,9 @@ use std::fs;
 
 use ghost_link_core::{Admission, ChatKind, MessageUpdate, RunStatus, admit_update};
 use ghost_link_store::{
-    InboxEntry, InboxStatus, NewInboxEntry, RunRecord, SCHEMA_VERSION, Store, StoreError,
+    InboxEntry, InboxStatus, NewInboxEntry, NewPendingAction, NewQueuedPrompt,
+    PENDING_ACTION_KIND_BUSY_CHOICE, QueuedPrompt, RunRecord, SCHEMA_VERSION, Store, StoreError,
+    TakePendingAction,
 };
 use rusqlite::{Connection, params};
 use tempfile::tempdir;
@@ -66,7 +68,7 @@ fn in_memory_migration_creates_schema_and_user_version() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
 
     let mut statement = conn
         .prepare(
@@ -80,7 +82,16 @@ fn in_memory_migration_creates_schema_and_user_version() {
         .expect("query table list")
         .collect::<Result<_, _>>()
         .expect("collect table names");
-    assert_eq!(tables, ["chat_state", "inbox", "runs"]);
+    assert_eq!(
+        tables,
+        [
+            "chat_state",
+            "inbox",
+            "pending_actions",
+            "queued_prompts",
+            "runs"
+        ]
+    );
 
     let columns: Vec<String> = conn
         .prepare("PRAGMA table_info(inbox)")
@@ -319,13 +330,13 @@ fn newer_database_schema_version_is_rejected() {
             error,
             StoreError::UnsupportedSchema {
                 found: 999,
-                supported: 2
+                supported: 3
             }
         ),
         "unexpected error: {error:?}"
     );
     assert!(error.to_string().contains("999"), "{error}");
-    assert!(error.to_string().contains("2"), "{error}");
+    assert!(error.to_string().contains("3"), "{error}");
 
     let conn = Connection::open(&path).expect("open raw database");
     let version: i64 = conn
@@ -378,7 +389,7 @@ fn migrates_v1_database_in_place_preserving_inbox_rows() {
             .expect("set v1 user_version");
     }
 
-    let store = Store::open(&path).expect("migrate v1 to v2");
+    let store = Store::open(&path).expect("migrate v1 to v3");
     let rows = store.list_all().expect("list preserved inbox rows");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].update_id, 501);
@@ -407,7 +418,7 @@ fn migrates_v1_database_in_place_preserving_inbox_rows() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     let inbox_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM inbox", [], |row| row.get(0))
         .expect("count inbox rows");
@@ -886,4 +897,440 @@ fn active_runs_lists_all_active_sessions_and_excludes_terminal_runs() {
         .transition_run(awaiting.id, RunStatus::Aborted, 401)
         .expect("finish awaiting run");
     assert!(store.active_runs().expect("list active runs").is_empty());
+}
+
+const V2_SCHEMA: &str = r"
+CREATE TABLE inbox (
+    update_id INTEGER PRIMARY KEY,
+    from_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL,
+    message_text TEXT NULL,
+    message_date INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('received','dispatching','done')),
+    received_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE chat_state (
+    chat_id INTEGER PRIMARY KEY,
+    session_id TEXT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    prompt_message_id TEXT NULL,
+    status TEXT NOT NULL CHECK(status IN ('running','awaiting_input','done','failed','aborted')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX runs_one_active_per_session
+    ON runs(session_id)
+    WHERE status IN ('running','awaiting_input');
+";
+
+fn pending_action(key: &str, chat_id: i64, from_id: u64, expires_at: i64) -> NewPendingAction {
+    NewPendingAction {
+        key: key.to_owned(),
+        kind: PENDING_ACTION_KIND_BUSY_CHOICE.to_owned(),
+        chat_id,
+        from_id,
+        session_id: Some("ses_pending".to_owned()),
+        prompt_text: "sensitive pending prompt".to_owned(),
+        created_at: 1_000,
+        expires_at,
+    }
+}
+
+fn queued_prompt(
+    session_id: &str,
+    prompt_message_id: &str,
+    text: &str,
+    priority: i64,
+    created_at: i64,
+) -> NewQueuedPrompt {
+    NewQueuedPrompt {
+        chat_id: CHAT_ID,
+        session_id: session_id.to_owned(),
+        prompt_text: text.to_owned(),
+        prompt_message_id: prompt_message_id.to_owned(),
+        priority,
+        created_at,
+    }
+}
+
+#[test]
+fn migrates_v2_database_in_place_preserving_all_rows_and_adds_v3_tables() {
+    let dir = tempdir().expect("create tempdir");
+    let path = dir.path().join("ghost-link.db");
+    {
+        let conn = Connection::open(&path).expect("create v2 database");
+        conn.execute_batch(V2_SCHEMA).expect("apply v2 schema");
+        conn.execute(
+            "INSERT INTO inbox (
+                 update_id, from_id, chat_id, message_text, message_date, status, received_at,
+                 updated_at
+             ) VALUES (701, ?1, ?2, 'old inbox text', ?3, 'done', 100, 101)",
+            params![
+                i64::try_from(ALLOWED_ID).expect("id fits"),
+                CHAT_ID,
+                MESSAGE_DATE
+            ],
+        )
+        .expect("insert v2 inbox");
+        conn.execute(
+            "INSERT INTO chat_state (chat_id, session_id, updated_at)
+             VALUES (?1, 'ses_v2_preserved', 200)",
+            [CHAT_ID],
+        )
+        .expect("insert v2 chat_state");
+        conn.execute(
+            "INSERT INTO runs (
+                 chat_id, session_id, prompt_message_id, status, created_at, updated_at
+             ) VALUES (?1, 'ses_v2_preserved', 'msg_v2', 'done', 300, 301)",
+            [CHAT_ID],
+        )
+        .expect("insert v2 run");
+        conn.pragma_update(None, "user_version", 2_i64)
+            .expect("set v2 user_version");
+    }
+
+    let store = Store::open(&path).expect("migrate v2 to v3");
+    assert_eq!(
+        store.list_all().expect("inbox")[0].text.as_deref(),
+        Some("old inbox text")
+    );
+    assert_eq!(
+        store.get_session(CHAT_ID).expect("session"),
+        Some("ses_v2_preserved".to_owned())
+    );
+    let run = store
+        .get_run(1)
+        .expect("run lookup")
+        .expect("run preserved");
+    assert_eq!(run.prompt_message_id.as_deref(), Some("msg_v2"));
+    assert_eq!(run.status, RunStatus::Done);
+    assert_eq!(
+        store
+            .get_pending_action("missing")
+            .expect("pending table exists"),
+        None
+    );
+    assert_eq!(
+        store
+            .queued_prompt_count("ses_v2_preserved")
+            .expect("queue table exists"),
+        0
+    );
+    drop(store);
+
+    let conn = Connection::open(&path).expect("open migrated raw database");
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("read user_version");
+    assert_eq!(version, 3);
+    let mut statement = conn
+        .prepare(
+            "SELECT name FROM sqlite_master
+             WHERE type = 'index' AND name NOT LIKE 'sqlite_%'
+             ORDER BY name",
+        )
+        .expect("prepare index list");
+    let indexes: Vec<String> = statement
+        .query_map([], |row| row.get(0))
+        .expect("query index list")
+        .collect::<Result<_, _>>()
+        .expect("collect indexes");
+    assert!(indexes.contains(&"pending_actions_expires_at".to_owned()));
+    assert!(indexes.contains(&"queued_prompts_next".to_owned()));
+    assert!(indexes.contains(&"runs_one_active_per_session".to_owned()));
+}
+
+#[test]
+fn pending_action_is_taken_once_with_ttl_and_bound_to_user_and_chat() {
+    const KEY: &str = "0123456789abcdef0123456789abcdef";
+    let store = Store::open_in_memory().expect("open store");
+    let created = store
+        .create_pending_action(&pending_action(KEY, CHAT_ID, ALLOWED_ID, 2_000))
+        .expect("create pending action");
+    assert_eq!(created.consumed_at, None);
+    assert_eq!(
+        store.get_pending_action(KEY).expect("get").expect("row"),
+        created
+    );
+
+    let duplicate = store
+        .create_pending_action(&pending_action(KEY, CHAT_ID, ALLOWED_ID, 2_000))
+        .expect_err("duplicate key must be rejected");
+    assert!(matches!(duplicate, StoreError::PendingActionExists));
+    assert!(!duplicate.to_string().contains(KEY));
+
+    // Wrong user and wrong chat do not consume the row.
+    assert_eq!(
+        store
+            .take_pending_action(KEY, ALLOWED_ID + 1, CHAT_ID, 1_500)
+            .expect("wrong user"),
+        TakePendingAction::NotFoundOrUnauthorized
+    );
+    assert_eq!(
+        store
+            .take_pending_action(KEY, ALLOWED_ID, CHAT_ID + 1, 1_500)
+            .expect("wrong chat"),
+        TakePendingAction::NotFoundOrUnauthorized
+    );
+    assert_eq!(
+        store
+            .get_pending_action(KEY)
+            .expect("get")
+            .expect("row")
+            .consumed_at,
+        None,
+        "wrong user/chat must not mutate the row"
+    );
+    assert_eq!(
+        store
+            .take_pending_action(
+                "ffffffffffffffffffffffffffffffff",
+                ALLOWED_ID,
+                CHAT_ID,
+                1_500
+            )
+            .expect("missing"),
+        TakePendingAction::NotFoundOrUnauthorized
+    );
+
+    let taken = match store
+        .take_pending_action(KEY, ALLOWED_ID, CHAT_ID, 1_500)
+        .expect("correct user")
+    {
+        TakePendingAction::Taken(action) => action,
+        other => panic!("expected taken, got {other:?}"),
+    };
+    assert_eq!(taken.key, KEY);
+    assert_eq!(taken.kind, PENDING_ACTION_KIND_BUSY_CHOICE);
+    assert_eq!(taken.chat_id, CHAT_ID);
+    assert_eq!(taken.from_id, ALLOWED_ID);
+    assert_eq!(taken.session_id.as_deref(), Some("ses_pending"));
+    assert_eq!(taken.prompt_text, "sensitive pending prompt");
+    assert_eq!(taken.consumed_at, Some(1_500));
+    assert_eq!(
+        store
+            .get_pending_action(KEY)
+            .expect("get")
+            .expect("row")
+            .consumed_at,
+        Some(1_500)
+    );
+
+    assert_eq!(
+        store
+            .take_pending_action(KEY, ALLOWED_ID, CHAT_ID, 1_600)
+            .expect("second take must fail"),
+        TakePendingAction::NotFoundOrUnauthorized,
+        "double click must not consume or return the action again"
+    );
+    assert_eq!(
+        store
+            .get_pending_action(KEY)
+            .expect("get")
+            .expect("row")
+            .consumed_at,
+        Some(1_500),
+        "failed second take must not alter consumed_at"
+    );
+}
+
+#[test]
+fn pending_action_expiry_is_enforced_without_consuming_and_boundaries_are_consistent() {
+    let store = Store::open_in_memory().expect("open store");
+    let expired_key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    store
+        .create_pending_action(&pending_action(expired_key, CHAT_ID, ALLOWED_ID, 1_500))
+        .expect("create");
+    assert_eq!(
+        store
+            .take_pending_action(expired_key, ALLOWED_ID, CHAT_ID, 1_500)
+            .expect("boundary expires_at == now"),
+        TakePendingAction::Expired
+    );
+    assert_eq!(
+        store
+            .take_pending_action(expired_key, ALLOWED_ID, CHAT_ID, 1_501)
+            .expect("after expiry"),
+        TakePendingAction::Expired
+    );
+    assert_eq!(
+        store
+            .take_pending_action(expired_key, ALLOWED_ID + 1, CHAT_ID, 1_501)
+            .expect("wrong user on expired row"),
+        TakePendingAction::NotFoundOrUnauthorized,
+        "wrong user must not learn whether a key exists or is expired"
+    );
+    assert_eq!(
+        store
+            .get_pending_action(expired_key)
+            .expect("get")
+            .expect("row")
+            .consumed_at,
+        None,
+        "expired rows are not consumed"
+    );
+
+    let boundary_key = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    store
+        .create_pending_action(&pending_action(boundary_key, CHAT_ID, ALLOWED_ID, 1_500))
+        .expect("create");
+    assert!(matches!(
+        store
+            .take_pending_action(boundary_key, ALLOWED_ID, CHAT_ID, 1_499)
+            .expect("one second before expiry"),
+        TakePendingAction::Taken(_)
+    ));
+}
+
+#[test]
+fn pending_action_validation_and_debug_redaction() {
+    const KEY: &str = "0123456789abcdef0123456789abcdef";
+    let store = Store::open_in_memory().expect("open store");
+    let mut action = pending_action(KEY, CHAT_ID, ALLOWED_ID, 2_000);
+    let new_debug = format!("{action:?}");
+    assert!(new_debug.contains("[REDACTED]"), "{new_debug}");
+    assert!(!new_debug.contains(KEY), "{new_debug}");
+    assert!(
+        !new_debug.contains("sensitive pending prompt"),
+        "{new_debug}"
+    );
+
+    for (field, invalid) in [("key", "   "), ("kind", ""), ("prompt", "  ")] {
+        let mut invalid_action = action.clone();
+        match field {
+            "key" => invalid_action.key = invalid.to_owned(),
+            "kind" => invalid_action.kind = invalid.to_owned(),
+            "prompt" => invalid_action.prompt_text = invalid.to_owned(),
+            _ => unreachable!(),
+        }
+        let error = store
+            .create_pending_action(&invalid_action)
+            .expect_err("blank pending field must be rejected");
+        assert!(matches!(error, StoreError::InvalidInput(_)), "{error:?}");
+    }
+    action.session_id = Some("   ".to_owned());
+    assert!(matches!(
+        store.create_pending_action(&action),
+        Err(StoreError::InvalidInput(_))
+    ));
+    action.session_id = None;
+    action.from_id = u64::MAX;
+    assert!(matches!(
+        store.create_pending_action(&action),
+        Err(StoreError::SenderIdOutOfRange)
+    ));
+
+    action.from_id = ALLOWED_ID;
+    let created = store.create_pending_action(&action).expect("create");
+    let debug = format!("{created:?}");
+    assert!(debug.contains("[REDACTED]"), "{debug}");
+    assert!(!debug.contains(KEY), "{debug}");
+    assert!(!debug.contains("sensitive pending prompt"), "{debug}");
+    let taken = store
+        .take_pending_action(KEY, ALLOWED_ID, CHAT_ID, 1_500)
+        .expect("take");
+    let debug = format!("{taken:?}");
+    assert!(!debug.contains(KEY), "{debug}");
+    assert!(!debug.contains("sensitive pending prompt"), "{debug}");
+}
+
+#[test]
+fn queued_prompts_dispatch_by_priority_then_fifo_and_are_isolated_by_session() {
+    let store = Store::open_in_memory().expect("open store");
+    let first = store
+        .enqueue_prompt(&queued_prompt("ses_a", "msg_a1", "first a", 0, 10))
+        .expect("enqueue a1");
+    let second = store
+        .enqueue_prompt(&queued_prompt("ses_a", "msg_a2", "second a", 0, 11))
+        .expect("enqueue a2");
+    let urgent = store
+        .enqueue_prompt(&queued_prompt("ses_a", "msg_a3", "urgent a", 1, 12))
+        .expect("enqueue urgent");
+    let other = store
+        .enqueue_prompt(&queued_prompt("ses_b", "msg_b1", "first b", 5, 13))
+        .expect("enqueue b");
+    assert_eq!(first.id, 1);
+    assert_eq!(second.id, 2);
+    assert_eq!(urgent.id, 3);
+    assert_eq!(other.id, 4);
+    assert_eq!(store.queued_prompt_count("ses_a").expect("count"), 3);
+    assert_eq!(store.queued_prompt_count("ses_b").expect("count"), 1);
+
+    let order: Vec<String> = store
+        .list_queued_prompts("ses_a")
+        .expect("list")
+        .into_iter()
+        .map(|prompt| prompt.prompt_text)
+        .collect();
+    assert_eq!(order, ["urgent a", "first a", "second a"]);
+
+    let next = |session: &str| -> Option<QueuedPrompt> {
+        store.dequeue_next_prompt(session).expect("dequeue")
+    };
+    assert_eq!(next("ses_a").expect("1").prompt_message_id, "msg_a3");
+    assert_eq!(next("ses_a").expect("2").prompt_message_id, "msg_a1");
+    assert_eq!(next("ses_a").expect("3").prompt_message_id, "msg_a2");
+    assert_eq!(next("ses_a"), None, "queue is empty after draining");
+    assert_eq!(store.queued_prompt_count("ses_a").expect("count"), 0);
+
+    let isolated = next("ses_b").expect("session isolation");
+    assert_eq!(isolated.prompt_message_id, "msg_b1");
+    assert_eq!(isolated.priority, 5);
+    assert_eq!(next("ses_b"), None);
+}
+
+#[test]
+fn queued_prompts_clear_and_validation_and_debug_redaction() {
+    const SECRET: &str = "sensitive queued prompt body";
+    let store = Store::open_in_memory().expect("open store");
+    let new_prompt = queued_prompt("ses_clear", "msg_clear_1", SECRET, 0, 10);
+    let new_debug = format!("{new_prompt:?}");
+    assert!(new_debug.contains("[REDACTED]"), "{new_debug}");
+    assert!(!new_debug.contains(SECRET), "{new_debug}");
+
+    let stored = store.enqueue_prompt(&new_prompt).expect("enqueue");
+    let stored_debug = format!("{stored:?}");
+    assert!(stored_debug.contains("[REDACTED]"), "{stored_debug}");
+    assert!(!stored_debug.contains(SECRET), "{stored_debug}");
+    store
+        .enqueue_prompt(&queued_prompt("ses_clear", "msg_clear_2", "second", 0, 11))
+        .expect("enqueue 2");
+    store
+        .enqueue_prompt(&queued_prompt("ses_other", "msg_other", "other", 0, 12))
+        .expect("enqueue other");
+
+    assert_eq!(store.clear_queued_prompts("ses_clear").expect("clear"), 2);
+    assert_eq!(
+        store
+            .clear_queued_prompts("ses_clear")
+            .expect("clear again"),
+        0
+    );
+    assert_eq!(store.queued_prompt_count("ses_clear").expect("count"), 0);
+    assert_eq!(store.queued_prompt_count("ses_other").expect("count"), 1);
+
+    for invalid in [
+        queued_prompt("   ", "msg_x", "text", 0, 1),
+        queued_prompt("ses_x", "   ", "text", 0, 1),
+        queued_prompt("ses_x", "msg_x", "  ", 0, 1),
+    ] {
+        let error = store
+            .enqueue_prompt(&invalid)
+            .expect_err("invalid queued prompt must be rejected");
+        assert!(matches!(error, StoreError::InvalidInput(_)), "{error:?}");
+    }
+    for method in [
+        store.dequeue_next_prompt("   "),
+        store.clear_queued_prompts("   ").map(|_| None),
+        store.queued_prompt_count("   ").map(|_| None),
+        store.list_queued_prompts("   ").map(|_| None),
+    ] {
+        assert!(matches!(method, Err(StoreError::InvalidInput(_))));
+    }
 }

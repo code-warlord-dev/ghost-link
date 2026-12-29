@@ -1,12 +1,14 @@
 # Architecture
 
 > **Status:** target design, pre-alpha. The daemon runtime now has configuration, redacted logging,
-> the Telegram Bot API adapter, SQLite schema v2 persistence (`inbox`, `chat_state`, `runs`), a
-> single-instance lock, and concurrent Telegram long polling plus OpenCode SSE subscription with
-> reconnect/reconciliation for `/new`, plain-text prompts, `/status`, and final answer delivery
-> (mock-tested); busy-session buttons, cancellation, streaming, and permission confirmations remain
-> pending. `ghost-link-core` has the pure run state machine, and the `ghost-link-opencode` HTTP/SSE
-> adapter with read methods is fixture/mock-tested. Phase 0 is
+> the Telegram Bot API adapter, SQLite schema v3 persistence (`inbox`, `chat_state`, `runs`,
+> `pending_actions`, `queued_prompts`), a single-instance lock, and concurrent Telegram long polling
+> plus OpenCode SSE subscription with reconnect/reconciliation for `/new`, plain-text prompts,
+> `/status`, `/cancel` (`/stop`), busy-session Queue / Interrupt-and-send buttons, one-time TTL
+> pending actions, local queued prompts, and final answer delivery (mock-tested); streaming, rich
+> output, and permission confirmations remain pending. `ghost-link-core` has the pure run state
+> machine and callback/command ingress rules, and the `ghost-link-opencode` HTTP/SSE adapter with
+> read methods is fixture/mock-tested. Phase 0 is
 > complete (Gate G0 closed 2026-12-29): all Phase 0 planning decisions D1–D4 are accepted and
 > recorded in [the ADR index](adr/README.md):
 > [ADR-0002](adr/0002-toolchain-and-dependency-policy.md) (D4),
@@ -117,9 +119,13 @@ The crates are in place as skeletons since Phase 1.1 (root `Cargo.toml`, edition
 8. On completion the run moves to `Done`, `Failed`, or `Aborted`; the final answer is sent as a normal
    message and the chat returns to idle.
 
-Phase 2.3b implements this flow for commands and prompts without step 4–5's buttons (busy sessions
-receive a text reply until Phase 2.3c) and without streaming drafts or documents (final assistant
-text is sent as plain messages split at 4096 characters).
+Phase 2.3c implements steps 1–8 for text commands and prompts, including busy-session inline
+buttons (Queue / Interrupt and send) backed by one-time TTL `pending_actions`, separate callback
+ingress admission, and a local per-session `queued_prompts` queue. Callback updates are deliberately
+not inserted into `inbox` (which stores message text); the atomic pending-action take is their
+one-time, user/chat-bound guard. `/cancel` (`/stop`) interrupts the active run and clears queued
+prompts on success. Streaming drafts, rich formatting, and documents remain Phase 2.4; final
+assistant text is sent as plain messages split at 4096 characters.
 
 ### 5.2 Agent permission request
 
@@ -183,27 +189,38 @@ Idle ──▶ Running ⇄ AwaitingInput ──▶ Done
              └──▶ Aborted
 ```
 
-SQLite schema v2 is implemented in `ghost-link-store` with stepwise `PRAGMA user_version`
-migrations: `inbox` landed in Phase 2.1b, and `chat_state` plus `runs` landed in Phase 2.3a (v1
-databases migrate in place without losing inbox rows). `pending_actions` and `outbox` land in later
-phases:
+SQLite schema v3 is implemented in `ghost-link-store` with stepwise `PRAGMA user_version`
+migrations: `inbox` landed in Phase 2.1b, `chat_state` and `runs` in Phase 2.3a, and
+`pending_actions` plus `queued_prompts` in Phase 2.3c (v1 and v2 databases migrate in place without
+losing existing rows). `outbox` lands in a later phase:
 
 | Table | Purpose |
 | --- | --- |
 | `chat_state` | Implemented: `chat_id`, active `session_id` (nullable), `updated_at`; selected project/model land later. |
-| `inbox` | Implemented: unique `update_id`, payload reference, status (`received`, `dispatching`, `done`), timestamps. |
+| `inbox` | Implemented: unique `update_id`, payload reference, status (`received`, `dispatching`, `done`), timestamps. Messages only; callbacks use their one-time pending action as the guard. |
 | `runs` | Implemented: `chat_id`, `session_id`, optional client `prompt_message_id`, `status` (`running`, `awaiting_input`, `done`, `failed`, `aborted`), timestamps; a partial unique index enforces one active run per session. Telegram status message ID and failure reason land later. |
-| `pending_actions` | Short callback key, action type, backend request ID, expiry, consumed flag. |
+| `pending_actions` | Implemented: short random key, `kind` (for example `busy_choice`), `chat_id`, bound `from_id`, nullable `session_id`, locally stored `prompt_text`, `created_at`, `expires_at`, nullable `consumed_at`; `Debug` redacts key and prompt text. One-time atomic take checks user/chat/TTL (`expires_at > now`) and records `consumed_at`. |
+| `queued_prompts` | Implemented: local per-session queue with `chat_id`, `session_id`, `prompt_text`, reserved client `prompt_message_id`, integer `priority` (higher first), `created_at`; index `(session_id, priority DESC, id ASC)`; atomic dequeue deletes the claimed row. `Debug` redacts prompt text. |
 | `outbox` | Outbound Telegram messages, retry state, next attempt time, idempotency metadata. |
 
 Run transitions are defined by the pure state machine in `ghost-link-core::run` and enforced by the
-store on update. Phase 2.3b wires the daemon to the run state machine for `/new`, prompts, SSE
-completion/failure/interruption events, and reconciliation on every SSE connect/reconnect. Startup
-inbox replay, pending action persistence, and the outbox are later-phase work: on a `sendMessage`
-failure the inbox row stays `dispatching` until recovery support lands. If Telegram delivery of a
-final answer fails, the run stays active and delivery is retried by the next reconciliation; a crash
+store on update. The daemon wires commands, prompts, busy callbacks, `/cancel`, SSE
+completion/failure/interruption events, and reconciliation on every SSE connect/reconnect to this
+state. After a run reaches a terminal state and its outcome or notice is delivered, the daemon
+atomically dequeues the next local queued prompt (if any), creates a new run with its reserved
+client `prompt_message_id`, and calls `prompt` once with `delivery: queue`, `resume: true`. If that
+queued prompt API call fails, the new run is marked `failed`, the user is notified, the prompt is
+never retried automatically, and remaining queued prompts are left queued without starting a
+runaway chain. `/cancel` clears queued prompts after a successful interrupt request. Callback
+updates advance the offset only after handling; rejected callbacks are silent and acknowledged
+immediately. Startup inbox replay and the outbox are later-phase work: on a `sendMessage` failure
+the inbox row stays `dispatching` until recovery support lands. If Telegram delivery of a final
+answer fails, the run stays active and delivery is retried by the next reconciliation; a crash
 after a final answer is sent but before the run is marked `done` can resend that informational answer
-on reconciliation (outbox/idempotency lands in Phase 4).
+on reconciliation (outbox/idempotency lands in Phase 4). A pending action is consumed before its
+chosen prompt is enqueued/dispatched, so a crash in that narrow window can lose the action but never
+duplicate execution; old inline keyboards remain visible until used or expired, but reuse is
+rejected server-side by the one-time key and TTL.
 
 The database lives in a service-user-only directory (`0700` directory, `0600` database file). No
 message text is written to logs; storage of conversation content is limited to what is required to
@@ -242,7 +259,9 @@ auto-resume after a crash; `--service` auto-resume remains unverified. See
 
 | Situation | Required behavior |
 | --- | --- |
-| Duplicate Telegram update | Ignored by unique `update_id`; no duplicate prompt. |
+| Duplicate Telegram update | Ignored by unique `update_id`; no duplicate prompt. Duplicate callback delivery is rejected by the atomic pending-action take and never executes the action twice. |
+| Replayed, wrong-user, or expired callback | Rejected silently or answered with a generic "no longer available" message; no prompt/run/store mutation (expired rows are never taken). |
+| `/cancel` (`/stop`) | Requests OpenCode interrupt (`resume=false`), clears queued prompts on success, and marks the run `aborted` only after the interrupted event or reconciliation confirms it. |
 | Crash after inbox write | Update is processed after restart if not yet dispatched; otherwise left for user decision. |
 | Crash or timeout during prompt dispatch | Run is not retried automatically; user is asked. |
 | SSE stream disconnect | Reconnect with backoff and jitter; reconcile run state through the API. |

@@ -5,17 +5,23 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ghost_link_core::{
-    AcceptedUpdate, Admission, ChatKind, MessageUpdate, Redacted, RunStatus, admit_update,
+    AcceptedCallback, AcceptedUpdate, Admission, CallbackAction, CallbackAdmission,
+    CallbackQueryUpdate, ChatKind, MessageUpdate, Redacted, RunStatus, admit_callback,
+    admit_update,
 };
 use ghost_link_opencode::{OpencodeClient, ServerEvent};
-use ghost_link_store::{RunRecord, Store};
+use ghost_link_store::{
+    NewPendingAction, NewQueuedPrompt, PENDING_ACTION_KIND_BUSY_CHOICE, RunRecord, Store,
+};
 use ghost_link_tg::Url;
 use serde_json::{Value, json};
 
 use crate::dialogue::{
-    BUSY_SESSION_REPLY, Dialogue, HELP_REPLY, NEW_BLOCKED_ACTIVE_RUN_REPLY,
-    NEW_SESSION_FAILED_REPLY, NEW_SESSION_REPLY, ONLY_TEXT_SUPPORTED_REPLY, PROMPT_FAILED_REPLY,
-    PROMPT_SESSION_FAILED_REPLY, RUN_ABORTED_NOTICE, RUN_ENDED_WITHOUT_FINAL_ANSWER_NOTICE,
+    BUSY_SESSION_REPLY, CALLBACK_INTERRUPTING_REPLY, CALLBACK_QUEUED_REPLY,
+    CALLBACK_UNAVAILABLE_REPLY, CANCEL_NO_ACTIVE_REPLY, CANCEL_REQUESTED_REPLY, Dialogue,
+    HELP_REPLY, INTERRUPT_BUTTON_TEXT, NEW_BLOCKED_ACTIVE_RUN_REPLY, NEW_SESSION_FAILED_REPLY,
+    NEW_SESSION_REPLY, ONLY_TEXT_SUPPORTED_REPLY, PROMPT_FAILED_REPLY, PROMPT_SESSION_FAILED_REPLY,
+    QUEUE_BUTTON_TEXT, RUN_ABORTED_NOTICE, RUN_ENDED_WITHOUT_FINAL_ANSWER_NOTICE,
     RUN_FAILED_NOTICE, RUN_NO_ANSWER_NOTICE, RunOutcome, START_REPLY, classify_turn, lock_store,
     split_message,
 };
@@ -45,6 +51,7 @@ impl DialogueRig {
             Arc::new(opencode.client()),
             Arc::clone(&store),
             PathBuf::from(PROJECT_DIR),
+            300,
         ));
         Self {
             telegram,
@@ -162,7 +169,7 @@ async fn start_and_help_replies_are_static_and_do_not_touch_opencode() {
         rig.telegram.sent_texts(),
         vec![START_REPLY.to_owned(), HELP_REPLY.to_owned()]
     );
-    for command in ["/start", "/help", "/new", "/status"] {
+    for command in ["/start", "/help", "/new", "/status", "/cancel", "/stop"] {
         assert!(HELP_REPLY.contains(command), "{HELP_REPLY}");
     }
     assert!(HELP_REPLY.contains("prompt"));
@@ -316,13 +323,13 @@ async fn message_without_text_replies_that_only_text_is_supported() {
 }
 
 #[tokio::test]
-async fn busy_session_replies_without_second_run_or_prompt() {
+async fn busy_session_sends_choice_buttons_stores_pending_action_and_starts_nothing() {
     let rig = DialogueRig::new().await;
     rig.handle(30, Some("first")).await;
     let session_id = rig.session().expect("session");
     let active_before = rig.active_run(&session_id).expect("active run");
 
-    rig.handle(31, Some("second")).await;
+    rig.handle(31, Some("second prompt")).await;
 
     assert_eq!(
         rig.telegram.sent_texts(),
@@ -333,6 +340,674 @@ async fn busy_session_replies_without_second_run_or_prompt() {
     let active_after = rig.active_runs();
     assert_eq!(active_after.len(), 1);
     assert_eq!(active_after[0], active_before);
+
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard sent");
+    let rows = keyboard["inline_keyboard"]
+        .as_array()
+        .expect("keyboard rows");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][0]["text"], json!(QUEUE_BUTTON_TEXT));
+    assert_eq!(rows[1][0]["text"], json!(INTERRUPT_BUTTON_TEXT));
+    let queue_data = rows[0][0]["callback_data"].as_str().expect("queue data");
+    let interrupt_data = rows[1][0]["callback_data"]
+        .as_str()
+        .expect("interrupt data");
+    assert!(queue_data.starts_with("q:"), "{queue_data}");
+    assert!(interrupt_data.starts_with("x:"), "{interrupt_data}");
+    assert!(queue_data.len() <= 64 && interrupt_data.len() <= 64);
+    let key = queue_data.strip_prefix("q:").expect("queue key");
+    assert_eq!(interrupt_data.strip_prefix("x:"), Some(key));
+    assert_eq!(key.len(), 32);
+    assert!(
+        key.bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    );
+
+    let pending = lock_store(&rig.store)
+        .get_pending_action(key)
+        .expect("get pending")
+        .expect("pending action stored");
+    assert_eq!(pending.kind, PENDING_ACTION_KIND_BUSY_CHOICE);
+    assert_eq!(pending.chat_id, CHAT_ID);
+    assert_eq!(pending.from_id, OWNER_ID);
+    assert_eq!(pending.session_id.as_deref(), Some(session_id.as_str()));
+    assert_eq!(pending.prompt_text, "second prompt");
+    assert_eq!(pending.consumed_at, None);
+    assert_eq!(pending.expires_at - pending.created_at, 300);
+    assert!(!format!("{pending:?}").contains("second prompt"));
+    assert!(lock_store(&rig.store).list_all().expect("inbox").is_empty());
+}
+
+fn accepted_callback(
+    action: CallbackAction,
+    key: &str,
+    from_id: u64,
+    chat_id: i64,
+) -> AcceptedCallback {
+    let data = action.callback_data(key).expect("build callback data");
+    let query = CallbackQueryUpdate {
+        update_id: 900,
+        callback_query_id: "callback-test".to_owned(),
+        from_id: Some(from_id),
+        chat_id: Some(chat_id),
+        message_id: Some(1),
+        chat_kind: Some(ChatKind::Private),
+        data: Some(data),
+    };
+    match admit_callback(&query, &[OWNER_ID, OTHER_CHAT_ID as u64]) {
+        CallbackAdmission::Accepted(accepted) => accepted,
+        CallbackAdmission::Rejected(reason) => panic!("callback must pass ingress: {reason}"),
+    }
+}
+
+fn pending_for(
+    key: &str,
+    from_id: u64,
+    chat_id: i64,
+    session_id: &str,
+    prompt_text: &str,
+    now: i64,
+    expires_at: i64,
+) -> NewPendingAction {
+    NewPendingAction {
+        key: key.to_owned(),
+        kind: PENDING_ACTION_KIND_BUSY_CHOICE.to_owned(),
+        chat_id,
+        from_id,
+        session_id: Some(session_id.to_owned()),
+        prompt_text: prompt_text.to_owned(),
+        created_at: now,
+        expires_at,
+    }
+}
+
+#[tokio::test]
+async fn queue_callback_enqueues_once_starts_after_success_and_ignores_double_click() {
+    let rig = DialogueRig::new().await;
+    rig.handle(32, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let first_prompt_id = rig.run(1).prompt_message_id.expect("first prompt id");
+    let key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    // Active run exists, so the queue callback only enqueues and does not start.
+    {
+        lock_store(&rig.store)
+            .create_pending_action(&pending_for(
+                key,
+                OWNER_ID,
+                CHAT_ID,
+                &session_id,
+                "queued prompt",
+                MESSAGE_DATE,
+                i64::MAX,
+            ))
+            .expect("create pending");
+    }
+    let callback = accepted_callback(CallbackAction::Queue, key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&callback)
+        .await
+        .expect("queue callback");
+    assert_eq!(
+        rig.telegram.answer_callback_requests(),
+        vec![json!({ "callback_query_id": "callback-test", "text": CALLBACK_QUEUED_REPLY })]
+    );
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    let queued = lock_store(&rig.store)
+        .list_queued_prompts(&session_id)
+        .expect("list queue");
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].prompt_text, "queued prompt");
+    assert!(queued[0].prompt_message_id.starts_with("msg_"));
+    assert_eq!(queued[0].prompt_message_id.len(), "msg_".len() + 32);
+
+    // Double click is rejected with the generic unavailable text and queues nothing.
+    rig.dialogue
+        .handle_callback(&callback)
+        .await
+        .expect("double click");
+    assert_eq!(
+        rig.telegram.answer_callback_requests()[1],
+        json!({ "callback_query_id": "callback-test", "text": CALLBACK_UNAVAILABLE_REPLY })
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .queued_prompt_count(&session_id)
+            .expect("count"),
+        1
+    );
+
+    // Completing the active run delivers its answer and starts the queued prompt once.
+    rig.opencode
+        .set_messages(&session_id, success_messages_for_prompt(&first_prompt_id));
+    rig.dialogue
+        .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
+        .await
+        .expect("success event");
+
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[1].json()["id"], json!(queued[0].prompt_message_id));
+    assert_eq!(prompts[1].json()["text"], json!("queued prompt"));
+    assert_eq!(prompts[1].json()["delivery"], json!("queue"));
+    assert_eq!(prompts[1].json()["resume"], json!(true));
+    assert_eq!(
+        lock_store(&rig.store)
+            .queued_prompt_count(&session_id)
+            .expect("count"),
+        0
+    );
+    let active = rig.active_runs();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, 2);
+    assert_eq!(
+        active[0].prompt_message_id,
+        Some(queued[0].prompt_message_id.clone())
+    );
+    assert_eq!(active[0].status, RunStatus::Running);
+
+    // Reconcile while the second run is active in the backend cannot start it again.
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    rig.dialogue
+        .reconcile()
+        .await
+        .expect("reconcile sees active second run");
+    assert_eq!(rig.opencode.prompt_requests().len(), 2);
+    assert_eq!(rig.run(2).status, RunStatus::Running);
+}
+
+#[tokio::test]
+async fn interrupt_and_send_callback_interrupts_then_starts_queued_after_interrupted_event() {
+    let rig = DialogueRig::new().await;
+    rig.handle(33, Some("slow first")).await;
+    let session_id = rig.session().expect("session");
+    let key = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    lock_store(&rig.store)
+        .create_pending_action(&pending_for(
+            key,
+            OWNER_ID,
+            CHAT_ID,
+            &session_id,
+            "urgent second",
+            MESSAGE_DATE,
+            i64::MAX,
+        ))
+        .expect("create pending");
+
+    let callback = accepted_callback(CallbackAction::InterruptAndSend, key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&callback)
+        .await
+        .expect("interrupt callback");
+    let interrupts = rig.opencode.interrupt_requests();
+    assert_eq!(interrupts.len(), 1);
+    assert_eq!(
+        interrupts[0].target,
+        format!("/api/session/{session_id}/interrupt?resume=false")
+    );
+    assert_eq!(
+        rig.telegram.answer_callback_requests(),
+        vec![json!({ "callback_query_id": "callback-test", "text": CALLBACK_INTERRUPTING_REPLY })]
+    );
+    assert_eq!(rig.run(1).status, RunStatus::Running);
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    let queued = lock_store(&rig.store)
+        .list_queued_prompts(&session_id)
+        .expect("queue");
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].priority, 1);
+
+    // Double click does not interrupt or enqueue twice.
+    rig.dialogue
+        .handle_callback(&callback)
+        .await
+        .expect("double click");
+    assert_eq!(rig.opencode.interrupt_requests().len(), 1);
+    assert_eq!(
+        lock_store(&rig.store)
+            .queued_prompt_count(&session_id)
+            .expect("count"),
+        1
+    );
+    assert_eq!(
+        rig.telegram.answer_callback_requests()[1]["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+
+    rig.dialogue
+        .handle_server_event(&execution_event(
+            "session.execution.interrupted",
+            &session_id,
+        ))
+        .await
+        .expect("interrupted event");
+    assert_eq!(rig.run(1).status, RunStatus::Aborted);
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[1].json()["id"], json!(queued[0].prompt_message_id));
+    assert_eq!(prompts[1].json()["text"], json!("urgent second"));
+    let active = rig.active_runs();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, 2);
+    assert_eq!(
+        lock_store(&rig.store)
+            .queued_prompt_count(&session_id)
+            .expect("count"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn interrupt_failure_answers_queued_and_prompt_starts_after_old_run_finishes() {
+    let rig = DialogueRig::new().await;
+    rig.handle(34, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let first_prompt_id = rig.run(1).prompt_message_id.expect("prompt");
+    let key = "11111111111111111111111111111111";
+    lock_store(&rig.store)
+        .create_pending_action(&pending_for(
+            key,
+            OWNER_ID,
+            CHAT_ID,
+            &session_id,
+            "queued after failure",
+            MESSAGE_DATE,
+            i64::MAX,
+        ))
+        .expect("pending");
+    rig.opencode.fail_interrupt(500);
+
+    rig.dialogue
+        .handle_callback(&accepted_callback(
+            CallbackAction::InterruptAndSend,
+            key,
+            OWNER_ID,
+            CHAT_ID,
+        ))
+        .await
+        .expect("callback");
+    assert_eq!(
+        rig.telegram.answer_callback_requests()[0]["text"],
+        json!(crate::dialogue::CALLBACK_INTERRUPT_FAILED_REPLY)
+    );
+    assert_eq!(rig.run(1).status, RunStatus::Running);
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert_eq!(
+        lock_store(&rig.store)
+            .queued_prompt_count(&session_id)
+            .expect("count"),
+        1
+    );
+
+    rig.opencode
+        .set_messages(&session_id, success_messages_for_prompt(&first_prompt_id));
+    rig.dialogue
+        .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
+        .await
+        .expect("success");
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    assert_eq!(rig.opencode.prompt_requests().len(), 2);
+    assert_eq!(
+        rig.opencode.prompt_requests()[1].json()["text"],
+        json!("queued after failure")
+    );
+}
+
+#[tokio::test]
+async fn wrong_user_expired_and_unknown_callbacks_never_execute_pending_prompt() {
+    let rig = DialogueRig::new().await;
+    rig.handle(35, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let key = "22222222222222222222222222222222";
+    lock_store(&rig.store)
+        .create_pending_action(&pending_for(
+            key,
+            OWNER_ID,
+            CHAT_ID,
+            &session_id,
+            "protected prompt",
+            MESSAGE_DATE,
+            i64::MAX,
+        ))
+        .expect("pending");
+
+    let wrong_user = accepted_callback(
+        CallbackAction::Queue,
+        key,
+        OTHER_CHAT_ID as u64,
+        OTHER_CHAT_ID,
+    );
+    rig.dialogue
+        .handle_callback(&wrong_user)
+        .await
+        .expect("wrong user");
+    assert_eq!(
+        rig.telegram.answer_callback_requests()[0]["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+    let row = lock_store(&rig.store)
+        .get_pending_action(key)
+        .expect("get")
+        .expect("row");
+    assert_eq!(
+        row.consumed_at, None,
+        "wrong user must not consume pending action"
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .queued_prompt_count(&session_id)
+            .expect("count"),
+        0
+    );
+
+    // The correct user can still consume the untouched action.
+    let valid = accepted_callback(CallbackAction::Queue, key, OWNER_ID, CHAT_ID);
+    rig.dialogue.handle_callback(&valid).await.expect("valid");
+    assert_eq!(
+        rig.telegram.answer_callback_requests()[1]["text"],
+        json!(CALLBACK_QUEUED_REPLY)
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .queued_prompt_count(&session_id)
+            .expect("count"),
+        1
+    );
+
+    // Expired action: answered generically, never enqueued/consumed as taken.
+    let expired_key = "33333333333333333333333333333333";
+    lock_store(&rig.store)
+        .create_pending_action(&pending_for(
+            expired_key,
+            OWNER_ID,
+            CHAT_ID,
+            &session_id,
+            "expired prompt",
+            MESSAGE_DATE,
+            1,
+        ))
+        .expect("expired pending");
+    let expired = accepted_callback(CallbackAction::Queue, expired_key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&expired)
+        .await
+        .expect("expired");
+    assert_eq!(
+        rig.telegram.answer_callback_requests()[2]["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+    let expired_row = lock_store(&rig.store)
+        .get_pending_action(expired_key)
+        .expect("get")
+        .expect("row");
+    assert_eq!(expired_row.consumed_at, None);
+    assert_eq!(
+        lock_store(&rig.store)
+            .queued_prompt_count(&session_id)
+            .expect("count"),
+        1
+    );
+
+    // Unknown key is also generic and never executes.
+    let unknown_key = "44444444444444444444444444444444";
+    let unknown = accepted_callback(CallbackAction::Queue, unknown_key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&unknown)
+        .await
+        .expect("unknown");
+    assert_eq!(
+        rig.telegram.answer_callback_requests()[3]["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn callback_answer_failure_is_logged_best_effort_and_action_still_runs() {
+    let rig = DialogueRig::new().await;
+    rig.handle(36, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let key = "55555555555555555555555555555555";
+    lock_store(&rig.store)
+        .create_pending_action(&pending_for(
+            key,
+            OWNER_ID,
+            CHAT_ID,
+            &session_id,
+            "still queued",
+            MESSAGE_DATE,
+            i64::MAX,
+        ))
+        .expect("pending");
+    rig.telegram
+        .fail_next_answer_callback(500, "temporary answer failure");
+    let callback = accepted_callback(CallbackAction::Queue, key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&callback)
+        .await
+        .expect("answer failure is non-fatal");
+    assert_eq!(
+        lock_store(&rig.store)
+            .queued_prompt_count(&session_id)
+            .expect("count"),
+        1
+    );
+    assert_eq!(rig.telegram.answer_callback_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn cancel_command_without_active_run_does_not_call_backend_and_stop_alias_works() {
+    let rig = DialogueRig::new().await;
+    rig.handle(37, Some("/cancel")).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![CANCEL_NO_ACTIVE_REPLY.to_owned()]
+    );
+    assert!(rig.opencode.requests().is_empty());
+
+    rig.handle(38, Some("/new")).await;
+    rig.handle(39, Some("/stop")).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![
+            CANCEL_NO_ACTIVE_REPLY.to_owned(),
+            NEW_SESSION_REPLY.to_owned(),
+            CANCEL_NO_ACTIVE_REPLY.to_owned(),
+        ]
+    );
+    assert!(rig.opencode.interrupt_requests().is_empty());
+    assert!(rig.opencode.prompt_requests().is_empty());
+}
+
+#[tokio::test]
+async fn cancel_with_active_run_interrupts_clears_queue_and_stop_alias_is_same() {
+    let rig = DialogueRig::new().await;
+    rig.handle(40, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    lock_store(&rig.store)
+        .enqueue_prompt(&NewQueuedPrompt {
+            chat_id: CHAT_ID,
+            session_id: session_id.clone(),
+            prompt_text: "queued to clear".to_owned(),
+            prompt_message_id: "msg_queued_clear".to_owned(),
+            priority: 0,
+            created_at: MESSAGE_DATE,
+        })
+        .expect("enqueue");
+
+    rig.handle(41, Some("/cancel")).await;
+    assert_eq!(rig.opencode.interrupt_requests().len(), 1);
+    assert_eq!(
+        rig.opencode.interrupt_requests()[0].target,
+        format!("/api/session/{session_id}/interrupt?resume=false")
+    );
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![CANCEL_REQUESTED_REPLY.to_owned()]
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .queued_prompt_count(&session_id)
+            .expect("count"),
+        0
+    );
+    assert_eq!(rig.run(1).status, RunStatus::Running);
+
+    rig.dialogue
+        .handle_server_event(&execution_event(
+            "session.execution.interrupted",
+            &session_id,
+        ))
+        .await
+        .expect("interrupted");
+    assert_eq!(rig.run(1).status, RunStatus::Aborted);
+    assert_eq!(rig.telegram.sent_texts().len(), 2);
+    assert_eq!(rig.telegram.sent_texts()[1], RUN_ABORTED_NOTICE);
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+
+    // `/stop` alias follows the same active-run path.
+    rig.handle(42, Some("second")).await;
+    rig.handle(43, Some("/stop")).await;
+    assert_eq!(rig.opencode.interrupt_requests().len(), 2);
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some(CANCEL_REQUESTED_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn cancel_interrupt_failure_leaves_run_and_queue_unchanged() {
+    let rig = DialogueRig::new().await;
+    rig.handle(44, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    lock_store(&rig.store)
+        .enqueue_prompt(&NewQueuedPrompt {
+            chat_id: CHAT_ID,
+            session_id: session_id.clone(),
+            prompt_text: "kept queued".to_owned(),
+            prompt_message_id: "msg_kept".to_owned(),
+            priority: 0,
+            created_at: MESSAGE_DATE,
+        })
+        .expect("enqueue");
+    rig.opencode.fail_interrupt(503);
+
+    rig.handle(45, Some("/cancel")).await;
+    assert_eq!(rig.opencode.interrupt_requests().len(), 1);
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![crate::dialogue::CANCEL_FAILED_REPLY.to_owned()]
+    );
+    assert_eq!(rig.run(1).status, RunStatus::Running);
+    assert_eq!(
+        lock_store(&rig.store)
+            .queued_prompt_count(&session_id)
+            .expect("count"),
+        1
+    );
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn concurrent_success_event_and_reconcile_start_queued_prompt_once_and_deliver_once() {
+    let rig = DialogueRig::new().await;
+    rig.handle(47, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let first_prompt_id = rig.run(1).prompt_message_id.expect("prompt id");
+    lock_store(&rig.store)
+        .enqueue_prompt(&NewQueuedPrompt {
+            chat_id: CHAT_ID,
+            session_id: session_id.clone(),
+            prompt_text: "queued once".to_owned(),
+            prompt_message_id: "msg_queued_once".to_owned(),
+            priority: 0,
+            created_at: MESSAGE_DATE,
+        })
+        .expect("enqueue");
+    rig.opencode
+        .set_messages(&session_id, success_messages_for_prompt(&first_prompt_id));
+    rig.opencode.set_active_sessions(&[]);
+    let event = execution_event("session.execution.succeeded", &session_id);
+
+    let (event_result, reconcile_result) = tokio::join!(
+        rig.dialogue.handle_server_event(&event),
+        rig.dialogue.reconcile()
+    );
+    event_result.expect("success handler");
+    reconcile_result.expect("reconcile");
+
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec!["MOCK_TEXT: hello from mock".to_owned()]
+    );
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[1].json()["id"], json!("msg_queued_once"));
+    assert_eq!(prompts[1].json()["text"], json!("queued once"));
+    assert_eq!(
+        lock_store(&rig.store)
+            .queued_prompt_count(&session_id)
+            .expect("count"),
+        0
+    );
+    let active = rig.active_runs();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, 2);
+    assert_eq!(active[0].status, RunStatus::Running);
+}
+
+#[tokio::test]
+async fn queued_prompt_failure_marks_failed_notifies_and_stops_chain() {
+    let rig = DialogueRig::new().await;
+    rig.handle(46, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let first_prompt_id = rig.run(1).prompt_message_id.expect("prompt id");
+    for (index, (text, priority)) in [("queued one", 0), ("queued two", 0)]
+        .into_iter()
+        .enumerate()
+    {
+        lock_store(&rig.store)
+            .enqueue_prompt(&NewQueuedPrompt {
+                chat_id: CHAT_ID,
+                session_id: session_id.clone(),
+                prompt_text: text.to_owned(),
+                prompt_message_id: format!("msg_queued_{index}"),
+                priority,
+                created_at: MESSAGE_DATE + index as i64,
+            })
+            .expect("enqueue");
+    }
+    rig.opencode
+        .set_messages(&session_id, success_messages_for_prompt(&first_prompt_id));
+    rig.opencode.fail_prompt(500);
+
+    rig.dialogue
+        .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
+        .await
+        .expect("success event");
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    assert_eq!(rig.run(2).status, RunStatus::Failed);
+    assert!(rig.active_runs().is_empty());
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(
+        prompts.len(),
+        2,
+        "initial prompt + one failed queued attempt, no retry or further auto-start"
+    );
+    assert_eq!(prompts[1].json()["text"], json!("queued one"));
+    assert_eq!(prompts[1].json()["id"], json!("msg_queued_0"));
+    assert_eq!(
+        lock_store(&rig.store)
+            .queued_prompt_count(&session_id)
+            .expect("count"),
+        1
+    );
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![FINAL_ANSWER.to_owned(), PROMPT_FAILED_REPLY.to_owned()]
+    );
 }
 
 #[tokio::test]
@@ -432,6 +1107,7 @@ async fn status_works_when_opencode_is_offline_and_shows_active_run() {
         Arc::new(opencode),
         Arc::clone(&store),
         PathBuf::from(PROJECT_DIR),
+        300,
     ));
     {
         let store = lock_store(&store);
