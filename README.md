@@ -111,7 +111,7 @@ vulnerability is covered by [SECURITY.md](SECURITY.md).
 | --- | --- | --- |
 | **Bootstrap** | Repository, governance, CI baseline, security hygiene, agent workspace. | Done |
 | **0. Research & decisions** | Decisions D1–D4 accepted (ADR-0002–0005); OpenCode 2.7.0 API spike and sanitized fixtures. | Done — D1–D4 accepted; OpenCode 2.7.0 API spike and fixtures published (Gate G0 closed) |
-| **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | Next |
+| **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | In progress — Cargo workspace + Rust CI done; config/logging next |
 | **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | Planned |
 | **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | Planned |
 | **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Planned |
@@ -127,12 +127,16 @@ criteria are in [Roadmap](docs/roadmap.md).
 .agents/            Agent skills and usage notes (Russian, working language)
 .github/            CI, rulesets, templates, CODEOWNERS, Dependabot, release notes config
 assets/             Logo and visual assets
+crates/             Rust workspace crates (core, tg, opencode, store, ghost-linkd)
 docs/               Architecture, roadmap, security, secrets, ADRs, source planning notes
 scripts/            Local checks reused by CI
 .githooks/          Pre-commit secret and file guard
 AGENTS.md           Orchestrator rules (Russian)
 STATE.md / NEXT.md  Current working state and next 1-3 steps (Russian)
 CHANGELOG.md        Notable changes (English, Keep a Changelog)
+Cargo.toml          Cargo workspace manifest; Cargo.lock pins the dependency graph
+rust-toolchain.toml Stable Rust channel with rustfmt and clippy
+deny.toml           cargo-deny policy for advisories, bans, licenses, and sources
 ```
 
 ## Documentation

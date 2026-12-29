@@ -52,8 +52,15 @@ description: >-
    npx --yes markdownlint-cli2@0.25.0
    ```
 
-   Когда появится Rust-код, добавь `cargo fmt --all -- --check`,
-   `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test`, `cargo deny check`.
+   Rust-проверки обязательны:
+
+   ```bash
+   cargo fmt --all -- --check
+   cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+   cargo test --workspace --all-features --locked
+   cargo deny check
+   ```
+
 7. **Закоммить и отправь ветку.** Коммиты — по Conventional Commits, со ссылкой на Issue.
    Хук `.githooks/pre-commit` не обходи через `--no-verify`.
 
@@ -69,8 +76,8 @@ description: >-
    ```
 
 9. **Дождись CI.** Обязательные проверки: `Repository hygiene`, `Markdown lint`, `Secret scan`,
-   `PR title`. Смотри `gh pr checks <N> --watch`. При падении исправляй в той же ветке; не отключай
-   и не обходи проверки.
+   `PR title`, `Rust checks`. Смотри `gh pr checks <N> --watch`. При падении исправляй в той же
+   ветке; не отключай и не обходи проверки.
 10. **Merge только после ревью и апрува.** Для внешних и Dependabot PR ревью проводит мейнтейнер;
     для агентских — оркестратор фиксирует вердикт `review-result`. После этого:
 

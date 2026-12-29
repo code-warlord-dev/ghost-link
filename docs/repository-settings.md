@@ -47,6 +47,7 @@ Source: [`main.json`](../.github/rulesets/main.json). Targets `refs/heads/main`.
 | `Markdown lint` | `markdown` | `markdownlint-cli2` across tracked Markdown (raw Russian planning notes excluded). |
 | `Secret scan` | `secrets` | Full-history gitleaks scan with pinned binary and checksum. |
 | `PR title` | `pr-title` | Conventional Commit validation of the pull request title. |
+| `Rust checks` | `rust` | Workspace `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo test --workspace --all-features --locked`, and `cargo deny check` (cargo-deny 0.22.3) on the latest stable Rust. |
 
 The required contexts use GitHub Actions integration ID `15368`. If a job is renamed, update
 `.github/rulesets/main.json` and the live ruleset in the same PR.
@@ -72,7 +73,8 @@ changes to this document and the rulesets — goes through a pull request.
 - Secret scanning and push protection: enabled.
 - Private vulnerability reporting: enabled (`SECURITY.md`).
 - Dependabot alerts and Dependabot security updates: enabled.
-- Dependabot version updates: `.github/dependabot.yml` (GitHub Actions now; Cargo added in Phase 1.1).
+- Dependabot version updates: `.github/dependabot.yml` (weekly grouped updates for GitHub Actions
+  and Cargo, both Monday 06:00 UTC with up to 5 open PRs; Cargo uses the committed `Cargo.lock`).
 - Actions workflow token: read-only by default, cannot approve pull request reviews.
 - CI permissions are declared explicitly; workflows do not use `pull_request_target`.
 - Actions are pinned to full commit SHAs and updated by Dependabot.
@@ -101,7 +103,7 @@ GitHub default labels (`good first issue`, `help wanted`, `question`, `wontfix`,
 
 - Initial CI run [52500453663](https://github.com/code-warlord-dev/ghost-link/actions/runs/52500453663) on the bootstrap push to `main` completed with `success` (`Repository hygiene`, `Markdown lint`, `Secret scan`; `PR title` skipped on push).
 - Rulesets were applied from the committed payloads with no bypass actors: `Protect main` (ID `30784027`, branch) and `Protect release tags` (ID `30784029`, tag).
-- The documentation verification PR passed all four required checks (`Repository hygiene`, `Markdown lint`, `Secret scan`, `PR title`) and was squash-merged into `main` with the branch deleted.
+- The documentation verification PR passed all required checks in effect at the time (`Repository hygiene`, `Markdown lint`, `Secret scan`, `PR title`) and was squash-merged into `main` with the branch deleted.
 
 ```bash
 # List rulesets and inspect the main branch rules

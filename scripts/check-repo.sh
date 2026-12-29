@@ -23,11 +23,15 @@ required_files=(
   CHANGELOG.md
   CODE_OF_CONDUCT.md
   CONTRIBUTING.md
+  Cargo.lock
+  Cargo.toml
   LICENSE
   NEXT.md
   README.md
   SECURITY.md
   STATE.md
+  deny.toml
+  rust-toolchain.toml
   .editorconfig
   .env.example
   .gitattributes

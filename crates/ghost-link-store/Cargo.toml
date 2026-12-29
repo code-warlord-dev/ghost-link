@@ -1,0 +1,11 @@
+[package]
+name = "ghost-link-store"
+description = "SQLite persistence and migrations for GhostLink."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

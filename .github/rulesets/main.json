@@ -49,6 +49,10 @@
           {
             "context": "PR title",
             "integration_id": 15368
+          },
+          {
+            "context": "Rust checks",
+            "integration_id": 15368
           }
         ]
       }

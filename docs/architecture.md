@@ -1,7 +1,8 @@
 # Architecture
 
-> **Status:** target design, pre-alpha. No daemon code exists yet. Phase 0 is complete (Gate G0
-> closed 2026-12-29): all Phase 0 planning decisions D1–D4 are accepted and recorded in
+> **Status:** target design, pre-alpha. The Phase 1.1 Cargo workspace skeleton exists, but there is
+> no functional daemon yet. Phase 0 is complete (Gate G0 closed 2026-12-29): all Phase 0 planning
+> decisions D1–D4 are accepted and recorded in
 > [the ADR index](adr/README.md):
 > [ADR-0002](adr/0002-toolchain-and-dependency-policy.md) (D4),
 > [ADR-0003](adr/0003-build-custom-rust-daemon.md) (D1),
@@ -79,9 +80,10 @@ Cloudflare Worker + Cron + D1 ──▶ Telegram alert on silence / recovery
 | `store` | SQLite persistence and migrations for chat state, inbox, runs, pending actions, and outbox. |
 | Heartbeat worker (optional) | Cloudflare Worker with Cron and D1 that records `last_seen` and alerts on silence. Not on the message path. |
 
-### Planned workspace layout
+### Workspace layout
 
-Working crate names; the exact split is finalized in Phase 1.1.
+The crates are in place as skeletons since Phase 1.1 (root `Cargo.toml`, edition 2024,
+`resolver = "3"`) and are filled in by later phases.
 
 | Crate or binary | Role |
 | --- | --- |

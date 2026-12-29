@@ -1,0 +1,11 @@
+[package]
+name = "ghost-link-tg"
+description = "Telegram Bot API transport adapter for GhostLink."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
