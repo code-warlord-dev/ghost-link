@@ -166,7 +166,7 @@ caveats сохраняются.
 
 - 2026-12-29 — Phase 3.4a: trusted project/session context (`/projects`, `/project <name>`,
   `/sessions`, `/resume <session-id>`, selected-project `/new`/auto-create, richer `/status`,
-  schema v6), тесты и документация (Issue #42, PR #PR_NUMBER_PLACEHOLDER).
+  schema v6), тесты и документация (Issue #42, PR #43).
 - 2026-12-29 — Phase 3.2: OpenCode forms/questions (option buttons, multi-field durable state,
   free-text answers, Cancel/expiry `cancel_form` once, settlement events, reconcile cleanup,
   schema v5), тесты и документация (Issue #40, PR #41).
