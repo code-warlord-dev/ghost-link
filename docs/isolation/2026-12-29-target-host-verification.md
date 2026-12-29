@@ -4,8 +4,9 @@
 - **Status:** target-host verification complete; **Gate G1 isolation is closed**. Phase 1.3 live
   `ghost-linkd.service` start with a real test bot token remains pending.
 - **Environment:** Linux x86_64 target host with systemd; OpenCode v2.7.0 installed at
-  `/usr/local/bin/opencode`; `ghost-linkd` built from the main snapshot (`a7d4073`); local mock
-  LLM provider.
+  `/usr/local/bin/opencode`; `ghost-linkd` built from a main snapshot available at verification
+  time (pre-2.3b; no live Telegram/OpenCode integration was required for the isolation run); local
+  mock LLM provider.
 - **Scope:** real OS users, filesystem permissions/ACLs, installed systemd units, OpenCode
   authentication and effective permission baseline, live tool calls, OS isolation read tests,
   `LoadCredential=` delivery for `ghostlink`, worktree rollback, and cleanup.
