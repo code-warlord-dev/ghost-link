@@ -15,6 +15,7 @@ mod dialogue;
 #[cfg(test)]
 mod dialogue_tests;
 mod events;
+mod format;
 mod lock;
 mod logging;
 mod poller;

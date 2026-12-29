@@ -6,6 +6,7 @@ use std::time::Duration;
 use ghost_link_core::{
     CALLBACK_DATA_MAX_BYTES, CallbackQueryUpdate, ChatKind, MessageUpdate, Redacted,
 };
+use reqwest::multipart::{Form, Part};
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode};
 use serde::de::DeserializeOwned;
@@ -19,6 +20,10 @@ use crate::types::{BotCommand, InlineButton, Update};
 const DEFAULT_BASE_URL: &str = "https://api.telegram.org/";
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_TIMEOUT_GRACE_SECS: u64 = 10;
+const MAX_PARSE_MODE_BYTES: usize = 32;
+const MAX_DOCUMENT_FILENAME_BYTES: usize = 255;
+const MAX_DOCUMENT_BYTES: usize = 50 * 1024 * 1024;
+const MAX_DOCUMENT_CAPTION_CHARS: usize = 1024;
 
 /// Thin async client for the outbound Telegram Bot API methods used by GhostLink.
 ///
@@ -142,6 +147,97 @@ impl TelegramClient {
         validate_sent_message(result, "sendMessage")
     }
 
+    /// Sends a text message formatted with the given Telegram `parse_mode`.
+    ///
+    /// `parse_mode` must be non-empty, short, and free of control characters.
+    /// Invalid values are rejected with [`TelegramError::InvalidRequest`]
+    /// before any network request is made.
+    pub async fn send_formatted_message(
+        &self,
+        chat_id: i64,
+        text: &str,
+        parse_mode: &str,
+    ) -> Result<(), TelegramError> {
+        validate_parse_mode(parse_mode)?;
+
+        #[derive(Serialize)]
+        struct SendFormattedMessageRequest<'a> {
+            chat_id: i64,
+            text: &'a str,
+            parse_mode: &'a str,
+        }
+
+        let body = SendFormattedMessageRequest {
+            chat_id,
+            text,
+            parse_mode,
+        };
+        let result: MessageResult = self
+            .post_json("sendMessage", &body, DEFAULT_REQUEST_TIMEOUT)
+            .await?;
+        validate_sent_message(result, "sendMessage")
+    }
+
+    /// Uploads a document to `chat_id` with `sendDocument` multipart/form-data.
+    ///
+    /// `filename` must be a simple non-empty filename without path separators
+    /// or control characters. The caption is limited to 1024 characters and
+    /// the payload to 50 MiB. Invalid requests are rejected before any network
+    /// request is made. The MIME type is inferred from `.md`/`.txt` extensions
+    /// and defaults to `application/octet-stream`.
+    pub async fn send_document(
+        &self,
+        chat_id: i64,
+        filename: &str,
+        bytes: &[u8],
+        caption: Option<&str>,
+        parse_mode: Option<&str>,
+    ) -> Result<(), TelegramError> {
+        validate_filename(filename)?;
+        if bytes.is_empty() {
+            return Err(TelegramError::InvalidRequest(
+                "document must not be empty".to_owned(),
+            ));
+        }
+        if bytes.len() > MAX_DOCUMENT_BYTES {
+            return Err(TelegramError::InvalidRequest(format!(
+                "document must be at most {MAX_DOCUMENT_BYTES} bytes"
+            )));
+        }
+        if let Some(caption) = caption
+            && caption.chars().count() > MAX_DOCUMENT_CAPTION_CHARS
+        {
+            return Err(TelegramError::InvalidRequest(format!(
+                "document caption must be at most {MAX_DOCUMENT_CAPTION_CHARS} characters"
+            )));
+        }
+        if let Some(parse_mode) = parse_mode {
+            validate_parse_mode(parse_mode)?;
+        }
+
+        let mime = document_mime_type(filename);
+        let part = Part::bytes(bytes.to_vec())
+            .file_name(filename.to_owned())
+            .mime_str(mime)
+            .map_err(|_| {
+                TelegramError::InvalidRequest("document MIME type is invalid".to_owned())
+            })?;
+        let mut form = Form::new()
+            .text("chat_id", chat_id.to_string())
+            .part("document", part);
+        if let Some(caption) = caption {
+            form = form.text("caption", caption.to_owned());
+        }
+        if let Some(parse_mode) = parse_mode {
+            form = form.text("parse_mode", parse_mode.to_owned());
+        }
+
+        let result: MessageResult = self
+            .post_multipart("sendDocument", form, DEFAULT_REQUEST_TIMEOUT)
+            .await?;
+        validate_sent_message(result, "sendDocument")
+    }
+
     /// Sends a text message with an inline keyboard.
     ///
     /// Each row in `buttons` becomes one row of the inline keyboard. Callback
@@ -249,6 +345,32 @@ impl TelegramClient {
             .send()
             .await
             .map_err(|error| self.map_transport_error(error))?;
+        self.read_api_response(method, response).await
+    }
+
+    async fn post_multipart<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        form: Form,
+        timeout: Duration,
+    ) -> Result<T, TelegramError> {
+        let url = self.method_url(method)?;
+        let response = self
+            .http
+            .post(url)
+            .timeout(timeout)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|error| self.map_transport_error(error))?;
+        self.read_api_response(method, response).await
+    }
+
+    async fn read_api_response<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        response: reqwest::Response,
+    ) -> Result<T, TelegramError> {
         let status = response.status();
         let bytes = response
             .bytes()
@@ -274,7 +396,7 @@ impl TelegramClient {
                 || object.contains_key("error_code")
                 || object.contains_key("description")
             {
-                return Err(parse_api_error(object, status));
+                return Err(parse_api_error(object, status, self.token.expose_secret()));
             }
             return Err(TelegramError::InvalidResponse(format!(
                 "Telegram API returned HTTP {} without an error object",
@@ -310,6 +432,60 @@ fn validate_sent_message(result: MessageResult, method: &str) -> Result<(), Tele
         )));
     }
     Ok(())
+}
+
+fn validate_parse_mode(parse_mode: &str) -> Result<(), TelegramError> {
+    if parse_mode.trim().is_empty() {
+        return Err(TelegramError::InvalidRequest(
+            "parse_mode must not be empty".to_owned(),
+        ));
+    }
+    if parse_mode.len() > MAX_PARSE_MODE_BYTES {
+        return Err(TelegramError::InvalidRequest(format!(
+            "parse_mode must be at most {MAX_PARSE_MODE_BYTES} bytes"
+        )));
+    }
+    if parse_mode.chars().any(char::is_control) {
+        return Err(TelegramError::InvalidRequest(
+            "parse_mode must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_filename(filename: &str) -> Result<(), TelegramError> {
+    if filename.trim().is_empty() {
+        return Err(TelegramError::InvalidRequest(
+            "document filename must not be empty".to_owned(),
+        ));
+    }
+    if filename.len() > MAX_DOCUMENT_FILENAME_BYTES {
+        return Err(TelegramError::InvalidRequest(format!(
+            "document filename must be at most {MAX_DOCUMENT_FILENAME_BYTES} bytes"
+        )));
+    }
+    if filename.trim() != filename
+        || filename == "."
+        || filename == ".."
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.chars().any(char::is_control)
+    {
+        return Err(TelegramError::InvalidRequest(
+            "document filename must be a simple filename without path separators or control characters"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn document_mime_type(filename: &str) -> &'static str {
+    let extension = filename.rsplit_once('.').map(|(_, extension)| extension);
+    match extension {
+        Some(extension) if extension.eq_ignore_ascii_case("md") => "text/markdown",
+        Some(extension) if extension.eq_ignore_ascii_case("txt") => "text/plain",
+        _ => "application/octet-stream",
+    }
 }
 
 fn validate_inline_keyboard(buttons: &[Vec<InlineButton>]) -> Result<(), TelegramError> {
@@ -375,7 +551,7 @@ fn scrub_secret(message: String, token: &str) -> String {
     }
 }
 
-fn parse_api_error(object: &Map<String, Value>, status: StatusCode) -> TelegramError {
+fn parse_api_error(object: &Map<String, Value>, status: StatusCode, token: &str) -> TelegramError {
     let error_code = object
         .get("error_code")
         .and_then(Value::as_i64)
@@ -385,7 +561,7 @@ fn parse_api_error(object: &Map<String, Value>, status: StatusCode) -> TelegramE
         .and_then(Value::as_str)
         .map_or_else(
             || format!("Telegram API returned HTTP {}", status.as_u16()),
-            str::to_owned,
+            |description| scrub_secret(description.to_owned(), token),
         );
     let retry_after = object
         .get("parameters")

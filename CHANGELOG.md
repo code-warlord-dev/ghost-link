@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Phase 2.4 Telegram output formatting, splitting, and document delivery: `ghost-link-tg` adds
+  `send_formatted_message` (JSON `parse_mode` with non-empty/short validation) and multipart
+  `sendDocument` uploads (validated simple filename, non-empty payload up to 50 MiB, caption up to
+  1024 characters, optional `parse_mode`, `.md`/`.txt` MIME selection or octet-stream, token-safe
+  errors, reqwest `multipart` feature). `ghost-linkd` adds a pure `format` module: a safe
+  Markdown→Telegram HTML converter (escaped text/attributes, only `http`/`https` links, Telegram
+  HTML tags only, language sanitization, generic image/table/footnote handling, latest compatible
+  `pulldown-cmark` 0.13.6) and a UTF-16-aware `split_for_telegram` splitter (4000-unit safe budget,
+  paragraph/line/space/hard boundaries, Unicode-scalar-safe, CRLF normalization, code fences closed
+  and reopened with language and overhead inside the budget). Agent final answers are sent as
+  formatted HTML chunks with plain fallback on Telegram 400 parse/entity rejection (no HTML retry),
+  as `ghostlink-response.md` above 12,000 UTF-16 units with a short caption, and fall back to
+  chunked delivery if the document upload fails; control/static replies remain plain. Loopback mock
+  tests cover multipart raw requests, validation/sanitization, formatting/splitting edge cases, and
+  dialogue delivery fallbacks; workspace total 290 tests plus 1 doctest (no real network, secrets,
+  or live-host changes; `deny.toml` unchanged).
+
 - Parallel Telegram reporting for the orchestrator: `scripts/telegram-report.py` sends plain-text
   reports through the Bot API using local agent-only secret files (or path environment overrides),
   splits messages into chunks of at most 4000 characters, supports `--dry-run`, and never prints
@@ -245,6 +262,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Updated `README.md`, `docs/architecture.md`, `docs/roadmap.md`, `STATE.md`, `NEXT.md`, and
+  `CHANGELOG.md` for Phase 2.4: safe Markdown→HTML output, code-fence-preserving UTF-16 splitting,
+  and document delivery for long answers are complete and mock-tested; Phase 3.1 permission
+  confirmations and stale keyboard cleanup are next, while the live target-host runtime still
+  awaits redeploy and production caveats remain.
 - Adopted ADR-0002: D4 selects Rust with the latest stable toolchain (currently 1.101.0) and edition
   (currently 2024), plus a freshness policy for the latest compatible dependencies and tools with
   explicit documented compatibility exceptions.

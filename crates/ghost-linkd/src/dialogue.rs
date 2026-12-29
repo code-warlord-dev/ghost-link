@@ -31,6 +31,11 @@ use serde_json::Value;
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::format::{
+    DOCUMENT_THRESHOLD_UTF16_UNITS, TELEGRAM_SAFE_MESSAGE_UTF16_UNITS, markdown_to_telegram_html,
+    split_for_telegram, utf16_len,
+};
+
 /// Maximum number of characters Telegram accepts in one text message.
 pub const TELEGRAM_MAX_MESSAGE_CHARS: usize = 4096;
 /// Queue priority for ordinary Queue callbacks and FIFO ordering.
@@ -41,6 +46,13 @@ pub const INTERRUPT_AND_SEND_PRIORITY: i64 = 1;
 pub const QUEUE_BUTTON_TEXT: &str = "Queue";
 /// Label of the Interrupt-and-send inline button.
 pub const INTERRUPT_BUTTON_TEXT: &str = "Interrupt and send";
+/// Filename used when a long assistant answer is delivered as a document.
+pub const RESPONSE_DOCUMENT_FILENAME: &str = "ghostlink-response.md";
+/// Caption attached to a long assistant answer delivered as a document.
+pub const RESPONSE_DOCUMENT_CAPTION: &str =
+    "Response is too long for a message; attached as a file.";
+/// Telegram parse mode used for formatted assistant answer chunks.
+pub const FORMATTED_PARSE_MODE: &str = "HTML";
 
 /// Static greeting for `/start`.
 pub const START_REPLY: &str = "GhostLink is running. Use /help to see available commands.";
@@ -193,11 +205,91 @@ impl Dialogue {
         }
     }
 
-    /// Sends a plain text message to Telegram, splitting long text into chunks
-    /// of at most [`TELEGRAM_MAX_MESSAGE_CHARS`] characters.
+    /// Sends a plain static reply or notice to Telegram, splitting long text
+    /// into chunks of at most [`TELEGRAM_MAX_MESSAGE_CHARS`] characters.
+    ///
+    /// Agent final answers use [`Dialogue::send_assistant_answer`] instead so
+    /// they get Markdown formatting, code-fence-safe splitting, and document
+    /// delivery for very long output.
     pub async fn send_text(&self, chat_id: i64, text: &str) -> Result<(), TelegramError> {
         for chunk in split_message(text, TELEGRAM_MAX_MESSAGE_CHARS) {
             self.telegram.send_message(chat_id, &chunk).await?;
+        }
+        Ok(())
+    }
+
+    /// Delivers an agent final answer with safe HTML formatting and fallbacks.
+    ///
+    /// Answers longer than [`DOCUMENT_THRESHOLD_UTF16_UNITS`] UTF-16 code units
+    /// are sent as a Markdown document with a short caption; if the upload
+    /// fails, delivery falls back to chunked text. Other answers are split on
+    /// Markdown source with [`split_for_telegram`], converted chunk by chunk to
+    /// Telegram HTML, and sent with `parse_mode=HTML`. If Telegram rejects a
+    /// formatted chunk as unparsable HTML/entities, that chunk and all
+    /// remaining chunks are sent once as plain text without retrying HTML.
+    pub async fn send_assistant_answer(
+        &self,
+        chat_id: i64,
+        text: &str,
+    ) -> Result<(), TelegramError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        if utf16_len(text) > DOCUMENT_THRESHOLD_UTF16_UNITS {
+            match self
+                .telegram
+                .send_document(
+                    chat_id,
+                    RESPONSE_DOCUMENT_FILENAME,
+                    text.as_bytes(),
+                    Some(RESPONSE_DOCUMENT_CAPTION),
+                    None,
+                )
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    tracing::warn!(
+                        chat_id,
+                        error = %error,
+                        "document delivery failed; falling back to chunked text"
+                    );
+                }
+            }
+        }
+
+        let chunks = split_for_telegram(text, TELEGRAM_SAFE_MESSAGE_UTF16_UNITS);
+        let mut plain_mode = false;
+        for chunk in chunks {
+            if plain_mode {
+                self.telegram.send_message(chat_id, &chunk).await?;
+                continue;
+            }
+            let html = markdown_to_telegram_html(&chunk);
+            if html.is_empty() {
+                self.telegram.send_message(chat_id, &chunk).await?;
+                continue;
+            }
+            match self
+                .telegram
+                .send_formatted_message(chat_id, &html, FORMATTED_PARSE_MODE)
+                .await
+            {
+                Ok(()) => {}
+                Err(error) => {
+                    if is_html_parse_rejection(&error) {
+                        tracing::warn!(
+                            chat_id,
+                            error_code = 400,
+                            "formatted Telegram message rejected; falling back to plain text"
+                        );
+                        plain_mode = true;
+                        self.telegram.send_message(chat_id, &chunk).await?;
+                    } else {
+                        return Err(error);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -924,7 +1016,7 @@ impl Dialogue {
                     );
                     return Ok(());
                 }
-                match self.send_text(run.chat_id, &text).await {
+                match self.send_assistant_answer(run.chat_id, &text).await {
                     Ok(()) => {
                         let changed = self.transition_run(run.id, RunStatus::Done)?;
                         tracing::info!(
@@ -1087,6 +1179,22 @@ fn new_queued_prompt_from_record(queued: &QueuedPrompt) -> NewQueuedPrompt {
         prompt_message_id: queued.prompt_message_id.clone(),
         priority: queued.priority,
         created_at: queued.created_at,
+    }
+}
+
+fn is_html_parse_rejection(error: &TelegramError) -> bool {
+    match error {
+        TelegramError::Api {
+            error_code,
+            description,
+            ..
+        } if *error_code == 400 => {
+            let description = description.to_ascii_lowercase();
+            ["parse", "entit", "tag", "html"]
+                .iter()
+                .any(|needle| description.contains(needle))
+        }
+        _ => false,
     }
 }
 

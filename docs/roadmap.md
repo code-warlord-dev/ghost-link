@@ -1,13 +1,16 @@
 # Roadmap
 
-> **Current stage:** **Phase 2.3 complete (2026-12-29) — busy inline buttons, callback routing,
-> pending-action TTL, local queue, and `/cancel` (`/stop`), mock-tested**; next is **Phase 2.4 / 3.1
-> — Telegram output polish and permission confirmations**. Phase 2.3a/b/c are complete: the daemon
-> loads the OpenCode password, creates sessions in the deterministic trusted project, sends prompts
-> once, offers Queue / Interrupt-and-send buttons for busy sessions, commits callbacks through
-> one-time TTL pending actions, dispatches locally queued prompts after terminal runs, supports
-> `/cancel` (`/stop`), reconciles active runs on SSE connect/reconnect via the OpenCode read
-> methods, and delivers final answers or failure notices without automatic prompt replay.
+> **Current stage:** **Phase 2.4 complete (2026-12-29) — safe Markdown→HTML output formatting,
+> UTF-16-aware splitting with code-fence preservation, and document delivery for long answers,
+> mock-tested**; next is **Phase 3.1 — permission confirmations and stale keyboard cleanup**.
+> Phase 2.3a/b/c are complete: the daemon loads the OpenCode password, creates sessions in the
+> deterministic trusted project, sends prompts once, offers Queue / Interrupt-and-send buttons for
+> busy sessions, commits callbacks through one-time TTL pending actions, dispatches locally queued
+> prompts after terminal runs, supports `/cancel` (`/stop`), reconciles active runs on SSE
+> connect/reconnect via the OpenCode read methods, and delivers final answers or failure notices
+> without automatic prompt replay. Phase 2.4 adds formatted HTML final answers with plain fallback,
+> a UTF-16-aware splitter that closes/reopens code fences across chunks, and `sendDocument` delivery
+> with chunked fallback for answers over 12,000 UTF-16 units.
 > **Phase 1 is complete (2026-12-29):** Gate G1 isolation is closed and the Phase 1.3 live bot run
 > passed with a real test bot token and a mock OpenCode provider (`/start`, `/new`, `/status`,
 > plain-text prompt → mock reply). Production caveat: replace the mock provider in
@@ -52,7 +55,7 @@
 | Bootstrap | S | Public repository, governance, CI baseline, security hygiene, agent workspace. | Done |
 | 0. Research and decisions | S | Planning decisions D1–D4 accepted as ADRs; OpenCode 2.7.0 API fixtures captured. | Done — Gate G0 closed |
 | 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | Done — Gate G1 closed; Phase 1.3 live bot run passed (mock OpenCode provider); replace mock provider before production |
-| 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | In progress — Phase 2.3 dialogue control done (2.3a core run state/persistence, 2.3b dialogue/SSE/reconcile, 2.3c busy buttons/queue/`/cancel`; mock-tested); Phase 2.4 output polish + permission confirmations next |
+| 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | In progress — Phase 2.1–2.4 done (dialogue, busy controls/queue/`/cancel`, formatted output/documents; mock-tested); permission confirmations/agent control next |
 | 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | Planned |
 | 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Planned |
 | 5. External heartbeat | S | Optional Cloudflare Worker alert when the laptop goes silent. | Optional |
@@ -231,9 +234,18 @@ closed.
   queued prompts dispatch once after terminal runs (priority first, then FIFO). Loopback mock
   Telegram/OpenCode tests cover busy buttons, queue/interrupt sequencing, wrong-user/expired/double
   click callbacks, cancel success/failure, and schema migration; no real network or credentials.
-- **2.4 Telegram output — next.** Split messages over 4096 characters without breaking code blocks;
-  render with entities or HTML and fall back to plain text (never MarkdownV2); send large diffs and
-  logs via `sendDocument`.
+- **2.4 Telegram output — done (2026-12-29, mock-tested).** Added `ghost-link-tg`
+  `send_formatted_message` with `parse_mode` validation and multipart `sendDocument` uploads with
+  filename/caption/size validation, `.md`/`.txt` MIME selection, and token-safe errors (`reqwest`
+  `multipart`). Added a pure `ghost-linkd` output module with a safe Markdown→Telegram HTML formatter
+  (escaped text/attributes, `http`/`https` links only, Telegram-supported tags only, generic
+  fallbacks for images/tables/footnotes) and a UTF-16-aware splitter that preserves fenced code
+  blocks by closing and reopening them across chunks within a 4000-unit budget. Agent final answers
+  use HTML chunks with plain-text fallback on Telegram parse/entity rejection (no HTML retry); answers
+  over 12,000 UTF-16 units are sent as `ghostlink-response.md` with a caption and fall back to
+  chunked delivery if the upload fails; control replies remain plain. Uses latest compatible
+  `pulldown-cmark` 0.13.6; loopback mock tests cover formatting, splitting, multipart upload, and
+  delivery fallbacks; no real network or credentials. Workspace total: 290 tests plus 1 doctest.
 
 **Gate G2:** `/new`, a question, and an answer work from the phone; an unauthorized account gets
 silence; restarting the daemon does not duplicate a prompt.
