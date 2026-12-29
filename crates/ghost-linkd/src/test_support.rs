@@ -183,6 +183,7 @@ pub struct MockDocument {
 
 struct TelegramMockState {
     requests: Vec<MockRequest>,
+    successful_messages: Vec<Value>,
     updates: VecDeque<Value>,
     next_message_id: i64,
     send_errors: VecDeque<(u16, String)>,
@@ -210,6 +211,7 @@ impl MockTelegram {
         let (listener, url) = bind_loopback().await;
         let state = Arc::new(Mutex::new(TelegramMockState {
             requests: Vec::new(),
+            successful_messages: Vec::new(),
             updates: VecDeque::new(),
             next_message_id: 100,
             send_errors: VecDeque::new(),
@@ -291,6 +293,11 @@ impl MockTelegram {
             .collect()
     }
 
+    /// Returns the JSON bodies of `sendMessage` calls that succeeded.
+    pub fn successful_sent_messages(&self) -> Vec<Value> {
+        lock(&self.state).successful_messages.clone()
+    }
+
     /// Returns the text of all `sendMessage` calls.
     pub fn sent_texts(&self) -> Vec<String> {
         self.sent_messages()
@@ -366,6 +373,7 @@ async fn handle_telegram(mut stream: TcpStream, state: Arc<Mutex<TelegramMockSta
                 )
             } else {
                 state.next_message_id += 1;
+                state.successful_messages.push(request.json());
                 (
                     200,
                     json!({
@@ -548,6 +556,8 @@ struct OpencodeMockState {
     prompt_error: Option<u16>,
     interrupt_error: Option<u16>,
     permission_reply_error: Option<u16>,
+    form_reply_error: Option<u16>,
+    form_cancel_error: Option<u16>,
     messages: HashMap<String, Value>,
     active: Vec<String>,
     active_error: Option<u16>,
@@ -592,6 +602,8 @@ impl MockOpencode {
             prompt_error: None,
             interrupt_error: None,
             permission_reply_error: None,
+            form_reply_error: None,
+            form_cancel_error: None,
             messages: HashMap::new(),
             active: Vec::new(),
             active_error: None,
@@ -677,6 +689,26 @@ impl MockOpencode {
         lock(&self.state).permission_reply_error = None;
     }
 
+    /// Makes `POST /api/session/{id}/form/{formID}/reply` fail.
+    pub fn fail_form_reply(&self, status: u16) {
+        lock(&self.state).form_reply_error = Some(status);
+    }
+
+    /// Restores successful form replies.
+    pub fn allow_form_reply(&self) {
+        lock(&self.state).form_reply_error = None;
+    }
+
+    /// Makes `DELETE /api/session/{id}/form/{formID}` fail.
+    pub fn fail_form_cancel(&self, status: u16) {
+        lock(&self.state).form_cancel_error = Some(status);
+    }
+
+    /// Restores successful form cancellations.
+    pub fn allow_form_cancel(&self) {
+        lock(&self.state).form_cancel_error = None;
+    }
+
     /// Sets the `data` array returned by `GET /api/session/{id}/message`.
     pub fn set_messages(&self, session_id: &str, messages: Value) {
         lock(&self.state)
@@ -752,6 +784,20 @@ impl MockOpencode {
             path.starts_with("/api/session/")
                 && path.contains("/permission/")
                 && path.ends_with("/reply")
+        })
+    }
+
+    /// Returns all form reply requests.
+    pub fn form_reply_requests(&self) -> Vec<MockRequest> {
+        self.requests_matching("POST", |path| {
+            path.starts_with("/api/session/") && path.contains("/form/") && path.ends_with("/reply")
+        })
+    }
+
+    /// Returns all form cancel requests.
+    pub fn form_cancel_requests(&self) -> Vec<MockRequest> {
+        self.requests_matching("DELETE", |path| {
+            path.starts_with("/api/session/") && path.contains("/form/")
         })
     }
 
@@ -859,6 +905,48 @@ async fn handle_opencode(mut stream: TcpStream, state: Arc<Mutex<OpencodeMockSta
                             })
                             .to_string()
                             .into_bytes(),
+                        )
+                    } else {
+                        (204, "application/json", Vec::new())
+                    }
+                }
+                ("POST", ["api", "session", _session_id, "form", _form_id, "reply"]) => {
+                    if let Some(status) = state.form_reply_error {
+                        let (tag, message) = if status == 409 {
+                            (
+                                "FormAlreadySettledError",
+                                "Form already settled: frm_test_001",
+                            )
+                        } else {
+                            ("InternalError", "form reply failed")
+                        };
+                        (
+                            status,
+                            "application/json",
+                            json!({ "_tag": tag, "message": message })
+                                .to_string()
+                                .into_bytes(),
+                        )
+                    } else {
+                        (204, "application/json", Vec::new())
+                    }
+                }
+                ("DELETE", ["api", "session", _session_id, "form", _form_id]) => {
+                    if let Some(status) = state.form_cancel_error {
+                        let (tag, message) = if status == 409 {
+                            (
+                                "FormAlreadySettledError",
+                                "Form already settled: frm_test_001",
+                            )
+                        } else {
+                            ("InternalError", "form cancel failed")
+                        };
+                        (
+                            status,
+                            "application/json",
+                            json!({ "_tag": tag, "message": message })
+                                .to_string()
+                                .into_bytes(),
                         )
                     } else {
                         (204, "application/json", Vec::new())

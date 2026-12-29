@@ -2,13 +2,15 @@
 //!
 //! Phase 2.1b added the durable `inbox` table (schema v1), Phase 2.3a added
 //! `chat_state` and `runs` (schema v2), Phase 2.3c added `pending_actions`
-//! and `queued_prompts` (schema v3), and Phase 3.1 extends `pending_actions`
-//! with Telegram message IDs and permission request context (schema v4), all
-//! with stepwise in-place migrations that preserve existing rows. Later phases
-//! add the outbox. The store is synchronous and opens database files with
+//! and `queued_prompts` (schema v3), Phase 3.1 extended `pending_actions`
+//! with Telegram message IDs and permission request context (schema v4), and
+//! Phase 3.2 adds durable form state (`pending_forms`) plus form pending
+//! actions (schema v5), all with stepwise in-place migrations that preserve
+//! existing rows. Later phases add the outbox. The store is synchronous and opens database files with
 //! restrictive `0600` permissions on Unix; the daemon creates the parent state
 //! directory with mode `0700`.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -17,10 +19,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ghost_link_core::{AcceptedUpdate, RunStatus};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// Kind value for pending actions that offer Queue / Interrupt-and-send choice.
 pub const PENDING_ACTION_KIND_BUSY_CHOICE: &str = "busy_choice";
@@ -28,6 +31,8 @@ pub const PENDING_ACTION_KIND_BUSY_CHOICE: &str = "busy_choice";
 pub const PENDING_ACTION_KIND_PERMISSION_CHOICE: &str = "permission_choice";
 /// Kind value for the Always-rule confirmation (Confirm always / Deny).
 pub const PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM: &str = "permission_always_confirm";
+/// Kind value for a form field prompt (option buttons / Cancel / free text).
+pub const PENDING_ACTION_KIND_FORM_CHOICE: &str = "form_choice";
 
 /// How long SQLite waits for a competing writer before returning `SQLITE_BUSY`.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -112,6 +117,39 @@ CREATE UNIQUE INDEX pending_actions_one_active_permission
     WHERE permission_request_id IS NOT NULL AND consumed_at IS NULL;
 ";
 
+const SCHEMA_V5: &str = r"
+ALTER TABLE pending_actions ADD COLUMN form_id TEXT NULL;
+
+CREATE INDEX pending_actions_form_id
+    ON pending_actions(form_id);
+
+CREATE UNIQUE INDEX pending_actions_one_active_form
+    ON pending_actions(form_id)
+    WHERE form_id IS NOT NULL AND consumed_at IS NULL;
+
+CREATE TABLE pending_forms (
+    form_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    chat_id INTEGER NOT NULL,
+    from_id INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    fields_json TEXT NOT NULL,
+    current_field INTEGER NOT NULL DEFAULT 0,
+    answers_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL CHECK(status IN ('active','submitting','settled','cancelled')),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    settled_at INTEGER NULL,
+    message_id INTEGER NULL
+);
+
+CREATE INDEX pending_forms_session
+    ON pending_forms(session_id);
+
+CREATE INDEX pending_forms_expires_at
+    ON pending_forms(expires_at);
+";
+
 /// Durable SQLite store for GhostLink.
 pub struct Store {
     conn: Connection,
@@ -174,6 +212,9 @@ pub enum StoreError {
     /// A pending action with the same short key already exists.
     #[error("a pending action with this key already exists")]
     PendingActionExists,
+    /// A pending form with the same form ID already exists.
+    #[error("a pending form with this ID already exists")]
+    PendingFormExists,
 }
 
 /// Lifecycle status of an inbox row.
@@ -340,6 +381,301 @@ impl fmt::Debug for PendingPermission {
     }
 }
 
+/// Lifecycle status of a durable pending form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormStatus {
+    /// Waiting for the current field to be answered.
+    Active,
+    /// All fields were answered and the single `reply_form` call was claimed.
+    Submitting,
+    /// Answered locally; retained only for duplicate-event detection.
+    Settled,
+    /// Cancelled by the user, expiry, run finalization, or OpenCode events.
+    Cancelled,
+}
+
+impl FormStatus {
+    /// SQLite/wire string value for this status.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Submitting => "submitting",
+            Self::Settled => "settled",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "active" => Ok(Self::Active),
+            "submitting" => Ok(Self::Submitting),
+            "settled" => Ok(Self::Settled),
+            "cancelled" => Ok(Self::Cancelled),
+            _ => Err(StoreError::InvalidData("unknown form status")),
+        }
+    }
+
+    const fn is_terminal(self) -> bool {
+        matches!(self, Self::Settled | Self::Cancelled)
+    }
+}
+
+/// One selectable option stored with a pending form field.
+///
+/// The manual [`fmt::Debug`] implementation redacts the value, label, and
+/// description because they are untrusted form content.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingFormOption {
+    /// Option value submitted in the answer map.
+    pub value: String,
+    /// Option label shown in the Telegram UI.
+    pub label: String,
+    /// Optional option description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl fmt::Debug for PendingFormOption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingFormOption")
+            .field("value", &"[REDACTED]")
+            .field("label", &"[REDACTED]")
+            .field(
+                "description",
+                &self.description.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+/// One field stored with a pending form.
+///
+/// The manual [`fmt::Debug`] implementation redacts the field title and
+/// description; option content is redacted by [`PendingFormOption`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingFormField {
+    /// Field key used in the answer map.
+    pub key: String,
+    /// Human-readable field title.
+    pub title: String,
+    /// Optional field description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Field type reported by OpenCode.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Selectable options.
+    #[serde(default)]
+    pub options: Vec<PendingFormOption>,
+    /// Whether free-form text is allowed in addition to options.
+    #[serde(default)]
+    pub custom: bool,
+}
+
+impl fmt::Debug for PendingFormField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingFormField")
+            .field("key", &self.key)
+            .field("title", &"[REDACTED]")
+            .field(
+                "description",
+                &self.description.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("kind", &self.kind)
+            .field("options", &self.options)
+            .field("custom", &self.custom)
+            .finish()
+    }
+}
+
+/// A new pending form to persist.
+///
+/// The manual [`fmt::Debug`] implementation redacts the title, fields, and
+/// option content.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewPendingForm {
+    /// OpenCode form ID.
+    pub form_id: String,
+    /// OpenCode session ID the form belongs to.
+    pub session_id: String,
+    /// Numeric Telegram private-chat identifier.
+    pub chat_id: i64,
+    /// Numeric Telegram sender identifier the form is bound to.
+    pub from_id: u64,
+    /// Form title.
+    pub title: String,
+    /// Form fields in question order.
+    pub fields: Vec<PendingFormField>,
+    /// Unix timestamp (seconds) when the form was created.
+    pub created_at: i64,
+    /// Unix timestamp (seconds) after which the form expires.
+    pub expires_at: i64,
+}
+
+impl fmt::Debug for NewPendingForm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewPendingForm")
+            .field("form_id", &self.form_id)
+            .field("session_id", &self.session_id)
+            .field("chat_id", &self.chat_id)
+            .field("from_id", &self.from_id)
+            .field("title", &"[REDACTED]")
+            .field("fields", &"[REDACTED]")
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// A durable pending form row.
+///
+/// The manual [`fmt::Debug`] implementation redacts the title, fields, and
+/// answers. Terminal rows have their content cleared in SQLite and are kept
+/// only for duplicate-event detection.
+#[derive(Clone, PartialEq)]
+pub struct PendingForm {
+    /// OpenCode form ID.
+    pub form_id: String,
+    /// OpenCode session ID the form belongs to.
+    pub session_id: String,
+    /// Numeric Telegram private-chat identifier.
+    pub chat_id: i64,
+    /// Numeric Telegram sender identifier the form is bound to.
+    pub from_id: u64,
+    /// Form title.
+    pub title: String,
+    /// Form fields in question order.
+    pub fields: Vec<PendingFormField>,
+    /// Index of the current field.
+    pub current_field: usize,
+    /// Answers accumulated so far, keyed by field key.
+    pub answers: BTreeMap<String, serde_json::Value>,
+    /// Lifecycle status.
+    pub status: FormStatus,
+    /// Unix timestamp (seconds) when the form was created.
+    pub created_at: i64,
+    /// Unix timestamp (seconds) after which the form expires.
+    pub expires_at: i64,
+    /// Unix timestamp (seconds) when the form was settled or cancelled.
+    pub settled_at: Option<i64>,
+    /// Telegram message ID of the latest form prompt carrying a keyboard.
+    pub message_id: Option<i64>,
+}
+
+impl fmt::Debug for PendingForm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingForm")
+            .field("form_id", &self.form_id)
+            .field("session_id", &self.session_id)
+            .field("chat_id", &self.chat_id)
+            .field("from_id", &self.from_id)
+            .field("title", &"[REDACTED]")
+            .field("fields", &"[REDACTED]")
+            .field("current_field", &self.current_field)
+            .field("answers", &"[REDACTED]")
+            .field("status", &self.status)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .field("settled_at", &self.settled_at)
+            .field("message_id", &self.message_id)
+            .finish()
+    }
+}
+
+/// A form atomically claimed for cancellation or expiry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaimedForm {
+    /// The claimed form with content cleared from memory and SQLite.
+    pub form: PendingForm,
+    /// All pending form actions consumed by the claim.
+    pub actions: Vec<PendingAction>,
+}
+
+/// Forms and pending actions atomically invalidated for an event or session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormInvalidation {
+    /// Forms transitioned to a terminal state by this invalidation.
+    pub forms: Vec<PendingForm>,
+    /// All pending form actions consumed by this invalidation.
+    pub actions: Vec<PendingAction>,
+}
+
+/// Outcome of atomically answering a form option callback.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FormOptionOutcome {
+    /// The option was recorded for a non-final field; a fresh pending action
+    /// for the next field was inserted in the same transaction.
+    Advanced {
+        /// Updated form state with the next current field.
+        form: PendingForm,
+        /// The consumed current-field action (for keyboard cleanup).
+        consumed_actions: Vec<PendingAction>,
+        /// Key of the newly inserted pending action for the next field.
+        next_action_key: String,
+    },
+    /// The final field was answered; the form is now `submitting` and the
+    /// complete answer map is returned for the single `reply_form` call.
+    Submit {
+        /// Form with all accumulated answers and status `Submitting`.
+        form: PendingForm,
+        /// Pending actions consumed while claiming the submission.
+        consumed_actions: Vec<PendingAction>,
+    },
+    /// Missing, consumed, wrong-kind, wrong-user/chat, wrong-session, or
+    /// out-of-range option. No state was mutated.
+    Unavailable,
+    /// The pending action or form TTL elapsed; nothing was consumed.
+    Expired,
+}
+
+/// Outcome of atomically routing a plain-text message to an active form.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FormTextOutcome {
+    /// The text answer was recorded for a non-final field and a next action
+    /// was inserted in the same transaction.
+    Advanced {
+        /// Updated form state with the next current field.
+        form: PendingForm,
+        /// Current-field actions consumed while recording the answer.
+        consumed_actions: Vec<PendingAction>,
+        /// Key of the newly inserted pending action for the next field.
+        next_action_key: String,
+    },
+    /// The final field was answered with text; the form is now `submitting`.
+    Submit {
+        /// Form with all accumulated answers and status `Submitting`.
+        form: PendingForm,
+        /// Pending actions consumed while claiming the submission.
+        consumed_actions: Vec<PendingAction>,
+    },
+    /// The active form's current field does not accept free text; the message
+    /// must not become a prompt or busy choice.
+    OptionOnly {
+        /// Form ID of the active option-only field.
+        form_id: String,
+    },
+    /// No active form is bound to this session/chat/user.
+    NoActiveForm,
+    /// The active form's TTL elapsed; nothing was mutated.
+    Expired {
+        /// Expired form ID.
+        form_id: String,
+        /// Session ID of the expired form.
+        session_id: String,
+    },
+}
+
+/// Outcome of atomically claiming a form cancellation from a callback key.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FormCancelOutcome {
+    /// The form and all its action keys were claimed for cancellation.
+    Claimed(Box<ClaimedForm>),
+    /// Missing, consumed, wrong-kind, wrong-user/chat, or non-active form.
+    Unavailable,
+    /// The action or form TTL elapsed; nothing was consumed.
+    Expired,
+}
+
 /// A new pending action to persist.
 ///
 /// The manual [`fmt::Debug`] implementation redacts the short callback key (a
@@ -366,6 +702,8 @@ pub struct NewPendingAction {
     pub message_id: Option<i64>,
     /// Permission request context for permission pending actions.
     pub permission: Option<PendingPermission>,
+    /// Form ID for form pending actions.
+    pub form_id: Option<String>,
     /// Unix timestamp (seconds) when the action was created.
     pub created_at: i64,
     /// Unix timestamp (seconds) after which the action is expired.
@@ -383,6 +721,7 @@ impl fmt::Debug for NewPendingAction {
             .field("prompt_text", &"[REDACTED]")
             .field("message_id", &self.message_id)
             .field("permission", &self.permission)
+            .field("form_id", &self.form_id)
             .field("created_at", &self.created_at)
             .field("expires_at", &self.expires_at)
             .finish()
@@ -411,6 +750,8 @@ pub struct PendingAction {
     pub message_id: Option<i64>,
     /// Permission request context for permission pending actions.
     pub permission: Option<PendingPermission>,
+    /// Form ID for form pending actions.
+    pub form_id: Option<String>,
     /// Unix timestamp (seconds) when the action was created.
     pub created_at: i64,
     /// Unix timestamp (seconds) after which the action is expired.
@@ -430,6 +771,7 @@ impl fmt::Debug for PendingAction {
             .field("prompt_text", &"[REDACTED]")
             .field("message_id", &self.message_id)
             .field("permission", &self.permission)
+            .field("form_id", &self.form_id)
             .field("created_at", &self.created_at)
             .field("expires_at", &self.expires_at)
             .field("consumed_at", &self.consumed_at)
@@ -604,6 +946,11 @@ impl Store {
             if version < 4 {
                 transaction
                     .execute_batch(SCHEMA_V4)
+                    .map_err(StoreError::Initialize)?;
+            }
+            if version < 5 {
+                transaction
+                    .execute_batch(SCHEMA_V5)
                     .map_err(StoreError::Initialize)?;
             }
             transaction
@@ -1076,10 +1423,42 @@ impl Store {
                 &permission.request_id,
             )?;
             validate_non_blank("permission action must not be empty", &permission.action)?;
+            if action.form_id.is_some() {
+                return Err(StoreError::InvalidInput(
+                    "permission pending action must not carry form context",
+                ));
+            }
+        } else if is_form_action_kind(&action.kind) {
+            if action.permission.is_some() {
+                return Err(StoreError::InvalidInput(
+                    "form pending action must not carry permission context",
+                ));
+            }
+            let Some(form_id) = action.form_id.as_deref() else {
+                return Err(StoreError::InvalidInput(
+                    "form pending action requires form ID",
+                ));
+            };
+            validate_non_blank("form ID must not be empty", form_id)?;
+            if action.session_id.is_none() {
+                return Err(StoreError::InvalidInput(
+                    "form pending action requires session ID",
+                ));
+            }
+            if !action.prompt_text.is_empty() {
+                return Err(StoreError::InvalidInput(
+                    "form pending action must not carry prompt text",
+                ));
+            }
         } else {
             if action.permission.is_some() {
                 return Err(StoreError::InvalidInput(
                     "only permission pending actions may carry permission context",
+                ));
+            }
+            if action.form_id.is_some() {
+                return Err(StoreError::InvalidInput(
+                    "only form pending actions may carry form context",
                 ));
             }
             validate_non_blank(
@@ -1128,8 +1507,9 @@ impl Store {
                  permission_request_id,
                  permission_action,
                  permission_resources,
-                 permission_save
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12, ?13)",
+                 permission_save,
+                 form_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 action.key,
                 action.kind,
@@ -1144,6 +1524,7 @@ impl Store {
                 permission_action,
                 permission_resources,
                 permission_save,
+                action.form_id.as_deref(),
             ],
         );
         match inserted {
@@ -1156,6 +1537,7 @@ impl Store {
                 prompt_text: action.prompt_text.clone(),
                 message_id: action.message_id,
                 permission: action.permission.clone(),
+                form_id: action.form_id.clone(),
                 created_at: action.created_at,
                 expires_at: action.expires_at,
                 consumed_at: None,
@@ -1395,7 +1777,7 @@ impl Store {
                         "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
                                 created_at, expires_at, consumed_at, message_id,
                                 permission_request_id, permission_action,
-                                permission_resources, permission_save
+                                permission_resources, permission_save, form_id
                          FROM pending_actions
                          WHERE session_id = ?1
                            AND key <> ?2
@@ -1463,7 +1845,7 @@ impl Store {
                     "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
                             created_at, expires_at, consumed_at, message_id,
                             permission_request_id, permission_action, permission_resources,
-                            permission_save
+                            permission_save, form_id
                      FROM pending_actions
                      WHERE session_id = ?1
                        AND consumed_at IS NULL
@@ -1527,7 +1909,7 @@ impl Store {
                     "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
                             created_at, expires_at, consumed_at, message_id,
                             permission_request_id, permission_action, permission_resources,
-                            permission_save
+                            permission_save, form_id
                      FROM pending_actions
                      WHERE permission_request_id = ?1
                        AND consumed_at IS NULL
@@ -1635,7 +2017,7 @@ impl Store {
                 "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
                         created_at, expires_at, consumed_at, message_id,
                         permission_request_id, permission_action, permission_resources,
-                        permission_save
+                        permission_save, form_id
                  FROM pending_actions
                  WHERE consumed_at IS NULL
                    AND kind IN ('permission_choice', 'permission_always_confirm')
@@ -1652,6 +2034,909 @@ impl Store {
             );
         }
         Ok(actions)
+    }
+
+    /// Inserts a new durable pending form.
+    ///
+    /// Form IDs are unique across active and terminal rows so redelivered
+    /// `form.created` events never create duplicate UI or actions. Title,
+    /// field, option, and answer content are never included in errors or
+    /// `Debug` output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for blank IDs or invalid/duplicate
+    /// field keys, [`StoreError::SenderIdOutOfRange`] when `from_id` does not
+    /// fit SQLite's signed integer range, [`StoreError::PendingFormExists`]
+    /// when the form ID is already known, or [`StoreError`] if the insert
+    /// fails.
+    pub fn create_pending_form(&self, form: &NewPendingForm) -> Result<PendingForm, StoreError> {
+        validate_non_blank("form ID must not be empty", &form.form_id)?;
+        validate_session_id(&form.session_id)?;
+        let mut seen_keys = HashSet::new();
+        for field in &form.fields {
+            validate_non_blank("form field key must not be empty", &field.key)?;
+            if !seen_keys.insert(field.key.as_str()) {
+                return Err(StoreError::InvalidInput("form field keys must be unique"));
+            }
+        }
+        let from_id = i64::try_from(form.from_id).map_err(|_| StoreError::SenderIdOutOfRange)?;
+        let fields_json = serde_json::to_string(&form.fields)
+            .map_err(|_| StoreError::InvalidInput("invalid form fields"))?;
+        let inserted = self.conn.execute(
+            "INSERT INTO pending_forms (
+                 form_id,
+                 session_id,
+                 chat_id,
+                 from_id,
+                 title,
+                 fields_json,
+                 current_field,
+                 answers_json,
+                 status,
+                 created_at,
+                 expires_at,
+                 settled_at,
+                 message_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, '{}', 'active', ?7, ?8, NULL, NULL)",
+            params![
+                form.form_id,
+                form.session_id,
+                form.chat_id,
+                from_id,
+                form.title,
+                fields_json,
+                form.created_at,
+                form.expires_at,
+            ],
+        );
+        match inserted {
+            Ok(_) => Ok(PendingForm {
+                form_id: form.form_id.clone(),
+                session_id: form.session_id.clone(),
+                chat_id: form.chat_id,
+                from_id: form.from_id,
+                title: form.title.clone(),
+                fields: form.fields.clone(),
+                current_field: 0,
+                answers: BTreeMap::new(),
+                status: FormStatus::Active,
+                created_at: form.created_at,
+                expires_at: form.expires_at,
+                settled_at: None,
+                message_id: None,
+            }),
+            Err(error) if is_unique_violation(&error) => Err(StoreError::PendingFormExists),
+            Err(error) => Err(StoreError::Write(error)),
+        }
+    }
+
+    /// Returns one pending form by ID (active or terminal), if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a blank form ID, or
+    /// [`StoreError`] if the query fails or stored data is invalid.
+    pub fn get_pending_form(&self, form_id: &str) -> Result<Option<PendingForm>, StoreError> {
+        validate_non_blank("form ID must not be empty", form_id)?;
+        load_pending_form(&self.conn, form_id)
+    }
+
+    /// Stores the Telegram message ID of the latest prompt carrying a form
+    /// keyboard.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a blank form ID or
+    /// non-positive message ID, or [`StoreError`] if the update fails.
+    pub fn set_pending_form_message_id(
+        &self,
+        form_id: &str,
+        message_id: i64,
+    ) -> Result<bool, StoreError> {
+        validate_non_blank("form ID must not be empty", form_id)?;
+        if message_id <= 0 {
+            return Err(StoreError::InvalidInput(
+                "pending form message ID must be positive",
+            ));
+        }
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE pending_forms SET message_id = ?2 WHERE form_id = ?1",
+                params![form_id, message_id],
+            )
+            .map_err(StoreError::Write)?;
+        Ok(changed == 1)
+    }
+
+    /// Lists all active forms ordered by creation time and form ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the query fails or stored data is invalid.
+    pub fn list_active_forms(&self) -> Result<Vec<PendingForm>, StoreError> {
+        self.list_forms_by_status(FormStatus::Active)
+    }
+
+    /// Lists all forms claimed for submission (`submitting`), ordered by
+    /// creation time and form ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the query fails or stored data is invalid.
+    pub fn list_submitting_forms(&self) -> Result<Vec<PendingForm>, StoreError> {
+        self.list_forms_by_status(FormStatus::Submitting)
+    }
+
+    fn list_forms_by_status(&self, status: FormStatus) -> Result<Vec<PendingForm>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT form_id, session_id, chat_id, from_id, title, fields_json,
+                        current_field, answers_json, status, created_at, expires_at,
+                        settled_at, message_id
+                 FROM pending_forms
+                 WHERE status = ?1
+                 ORDER BY created_at ASC, form_id ASC",
+            )
+            .map_err(StoreError::Read)?;
+        let mut rows = statement
+            .query([status.as_str()])
+            .map_err(StoreError::Read)?;
+        let mut forms = Vec::new();
+        while let Some(row) = rows.next().map_err(StoreError::Read)? {
+            forms.push(
+                RawPendingFormRow::from_row(row)
+                    .map_err(StoreError::Read)?
+                    .into_form()?,
+            );
+        }
+        Ok(forms)
+    }
+
+    /// Lists all unconsumed form pending actions ordered by creation time and
+    /// key. Busy-choice and permission actions are excluded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the query fails or stored data is invalid.
+    pub fn list_unconsumed_form_actions(&self) -> Result<Vec<PendingAction>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
+                        created_at, expires_at, consumed_at, message_id,
+                        permission_request_id, permission_action, permission_resources,
+                        permission_save, form_id
+                 FROM pending_actions
+                 WHERE consumed_at IS NULL
+                   AND kind = 'form_choice'
+                 ORDER BY created_at ASC, key ASC",
+            )
+            .map_err(StoreError::Read)?;
+        let mut rows = statement.query([]).map_err(StoreError::Read)?;
+        let mut actions = Vec::new();
+        while let Some(row) = rows.next().map_err(StoreError::Read)? {
+            actions.push(
+                RawPendingActionRow::from_row(row)
+                    .map_err(StoreError::Read)?
+                    .into_action()?,
+            );
+        }
+        Ok(actions)
+    }
+
+    /// Returns the active pending action for a form, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a blank form ID, or
+    /// [`StoreError`] if the query fails or stored data is invalid.
+    pub fn active_form_action(&self, form_id: &str) -> Result<Option<PendingAction>, StoreError> {
+        validate_non_blank("form ID must not be empty", form_id)?;
+        let raw = self
+            .conn
+            .query_row(
+                "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
+                        created_at, expires_at, consumed_at, message_id,
+                        permission_request_id, permission_action, permission_resources,
+                        permission_save, form_id
+                 FROM pending_actions
+                 WHERE form_id = ?1
+                   AND kind = 'form_choice'
+                   AND consumed_at IS NULL
+                 ORDER BY created_at ASC, key ASC
+                 LIMIT 1",
+                [form_id],
+                RawPendingActionRow::from_row,
+            )
+            .optional()
+            .map_err(StoreError::Read)?;
+        raw.map(RawPendingActionRow::into_action).transpose()
+    }
+
+    /// Atomically records an option answer for the current form field.
+    ///
+    /// The callback action key must be unconsumed, unexpired, bound to the
+    /// form `from_id`/`chat_id`/`session_id`, and carry kind `form_choice`.
+    /// The option index is validated against the current field's stored
+    /// options, so forged indices cannot answer a field or consume its action.
+    /// For a non-final field the answer is stored and a fresh next-field
+    /// action with `new_action_key` is inserted in the same transaction; for
+    /// the final field the form moves to `submitting`, its stored content is
+    /// cleared, and the complete answers are returned for one `reply_form`
+    /// call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a blank `new_action_key`,
+    /// [`StoreError::SenderIdOutOfRange`] if the stored sender does not fit,
+    /// or [`StoreError`] if the transaction fails or stored data is invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn answer_form_option_by_key(
+        &self,
+        key: &str,
+        from_id: u64,
+        chat_id: i64,
+        option_index: usize,
+        new_action_key: &str,
+        new_expires_at: i64,
+        now: i64,
+    ) -> Result<FormOptionOutcome, StoreError> {
+        validate_non_blank("next form action key must not be empty", new_action_key)?;
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let Some(mut action) = load_pending_action(&transaction, key)? else {
+            return Ok(FormOptionOutcome::Unavailable);
+        };
+        if action.kind != PENDING_ACTION_KIND_FORM_CHOICE
+            || action.from_id != from_id
+            || action.chat_id != chat_id
+            || action.consumed_at.is_some()
+        {
+            return Ok(FormOptionOutcome::Unavailable);
+        }
+        if action.expires_at <= now {
+            return Ok(FormOptionOutcome::Expired);
+        }
+        let Some(form_id) = action.form_id.clone() else {
+            return Err(StoreError::InvalidData(
+                "form pending action has no form ID",
+            ));
+        };
+        let Some(mut form) = load_pending_form(&transaction, &form_id)? else {
+            return Ok(FormOptionOutcome::Unavailable);
+        };
+        if form.status != FormStatus::Active
+            || form.chat_id != chat_id
+            || form.from_id != from_id
+            || action.session_id.as_deref() != Some(form.session_id.as_str())
+        {
+            return Ok(FormOptionOutcome::Unavailable);
+        }
+        if form.expires_at <= now {
+            return Ok(FormOptionOutcome::Expired);
+        }
+        let Some(field) = form.fields.get(form.current_field).cloned() else {
+            return Ok(FormOptionOutcome::Unavailable);
+        };
+        let Some(option) = field.options.get(option_index) else {
+            return Ok(FormOptionOutcome::Unavailable);
+        };
+        let value = serde_json::Value::String(option.value.clone());
+        form.answers.insert(field.key.clone(), value);
+        consume_form_action(&transaction, &mut action, now)?;
+        let consumed_actions = vec![action];
+        match record_form_answer(
+            &transaction,
+            form,
+            consumed_actions,
+            new_action_key,
+            new_expires_at,
+            now,
+        )? {
+            RecordedFormAnswer::Advanced {
+                form,
+                consumed_actions,
+                next_action_key,
+            } => {
+                transaction.commit().map_err(StoreError::Write)?;
+                Ok(FormOptionOutcome::Advanced {
+                    form,
+                    consumed_actions,
+                    next_action_key,
+                })
+            }
+            RecordedFormAnswer::Submit {
+                form,
+                consumed_actions,
+            } => {
+                transaction.commit().map_err(StoreError::Write)?;
+                Ok(FormOptionOutcome::Submit {
+                    form,
+                    consumed_actions,
+                })
+            }
+        }
+    }
+
+    /// Atomically records a plain-text answer for the active form field.
+    ///
+    /// The active form is selected by `session_id`, `chat_id`, and `from_id`
+    /// and must be in `active` status and unexpired. If the current field has
+    /// options and `custom` is false, nothing is mutated and
+    /// [`FormTextOutcome::OptionOnly`] is returned so callers can remind the
+    /// user instead of creating a prompt. Otherwise all active actions for the
+    /// form are consumed, the text is stored for the field, and the form
+    /// either advances with a new action or moves to `submitting` with its
+    /// complete answers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a blank session ID, text, or
+    /// `new_action_key`, [`StoreError::SenderIdOutOfRange`] if `from_id` does
+    /// not fit, or [`StoreError`] if the transaction fails or stored data is
+    /// invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn answer_form_text(
+        &self,
+        session_id: &str,
+        chat_id: i64,
+        from_id: u64,
+        text: &str,
+        new_action_key: &str,
+        new_expires_at: i64,
+        now: i64,
+    ) -> Result<FormTextOutcome, StoreError> {
+        validate_session_id(session_id)?;
+        validate_non_blank("form answer text must not be empty", text)?;
+        validate_non_blank("next form action key must not be empty", new_action_key)?;
+        let from_id_i64 = i64::try_from(from_id).map_err(|_| StoreError::SenderIdOutOfRange)?;
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let raw = transaction
+            .query_row(
+                "SELECT form_id, session_id, chat_id, from_id, title, fields_json,
+                        current_field, answers_json, status, created_at, expires_at,
+                        settled_at, message_id
+                 FROM pending_forms
+                 WHERE session_id = ?1
+                   AND chat_id = ?2
+                   AND from_id = ?3
+                   AND status = 'active'
+                 ORDER BY created_at ASC, form_id ASC
+                 LIMIT 1",
+                params![session_id, chat_id, from_id_i64],
+                RawPendingFormRow::from_row,
+            )
+            .optional()
+            .map_err(StoreError::Read)?;
+        let Some(raw) = raw else {
+            return Ok(FormTextOutcome::NoActiveForm);
+        };
+        let mut form = raw.into_form()?;
+        if form.expires_at <= now {
+            return Ok(FormTextOutcome::Expired {
+                form_id: form.form_id.clone(),
+                session_id: form.session_id.clone(),
+            });
+        }
+        let Some(field) = form.fields.get(form.current_field).cloned() else {
+            return Ok(FormTextOutcome::OptionOnly {
+                form_id: form.form_id.clone(),
+            });
+        };
+        if !field.custom && !field.options.is_empty() {
+            return Ok(FormTextOutcome::OptionOnly {
+                form_id: form.form_id.clone(),
+            });
+        }
+        let mut consumed_actions = active_form_actions_for_form(&transaction, &form.form_id)?;
+        for action in &mut consumed_actions {
+            consume_form_action(&transaction, action, now)?;
+        }
+        form.answers.insert(
+            field.key.clone(),
+            serde_json::Value::String(text.to_owned()),
+        );
+        match record_form_answer(
+            &transaction,
+            form,
+            consumed_actions,
+            new_action_key,
+            new_expires_at,
+            now,
+        )? {
+            RecordedFormAnswer::Advanced {
+                form,
+                consumed_actions,
+                next_action_key,
+            } => {
+                transaction.commit().map_err(StoreError::Write)?;
+                Ok(FormTextOutcome::Advanced {
+                    form,
+                    consumed_actions,
+                    next_action_key,
+                })
+            }
+            RecordedFormAnswer::Submit {
+                form,
+                consumed_actions,
+            } => {
+                transaction.commit().map_err(StoreError::Write)?;
+                Ok(FormTextOutcome::Submit {
+                    form,
+                    consumed_actions,
+                })
+            }
+        }
+    }
+
+    /// Atomically claims a form for cancellation from a Cancel callback key.
+    ///
+    /// Validates the action kind, binding, TTL, and form status, consumes the
+    /// key and any sibling form actions, clears stored content, and returns
+    /// the claimed form so the caller can send one `cancel_form` call. Wrong
+    /// kind/user/chat or already-consumed actions return
+    /// [`FormCancelOutcome::Unavailable`] without mutation; expired rows
+    /// return [`FormCancelOutcome::Expired`] without consumption.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the transaction fails or stored data is
+    /// invalid.
+    pub fn cancel_pending_form_by_key(
+        &self,
+        key: &str,
+        from_id: u64,
+        chat_id: i64,
+        now: i64,
+    ) -> Result<FormCancelOutcome, StoreError> {
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let Some(action) = load_pending_action(&transaction, key)? else {
+            return Ok(FormCancelOutcome::Unavailable);
+        };
+        if action.kind != PENDING_ACTION_KIND_FORM_CHOICE
+            || action.from_id != from_id
+            || action.chat_id != chat_id
+            || action.consumed_at.is_some()
+        {
+            return Ok(FormCancelOutcome::Unavailable);
+        }
+        if action.expires_at <= now {
+            return Ok(FormCancelOutcome::Expired);
+        }
+        let Some(form_id) = action.form_id.clone() else {
+            return Err(StoreError::InvalidData(
+                "form pending action has no form ID",
+            ));
+        };
+        let Some(mut form) = load_pending_form(&transaction, &form_id)? else {
+            return Ok(FormCancelOutcome::Unavailable);
+        };
+        if form.status != FormStatus::Active
+            || form.chat_id != chat_id
+            || form.from_id != from_id
+            || action.session_id.as_deref() != Some(form.session_id.as_str())
+        {
+            return Ok(FormCancelOutcome::Unavailable);
+        }
+        if form.expires_at <= now {
+            return Ok(FormCancelOutcome::Expired);
+        }
+        let mut actions = active_form_actions_for_form(&transaction, &form.form_id)?;
+        if !actions.iter().any(|candidate| candidate.key == key) {
+            return Ok(FormCancelOutcome::Unavailable);
+        }
+        for action in &mut actions {
+            consume_form_action(&transaction, action, now)?;
+        }
+        let changed = transaction
+            .execute(
+                "UPDATE pending_forms
+                 SET status = 'cancelled',
+                     settled_at = ?2,
+                     title = '',
+                     fields_json = '[]',
+                     answers_json = '{}'
+                 WHERE form_id = ?1 AND status = 'active'",
+                params![form.form_id, now],
+            )
+            .map_err(StoreError::Write)?;
+        if changed != 1 {
+            return Ok(FormCancelOutcome::Unavailable);
+        }
+        scrub_form_in_memory(&mut form, FormStatus::Cancelled, now);
+        transaction.commit().map_err(StoreError::Write)?;
+        Ok(FormCancelOutcome::Claimed(Box::new(ClaimedForm {
+            form,
+            actions,
+        })))
+    }
+
+    /// Atomically claims an active form for cancellation by form ID.
+    ///
+    /// Used for fail-safe cancellation after delivery failures. Returns `None`
+    /// when the form is unknown or no longer active. The form content is
+    /// cleared in SQLite and in the returned value; all unconsumed form
+    /// actions are consumed and returned for keyboard cleanup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a blank form ID, or
+    /// [`StoreError`] if the transaction fails or stored data is invalid.
+    pub fn claim_pending_form_for_cancel(
+        &self,
+        form_id: &str,
+        now: i64,
+    ) -> Result<Option<ClaimedForm>, StoreError> {
+        validate_non_blank("form ID must not be empty", form_id)?;
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let Some(mut form) = load_pending_form(&transaction, form_id)? else {
+            return Ok(None);
+        };
+        if form.status != FormStatus::Active {
+            return Ok(None);
+        }
+        let mut actions = active_form_actions_for_form(&transaction, form_id)?;
+        for action in &mut actions {
+            consume_form_action(&transaction, action, now)?;
+        }
+        let changed = transaction
+            .execute(
+                "UPDATE pending_forms
+                 SET status = 'cancelled',
+                     settled_at = ?2,
+                     title = '',
+                     fields_json = '[]',
+                     answers_json = '{}'
+                 WHERE form_id = ?1 AND status = 'active'",
+                params![form_id, now],
+            )
+            .map_err(StoreError::Write)?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        scrub_form_in_memory(&mut form, FormStatus::Cancelled, now);
+        transaction.commit().map_err(StoreError::Write)?;
+        Ok(Some(ClaimedForm { form, actions }))
+    }
+
+    /// Atomically claims an expired form action and cancels its form.
+    ///
+    /// Only unconsumed `form_choice` actions with `expires_at <= now` are
+    /// claimed; busy-choice and permission actions are never touched. The
+    /// action, all sibling form actions for the same form, and the form's
+    /// terminal cancellation are updated in one transaction so user
+    /// callbacks, expiry tasks, and settlement events cannot double-send.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the transaction fails or stored data is
+    /// invalid.
+    pub fn claim_expired_form_action(
+        &self,
+        key: &str,
+        now: i64,
+    ) -> Result<Option<ClaimedForm>, StoreError> {
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let Some(action) = load_pending_action(&transaction, key)? else {
+            return Ok(None);
+        };
+        if action.kind != PENDING_ACTION_KIND_FORM_CHOICE
+            || action.consumed_at.is_some()
+            || action.expires_at > now
+        {
+            return Ok(None);
+        }
+        let Some(form_id) = action.form_id.clone() else {
+            return Err(StoreError::InvalidData(
+                "form pending action has no form ID",
+            ));
+        };
+        let Some(mut form) = load_pending_form(&transaction, &form_id)? else {
+            let mut stale = action;
+            consume_form_action(&transaction, &mut stale, now)?;
+            transaction.commit().map_err(StoreError::Write)?;
+            return Ok(None);
+        };
+        if form.status != FormStatus::Active {
+            let mut stale = action;
+            consume_form_action(&transaction, &mut stale, now)?;
+            transaction.commit().map_err(StoreError::Write)?;
+            return Ok(None);
+        }
+        let mut actions = active_form_actions_for_form(&transaction, &form_id)?;
+        if !actions.iter().any(|candidate| candidate.key == key) {
+            return Ok(None);
+        }
+        for action in &mut actions {
+            consume_form_action(&transaction, action, now)?;
+        }
+        let changed = transaction
+            .execute(
+                "UPDATE pending_forms
+                 SET status = 'cancelled',
+                     settled_at = ?2,
+                     title = '',
+                     fields_json = '[]',
+                     answers_json = '{}'
+                 WHERE form_id = ?1 AND status = 'active'",
+                params![form_id, now],
+            )
+            .map_err(StoreError::Write)?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        scrub_form_in_memory(&mut form, FormStatus::Cancelled, now);
+        transaction.commit().map_err(StoreError::Write)?;
+        Ok(Some(ClaimedForm { form, actions }))
+    }
+
+    /// Atomically claims an expired active form by form ID, independent of
+    /// any pending action row. Used by reconciliation and late-text cleanup
+    /// when a persisted form has no active action or its action expired.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a blank form ID, or
+    /// [`StoreError`] if the transaction fails or stored data is invalid.
+    pub fn claim_expired_form(
+        &self,
+        form_id: &str,
+        now: i64,
+    ) -> Result<Option<ClaimedForm>, StoreError> {
+        validate_non_blank("form ID must not be empty", form_id)?;
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let Some(mut form) = load_pending_form(&transaction, form_id)? else {
+            return Ok(None);
+        };
+        if form.status != FormStatus::Active || form.expires_at > now {
+            return Ok(None);
+        }
+        let mut actions = active_form_actions_for_form(&transaction, form_id)?;
+        for action in &mut actions {
+            consume_form_action(&transaction, action, now)?;
+        }
+        let changed = transaction
+            .execute(
+                "UPDATE pending_forms
+                 SET status = 'cancelled',
+                     settled_at = ?2,
+                     title = '',
+                     fields_json = '[]',
+                     answers_json = '{}'
+                 WHERE form_id = ?1 AND status = 'active' AND expires_at <= ?2",
+                params![form_id, now],
+            )
+            .map_err(StoreError::Write)?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        scrub_form_in_memory(&mut form, FormStatus::Cancelled, now);
+        transaction.commit().map_err(StoreError::Write)?;
+        Ok(Some(ClaimedForm { form, actions }))
+    }
+
+    /// Finalizes a submitting or active form after a `reply_form` attempt (or
+    /// a local failure). Marks it `settled` on success and `cancelled` on
+    /// failure, clears stored content, and consumes any remaining form
+    /// actions. Returns `None` when the form is already terminal or unknown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a blank form ID, or
+    /// [`StoreError`] if the transaction fails or stored data is invalid.
+    pub fn finalize_pending_form(
+        &self,
+        form_id: &str,
+        settled: bool,
+        now: i64,
+    ) -> Result<Option<FormInvalidation>, StoreError> {
+        validate_non_blank("form ID must not be empty", form_id)?;
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let Some(mut form) = load_pending_form(&transaction, form_id)? else {
+            return Ok(None);
+        };
+        let target = if settled {
+            FormStatus::Settled
+        } else {
+            FormStatus::Cancelled
+        };
+        if form.status.is_terminal() {
+            return Ok(None);
+        }
+        let mut actions = active_form_actions_for_form(&transaction, form_id)?;
+        for action in &mut actions {
+            consume_form_action(&transaction, action, now)?;
+        }
+        let changed = transaction
+            .execute(
+                "UPDATE pending_forms
+                 SET status = ?2,
+                     settled_at = ?3,
+                     title = '',
+                     fields_json = '[]',
+                     answers_json = '{}'
+                 WHERE form_id = ?1 AND status IN ('active','submitting')",
+                params![form_id, target.as_str(), now],
+            )
+            .map_err(StoreError::Write)?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        scrub_form_in_memory(&mut form, target, now);
+        transaction.commit().map_err(StoreError::Write)?;
+        Ok(Some(FormInvalidation {
+            forms: vec![form],
+            actions,
+        }))
+    }
+
+    /// Atomically invalidates a form from `form.replied`/`form.cancelled`
+    /// events without any backend call.
+    ///
+    /// The form must exist, belong to `session_id`, and still be active or
+    /// submitting. Duplicate or out-of-band events return `None` without
+    /// mutation. Stored content is cleared and all pending form actions are
+    /// consumed and returned for keyboard cleanup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for blank IDs, or [`StoreError`]
+    /// if the transaction fails or stored data is invalid.
+    pub fn invalidate_pending_form_for_event(
+        &self,
+        form_id: &str,
+        session_id: &str,
+        settled: bool,
+        now: i64,
+    ) -> Result<Option<FormInvalidation>, StoreError> {
+        validate_non_blank("form ID must not be empty", form_id)?;
+        validate_session_id(session_id)?;
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let Some(mut form) = load_pending_form(&transaction, form_id)? else {
+            return Ok(None);
+        };
+        if form.session_id != session_id || form.status.is_terminal() {
+            return Ok(None);
+        }
+        let target = if settled {
+            FormStatus::Settled
+        } else {
+            FormStatus::Cancelled
+        };
+        let mut actions = active_form_actions_for_form(&transaction, form_id)?;
+        for action in &mut actions {
+            consume_form_action(&transaction, action, now)?;
+        }
+        let changed = transaction
+            .execute(
+                "UPDATE pending_forms
+                 SET status = ?2,
+                     settled_at = ?3,
+                     title = '',
+                     fields_json = '[]',
+                     answers_json = '{}'
+                 WHERE form_id = ?1 AND status IN ('active','submitting')",
+                params![form_id, target.as_str(), now],
+            )
+            .map_err(StoreError::Write)?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        scrub_form_in_memory(&mut form, target, now);
+        transaction.commit().map_err(StoreError::Write)?;
+        Ok(Some(FormInvalidation {
+            forms: vec![form],
+            actions,
+        }))
+    }
+
+    /// Atomically invalidates every active/submitting form and every
+    /// unconsumed form action in a session (run finalization, `/cancel`
+    /// cleanup, or session settlement).
+    ///
+    /// Busy-choice actions, permission actions, and queued prompts are never
+    /// touched. Forms are retained in `cancelled` state with content cleared
+    /// for duplicate-event detection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a blank session ID, or
+    /// [`StoreError`] if the transaction fails or stored data is invalid.
+    pub fn invalidate_pending_forms_for_session(
+        &self,
+        session_id: &str,
+        now: i64,
+    ) -> Result<FormInvalidation, StoreError> {
+        validate_session_id(session_id)?;
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let mut forms = {
+            let mut statement = transaction
+                .prepare(
+                    "SELECT form_id, session_id, chat_id, from_id, title, fields_json,
+                            current_field, answers_json, status, created_at, expires_at,
+                            settled_at, message_id
+                     FROM pending_forms
+                     WHERE session_id = ?1
+                       AND status IN ('active','submitting')
+                     ORDER BY created_at ASC, form_id ASC",
+                )
+                .map_err(StoreError::Read)?;
+            let mut rows = statement.query([session_id]).map_err(StoreError::Read)?;
+            let mut forms = Vec::new();
+            while let Some(row) = rows.next().map_err(StoreError::Read)? {
+                forms.push(
+                    RawPendingFormRow::from_row(row)
+                        .map_err(StoreError::Read)?
+                        .into_form()?,
+                );
+            }
+            forms
+        };
+        if forms.is_empty() {
+            let actions = active_form_actions_for_session(&transaction, session_id)?;
+            let mut actions = actions;
+            for action in &mut actions {
+                consume_form_action(&transaction, action, now)?;
+            }
+            transaction.commit().map_err(StoreError::Write)?;
+            return Ok(FormInvalidation {
+                forms: Vec::new(),
+                actions,
+            });
+        }
+        for form in &mut forms {
+            let changed = transaction
+                .execute(
+                    "UPDATE pending_forms
+                     SET status = 'cancelled',
+                         settled_at = ?2,
+                         title = '',
+                         fields_json = '[]',
+                         answers_json = '{}'
+                     WHERE form_id = ?1 AND status IN ('active','submitting')",
+                    params![form.form_id, now],
+                )
+                .map_err(StoreError::Write)?;
+            if changed != 1 {
+                return Err(StoreError::InvalidData("form changed concurrently"));
+            }
+            scrub_form_in_memory(form, FormStatus::Cancelled, now);
+        }
+        let mut actions = active_form_actions_for_session(&transaction, session_id)?;
+        for action in &mut actions {
+            consume_form_action(&transaction, action, now)?;
+        }
+        transaction.commit().map_err(StoreError::Write)?;
+        Ok(FormInvalidation { forms, actions })
     }
 
     /// Inserts a prompt into the local per-session queue.
@@ -1914,10 +3199,16 @@ pub fn is_permission_action_kind(kind: &str) -> bool {
     )
 }
 
+/// Returns true when `kind` is a form pending-action kind.
+pub fn is_form_action_kind(kind: &str) -> bool {
+    kind == PENDING_ACTION_KIND_FORM_CHOICE
+}
+
 const SELECT_PENDING_ACTION_BY_KEY: &str =
     "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
         created_at, expires_at, consumed_at, message_id,
-        permission_request_id, permission_action, permission_resources, permission_save
+        permission_request_id, permission_action, permission_resources, permission_save,
+        form_id
  FROM pending_actions
  WHERE key = ?1";
 
@@ -1951,6 +3242,7 @@ struct RawPendingActionRow {
     permission_action: Option<String>,
     permission_resources: Option<String>,
     permission_save: Option<String>,
+    form_id: Option<String>,
 }
 
 impl RawPendingActionRow {
@@ -1970,6 +3262,7 @@ impl RawPendingActionRow {
             permission_action: row.get(11)?,
             permission_resources: row.get(12)?,
             permission_save: row.get(13)?,
+            form_id: row.get(14)?,
         })
     }
 
@@ -2007,6 +3300,16 @@ impl RawPendingActionRow {
                 "pending permission context does not match action kind",
             ));
         }
+        if is_form_action_kind(&self.kind) != self.form_id.is_some() {
+            return Err(StoreError::InvalidData(
+                "pending form context does not match action kind",
+            ));
+        }
+        if is_form_action_kind(&self.kind) && permission.is_some() {
+            return Err(StoreError::InvalidData(
+                "form pending action has permission context",
+            ));
+        }
         Ok(PendingAction {
             key: self.key,
             kind: self.kind,
@@ -2016,9 +3319,303 @@ impl RawPendingActionRow {
             prompt_text: self.prompt_text,
             message_id: self.message_id,
             permission,
+            form_id: self.form_id,
             created_at: self.created_at,
             expires_at: self.expires_at,
             consumed_at: self.consumed_at,
+        })
+    }
+}
+
+enum RecordedFormAnswer {
+    Advanced {
+        form: PendingForm,
+        consumed_actions: Vec<PendingAction>,
+        next_action_key: String,
+    },
+    Submit {
+        form: PendingForm,
+        consumed_actions: Vec<PendingAction>,
+    },
+}
+
+fn record_form_answer(
+    transaction: &rusqlite::Transaction<'_>,
+    mut form: PendingForm,
+    consumed_actions: Vec<PendingAction>,
+    next_action_key: &str,
+    new_expires_at: i64,
+    now: i64,
+) -> Result<RecordedFormAnswer, StoreError> {
+    let is_last = form.current_field + 1 >= form.fields.len();
+    if is_last {
+        for field in &form.fields {
+            if !form.answers.contains_key(&field.key) {
+                return Err(StoreError::InvalidData("form answers are incomplete"));
+            }
+        }
+        let changed = transaction
+            .execute(
+                "UPDATE pending_forms
+                 SET status = 'submitting',
+                     settled_at = NULL,
+                     title = '',
+                     fields_json = '[]',
+                     answers_json = '{}'
+                 WHERE form_id = ?1 AND status = 'active'",
+                params![form.form_id],
+            )
+            .map_err(StoreError::Write)?;
+        if changed != 1 {
+            return Err(StoreError::InvalidData("form changed concurrently"));
+        }
+        form.status = FormStatus::Submitting;
+        Ok(RecordedFormAnswer::Submit {
+            form,
+            consumed_actions,
+        })
+    } else {
+        form.current_field += 1;
+        form.expires_at = new_expires_at;
+        let answers_json = serde_json::to_string(&form.answers)
+            .map_err(|_| StoreError::InvalidInput("invalid form answers"))?;
+        let changed = transaction
+            .execute(
+                "UPDATE pending_forms
+                 SET current_field = ?2,
+                     answers_json = ?3,
+                     expires_at = ?4
+                 WHERE form_id = ?1 AND status = 'active'",
+                params![
+                    form.form_id,
+                    form.current_field as i64,
+                    answers_json,
+                    new_expires_at
+                ],
+            )
+            .map_err(StoreError::Write)?;
+        if changed != 1 {
+            return Err(StoreError::InvalidData("form changed concurrently"));
+        }
+        insert_pending_form_action(transaction, &form, next_action_key, now, new_expires_at)?;
+        Ok(RecordedFormAnswer::Advanced {
+            form,
+            consumed_actions,
+            next_action_key: next_action_key.to_owned(),
+        })
+    }
+}
+
+fn insert_pending_form_action(
+    transaction: &rusqlite::Transaction<'_>,
+    form: &PendingForm,
+    key: &str,
+    created_at: i64,
+    expires_at: i64,
+) -> Result<(), StoreError> {
+    validate_non_blank("form pending action key must not be empty", key)?;
+    let from_id = i64::try_from(form.from_id).map_err(|_| StoreError::SenderIdOutOfRange)?;
+    let inserted = transaction.execute(
+        "INSERT INTO pending_actions (
+             key,
+             kind,
+             chat_id,
+             from_id,
+             session_id,
+             prompt_text,
+             created_at,
+             expires_at,
+             consumed_at,
+             message_id,
+             permission_request_id,
+             permission_action,
+             permission_resources,
+             permission_save,
+             form_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, NULL, NULL, NULL, NULL, NULL, NULL, ?8)",
+        params![
+            key,
+            PENDING_ACTION_KIND_FORM_CHOICE,
+            form.chat_id,
+            from_id,
+            form.session_id,
+            created_at,
+            expires_at,
+            form.form_id,
+        ],
+    );
+    match inserted {
+        Ok(_) => Ok(()),
+        Err(error) if is_unique_violation(&error) => Err(StoreError::PendingActionExists),
+        Err(error) => Err(StoreError::Write(error)),
+    }
+}
+
+const SELECT_PENDING_ACTION_COLUMNS: &str =
+    "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
+            created_at, expires_at, consumed_at, message_id,
+            permission_request_id, permission_action, permission_resources, permission_save,
+            form_id
+     FROM pending_actions";
+
+fn active_form_actions_for_form(
+    transaction: &rusqlite::Transaction<'_>,
+    form_id: &str,
+) -> Result<Vec<PendingAction>, StoreError> {
+    let sql = format!(
+        "{SELECT_PENDING_ACTION_COLUMNS}
+         WHERE form_id = ?1
+           AND kind = 'form_choice'
+           AND consumed_at IS NULL
+         ORDER BY created_at ASC, key ASC"
+    );
+    let mut statement = transaction.prepare(&sql).map_err(StoreError::Read)?;
+    let mut rows = statement.query([form_id]).map_err(StoreError::Read)?;
+    let mut actions = Vec::new();
+    while let Some(row) = rows.next().map_err(StoreError::Read)? {
+        actions.push(
+            RawPendingActionRow::from_row(row)
+                .map_err(StoreError::Read)?
+                .into_action()?,
+        );
+    }
+    Ok(actions)
+}
+
+fn active_form_actions_for_session(
+    transaction: &rusqlite::Transaction<'_>,
+    session_id: &str,
+) -> Result<Vec<PendingAction>, StoreError> {
+    let sql = format!(
+        "{SELECT_PENDING_ACTION_COLUMNS}
+         WHERE session_id = ?1
+           AND kind = 'form_choice'
+           AND consumed_at IS NULL
+         ORDER BY created_at ASC, key ASC"
+    );
+    let mut statement = transaction.prepare(&sql).map_err(StoreError::Read)?;
+    let mut rows = statement.query([session_id]).map_err(StoreError::Read)?;
+    let mut actions = Vec::new();
+    while let Some(row) = rows.next().map_err(StoreError::Read)? {
+        actions.push(
+            RawPendingActionRow::from_row(row)
+                .map_err(StoreError::Read)?
+                .into_action()?,
+        );
+    }
+    Ok(actions)
+}
+
+fn consume_form_action(
+    transaction: &rusqlite::Transaction<'_>,
+    action: &mut PendingAction,
+    now: i64,
+) -> Result<(), StoreError> {
+    let changed = transaction
+        .execute(
+            "UPDATE pending_actions
+             SET consumed_at = ?2
+             WHERE key = ?1 AND consumed_at IS NULL AND kind = 'form_choice'",
+            params![action.key, now],
+        )
+        .map_err(StoreError::Write)?;
+    if changed != 1 {
+        return Err(StoreError::InvalidData("form action changed concurrently"));
+    }
+    action.consumed_at = Some(now);
+    Ok(())
+}
+
+fn scrub_form_in_memory(form: &mut PendingForm, status: FormStatus, now: i64) {
+    form.title.clear();
+    form.fields.clear();
+    form.answers.clear();
+    form.status = status;
+    form.settled_at = Some(now);
+}
+
+const SELECT_PENDING_FORM_COLUMNS: &str =
+    "SELECT form_id, session_id, chat_id, from_id, title, fields_json,
+            current_field, answers_json, status, created_at, expires_at, settled_at,
+            message_id
+     FROM pending_forms";
+
+fn load_pending_form(
+    conn: &rusqlite::Connection,
+    form_id: &str,
+) -> Result<Option<PendingForm>, StoreError> {
+    let sql = format!("{SELECT_PENDING_FORM_COLUMNS} WHERE form_id = ?1");
+    let raw = conn
+        .query_row(&sql, [form_id], RawPendingFormRow::from_row)
+        .optional()
+        .map_err(StoreError::Read)?;
+    raw.map(RawPendingFormRow::into_form).transpose()
+}
+
+struct RawPendingFormRow {
+    form_id: String,
+    session_id: String,
+    chat_id: i64,
+    from_id: i64,
+    title: String,
+    fields_json: String,
+    current_field: i64,
+    answers_json: String,
+    status: String,
+    created_at: i64,
+    expires_at: i64,
+    settled_at: Option<i64>,
+    message_id: Option<i64>,
+}
+
+impl RawPendingFormRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            form_id: row.get(0)?,
+            session_id: row.get(1)?,
+            chat_id: row.get(2)?,
+            from_id: row.get(3)?,
+            title: row.get(4)?,
+            fields_json: row.get(5)?,
+            current_field: row.get(6)?,
+            answers_json: row.get(7)?,
+            status: row.get(8)?,
+            created_at: row.get(9)?,
+            expires_at: row.get(10)?,
+            settled_at: row.get(11)?,
+            message_id: row.get(12)?,
+        })
+    }
+
+    fn into_form(self) -> Result<PendingForm, StoreError> {
+        let from_id = u64::try_from(self.from_id)
+            .map_err(|_| StoreError::InvalidData("negative pending form sender ID"))?;
+        let status = FormStatus::parse(&self.status)?;
+        let current_field = usize::try_from(self.current_field)
+            .map_err(|_| StoreError::InvalidData("invalid pending form field index"))?;
+        let fields: Vec<PendingFormField> = serde_json::from_str(&self.fields_json)
+            .map_err(|_| StoreError::InvalidData("invalid pending form fields"))?;
+        let answers: BTreeMap<String, serde_json::Value> = serde_json::from_str(&self.answers_json)
+            .map_err(|_| StoreError::InvalidData("invalid pending form answers"))?;
+        if status == FormStatus::Active && !fields.is_empty() && current_field >= fields.len() {
+            return Err(StoreError::InvalidData(
+                "pending form field index is out of range",
+            ));
+        }
+        Ok(PendingForm {
+            form_id: self.form_id,
+            session_id: self.session_id,
+            chat_id: self.chat_id,
+            from_id,
+            title: self.title,
+            fields,
+            current_field,
+            answers,
+            status,
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            settled_at: self.settled_at,
+            message_id: self.message_id,
         })
     }
 }

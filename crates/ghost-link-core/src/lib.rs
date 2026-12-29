@@ -14,8 +14,9 @@ pub mod run;
 pub use ingress::{
     AcceptedCallback, AcceptedUpdate, Admission, CALLBACK_DATA_MAX_BYTES, CallbackAction,
     CallbackAdmission, CallbackDataError, CallbackQueryUpdate, CallbackRejectReason, ChatKind,
-    Command, MessageUpdate, PENDING_ACTION_KEY_MAX_LEN, PENDING_ACTION_KEY_MIN_LEN,
-    PermissionDecisionChoice, RejectReason, admit_callback, admit_update, parse_command,
+    Command, MAX_FORM_OPTION_INDEX, MessageUpdate, PENDING_ACTION_KEY_MAX_LEN,
+    PENDING_ACTION_KEY_MIN_LEN, PermissionDecisionChoice, RejectReason, admit_callback,
+    admit_update, parse_command,
 };
 pub use redact::Redacted;
 pub use run::{

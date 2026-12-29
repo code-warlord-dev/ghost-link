@@ -205,6 +205,10 @@ pub enum CallbackAction {
     PermissionAlwaysConfirm,
     /// Deny/cancel the Always-rule confirmation (rejects the request).
     PermissionAlwaysDeny,
+    /// Select one option of the current form field.
+    FormOption,
+    /// Cancel the current form.
+    FormCancel,
 }
 
 /// Final OpenCode permission decision represented by a callback action.
@@ -241,6 +245,8 @@ impl CallbackAction {
             Self::PermissionDeny => "pd",
             Self::PermissionAlwaysConfirm => "ya",
             Self::PermissionAlwaysDeny => "yn",
+            Self::FormOption => "fo",
+            Self::FormCancel => "fc",
         }
     }
 
@@ -261,6 +267,11 @@ impl CallbackAction {
         )
     }
 
+    /// Whether this action belongs to the form/question UI.
+    pub const fn is_form(self) -> bool {
+        matches!(self, Self::FormOption | Self::FormCancel)
+    }
+
     /// Final OpenCode decision represented by this action, when it decides.
     ///
     /// [`Self::PermissionAlways`] only opens the Always-rule confirmation and
@@ -272,7 +283,11 @@ impl CallbackAction {
             Self::PermissionDeny | Self::PermissionAlwaysDeny => {
                 Some(PermissionDecisionChoice::Reject)
             }
-            Self::PermissionAlways | Self::Queue | Self::InterruptAndSend => None,
+            Self::PermissionAlways
+            | Self::Queue
+            | Self::InterruptAndSend
+            | Self::FormOption
+            | Self::FormCancel => None,
         }
     }
 
@@ -280,28 +295,64 @@ impl CallbackAction {
     ///
     /// The key must be 16–32 lowercase ASCII hex characters, so the resulting
     /// callback data is at most 34 bytes and always within Telegram's 64-byte
-    /// limit.
+    /// limit. [`Self::FormOption`] also requires an option index and must use
+    /// [`Self::form_option_callback_data`] instead.
     ///
     /// # Errors
     ///
     /// Returns [`CallbackDataError`] when `key` is not valid lowercase hex of
-    /// the required length.
+    /// the required length, or when called for [`Self::FormOption`].
     pub fn callback_data(self, key: &str) -> Result<String, CallbackDataError> {
+        if self == Self::FormOption {
+            return Err(CallbackDataError);
+        }
         validate_pending_key(key)?;
         Ok(format!("{}:{key}", self.prefix()))
     }
 
-    /// Parses compact callback data produced by [`Self::callback_data`].
+    /// Builds compact callback data for a form option (`fo:<key>:<index>`).
     ///
-    /// Returns `None` for malformed data, unknown action prefixes, uppercase
-    /// keys, wrong key lengths, or data longer than
-    /// [`CALLBACK_DATA_MAX_BYTES`].
-    pub fn parse_callback_data(data: &str) -> Option<(Self, String)> {
+    /// The key must be 16–32 lowercase ASCII hex characters and the option
+    /// index is a canonical decimal in `0..=9999`, keeping the result within
+    /// Telegram's 64-byte callback-data limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallbackDataError`] for an invalid key or option index.
+    pub fn form_option_callback_data(
+        key: &str,
+        option_index: usize,
+    ) -> Result<String, CallbackDataError> {
+        validate_pending_key(key)?;
+        if option_index > MAX_FORM_OPTION_INDEX {
+            return Err(CallbackDataError);
+        }
+        let data = format!("fo:{key}:{option_index}");
+        if data.len() > CALLBACK_DATA_MAX_BYTES {
+            return Err(CallbackDataError);
+        }
+        Ok(data)
+    }
+
+    /// Parses compact callback data produced by [`Self::callback_data`] or
+    /// [`Self::form_option_callback_data`].
+    ///
+    /// Returns `(action, key, option_index)`. The option index is present only
+    /// for [`Self::FormOption`]. Returns `None` for malformed data, unknown
+    /// action prefixes, uppercase keys, wrong key lengths, non-canonical
+    /// option indices, or data longer than [`CALLBACK_DATA_MAX_BYTES`].
+    pub fn parse_callback_data(data: &str) -> Option<(Self, String, Option<usize>)> {
         if data.is_empty() || data.len() > CALLBACK_DATA_MAX_BYTES {
             return None;
         }
-        let (prefix, key) = data.split_once(':')?;
-        validate_pending_key(key).ok()?;
+        let (prefix, rest) = data.split_once(':')?;
+        if prefix == "fo" {
+            let (key, index) = rest.split_once(':')?;
+            validate_pending_key(key).ok()?;
+            let index = parse_form_option_index(index)?;
+            return Some((Self::FormOption, key.to_owned(), Some(index)));
+        }
+        validate_pending_key(rest).ok()?;
         let action = match prefix {
             "q" => Self::Queue,
             "x" => Self::InterruptAndSend,
@@ -310,10 +361,24 @@ impl CallbackAction {
             "pd" => Self::PermissionDeny,
             "ya" => Self::PermissionAlwaysConfirm,
             "yn" => Self::PermissionAlwaysDeny,
+            "fc" => Self::FormCancel,
             _ => return None,
         };
-        Some((action, key.to_owned()))
+        Some((action, rest.to_owned(), None))
     }
+}
+
+/// Largest option index representable in compact form callback data.
+pub const MAX_FORM_OPTION_INDEX: usize = 9999;
+
+fn parse_form_option_index(value: &str) -> Option<usize> {
+    if value.is_empty() || value.len() > 4 || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if value.len() > 1 && value.starts_with('0') {
+        return None;
+    }
+    value.parse::<usize>().ok()
 }
 
 fn validate_pending_key(key: &str) -> Result<(), CallbackDataError> {
@@ -409,6 +474,7 @@ pub struct AcceptedCallback {
     message_id: Option<i64>,
     action: CallbackAction,
     key: String,
+    option_index: Option<usize>,
 }
 
 impl AcceptedCallback {
@@ -441,6 +507,11 @@ impl AcceptedCallback {
     pub fn key(&self) -> &str {
         &self.key
     }
+
+    /// Option index from a [`CallbackAction::FormOption`] callback.
+    pub const fn option_index(&self) -> Option<usize> {
+        self.option_index
+    }
 }
 
 impl fmt::Debug for AcceptedCallback {
@@ -452,6 +523,7 @@ impl fmt::Debug for AcceptedCallback {
             .field("message_id", &self.message_id)
             .field("action", &self.action)
             .field("key", &"[REDACTED]")
+            .field("option_index", &self.option_index)
             .finish()
     }
 }
@@ -499,7 +571,7 @@ pub fn admit_callback(query: &CallbackQueryUpdate, allowed_user_ids: &[u64]) -> 
     let Some(data) = query.data.as_deref() else {
         return CallbackAdmission::Rejected(CallbackRejectReason::MalformedData);
     };
-    let Some((action, key)) = CallbackAction::parse_callback_data(data) else {
+    let Some((action, key, option_index)) = CallbackAction::parse_callback_data(data) else {
         return CallbackAdmission::Rejected(CallbackRejectReason::MalformedData);
     };
     CallbackAdmission::Accepted(AcceptedCallback {
@@ -509,6 +581,7 @@ pub fn admit_callback(query: &CallbackQueryUpdate, allowed_user_ids: &[u64]) -> 
         message_id: query.message_id,
         action,
         key,
+        option_index,
     })
 }
 
@@ -862,6 +935,7 @@ mod tests {
             (CallbackAction::PermissionDeny, "pd"),
             (CallbackAction::PermissionAlwaysConfirm, "ya"),
             (CallbackAction::PermissionAlwaysDeny, "yn"),
+            (CallbackAction::FormCancel, "fc"),
         ] {
             for key in [KEY_16, KEY_32] {
                 let data = action.callback_data(key).expect("valid callback data");
@@ -869,7 +943,7 @@ mod tests {
                 assert!(data.len() <= CALLBACK_DATA_MAX_BYTES);
                 assert_eq!(
                     CallbackAction::parse_callback_data(&data),
-                    Some((action, key.to_owned()))
+                    Some((action, key.to_owned(), None))
                 );
             }
             assert_eq!(
@@ -877,6 +951,27 @@ mod tests {
                 prefix.len() + 1 + KEY_32.len()
             );
         }
+        assert!(CallbackAction::FormOption.callback_data(KEY_32).is_err());
+        for option_index in [0, 1, 42, 9_999] {
+            for key in [KEY_16, KEY_32] {
+                let data = CallbackAction::form_option_callback_data(key, option_index)
+                    .expect("valid form option callback data");
+                assert_eq!(data, format!("fo:{key}:{option_index}"));
+                assert!(data.len() <= CALLBACK_DATA_MAX_BYTES);
+                assert_eq!(
+                    CallbackAction::parse_callback_data(&data),
+                    Some((
+                        CallbackAction::FormOption,
+                        key.to_owned(),
+                        Some(option_index)
+                    ))
+                );
+            }
+        }
+        assert_eq!(
+            CallbackAction::form_option_callback_data(KEY_32, 10_000),
+            Err(CallbackDataError)
+        );
         assert!(
             CallbackAction::PermissionAlwaysConfirm
                 .callback_data(KEY_32)
@@ -918,6 +1013,12 @@ mod tests {
         ] {
             assert!(action.is_permission());
             assert!(!action.is_busy_choice());
+            assert!(!action.is_form());
+        }
+        for action in [CallbackAction::FormOption, CallbackAction::FormCancel] {
+            assert!(action.is_form());
+            assert!(!action.is_permission());
+            assert!(!action.is_busy_choice());
         }
         assert_eq!(CallbackAction::Queue.permission_decision(), None);
         assert_eq!(CallbackAction::InterruptAndSend.permission_decision(), None);
@@ -938,6 +1039,8 @@ mod tests {
             CallbackAction::PermissionAlwaysDeny.permission_decision(),
             Some(PermissionDecisionChoice::Reject)
         );
+        assert_eq!(CallbackAction::FormOption.permission_decision(), None);
+        assert_eq!(CallbackAction::FormCancel.permission_decision(), None);
     }
 
     #[test]
@@ -953,6 +1056,7 @@ mod tests {
                 format!("ya:{KEY_32}"),
             ),
             (CallbackAction::PermissionAlwaysDeny, format!("yn:{KEY_32}")),
+            (CallbackAction::FormCancel, format!("fc:{KEY_32}")),
         ] {
             let query = callback(
                 Some(ALLOWED_USER),
@@ -966,7 +1070,25 @@ mod tests {
             assert_eq!(accepted.chat_id(), PRIVATE_CHAT);
             assert_eq!(accepted.message_id(), Some(55));
             assert_eq!(accepted.action(), action);
+            assert_eq!(accepted.option_index(), None);
             assert!(data.ends_with(accepted.key()));
+            assert!(!format!("{accepted:?}").contains(accepted.key()));
+        }
+        for (data, expected_index) in [
+            (format!("fo:{KEY_16}:0"), 0),
+            (format!("fo:{KEY_32}:1"), 1),
+            (format!("fo:{KEY_32}:9999"), 9_999),
+        ] {
+            let query = callback(
+                Some(ALLOWED_USER),
+                Some(PRIVATE_CHAT),
+                Some(ChatKind::Private),
+                Some(&data),
+            );
+            let accepted = expect_callback_accepted(admit_callback(&query, ALLOWED));
+            assert_eq!(accepted.action(), CallbackAction::FormOption);
+            assert_eq!(accepted.option_index(), Some(expected_index));
+            assert!(data.contains(accepted.key()));
             assert!(!format!("{accepted:?}").contains(accepted.key()));
         }
     }
@@ -1052,6 +1174,16 @@ mod tests {
             Some("pd:0123456789ABCDEF"),
             Some("ya:0123456789abcdeg"),
             Some("yn:0123456789abcdef:extra"),
+            Some("fo:0123456789abcdef"),
+            Some("fo:0123456789abcdef:"),
+            Some("fo:0123456789abcdef:-1"),
+            Some("fo:0123456789abcdef:01"),
+            Some("fo:0123456789abcdef:10000"),
+            Some("fo:0123456789abcdef:1:2"),
+            Some("fc:0123456789abcde"),
+            Some("fc:0123456789ABCDEF"),
+            Some("FC:0123456789abcdef"),
+            Some("fo:0123456789ABCDEF:0"),
             Some(too_long.as_str()),
         ];
         for data in malformed {
@@ -1078,6 +1210,90 @@ mod tests {
             admit_callback(&query, ALLOWED),
             CallbackRejectReason::MalformedData,
         );
+    }
+
+    #[test]
+    fn form_callbacks_enforce_admission_and_strict_option_indices() {
+        let option_data = format!("fo:{KEY_32}:2");
+        let query = callback(
+            Some(ALLOWED_USER),
+            Some(PRIVATE_CHAT),
+            Some(ChatKind::Private),
+            Some(&option_data),
+        );
+        let accepted = expect_callback_accepted(admit_callback(&query, ALLOWED));
+        assert_eq!(accepted.action(), CallbackAction::FormOption);
+        assert_eq!(accepted.key(), KEY_32);
+        assert_eq!(accepted.option_index(), Some(2));
+        assert!(!format!("{accepted:?}").contains(KEY_32));
+
+        let cancel_data = format!("fc:{KEY_32}");
+        let query = callback(
+            Some(ALLOWED_USER),
+            Some(PRIVATE_CHAT),
+            Some(ChatKind::Private),
+            Some(&cancel_data),
+        );
+        let accepted = expect_callback_accepted(admit_callback(&query, ALLOWED));
+        assert_eq!(accepted.action(), CallbackAction::FormCancel);
+        assert_eq!(accepted.option_index(), None);
+
+        let stranger = callback(
+            Some(STRANGER),
+            Some(PRIVATE_CHAT),
+            Some(ChatKind::Private),
+            Some(&option_data),
+        );
+        expect_callback_rejected(
+            admit_callback(&stranger, ALLOWED),
+            CallbackRejectReason::NotAllowlisted,
+        );
+        let group = callback(
+            Some(ALLOWED_USER),
+            Some(-100),
+            Some(ChatKind::Group),
+            Some(&option_data),
+        );
+        expect_callback_rejected(
+            admit_callback(&group, ALLOWED),
+            CallbackRejectReason::NotPrivateChat,
+        );
+        for malformed in [
+            format!("fo:{KEY_32}"),
+            format!("fo:{KEY_32}:"),
+            format!("fo:{KEY_32}:-1"),
+            format!("fo:{KEY_32}:01"),
+            format!("fo:{KEY_32}:1.0"),
+            format!("fo:{KEY_32}:10000"),
+            format!("fo:{KEY_32}:1:extra"),
+            format!("fo:{}:0", "A".repeat(32)),
+            format!("fc:{}", "a".repeat(15)),
+            format!("fc:{}", "a".repeat(33)),
+            format!("fo:{KEY_32}:0{}", " ".repeat(20)),
+        ] {
+            let query = callback(
+                Some(ALLOWED_USER),
+                Some(PRIVATE_CHAT),
+                Some(ChatKind::Private),
+                Some(&malformed),
+            );
+            expect_callback_rejected(
+                admit_callback(&query, ALLOWED),
+                CallbackRejectReason::MalformedData,
+            );
+        }
+        for key in [
+            "",
+            "0123456789abcde",
+            "0123456789abcdef0123456789abcdef0",
+            "ABCDEF0123456789",
+            "0123456789abcdeg",
+        ] {
+            assert_eq!(
+                CallbackAction::form_option_callback_data(key, 0),
+                Err(CallbackDataError)
+            );
+        }
     }
 
     #[test]
