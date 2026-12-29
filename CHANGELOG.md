@@ -182,6 +182,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/isolation/2026-12-29-target-host-verification.md`; **Gate G1 isolation is closed**. Phase 1.3
   live `ghost-linkd.service` start with a real test bot token and replacement of the test-only mock
   provider/placeholder credentials remain pending.
+- Phase 1.3 live bot verification and Phase 1 completion (2026-12-29): on the target host, the real
+  test bot token was installed root-only and delivered via `LoadCredential=`, the owner's numeric
+  Telegram user ID allowlist was configured, `ghost-linkd` was rebuilt/installed from main `a7d4073`
+  (Phase 2.3b), and the fixed `opencode.service`/`ghost-linkd.service` were manually started (units
+  remain disabled at boot) against OpenCode 2.7.0 and a test-only mock provider (`mockmock/mock-model`
+  on `127.0.0.1:14099`; the unrelated service on port `49374` was untouched). Real Telegram
+  `/start`, `/new`, and `/status` (`connected`, version 2.7.0) replies and a plain-text prompt →
+  `MOCK_LIVE_REPLY: mock provider online on target host` were verified; logs and SQLite state
+  confirmed the daemon active (`NRestarts=0`), inbox/runs completed, and no active run. Phase 1 is
+  complete and Gate G1 remains closed; the test-only mock provider/test credentials must be replaced
+  before production, unit enablement is a separate decision, and no secrets or numeric IDs are
+  recorded.
 
 ### Changed
 
@@ -240,6 +252,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for `agent` on owner-owned projects, `.git/index` ownership drift, `.env`/`.env.*` OS-ACL
   readability caveat, mock provider and disabled-unit notes, Gate G1 closure, and pending Phase 1.3
   live token/daemon items.
+- Updated `docs/isolation/2026-12-29-target-host-verification.md`, `docs/isolation.md`,
+  `docs/roadmap.md`, `docs/security.md`, `README.md`, `STATE.md`, `NEXT.md`, and `CHANGELOG.md` for
+  Phase 1.3 live verification: recorded the real Telegram run with a test bot token and mock OpenCode
+  provider, marked Phase 1 complete, and kept production caveats (replace mock provider, unit
+  enablement decision, test credential retention/rotation).
 
 ### Fixed
 
