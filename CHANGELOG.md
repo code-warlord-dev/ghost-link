@@ -47,7 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   next ADR number is 0006.
 - Pinned OpenCode 2.7.0 as the target and verified it in the Phase 0.2 spike with an isolated
   binary; the pre-existing local CLI 2.6.7 and its state were left untouched.
-- Closed Gate G0 and Phase 0 (2026-12-29); updated the security model with the verified OpenCode
-  2.7.0 permission baseline (`opencode_api` and `execute` deny, `external_directory` shell caveat,
-  `reject` semantics), and updated architecture, ADR-0004 addendum, roadmap, README, and project
-  state.
+- Closed Gate G0 and Phase 0 (2026-12-29); updated the security model with the OpenCode 2.7.0
+  permission baseline (`opencode_api` live-verified; `execute` deny via the documented Code Mode
+  gate; `external_directory` shell caveat; `reject` semantics), and updated architecture, ADR-0004
+  addendum, roadmap, README, and project state.

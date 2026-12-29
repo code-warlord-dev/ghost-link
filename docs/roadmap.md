@@ -64,8 +64,10 @@
 requests observed on isolated OpenCode 2.7.0 (shell `once`/`always`/`reject` and `opencode_api`
 `ask`); 36 sanitized fixtures committed in
 [docs/spikes/2026-12-29-opencode-v2.7.0-api/fixtures](spikes/2026-12-29-opencode-v2.7.0-api/fixtures/);
-OpenCode 2.7.0 pinned with the SHA256 above; and the 2.7.0 permission behavior for `execute`,
-`opencode_api`, and `external_directory` verified and recorded in the
+OpenCode 2.7.0 pinned with the SHA256 above; `opencode_api` `allow`/`ask`/`deny` and no
+self-approval via `opencode://`, plus `external_directory` file-tool behavior and its shell caveat,
+were live-verified; `execute` is a Code Mode action gate documented from source and default
+behavior, with end-to-end deny listed under "Carried forward" below. The baseline is recorded in the
 [Security model](security.md#6-opencode-permission-baseline).
 
 **Carried forward (not blocking Gate G0):** Telegram crate live check (no test bot available),
@@ -89,9 +91,9 @@ findings verified and documented; build decision made (D1).
 - **1.2 Agent sandbox.** Separate OS user for `opencode serve`; access only to allowed projects via
   ACL or container bind mounts. Daemon runs as another user and cannot be read by the agent. Apply
   OpenCode permission rules with `ask` on edit/shell, `deny` on `*.env`, `git push`, and
-  `external_directory`, including the mitigations for `execute` and `opencode_api` verified in Phase
-  0.2. Verify effective rules in practice. Rollback path: dedicated git worktree or filesystem
-  snapshot.
+  `external_directory`, including the mitigations for `execute` and `opencode_api` from Phase 0.2
+  (verify `execute` deny end-to-end in this phase). Verify effective rules in practice. Rollback
+  path: dedicated git worktree or filesystem snapshot.
 - **1.3 Bot and secrets.** Create the bot with @BotFather and disallow adding it to groups. Deliver
   token and OpenCode password via systemd `LoadCredential=` (see [Secrets](secrets.md)). Put the
   owner's numeric Telegram user ID in the allowlist config.

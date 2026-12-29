@@ -160,7 +160,9 @@ real credentials or projects) verified auth and JSON `/api/info`, session/prompt
 `opencode serve` not auto-resuming after `SIGKILL`.
 
 The permission baseline in [`docs/security.md`](../security.md#6-opencode-permission-baseline) was
-updated with verified `opencode_api` and `execute` deny rules and notes. Report and fixtures:
+updated with the live-verified `opencode_api` rules (plus `external_directory` and `reject` notes)
+and an `execute` deny rule based on the documented action-gate semantics and default behavior; the
+end-to-end `execute` deny check remains tracked below. Report and fixtures:
 [spike report](../spikes/2026-12-29-opencode-v2.7.0-api/README.md).
 
 Remaining to verify: `execute` deny end-to-end and `--service` auto-resume (Phase 1.2/1.3), plus the
