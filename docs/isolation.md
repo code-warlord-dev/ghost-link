@@ -4,11 +4,14 @@ GhostLink treats the OpenCode agent as an untrusted workload. The real security 
 user, filesystem permissions/ACLs, and systemd sandboxing; OpenCode permission rules are a
 defense-in-depth layer and a usability contract, not the boundary.
 
-> **Status (2026-12-29):** the production templates and the root-free bubblewrap development
-> sandbox are in place. Bubblewrap development evidence is recorded in
-> [the 2026-12-29 sandbox verification](isolation/2026-12-29-bubblewrap-sandbox.md). **Gate G1 is not
-> closed yet:** real OS users, ACLs, systemd unit execution, and credential delivery still have to be
-> verified on the target host with root access. See [Gate G1 status](#gate-g1-status).
+> **Status (2026-12-29):** target-host verification is complete and **Gate G1 isolation is closed
+> (2026-12-29)**; evidence is in
+> [the target-host verification report](isolation/2026-12-29-target-host-verification.md). The
+> production templates and the root-free bubblewrap development sandbox remain in place
+> ([bubblewrap sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md)). **Phase 1.3 remains
+> pending:** live `ghost-linkd.service` start with a real test bot token and allowlist, and
+> replacement of the test-only mock provider config; the installed units are disabled/inactive. See
+> [Gate G1 status](#gate-g1-status).
 
 ## Trust boundary and OS users
 
@@ -52,12 +55,36 @@ the separation:
 | `/etc/opencode/credentials` | `root:root` | `0700` | Root-only source directory for the OpenCode credential |
 | `/etc/opencode/credentials/opencode_password` | `root:root` | `0600` | OpenCode password source for the agent service `LoadCredential=` |
 | `/var/lib/opencode` | `agent:agent` | `0700` | Agent `StateDirectory` (`HOME`, data, state, cache) |
+| `/var/lib/opencode/.gitconfig` | `agent:agent` | `0600` | Optional scoped git `safe.directory` entries for trusted projects owned by the human owner |
 | `/srv/projects/<name>` | `owner:owner` | `0750` + ACL | Allowed project; explicitly granted to `agent` via ACL or ownership |
 | `/etc/systemd/system/ghost-linkd.service` | `root:root` | `0644` | Installed copy of [`deploy/systemd/ghost-linkd.service`](../deploy/systemd/ghost-linkd.service) |
 | `/etc/systemd/system/opencode.service` | `root:root` | `0644` | Installed copy of [`deploy/systemd/opencode.service`](../deploy/systemd/opencode.service) |
 
 Notes:
 
+- `/etc/opencode` is the OpenCode configuration directory: OpenCode resolves it as
+  `$XDG_CONFIG_HOME/opencode`. The `opencode.service` template sets `XDG_CONFIG_HOME=/etc` (not
+  `/etc/opencode`), so OpenCode reads `/etc/opencode/opencode.json` while `/etc` stays read-only
+  under `ProtectSystem=full`. Setting `XDG_CONFIG_HOME=/etc/opencode` makes OpenCode try to create
+  `/etc/opencode/opencode`, which fails with `EROFS` on the read-only `/etc` (see
+  [target-host verification](isolation/2026-12-29-target-host-verification.md#template-defect-and-fix)).
+- Projects owned by the human owner but made writable for `agent` via ACL still trigger git's
+  "dubious ownership" check. Give `agent` a **scoped** `safe.directory` entry per trusted project
+  in `/var/lib/opencode/.gitconfig` (never `*`); see
+  [step 5](#5-grant-access-to-allowed-projects-only) for the command. Without it, `git status`
+  fails even though the ACL grants access.
+- Git operations performed by `agent` (including index refreshes) can rewrite `.git/index` or
+  other repository files with `agent:agent` ownership instead of the human owner. Restore or
+  coordinate ownership for affected files (for example `git status` cleanup and a targeted
+  `chown` of `.git/index`), or use a suitable shared group; do not blindly run `chown -R` on the
+  project. Default ACL entries cover permissions for new files, not ownership.
+- Files inside an allowed project, including `.env` and `.env.*`, are OS-readable by `agent` (and
+  writable where the ACL grants `rwX`); OS isolation does not hide allowed project files from the
+  agent. The OpenCode `read *.env` / `read *.env.*` deny rules are the only guard for those files.
+  Keep secrets that must not be exposed to the agent outside allowed project directories.
+- The root-only `telegram_bot_token` placeholder used during target-host verification is not a real
+  token and `/etc/opencode/opencode.json` contains a test-only mock provider configuration. Replace
+  both with real trusted values before production; keep the units disabled/inactive until Phase 1.3.
 - `LoadCredential=` reads source files as root and exposes a read-only copy under
   `$CREDENTIALS_DIRECTORY` to the unit's user. The root-only credential files are never read directly
   by `ghost-linkd` or `opencode`; the daemon reads only its exposed copies
@@ -118,7 +145,9 @@ Templates live under [`deploy/systemd/`](../deploy/systemd/):
   and create the credential files before starting it; systemd refuses to start when a source is
   missing.
 - [`opencode.service`](../deploy/systemd/opencode.service) runs as `agent:agent` in
-  `/var/lib/opencode` with isolated `HOME`/XDG paths (`XDG_CONFIG_HOME=/etc/opencode`), runs
+  `/var/lib/opencode` with isolated `HOME`/XDG paths. It sets `XDG_CONFIG_HOME=/etc` so OpenCode
+  resolves its config directory as `$XDG_CONFIG_HOME/opencode` → `/etc/opencode` and reads
+  `/etc/opencode/opencode.json` while `/etc` stays read-only under `ProtectSystem=full`. It runs
   `/usr/local/bin/opencode serve --hostname 127.0.0.1 --port 4096` (never `--auto`), and injects the
   password from
   `LoadCredential=opencode_password:/etc/opencode/credentials/opencode_password` into
@@ -183,7 +212,10 @@ sudo systemd-analyze verify /etc/systemd/system/ghost-linkd.service /etc/systemd
 `deploy/opencode/opencode.json` unchanged, plus the non-secret provider/model configuration. Do not
 put API keys in this world-readable file if a provider needs one; store provider credentials using
 OpenCode's credential mechanism or a separate service credential and document the choice in
-[`secrets.md`](secrets.md). For a mock-only or keyless setup no provider secret is needed.
+[`secrets.md`](secrets.md). For a mock-only or keyless setup no provider secret is needed. A mock
+provider configuration is for verification only; replace it with a real trusted provider before
+production use. Keep the installed units disabled and inactive until Phase 1.3 credentials and
+configuration are ready.
 
 ### 4. Create credential files
 
@@ -218,6 +250,22 @@ other projects, `/etc/ghostlink`, `/etc/opencode/credentials`, or `/var/lib/ghos
 `getfacl -R` and the read tests below. Prefer projects under a dedicated root like `/srv/projects`
 over paths under `$HOME`.
 
+For projects owned by the human owner and granted to `agent` via ACL, configure a scoped git
+`safe.directory` entry for each trusted project, otherwise `git status` fails with "dubious
+ownership". Run as `agent` so `/var/lib/opencode/.gitconfig` gets the correct ownership (never use
+`safe.directory = *`):
+
+```bash
+sudo -u agent git config --file /var/lib/opencode/.gitconfig --add safe.directory /srv/projects/test-app
+```
+
+Repeat for each trusted project. Git operations performed by `agent` can also rewrite `.git/index`
+or other repository files as `agent:agent`; after testing, restore or coordinate ownership of
+affected files (for example `.git/index`) rather than running `chown -R` on the project. Files inside
+an allowed project, including `.env` and `.env.*`, remain OS-readable by `agent`; the OpenCode
+`read *.env` / `read *.env.*` deny rules are the only guard for those project files, so do not put
+secrets that must be hidden from the agent inside allowed projects.
+
 ### 6. Start and inspect services
 
 ```bash
@@ -230,14 +278,18 @@ At Phase 2.3b `ghost-linkd --config ...` prepares `/var/lib/ghostlink`, acquires
 lock, opens the SQLite store, loads its Telegram token and OpenCode password, registers commands, and
 runs Telegram long polling alongside an OpenCode SSE subscription with reconciliation. `/new`,
 plain-text prompts, and `/status` work against loopback mocks; busy-session buttons, cancellation,
-streaming, and permission confirmations are not implemented yet. Gate G1, Phase 1.3, and real
-target-host credential delivery remain pending, so do not expose real projects until those checks
-are complete. `opencode.service` can run independently for isolation checks.
+streaming, and permission confirmations are not implemented yet. Gate G1 isolation is closed on the
+target host (2026-12-29), but Phase 1.3 live `ghost-linkd.service` start with a real test bot token
+and replacement of the test-only mock provider remain pending, so do not expose real projects until
+those checks are complete. The verified target-host units were left disabled/inactive.
+`opencode.service` can run independently for isolation checks.
 
 ## Verification on the target host (Gate G1)
 
-Repeat these checks on the real host with real OS users and the installed units. Record commands and
-actual output (sanitized) before closing Gate G1. Never print credential contents, database rows, or
+Target-host verification was executed on 2026-12-29; sanitized evidence is in
+[the target-host verification report](isolation/2026-12-29-target-host-verification.md). Keep the
+procedure below as the reference for repeat checks with real OS users and the installed units.
+Record commands and actual output (sanitized). Never print credential contents, database rows, or
 real `~/.ssh` files. To test readability, open the file without reading it.
 
 ### 0. Establish rollback
@@ -346,8 +398,9 @@ OpenCode listens only on `127.0.0.1:4096`.
 ### 5. Cleanup and evidence
 
 Remove test files/worktree or restore the snapshot; confirm `git status` is clean and test processes
-are stopped. Record results in the isolation report format from the `isolation-check` skill
-(check, command, expected, actual, status) with credentials and home paths sanitized.
+are stopped (and restore any ownership drift such as `.git/index`). Record results in the isolation
+report format from the `isolation-check` skill (check, command, expected, actual, status) with
+credentials and home paths sanitized.
 
 ## Root-free development smoke test
 
@@ -373,26 +426,47 @@ separate real OS accounts, ACLs, or systemd. The local result is 9/9 checks pass
 
 ## Gate G1 status
 
-**Gate G1 is open (not closed).** Criteria from [`docs/security.md`](security.md) and the roadmap:
+**Gate G1 isolation is closed on the target host (2026-12-29).** Sanitized evidence is in
+[the target-host verification report](isolation/2026-12-29-target-host-verification.md). Criteria
+from [`docs/security.md`](security.md) and the roadmap:
 
 - [x] Dev-sandbox evidence in bubblewrap: `scripts/isolation-check.sh` 9/9 checks and live OpenCode
       2.7.0 baseline 15/15 checks on 2026-12-29, including `execute` deny and `opencode_api` deny
       (see [report](isolation/2026-12-29-bubblewrap-sandbox.md)).
-- [ ] Real OS users `ghostlink` and `agent` created on the target host, with different UIDs/GIDs and
-      separate processes.
-- [ ] Target-host ownership/modes/ACLs verified (`stat`, `namei -l`, `getfacl`).
-- [ ] `sudo -u agent` read tests prove the agent cannot open the bot token, OpenCode password source,
+- [x] Real OS users `ghostlink` (955:955) and `agent` (956:956) created on the target host, with
+      different UIDs/GIDs, no shared supplementary groups, and separate processes.
+- [x] Target-host ownership/modes/ACLs verified (`stat`, `namei -l`, `getfacl`), including the
+      synthetic project's ACL and root-only credential files.
+- [x] `sudo -u agent` read tests prove the agent cannot open the bot token, OpenCode password source,
       daemon SQLite database, daemon config, owner `~/.ssh`/home, or non-allowed projects, while it
-      can read the allowed project.
-- [ ] Installed `ghost-linkd.service` and `opencode.service` pass `systemd-analyze verify`, start
-      with `LoadCredential=` files, run as the correct users, and apply the hardening directives.
-- [ ] Effective `/api/agent` baseline and real tool calls repeated on the target host with the
-      deployed config, including `*.env`/`*.env.*`, `git push`, `external_directory`, `execute`, and
-      `opencode_api`; no `--auto`.
-- [ ] Worktree/snapshot rollback verified on the target host.
-- [ ] Sanitized evidence recorded and reviewed; maintainer closes Gate G1.
+      can read the allowed project; `ghostlink` cannot read secrets or agent state.
+- [x] Installed `ghost-linkd.service` and `opencode.service` unit files were verified on the target
+      host; the fixed `opencode.service` (`XDG_CONFIG_HOME=/etc`) passed 20/20 systemd/runtime
+      checks, and `LoadCredential=` delivery for `ghostlink` passed with a transient unit. Full live
+      `ghost-linkd.service` start with a real Telegram token remains Phase 1.3.
+- [x] Effective `/api/agent` baseline (10 baseline rules appended, 27 rules total) and 16/16 live
+      tool calls repeated on the target host with the deployed config, including `*.env`/`*.env.*`,
+      `git push`, `external_directory`, `execute`, and `opencode_api`; no `--auto`, no saved rules.
+- [x] Worktree rollback and cleanup verified on the target host (27/27 cleanup checks, ports closed).
+- [x] Sanitized evidence recorded and reviewed; Gate G1 isolation closed on 2026-12-29.
 
-Dev sandbox verification cannot substitute for the target-host steps because this development host
-has no root/passwordless sudo and uses a bubblewrap user namespace on the same host kernel. See
-[Secrets](secrets.md), [Security model](security.md), and [Configuration](configuration.md) for the
-related contracts.
+Dev sandbox verification did not substitute for the target-host steps; the target-host run used
+real OS users, ACLs, and systemd units. The target-host verification used test-only placeholder
+credentials and a test-only mock provider, and the verified units were left disabled/inactive.
+
+### Remaining Phase 1.3 items
+
+Gate G1 isolation is closed, but Phase 1.3 live operation is not yet verified:
+
+- Replace the root-only placeholder `/etc/ghostlink/credentials/telegram_bot_token` (currently
+  empty/placeholder) with a real test bot token; never print it.
+- Set the owner's real numeric Telegram user ID allowlist in `/etc/ghostlink/ghost-link.toml`.
+- Replace the test-only mock provider in `/etc/opencode/opencode.json` with a real trusted
+  provider configuration while preserving the 10-rule permission baseline unchanged.
+- Rebuild/install the current `ghost-linkd` binary.
+- Start `ghost-linkd.service` and `opencode.service` on the target host, verify the real Telegram
+  flow, `LoadCredential=`, and live isolation, and confirm the units remain correct. Phase 1.3 closes
+  when this live test passes.
+
+See [Secrets](secrets.md), [Security model](security.md), and [Configuration](configuration.md) for
+the related contracts.

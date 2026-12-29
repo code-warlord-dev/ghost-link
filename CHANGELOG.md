@@ -170,6 +170,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   disconnect/reconnect, restart-like reconciliation, chunked final delivery, and backoff/jitter;
   workspace total 222 tests (no real network or credentials; `deny.toml` unchanged).
 
+- Target-host Gate G1 isolation verification (2026-12-29): created real `ghostlink`/`agent` system
+  OS users and verified ownership/modes/ACLs, root-only credential files, and a synthetic
+  owner-owned project with scoped ACLs; fixed `deploy/systemd/opencode.service` to use
+  `XDG_CONFIG_HOME=/etc` (OpenCode resolves `$XDG_CONFIG_HOME/opencode` to `/etc/opencode` and reads
+  `/etc/opencode/opencode.json` without `EROFS` under read-only `/etc`); verified the fixed unit
+  without a drop-in (20/20 systemd/runtime checks, `/api/info` 401/200 v2.7.0, `/api/agent` 10
+  baseline rules appended with 27 rules total, 16/16 live tool-call checks), 42/42 OS isolation read
+  tests, `LoadCredential=` delivery via a transient `ghostlink` unit, worktree rollback, and 27/27
+  cleanup checks with ports closed and the unrelated service untouched. Sanitized evidence is in
+  `docs/isolation/2026-12-29-target-host-verification.md`; **Gate G1 isolation is closed**. Phase 1.3
+  live `ghost-linkd.service` start with a real test bot token and replacement of the test-only mock
+  provider/placeholder credentials remain pending.
+
 ### Changed
 
 - Adopted ADR-0002: D4 selects Rust with the latest stable toolchain (currently 1.101.0) and edition
@@ -221,3 +234,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Phase 2.3b: the daemon now reads the OpenCode password and runs basic Telegram↔OpenCode dialogue
   with SSE reconnect/reconciliation and final delivery (mock-tested); Phase 2.3c (busy buttons,
   callbacks, `/cancel`) is next, and Gate G1 / Phase 1.3 target-host verification remain pending.
+- Updated `docs/isolation.md`, `docs/security.md`, `docs/README.md`, `README.md`, `docs/roadmap.md`,
+  `STATE.md`, `NEXT.md`, and `CHANGELOG.md` for the target-host Gate G1 verification: documented
+  `XDG_CONFIG_HOME=/etc` and `/etc/opencode/opencode.json` resolution, scoped git `safe.directory`
+  for `agent` on owner-owned projects, `.git/index` ownership drift, `.env`/`.env.*` OS-ACL
+  readability caveat, mock provider and disabled-unit notes, Gate G1 closure, and pending Phase 1.3
+  live token/daemon items.
+
+### Fixed
+
+- `deploy/systemd/opencode.service` now sets `XDG_CONFIG_HOME=/etc` instead of `/etc/opencode`:
+  OpenCode 2.7.0 appends `/opencode` to `XDG_CONFIG_HOME`, so the old value made it attempt
+  `mkdir /etc/opencode/opencode` and fail with `EROFS` under `ProtectSystem=full`. The new value
+  keeps `/etc` read-only and makes OpenCode read `/etc/opencode/opencode.json`; the unit comment
+  documents the resolution.

@@ -126,7 +126,10 @@ is initialized). In the bubblewrap dev sandbox, real tool calls confirmed that `
 deny block reading `.env` and `.env.local` without returning content, `edit` and `shell` prompt with
 `ask`, `git status *` is allowed, `git push *` is denied without a prompt, `external_directory` denies
 file-tool reads outside the project, and `execute` deny removes Code Mode end-to-end. Target-host
-OS-user/ACL/systemd verification is still pending (Gate G1). The 2.7.0-specific actions:
+Gate G1 verification (2026-12-29) confirmed OS users/ACLs/systemd isolation, the effective baseline,
+and live tool calls with test-only credentials and a mock provider; see the
+[target-host verification report](isolation/2026-12-29-target-host-verification.md). The
+2.7.0-specific actions:
 
 - `opencode_api`: live-verified `allow`, `ask`, and `deny`. The default `build` agent policy is
   `* allow`, so the agent can call curated `opencode:///api/...` routes (reads, prompt/interrupt,
@@ -141,8 +144,9 @@ OS-user/ACL/systemd verification is still pending (Gate G1). The 2.7.0-specific 
   baseline `execute: deny` end-to-end: the `execute` tool was absent from the advertised tool list,
   a forced call failed with `No tool named "execute" is currently available`, and no permission
   request was emitted. If `execute` is denied, Code Mode is unavailable and the codemode tools become
-  direct tools guarded by their own policies; the baseline denies `execute`. Re-verify on the target
-  host with the deployed config (Gate G1).
+  direct tools guarded by their own policies; the baseline denies `execute`. Verified on the target
+  host with the deployed config (Gate G1, 2026-12-29); re-verify after config or OpenCode version
+  changes.
 - `external_directory`: live-verified for file tools (`read`, `edit`, `write`) using the parent
   directory glob as the resource (for example `/home/test/*`). A shell command with an external file
   argument (`cat /home/test/outside.txt`) did **not** trigger it in the spike. OS users and ACLs
@@ -166,11 +170,14 @@ Before connecting a production bot to real projects:
 - [ ] Telegram bot token is revoked immediately if it ever appears outside its credential file.
 - [ ] SQLite directory is `0700`, database is `0600`, and the daemon runs as its own OS user with a
       dedicated systemd unit.
-- [ ] `isolation-check` has been run on the target host with recorded evidence (the bubblewrap dev
-      sandbox evidence in [the 2026-12-29 report](isolation/2026-12-29-bubblewrap-sandbox.md) does
-      not replace target-host OS-user/ACL/systemd verification; Gate G1 remains open).
+- [ ] `isolation-check` has been run on the target host with recorded evidence (Gate G1 isolation is
+      closed on the target host as of 2026-12-29; see the
+      [target-host report](isolation/2026-12-29-target-host-verification.md) and the
+      [bubblewrap dev sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md); repeat for the
+      production host configuration and complete the pending Phase 1.3 live token run).
 - [ ] OpenCode rules were exercised on the target host with real edit/shell permission events,
-      including `git push` and `*.env`/`*.env.*` denial (dev-sandbox checks passed 2026-12-29).
+      including `git push` and `*.env`/`*.env.*` denial (target-host and dev-sandbox checks passed
+      2026-12-29 with a mock provider).
 - [ ] Effective agent policies were checked via `GET /api/agent`, including `opencode_api`,
       `execute`, and `external_directory` deny/ask rules.
 - [ ] Saved permission rules (`GET /api/permission/saved`) were reviewed and stale project-scoped
