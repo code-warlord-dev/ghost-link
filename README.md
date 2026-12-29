@@ -110,7 +110,7 @@ vulnerability is covered by [SECURITY.md](SECURITY.md).
 | Phase | Outcome | Status |
 | --- | --- | --- |
 | **Bootstrap** | Repository, governance, CI baseline, security hygiene, agent workspace. | Done |
-| **0. Research & decisions** | Three open ADRs (D4 recorded), OpenCode API spike, sanitized fixtures. | Next |
+| **0. Research & decisions** | Decisions D1–D4 accepted (ADR-0002–0005); OpenCode 2.7.0 API spike and sanitized fixtures. | In progress — decisions accepted (ADR-0002–0005); API spike next |
 | **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | Planned |
 | **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | Planned |
 | **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | Planned |
@@ -139,7 +139,7 @@ CHANGELOG.md        Notable changes (English, Keep a Changelog)
 
 | Document | What it covers |
 | --- | --- |
-| [Architecture](docs/architecture.md) | Target components, data flows, state, storage, and open decisions. |
+| [Architecture](docs/architecture.md) | Target components, data flows, state, storage, and accepted decisions. |
 | [Roadmap](docs/roadmap.md) | Phases, gates, and definition of done. |
 | [Security model](docs/security.md) | Assets, trust boundaries, threats, and invariants. |
 | [Secrets](docs/secrets.md) | How credentials are stored, delivered, rotated, and redacted. |

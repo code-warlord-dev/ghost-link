@@ -9,7 +9,7 @@ language of the maintainer and the orchestrator.
 
 | Document | What it covers |
 | --- | --- |
-| [Architecture](architecture.md) | Target components, data flows, persistence, failure semantics, open decisions. |
+| [Architecture](architecture.md) | Target components, data flows, persistence, failure semantics, accepted decisions. |
 | [Roadmap](roadmap.md) | Phases, gates, and exit criteria from research to release. |
 | [Security model](security.md) | Assets, trust boundaries, threat controls, invariants, review triggers. |
 | [Secrets](secrets.md) | Credential inventory, local and production storage, rotation, leak response. |
@@ -32,7 +32,8 @@ These files are the original working notes kept verbatim for provenance:
 The source notes are **not normative** where they differ from the documents above. They use the old
 working name `tg-agentd` and earlier architecture ideas (a Cloudflare Worker webhook, Open WebUI as
 the hub). The current target is `ghost-linkd` with outbound-only long polling and a direct OpenCode
-API adapter, subject to the ADRs still open in Phase 0.
+V2 HTTP API adapter, as recorded in the accepted ADRs ([ADR-0002](adr/0002-toolchain-and-dependency-policy.md)
+to [ADR-0005](adr/0005-telegram-long-polling-transport.md)).
 
 ## Documentation rules
 

@@ -23,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hook for staged secret patterns and forbidden files.
 - Agent workspace: `AGENTS.md` orchestrator rules, seven skills under `.agents/skills/`, and
   `STATE.md` / `NEXT.md` state files.
+- ADR-0003 (D1): build our own Rust daemon `ghost-linkd` with no adopt/fork of existing bots; borrow
+  UX and design ideas only, based on a 2026-12-29 desk review of the candidate Telegram bots.
+- ADR-0004 (D2): direct OpenCode V2 HTTP API backend through a thin own Rust adapter (HTTP + SSE);
+  Open WebUI excluded; OpenCode 2.7.0 pinned for Phase 0.2–1.x; ACP documented only as a fallback.
+- ADR-0005 (D3): outbound-only Telegram long polling as the message transport, with no Cloudflare
+  Tunnel/Worker in the message path; optional heartbeat Worker remains Phase 5.
 
 ### Changed
 
@@ -32,3 +38,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `rust-toolchain.toml` selecting the `stable` channel with the `clippy` and `rustfmt`
   components and the `minimal` profile.
 - Updated CI Markdown lint to Node.js 26 LTS.
+- Accepted D1–D3 (ADR-0003 to ADR-0005) and updated the ADR index, architecture, security model,
+  roadmap, contributing guide, README, and project state; no planning decision remains open, and the
+  next ADR number is 0006.
+- Pinned OpenCode 2.7.0 as the target for the Phase 0.2 API spike (the local CLI 2.6.7 must be
+  upgraded first).
+- Added a permission-baseline warning to `docs/security.md`: on OpenCode 2.7.0+ the baseline is not
+  deployable until Phase 0.2 verifies `execute` (Code Mode), `opencode_api`, and explicit
+  `external_directory` deny/ask rules.
