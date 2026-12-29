@@ -4,8 +4,11 @@
 Текущий этап: Phase 3.4 завершён (2026-12-29: Phase 3.4b — models + финальный `/status`:
 `/models`, `/model <provider/model>`, строка `Model:` в `/status`; Phase 3.4a — trusted work
 context: `/projects`, `/project <name>`, `/sessions`, `/resume <session-id>`, создание сессии в
-выбранном доверенном проекте, SQLite schema v6); Phase 3.3 native Stop остаётся pending;
-следующий — Phase 4 (reliability) и live redeploy текущего main.
+выбранном доверенном проекте, SQLite schema v6); live redeploy Phase 3.4 на целевой хост
+выполнен (2026-12-29, main `33445d4`: binary/units обновлены, schema v3→v6, startup smoke с
+mock provider; временный стек остановлен, units disabled); Phase 3.3 native Stop остаётся
+pending; следующий — production-readiness follow-ups (interactive live smoke, реальный
+провайдер, credentials/rotation, enablement) и Phase 4 (reliability).
 Статус проекта: pre-alpha; Cargo workspace, fail-fast TOML-конфигурация, редактируемое
 логирование, deploy-шаблоны sandbox/OpenCode/systemd, проверка baseline permissions в bubblewrap,
 pure ingress/парсинг команд включая `/cancel` (`/stop`), команды work context и models
@@ -14,13 +17,49 @@ pure ingress/парсинг команд включая `/cancel` (`/stop`), к�
 миграциями v1→v6, single-instance lock, long-polling runtime, OpenCode HTTP/SSE адаптер (включая
 list/get sessions, model catalog и выбор модели), busy-кнопки/очередь, formatted output/документы,
 permission confirmations (Phase 3.1), form/questions (Phase 3.2), trusted project/session context
-(Phase 3.4a) и models + status model line (Phase 3.4b) готовы (mock-tested). Streaming (draft),
-outbox, native Stop и live redeploy на целевой хост ещё не выполнены. Gate G1 закрыт, Phase 1
-завершён (включая live-run Phase 1.3 с тестовым токеном и mock OpenCode); production caveats
-сохраняются.
+(Phase 3.4a) и models + status model line (Phase 3.4b) готовы (mock-tested). Live redeploy
+Phase 3.4 на целевой хост выполнен 2026-12-29 (main `33445d4`, schema v6, startup smoke с mock
+provider; временный стек остановлен, units disabled; см.
+`docs/isolation/2026-12-29-live-redeploy-3.4.md`). Streaming (draft), outbox и native Stop ещё
+не выполнены; interactive owner-driven live smoke и production decisions остаются. Gate G1
+закрыт, Phase 1 завершён (включая live-run Phase 1.3 с тестовым токеном и mock OpenCode);
+production caveats сохраняются.
 
 ## Сейчас
 
+- Phase 3.4 live redeploy выполнен (2026-12-29, Issue #46): на целевом хосте обновлены binary,
+  units и SQLite state, startup smoke с mock provider прошёл; временный стек остановлен.
+  - Артефакты: main `33445d4` (Phase 3.4b); release `ghost-linkd` SHA256
+    `f7990f16663586330916580b26bbe2190ee485a39dcfe6e8a938768edfd779e3`; установлен
+    `/usr/local/bin/ghost-linkd` (`root:root` `0755`); прежние binary/config/DB/units сохранены
+    в root-only backup; установлены текущие `deploy/systemd/{ghost-linkd,opencode}.service`
+    (`root:root` `0644`; `opencode.service` с `Environment=XDG_CONFIG_HOME=/etc`);
+    `systemd-analyze verify` и `ghost-linkd --check-config` (как `ghostlink`) прошли.
+  - Миграция SQLite: до обновления v3 (`inbox=16` все done, `chat_state=1` с session, `runs=6`
+    — 5 done и 1 aborted, `pending_actions=1` consumed `busy_choice`, `queued_prompts=0`,
+    active_runs=0, `quick_check=ok`); после старта v6 — все старые строки сохранены, появились
+    таблица `pending_forms` и колонки/индексы v4/v5/v6 (`chat_state.project_name`, message_id/
+    permission/form поля `pending_actions`), `pending_forms=0`, `queued_prompts=0`,
+    active_runs=0, `quick_check=ok`.
+  - Startup smoke: `opencode.service` active, OpenCode 2.7.0 ready (`/api/info` без auth 401,
+    с Basic auth 200 JSON 2.7.0); `ghost-linkd.service` active под `ghostlink` (OpenCode под
+    `agent`), стабильный MainPID ≥10s, `NRestarts=0`, `Result=success`; sanitized startup
+    journal содержит ожидаемые маркеры и 0 WARN/ERROR, без токена/пароля/Basic auth; Telegram
+    command menu (`getMyCommands`) включает `start, help, projects, project, new, sessions,
+    resume, models, model, status, cancel`; слушатели 4096/14099 только loopback; несвязанный
+    реальный OpenCode на `127.0.0.1:49374` не затронут; state/config/credential permissions не
+    изменились.
+  - Model catalog nuance: на холодном OpenCode `/api/model?types=chat` (и location-scoped) сразу
+    после старта до создания сессии возвращал 0 моделей; после создания сессии и provider
+    warm-up (~0.5–1.2s) вернул 10 enabled chat models, включая `mockmock/mock-model` и free
+    models OpenCode; временная smoke-сессия удалена. Известное поведение/ограничение: `/models`
+    на свежем холодном OpenCode без активности сессий может быть пустым до первого
+    session/provider warm-up.
+  - После smoke временный mock-стек OpenCode/`ghost-linkd` остановлен; units остаются
+    `disabled` at boot, постоянный live daemon не оставлен. Interactive owner-driven live
+    Telegram smoke (permissions/forms/context/models) требует согласованного окна Telegram или
+    отдельного test token; полная production readiness и интерактивная проверка всех flow не
+    заявлены. Доказательства: `docs/isolation/2026-12-29-live-redeploy-3.4.md`.
 - Phase 3.4b завершён (2026-12-29): `/models`, `/model <provider/model>` и строка `Model:` в
   `/status` реализованы и покрыты loopback mock-тестами; Phase 3.4 (work context) завершён.
   - `ghost-link-core::ingress`: `Command` расширен `Models` и `Model(String)`; `/models` —
@@ -95,9 +134,12 @@ outbox, native Stop и live redeploy на целевой хост ещё не в
     сортировки (footer сообщает остаток); lookup/list/set — один HTTP-вызов без авто-повтора;
     переключение модели только для текущей сессии и только при отсутствии активного run;
     callbacks/кнопок для моделей нет; при ошибке `get_session` в `/status` строка `Model:`
-    становится `unavailable`; native Stop (Phase 3.3) pending; live stack на целевом хосте всё
-    ещё на более ранней сборке и не передеплоен на Phase 3.1–3.4b — передеплой выполняет
-    оркестратор после merge; Issue #33 (image attachments) в backlog.
+    становится `unavailable`; native Stop (Phase 3.3) pending; известное поведение `/models` на
+    холодном OpenCode без активности сессий — пустой каталог до первого session/provider
+    warm-up; live redeploy Phase 3.4 выполнен 2026-12-29 (main `33445d4`, schema v6, startup
+    smoke с mock provider; временный стек остановлен, units disabled); interactive live smoke
+    permissions/forms/context/models и production decisions (реальный провайдер,
+    credentials/rotation, enablement) остаются; Issue #33 (image attachments) в backlog.
 
 - Phase 3.4a завершён (2026-12-29): trusted work context реализован и покрыт loopback mock-тестами.
   - `ghost-link-core::ingress`: `Command` расширен вариантами `Projects`, `Sessions`,
@@ -159,9 +201,9 @@ outbox, native Stop и live redeploy на целевой хост ещё не в
     Stop (Phase 3.3) pending; точное сравнение location использует конфигурационную строку пути
     без canonicalization (fail-closed при несовпадении/отсутствии location для `/resume`);
     `/sessions` при отсутствующем location доверяет directory-фильтру запроса OpenCode; при
-    stale проекте с активным run session сохраняется до завершения run; live stack на целевом
-    хосте всё ещё на более ранней сборке и не передеплоен на Phase 3.1–3.4a — передеплой
-    выполняет оркестратор после merge.
+    stale проекте с активным run session сохраняется до завершения run; live redeploy Phase 3.4
+    выполнен 2026-12-29 (main `33445d4`, schema v6, startup smoke с mock provider; временный
+    стек остановлен, units disabled).
 
 - Phase 3.2 завершён (2026-12-29): обработка OpenCode форм/вопросов реализована и покрыта
   loopback mock-тестами.
@@ -225,9 +267,9 @@ outbox, native Stop и live redeploy на целевой хост ещё не в
     формах в одной сессии/чате свободный текст уходит в самую раннюю активную форму; формы без
     активного run игнорируются; на момент Phase 3.2 `/status` не показывал формы/project;
     теперь Phase 3.4a показывает project/session/permission/form counts, model — Phase 3.4b;
-    native Stop (Phase 3.3) и `/models`/`/model` (Phase 3.4b) впереди; live stack на целевом
-    хосте всё ещё на более ранней сборке и не передеплоен на Phase 3.1–3.4a — передеплой
-    выполняет оркестратор после merge.
+    native Stop (Phase 3.3) остаётся pending; live redeploy Phase 3.4 выполнен позднее
+    (2026-12-29, main `33445d4`, schema v6, startup smoke с mock provider; временный стек
+    остановлен, units disabled), interactive live smoke и production decisions остаются.
 - Phase 3.1 завершён (2026-12-29): OpenCode permission confirmations — HTML/документ до кнопок,
   Once/Always/Deny с TTL, Always preview точного правила `save[]`, reject очищает siblings и
   клавиатуры, expiry auto-deny, `permission.replied` cleanup, reconcile/terminal cleanup,
@@ -244,6 +286,10 @@ outbox, native Stop и live redeploy на целевой хост ещё не в
 
 ## Последний значимый шаг
 
+- 2026-12-29 — Phase 3.4 live redeploy на целевой хост (main `33445d4`: binary SHA256, текущие
+  units, SQLite v3→v6, startup/health/menu/model-catalog smoke с mock provider; временный стек
+  остановлен, units disabled; interactive live smoke и production decisions открыты), санитизированный
+  отчёт `docs/isolation/2026-12-29-live-redeploy-3.4.md` (Issue #46).
 - 2026-12-29 — Phase 3.4b: `/models`, `/model <provider/model>` и строка `Model:` в `/status`
   (завершает Phase 3.4; schema остаётся v6), тесты и документация (Issue #44, PR #45).
 - 2026-12-29 — Phase 3.4a: trusted project/session context (`/projects`, `/project <name>`,
@@ -256,12 +302,19 @@ outbox, native Stop и live redeploy на целевой хост ещё не в
 ## Блокеры
 
 - Блокеров для разработки нет.
-- Production readiness (caveats, не блокеры): заменить mock provider в `/etc/opencode/opencode.json`
-  на реального доверенного провайдера с неизменным 10-rule baseline; решить, включать ли
-  `ghost-linkd.service`/`opencode.service` при загрузке (сейчас disabled); решить судьбу/ротацию
-  тестового бот-токена и credentials (секреты не печатать/не коммитить); передеплоить текущий main
-  (Phase 3.1–3.4b) на целевой хост и повторить live smoke/form+permission/context/model проверки с
-  mock provider (`/models`, `/model`, строка `Model:` в `/status`), затем с реальным провайдером.
+- Production readiness (caveats, не блокеры):
+  - Live redeploy Phase 3.4 выполнен (main `33445d4`, schema v6, startup smoke с mock provider);
+    временный mock-стек остановлен, постоянный daemon не запущен, `ghost-linkd.service` и
+    `opencode.service` остаются disabled at boot.
+  - Interactive owner-driven live Telegram smoke permissions/forms/context/models (permission
+    confirmations Once/Always/Deny/TTL/sibling clearing, forms/questions option/free-text/Cancel/
+    TTL, `/projects`/`/project`/`/sessions`/`/resume`, `/models`/`/model`, `/status` model line)
+    ещё не выполнен — нужно согласованное окно Telegram или отдельный test token; учитывать
+    cold-start warm-up `/models`.
+  - Заменить mock provider в `/etc/opencode/opencode.json` на реального доверенного провайдера
+    с неизменным 10-rule baseline; решить судьбу/ротацию тестового бот-токена и credentials
+    (секреты не печатать/не коммитить); решить, включать ли units при загрузке.
+  - Полная production readiness не заявлена.
 
 ## Открытые решения
 

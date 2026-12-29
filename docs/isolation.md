@@ -8,10 +8,15 @@ defense-in-depth layer and a usability contract, not the boundary.
 > (2026-12-29)**; evidence is in
 > [the target-host verification report](isolation/2026-12-29-target-host-verification.md). **Phase 1.3
 > live bot run passed (2026-12-29)** with a real test bot token and a mock OpenCode provider, and
-> **Phase 1 is complete.** Production caveats: replace the test-only mock provider in
-> `/etc/opencode/opencode.json` with a real trusted provider before real use, decide whether to keep
-> or rotate test credentials, and decide whether to enable the units (currently **disabled at
-> boot**). The production templates and the root-free bubblewrap development sandbox remain in place
+> **Phase 1 is complete.** **Phase 3.4 live redeploy completed (2026-12-29):** `ghost-linkd` binary
+> and systemd units on the target host updated to main `33445d4`, state migrated in place from
+> schema v3 to v6, and startup smoke passed with OpenCode 2.7.0 and the mock provider; the temporary
+> stack was stopped afterwards (see the [live redeploy report](isolation/2026-12-29-live-redeploy-3.4.md)).
+> Production caveats: interactive owner-driven live Telegram smoke of permissions/forms/context/
+> models remains pending; replace the test-only mock provider in `/etc/opencode/opencode.json` with
+> a real trusted provider before real use, decide whether to keep or rotate test credentials, and
+> decide whether to enable the units (currently **disabled at boot**). The production templates and
+> the root-free bubblewrap development sandbox remain in place
 > ([bubblewrap sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md)). See
 > [Gate G1 status](#gate-g1-status).
 
@@ -278,15 +283,20 @@ sudo systemctl enable --now ghost-linkd.service
 sudo systemctl status opencode.service ghost-linkd.service
 ```
 
-At Phase 2.3b `ghost-linkd --config ...` prepares `/var/lib/ghostlink`, acquires the single-instance
-lock, opens the SQLite store, loads its Telegram token and OpenCode password, registers commands, and
-runs Telegram long polling alongside an OpenCode SSE subscription with reconciliation. `/new`,
-plain-text prompts, and `/status` work against loopback mocks; busy-session buttons, cancellation,
-streaming, and permission confirmations are not implemented yet. Gate G1 isolation is closed and
-the Phase 1.3 live bot run passed on the target host (2026-12-29) with a real test bot token and a
-mock OpenCode provider. The mock provider and test credentials are verification-only, and the units
-remain disabled at boot; replace them with production values and decide enablement before exposing
-real projects. `opencode.service` can run independently for isolation checks.
+`ghost-linkd --config ...` prepares `/var/lib/ghostlink`, acquires the single-instance lock, opens
+and migrates the SQLite store (schema v6), loads its Telegram token and OpenCode password, registers
+commands, and runs Telegram long polling alongside an OpenCode SSE subscription with reconciliation.
+The current daemon supports `/projects`, `/project <name>`, `/new`, `/sessions`,
+`/resume <session-id>`, `/models`, `/model <provider/model>`, plain-text prompts, `/status`,
+`/cancel` (`/stop`), busy-session Queue / Interrupt buttons, permission confirmations, and
+forms/questions; streaming drafts and the outbox remain Phase 4 work. Gate G1 isolation is closed.
+The Phase 1.3 live bot run (2026-12-29) used a real test bot token and a mock OpenCode provider, and
+the Phase 3.4 live redeploy (2026-12-29) updated the binary/units to main `33445d4`, migrated state
+to schema v6, and passed a startup smoke with the mock provider; the temporary stack was stopped
+after the smoke. The mock provider and test credentials are verification-only, the units remain
+**disabled at boot**, and interactive owner-driven live Telegram smoke remains pending; replace the
+mock provider with production values and decide credentials/enablement before exposing real
+projects. `opencode.service` can run independently for isolation checks.
 
 ## Verification on the target host (Gate G1)
 
@@ -450,6 +460,9 @@ from [`docs/security.md`](security.md) and the roadmap:
       live `ghost-linkd.service` start with a real test bot token passed in Phase 1.3 (2026-12-29)
       with a mock OpenCode provider; see the
       [live run](isolation/2026-12-29-target-host-verification.md#live-telegram-run-phase-13-2026-12-29).
+      The Phase 3.4 live redeploy (2026-12-29) updated the installed binary/units to main
+      `33445d4`, migrated state to schema v6, and passed a startup smoke with the mock provider; see
+      the [live redeploy report](isolation/2026-12-29-live-redeploy-3.4.md).
 - [x] Effective `/api/agent` baseline (10 baseline rules appended, 27 rules total) and 16/16 live
       tool calls repeated on the target host with the deployed config, including `*.env`/`*.env.*`,
       `git push`, `external_directory`, `execute`, and `opencode_api`; no `--auto`, no saved rules.
@@ -476,14 +489,28 @@ Completed:
       confirmed token acceptance, loops, and OpenCode event stream; SQLite inbox/runs completed with
       no active run.
 
+Phase 3.4 live redeploy (2026-12-29): the target host's `ghost-linkd` binary and systemd units were
+updated to main `33445d4` (`ghost-linkd` SHA256
+`f7990f16663586330916580b26bbe2190ee485a39dcfe6e8a938768edfd779e3`), state migrated in place from
+schema v3 to v6 preserving existing rows, and a startup smoke with OpenCode 2.7.0 and the mock
+provider passed (health/auth, active services, Telegram command menu, clean sanitized journal,
+loopback-only listeners, unchanged permissions). The temporary stack was stopped afterwards and the
+units remain **disabled at boot**; see the
+[live redeploy report](isolation/2026-12-29-live-redeploy-3.4.md). Interactive owner-driven live
+Telegram smoke of permissions/forms/context/models remains pending, including the documented
+OpenCode cold-start model-catalog warm-up (an empty `/models` catalog before any session activity).
+
 Remaining production-readiness items (caveats, not open Phase 1 gates):
 
+- [ ] Run an interactive owner-driven live Telegram smoke of permission confirmations,
+      forms/questions, work context, and models (with the mock provider or a coordinated Telegram
+      window/separate test token); account for the cold-start `/models` warm-up behavior.
 - [ ] Replace the test-only mock provider in `/etc/opencode/opencode.json` with a real trusted
       provider configuration while preserving the 10-rule permission baseline unchanged.
 - [ ] Decide whether to keep or rotate the test bot token and test credentials (never print or commit
       them).
 - [ ] Decide whether to enable `ghost-linkd.service` and `opencode.service` at boot; they are
-      currently disabled.
+      currently disabled and no persistent daemon is running after the smoke.
 - [ ] Re-run the live smoke via Telegram with the real provider configuration and confirm secrets
       stay root-only with no secrets in docs or logs.
 

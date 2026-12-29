@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Phase 3.4 live redeploy evidence report (2026-12-29): documented the target-host redeploy of
+  main `33445d4` — `ghost-linkd` rebuilt (SHA256
+  `f7990f16663586330916580b26bbe2190ee485a39dcfe6e8a938768edfd779e3`) and installed as
+  `/usr/local/bin/ghost-linkd` (`root:root` `0755`), previous binary/config/database/units backed
+  up in a root-only directory, current `deploy/systemd/ghost-linkd.service` and
+  `deploy/systemd/opencode.service` installed (`root:root` `0644`, `XDG_CONFIG_HOME=/etc`),
+  `systemd-analyze verify` and `ghost-linkd --check-config` passed. Recorded the in-place SQLite
+  v3→v6 migration preserving all rows (`inbox` 16 done, `chat_state` 1 with session, `runs` 6 with
+  5 done/1 aborted, `pending_actions` 1 consumed `busy_choice`, `queued_prompts` 0; post-start
+  `pending_forms` 0, `queued_prompts` 0, active runs 0, `quick_check` ok, new `pending_forms`
+  table and v4/v5/v6 columns/indexes) and the startup smoke with OpenCode 2.7.0 and the loopback
+  mock provider (services active, stable `MainPID`/`NRestarts=0`/`Result=success`, `/api/info`
+  401/200 v2.7.0, sanitized journal with 0 WARN/ERROR and no secrets, expected Telegram command
+  menu, loopback-only listeners 4096/14099, untouched unrelated service on 49374, unchanged
+  permissions). Documented the cold-start model-catalog warm-up nuance (0 models before any
+  session; 10 enabled chat models including `mockmock/mock-model` after session creation/warm-up;
+  temporary smoke session deleted) in `docs/isolation/2026-12-29-live-redeploy-3.4.md`. The
+  temporary stack was stopped after the smoke and both units remain disabled at boot; interactive
+  owner-driven live Telegram smoke, real trusted provider replacement, credentials/rotation, and
+  unit enablement remain open, with no full production-readiness claim.
 - Phase 3.4b model listing and selection: `ghost-link-core` adds strict no-argument `/models` and
   one-argument `/model <provider/model>` parsing (first `/` splits provider and model; bounded safe
   provider/model identifier validation allowing `.`, `_`, `-`, and provider-qualified model IDs
@@ -371,6 +391,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     remain.
 
 ### Changed
+
+- Updated `README.md`, `docs/README.md`, `docs/roadmap.md`, `docs/isolation.md`, `STATE.md`, and
+  `NEXT.md` to reflect the completed Phase 3.4 live redeploy (`33445d4`, schema v6 startup smoke
+  with mock provider; temporary stack stopped; units disabled) and remaining production-readiness
+  items (interactive owner-driven live Telegram smoke of permissions/forms/context/models, real
+  provider replacement, credentials/rotation and unit enablement decisions, and the cold-start
+  `/models` warm-up limitation), replacing stale "earlier build"/redeploy-pending statements. No
+  runtime, deploy, or security-invariant changes.
 
 - `/status` now includes a `Model:` line for the current session (`providerID/modelID` with
   optional `#variant`, `none` when no session/model is reported, or `unavailable` when OpenCode is

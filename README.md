@@ -42,12 +42,18 @@
 > (`/models` lists enabled chat models for the current trusted project, `/model <provider/model>`
 > sets the model for the verified current session, and `/status` shows the session model with an
 > optional variant) — all mock-tested. Gate G1 isolation is closed on the target host and Phase 1
-> is complete: a real Telegram dialogue with the test bot and a mock OpenCode backend (`/start`,
-> `/new`, `/status`, prompt → reply) was verified on 2026-12-29. Replace the mock provider with a
-> real trusted provider before production; the systemd units are disabled at boot. The live
-> target-host runtime still runs an earlier build until the next redeploy. Phase 3.4 (work context
-> and models) is complete, Phase 3.3 native Stop support remains pending, streaming remains
-> pending, and Phase 4 is next. See [the roadmap](docs/roadmap.md) for what comes next.
+> is complete (a real Telegram dialogue with the test bot and mock OpenCode backend was verified
+> on 2026-12-29). On the target host, `ghost-linkd` and the systemd units were updated to main
+> `33445d4`, SQLite migrated from schema v3 to v6, and a startup smoke with OpenCode 2.7.0 and the
+> mock provider passed on 2026-12-29; see the
+> [live redeploy report](docs/isolation/2026-12-29-live-redeploy-3.4.md). The temporary stack was
+> stopped after the smoke and the units remain disabled at boot. An interactive owner-driven live
+> Telegram smoke of permissions/forms/context/models is still pending; replace the mock provider
+> with a real trusted provider before production, and decide test credentials/rotation and unit
+> enablement. On a cold OpenCode with no session activity `/models` can be empty until the first
+> session triggers provider catalog warm-up. Phase 3.4 (work context and models) is complete,
+> Phase 3.3 native Stop support remains pending, streaming remains pending, and Phase 4 is next.
+> See [the roadmap](docs/roadmap.md) for what comes next.
 
 **GhostLink** puts a local [OpenCode](https://opencode.ai/) coding agent behind a private Telegram bot.
 The daemon runs on your laptop, talks to Telegram using **outbound-only long polling**, and exposes no
@@ -152,7 +158,7 @@ project; the selected model lives in OpenCode session state (schema remains v6).
 | **0. Research & decisions** | Decisions D1–D4 accepted (ADR-0002–0005); OpenCode 2.7.0 API spike and sanitized fixtures. | Done — D1–D4 accepted; OpenCode 2.7.0 API spike and fixtures published (Gate G0 closed) |
 | **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | Done — Gate G1 closed; Phase 1.3 live bot run passed (test token + mock OpenCode provider); replace mock provider before production |
 | **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | Done — Phase 2.1–2.4 complete (dialogue, busy controls, formatted output/documents; mock-tested) |
-| **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | In progress — Phase 3.1 permissions, Phase 3.2 forms/questions, and Phase 3.4 trusted project/session/model context done (schema v6); native Stop (3.3) pending; Phase 4 next |
+| **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | In progress — Phase 3.1 permissions, Phase 3.2 forms/questions, and Phase 3.4 trusted project/session/model context done (schema v6); target-host redeploy to `33445d4` and v6 startup smoke passed with mock provider (temporary stack stopped; interactive smoke pending); native Stop (3.3) pending; Phase 4 next |
 | **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Planned |
 | **5. Heartbeat (optional)** | External offline alert via Cloudflare Worker, Cron, D1. | Optional |
 | **6. Verification & release** | Tests, attack scenarios, security checklist, runbook, release. | Planned |
@@ -191,6 +197,7 @@ deny.toml           cargo-deny policy for advisories, bans, licenses, and source
 | [Configuration](docs/configuration.md) | TOML schema, validation rules, CLI usage, logging policy, secret separation. |
 | [Isolation](docs/isolation.md) | OS users, filesystem layout, systemd units, ACLs, target-host verification, Gate G1. |
 | [Target-host Gate G1 verification](docs/isolation/2026-12-29-target-host-verification.md) | Phase 1.2 target-host OS-user/ACL/systemd isolation evidence, Gate G1 closure, and Phase 1.3 live Telegram run. |
+| [Live Phase 3.4 redeploy](docs/isolation/2026-12-29-live-redeploy-3.4.md) | Phase 3.4 target-host binary/unit update, schema v3→v6 migration, startup smoke, model catalog warm-up, and remaining production items. |
 | [Secrets](docs/secrets.md) | How credentials are stored, delivered, rotated, and redacted. |
 | [Repository settings](docs/repository-settings.md) | Rulesets, required checks, merge policy, labels, security features. |
 | [ADRs](docs/adr/README.md) | Accepted decisions and the template for new records. |
