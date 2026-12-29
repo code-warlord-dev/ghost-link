@@ -27,6 +27,7 @@ frontmatter с `name` и `description`, затем инструкции. Ски�
 | [`security-check`](skills/security-check/SKILL.md) | Изменение затрагивает безопасность или инварианты | Таблица инвариантов с доказательствами и вердикт |
 | [`api-spike`](skills/api-spike/SKILL.md) | Неизвестное поведение API OpenCode или Telegram | Отчёт и очищенные фикстуры в `docs/spikes/` |
 | [`isolation-check`](skills/isolation-check/SKILL.md) | Меняются OS-пользователи, права, пути, деплой | Проверенный на стенде отчёт об изоляции |
+| [`telegram-report`](skills/telegram-report/SKILL.md) | Каждый ответ оркестратора в TUI (если не попросили иначе) | Краткий отчёт в Telegram-боте без секретов |
 
 ## Правила для агентов
 
@@ -38,3 +39,6 @@ frontmatter с `name` и `description`, затем инструкции. Ски�
 - Новый скилл добавляется через Issue и PR: каталог `.agents/skills/<имя>/SKILL.md`, строка в
   таблице выше и, при необходимости, ссылка из `AGENTS.md`. Скилл должен быть коротким,
   проверяемым и не дублировать `docs/security.md` как источник истины.
+- Оркестратор дублирует каждый ответ пользователю в TUI кратким отчётом в Telegram-бот через
+  `telegram-report` и `scripts/telegram-report.py`, если пользователь не попросил обратного.
+  Секреты, токены, реальные ID и содержимое переписки в отчёт не попадают.
