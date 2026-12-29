@@ -1,10 +1,11 @@
 //! SQLite persistence and migrations for GhostLink.
 //!
-//! Phase 2.1b implements the durable `inbox` table with a small
-//! `PRAGMA user_version` migration framework. Later phases add chat state,
-//! runs, pending actions, and the outbox. The store is synchronous and opens
-//! database files with restrictive `0600` permissions on Unix; the daemon
-//! creates the parent state directory with mode `0700`.
+//! Phase 2.1b added the durable `inbox` table (schema v1). Phase 2.3a adds
+//! `chat_state` and `runs` (schema v2) with stepwise in-place migrations that
+//! preserve existing inbox rows. Later phases add pending actions and the
+//! outbox. The store is synchronous and opens database files with restrictive
+//! `0600` permissions on Unix; the daemon creates the parent state directory
+//! with mode `0700`.
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -12,12 +13,12 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ghost_link_core::AcceptedUpdate;
+use ghost_link_core::{AcceptedUpdate, RunStatus};
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// How long SQLite waits for a competing writer before returning `SQLITE_BUSY`.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -35,6 +36,28 @@ CREATE TABLE inbox (
 );
 ";
 
+const SCHEMA_V2: &str = r"
+CREATE TABLE chat_state (
+    chat_id INTEGER PRIMARY KEY,
+    session_id TEXT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    prompt_message_id TEXT NULL,
+    status TEXT NOT NULL CHECK(status IN ('running','awaiting_input','done','failed','aborted')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE UNIQUE INDEX runs_one_active_per_session
+    ON runs(session_id)
+    WHERE status IN ('running','awaiting_input');
+";
+
 /// Durable SQLite store for GhostLink.
 pub struct Store {
     conn: Connection,
@@ -42,7 +65,7 @@ pub struct Store {
 
 /// Errors returned by the SQLite store.
 ///
-/// Error messages never include message text, prompts, or stored row values.
+/// Error messages never include message text or prompts.
 #[derive(Debug, Error)]
 pub enum StoreError {
     /// Creating or opening the database file failed.
@@ -65,18 +88,35 @@ pub enum StoreError {
         /// Highest schema version supported by this build.
         supported: i64,
     },
-    /// Reading from the inbox failed.
-    #[error("failed to read inbox: {0}")]
+    /// Reading from the SQLite store failed.
+    #[error("failed to read from SQLite store: {0}")]
     Read(#[source] rusqlite::Error),
-    /// Writing to the inbox failed.
-    #[error("failed to write inbox: {0}")]
+    /// Writing to the SQLite store failed.
+    #[error("failed to write to SQLite store: {0}")]
     Write(#[source] rusqlite::Error),
     /// The sender ID cannot be represented as a signed SQLite integer.
     #[error("sender ID is out of range for SQLite storage")]
     SenderIdOutOfRange,
     /// A stored row could not be converted into valid domain data.
-    #[error("database contains invalid inbox data: {0}")]
+    #[error("SQLite store contains invalid data: {0}")]
     InvalidData(&'static str),
+    /// A caller supplied a value that cannot be stored.
+    #[error("invalid store input: {0}")]
+    InvalidInput(&'static str),
+    /// The session already has an active run.
+    #[error("an active run already exists for session {session_id}")]
+    ActiveRunExists {
+        /// Session that already has an active run.
+        session_id: String,
+    },
+    /// The run state machine does not allow this status change.
+    #[error("invalid run transition from {from} to {to}")]
+    InvalidRunTransition {
+        /// Current run status.
+        from: RunStatus,
+        /// Requested next status.
+        to: RunStatus,
+    },
 }
 
 /// Lifecycle status of an inbox row.
@@ -178,6 +218,43 @@ impl fmt::Debug for NewInboxEntry {
     }
 }
 
+/// A run row as stored in SQLite.
+///
+/// Runs track identifiers, status, and timestamps only; prompt text is never
+/// stored here. The manual [`fmt::Debug`] implementation renders the safe
+/// metadata fields explicitly.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RunRecord {
+    /// Auto-incrementing run identifier.
+    pub id: i64,
+    /// Numeric Telegram private-chat identifier.
+    pub chat_id: i64,
+    /// OpenCode session the run belongs to.
+    pub session_id: String,
+    /// Optional client prompt message ID (`msg...`).
+    pub prompt_message_id: Option<String>,
+    /// Current run status.
+    pub status: RunStatus,
+    /// Unix timestamp (seconds) when the run was created.
+    pub created_at: i64,
+    /// Unix timestamp (seconds) when the run was last updated.
+    pub updated_at: i64,
+}
+
+impl fmt::Debug for RunRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunRecord")
+            .field("id", &self.id)
+            .field("chat_id", &self.chat_id)
+            .field("session_id", &self.session_id)
+            .field("prompt_message_id", &self.prompt_message_id)
+            .field("status", &self.status)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
 impl Store {
     /// Opens or creates a file-backed SQLite database.
     ///
@@ -238,6 +315,11 @@ impl Store {
             if version < 1 {
                 transaction
                     .execute_batch(SCHEMA_V1)
+                    .map_err(StoreError::Initialize)?;
+            }
+            if version < 2 {
+                transaction
+                    .execute_batch(SCHEMA_V2)
                     .map_err(StoreError::Initialize)?;
             }
             transaction
@@ -387,6 +469,255 @@ impl Store {
         }
         Ok(entries)
     }
+
+    /// Returns the active session ID for a chat, if one is set.
+    ///
+    /// Returns `Ok(None)` when the chat has no row or its `session_id` is
+    /// `NULL`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the query fails.
+    pub fn get_session(&self, chat_id: i64) -> Result<Option<String>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT session_id FROM chat_state
+                 WHERE chat_id = ?1 AND session_id IS NOT NULL",
+                [chat_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(StoreError::Read)
+    }
+
+    /// Stores or replaces the active session ID for a chat.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for an empty or whitespace-only
+    /// session ID, or [`StoreError`] if the upsert fails.
+    pub fn set_session(&self, chat_id: i64, session_id: &str) -> Result<(), StoreError> {
+        validate_session_id(session_id)?;
+        let updated_at = unix_now();
+        self.conn
+            .execute(
+                "INSERT INTO chat_state (chat_id, session_id, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(chat_id) DO UPDATE SET
+                     session_id = excluded.session_id,
+                     updated_at = excluded.updated_at",
+                params![chat_id, session_id, updated_at],
+            )
+            .map_err(StoreError::Write)?;
+        Ok(())
+    }
+
+    /// Clears the active session ID for a chat without deleting the row.
+    ///
+    /// Returns `true` only when a non-null session ID was cleared; missing
+    /// rows and already-cleared chats return `false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the update fails.
+    pub fn clear_session(&self, chat_id: i64) -> Result<bool, StoreError> {
+        let updated_at = unix_now();
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE chat_state
+                 SET session_id = NULL, updated_at = ?2
+                 WHERE chat_id = ?1 AND session_id IS NOT NULL",
+                params![chat_id, updated_at],
+            )
+            .map_err(StoreError::Write)?;
+        Ok(changed == 1)
+    }
+
+    /// Returns the active run (`running` or `awaiting_input`) for a session.
+    ///
+    /// At most one active run can exist per session; the partial unique index
+    /// enforces this in SQLite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for an empty or whitespace-only
+    /// session ID, or [`StoreError`] if the query fails or stored data is
+    /// invalid.
+    pub fn active_run(&self, session_id: &str) -> Result<Option<RunRecord>, StoreError> {
+        validate_session_id(session_id)?;
+        let raw = self
+            .conn
+            .query_row(
+                "SELECT id, chat_id, session_id, prompt_message_id, status, created_at, updated_at
+                 FROM runs
+                 WHERE session_id = ?1 AND status IN ('running','awaiting_input')
+                 ORDER BY id ASC
+                 LIMIT 1",
+                [session_id],
+                RawRunRow::from_row,
+            )
+            .optional()
+            .map_err(StoreError::Read)?;
+        raw.map(RawRunRow::into_record).transpose()
+    }
+
+    /// Returns one run by ID, if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the query fails or stored data is invalid.
+    pub fn get_run(&self, run_id: i64) -> Result<Option<RunRecord>, StoreError> {
+        let raw = self
+            .conn
+            .query_row(
+                "SELECT id, chat_id, session_id, prompt_message_id, status, created_at, updated_at
+                 FROM runs
+                 WHERE id = ?1",
+                [run_id],
+                RawRunRow::from_row,
+            )
+            .optional()
+            .map_err(StoreError::Read)?;
+        raw.map(RawRunRow::into_record).transpose()
+    }
+
+    /// Creates a new run in `running` status.
+    ///
+    /// Fails with [`StoreError::ActiveRunExists`] when the session already
+    /// has an active run, enforcing one active run per session. The partial
+    /// unique index is the final guard if two writers race.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for an empty session ID or an
+    /// empty prompt message ID, [`StoreError::ActiveRunExists`] when the
+    /// session already has an active run, or [`StoreError`] if the insert
+    /// fails.
+    pub fn create_run(
+        &self,
+        chat_id: i64,
+        session_id: &str,
+        prompt_message_id: Option<&str>,
+        now: i64,
+    ) -> Result<RunRecord, StoreError> {
+        validate_session_id(session_id)?;
+        if prompt_message_id.is_some_and(|id| id.trim().is_empty()) {
+            return Err(StoreError::InvalidInput(
+                "prompt message ID must not be empty",
+            ));
+        }
+
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let existing: Option<i64> = transaction
+            .query_row(
+                "SELECT id FROM runs
+                 WHERE session_id = ?1 AND status IN ('running','awaiting_input')
+                 LIMIT 1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::Read)?;
+        if existing.is_some() {
+            return Err(StoreError::ActiveRunExists {
+                session_id: session_id.to_owned(),
+            });
+        }
+
+        let inserted = transaction.execute(
+            "INSERT INTO runs (
+                 chat_id,
+                 session_id,
+                 prompt_message_id,
+                 status,
+                 created_at,
+                 updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![
+                chat_id,
+                session_id,
+                prompt_message_id,
+                RunStatus::Running.as_str(),
+                now,
+            ],
+        );
+        match inserted {
+            Ok(_) => {}
+            Err(error) if is_unique_violation(&error) => {
+                return Err(StoreError::ActiveRunExists {
+                    session_id: session_id.to_owned(),
+                });
+            }
+            Err(error) => return Err(StoreError::Write(error)),
+        }
+
+        let id = transaction.last_insert_rowid();
+        transaction.commit().map_err(StoreError::Write)?;
+        Ok(RunRecord {
+            id,
+            chat_id,
+            session_id: session_id.to_owned(),
+            prompt_message_id: prompt_message_id.map(str::to_owned),
+            status: RunStatus::Running,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    /// Transitions a run to `next` at timestamp `now`.
+    ///
+    /// Returns `Ok(false)` when no run with `run_id` exists. Invalid
+    /// transitions, including any outgoing transition from a terminal run,
+    /// return [`StoreError::InvalidRunTransition`] and leave the row unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidRunTransition`] when the core state
+    /// machine rejects the change, or [`StoreError`] if the read or update
+    /// fails or stored data is invalid.
+    pub fn transition_run(
+        &self,
+        run_id: i64,
+        next: RunStatus,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let current: Option<String> = transaction
+            .query_row("SELECT status FROM runs WHERE id = ?1", [run_id], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(StoreError::Read)?;
+        let Some(current) = current else {
+            return Ok(false);
+        };
+        let current = current
+            .parse::<RunStatus>()
+            .map_err(|_| StoreError::InvalidData("unknown run status"))?;
+        if !current.can_transition_to(next) {
+            return Err(StoreError::InvalidRunTransition {
+                from: current,
+                to: next,
+            });
+        }
+        let changed = transaction
+            .execute(
+                "UPDATE runs
+                 SET status = ?2, updated_at = ?3
+                 WHERE id = ?1",
+                params![run_id, next.as_str(), now],
+            )
+            .map_err(StoreError::Write)?;
+        transaction.commit().map_err(StoreError::Write)?;
+        Ok(changed == 1)
+    }
 }
 
 struct RawInboxRow {
@@ -434,6 +765,63 @@ impl RawInboxRow {
             updated_at: self.updated_at,
         })
     }
+}
+
+struct RawRunRow {
+    id: i64,
+    chat_id: i64,
+    session_id: String,
+    prompt_message_id: Option<String>,
+    status: String,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl RawRunRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            chat_id: row.get(1)?,
+            session_id: row.get(2)?,
+            prompt_message_id: row.get(3)?,
+            status: row.get(4)?,
+            created_at: row.get(5)?,
+            updated_at: row.get(6)?,
+        })
+    }
+
+    fn into_record(self) -> Result<RunRecord, StoreError> {
+        let status = self
+            .status
+            .parse::<RunStatus>()
+            .map_err(|_| StoreError::InvalidData("unknown run status"))?;
+        Ok(RunRecord {
+            id: self.id,
+            chat_id: self.chat_id,
+            session_id: self.session_id,
+            prompt_message_id: self.prompt_message_id,
+            status,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+fn validate_session_id(session_id: &str) -> Result<(), StoreError> {
+    if session_id.trim().is_empty() {
+        Err(StoreError::InvalidInput("session ID must not be empty"))
+    } else {
+        Ok(())
+    }
+}
+
+fn is_unique_violation(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(ffi_error, _)
+            if ffi_error.code == rusqlite::ffi::ErrorCode::ConstraintViolation
+                && ffi_error.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+    )
 }
 
 fn create_database_file(path: &Path) -> Result<(), StoreError> {

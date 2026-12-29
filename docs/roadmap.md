@@ -1,15 +1,20 @@
 # Roadmap
 
-> **Current stage:** **Phase 2.2 complete — OpenCode HTTP/SSE adapter**; next is **Phase 2.3 — core
-> run state machine and daemon wiring**. The thin `ghost-link-opencode` adapter is fixture/mock-tested
-> (loopback Basic auth, pinned OpenCode 2.7.0 JSON health, session/prompt/interrupt/permissions/forms,
-> incremental SSE parser and stream); the daemon still returns stub replies until Phase 2.3. Phase
-> 2.1 is complete (2026-12-29): the Telegram adapter and ingress filter (2.1a) plus the SQLite inbox,
-> single-instance lock, token loading, polling loop, offset-after-inbox ordering, duplicate
-> suppression, and basic command stub replies (2.1b) are implemented and tested against a local mock
-> Bot API; no live Telegram token or network calls were used. Phase 1.2 dev sandbox and templates are
-> complete (2026-12-29): bubblewrap isolation checks, the OpenCode 2.7.0 permission baseline, deploy
-> templates, and the sanitized
+> **Current stage:** **Phase 2.3a complete — core run state machine, schema v2 persistence, and
+> OpenCode read methods**; next is **Phase 2.3b — daemon wiring, SSE reconnect/reconcile, and busy
+> UX**. `ghost-link-core` now has the pure run state machine and prompt/dispatch rules;
+> `ghost-link-store` migrates in place to schema v2 with `chat_state` and `runs` (one active run per
+> session); `ghost-link-opencode` adds typed session-message and active-session reads for
+> reconciliation. The daemon still returns stub replies until Phase 2.3b. Phase 2.1 is complete
+> (2026-12-29): the Telegram adapter and ingress filter (2.1a) plus the SQLite inbox, single-instance
+> lock, token loading, polling loop, offset-after-inbox ordering, duplicate suppression, and basic
+> command stub replies (2.1b) are implemented and tested against a local mock Bot API; no live
+> Telegram token or network calls were used. Phase 2.2 is complete (2026-12-29): the thin
+> `ghost-link-opencode` adapter is fixture/mock-tested (loopback Basic auth, pinned OpenCode 2.7.0
+> JSON health, session/prompt/interrupt/permissions/forms, incremental SSE parser and stream,
+> read methods); no live OpenCode server was used. Phase 1.2 dev sandbox and templates are complete
+> (2026-12-29): bubblewrap isolation checks, the OpenCode 2.7.0 permission baseline, deploy templates,
+> and the sanitized
 > [bubblewrap sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md) are published. Target-host
 > OS-user/ACL/systemd verification (Gate G1) and Phase 1.3 secrets/bot provisioning remain pending
 > because they need root access and a test bot on the target host. Phase 0 is complete (2026-12-29):
@@ -38,7 +43,7 @@
 | Bootstrap | S | Public repository, governance, CI baseline, security hygiene, agent workspace. | Done |
 | 0. Research and decisions | S | Planning decisions D1–D4 accepted as ADRs; OpenCode 2.7.0 API fixtures captured. | Done — Gate G0 closed |
 | 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | In progress — dev sandbox (bwrap) + templates done; target-host OS-user verification and secrets pending |
-| 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | In progress — Phase 2.1 Telegram polling/inbox and Phase 2.2 OpenCode adapter done (mock/fixture-tested); Phase 2.3 core run machine + wiring next |
+| 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | In progress — Phase 2.1 Telegram polling/inbox, Phase 2.2 OpenCode adapter, and Phase 2.3a core run state/persistence/read methods done (mock/fixture-tested); Phase 2.3b daemon wiring/SSE next |
 | 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | Planned |
 | 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Planned |
 | 5. External heartbeat | S | Optional Cloudflare Worker alert when the laptop goes silent. | Optional |
@@ -164,10 +169,25 @@ root/passwordless sudo. Criteria and target-host commands are in
   chunk boundaries, multi-line data, and unknown event kinds; typed permission/form decoders.
   Contract tests from the Phase 0.2 fixtures plus loopback mock HTTP/SSE tests (49 tests, no real
   network or credentials). SSE reconnect/backoff and reconciliation remain Phase 2.3.
-- **2.3 Core — next.** Ports and fakes for tests; run state machine; wire `/new`, `/status`, and
-  prompts to the OpenCode adapter; when new text arrives during an active run, offer **Queue** and
-  **Interrupt and send** buttons; add SSE reconnect backoff/jitter and reconciliation via read APIs
-  without automatic prompt replay.
+- **2.3a Core run state, persistence, and read methods — done (2026-12-29).** Added the pure
+  `ghost-link-core::run` state machine (`running`/`awaiting_input`/`done`/`failed`/`aborted`,
+  active/terminal flags, explicit transitions with no terminal revival), the busy-session prompt
+  decision (`StartNow`/`Queue`/`InterruptAndSend`, requiring an explicit choice during an active
+  run), and the dispatch certainty rule (only never-sent prompts may retry automatically). Upgraded
+  `ghost-link-store` to schema v2 with in-place v1-to-v2 migration preserving inbox rows:
+  `chat_state` (get/set/clear session mapping) and `runs` (typed `RunRecord`, core-validated
+  transitions, partial unique index enforcing one active run per session, explicit
+  `ActiveRunExists`/`InvalidRunTransition` errors). Added OpenCode read methods for reconciliation:
+  typed session messages with assistant-text extraction (`GET /api/session/{id}/message`, `{data,
+  cursor}` newest-first) and active-session listing (`GET /api/session/active`,
+  `{data: {ses...: {type: "running"}}}`), both single-attempt, Basic-authenticated, and sanitized.
+  Contract tests from the Phase 0.2 fixtures and loopback mock-server tests added; the daemon is not
+  wired yet.
+- **2.3b Core wiring — next.** Ports and fakes for tests; wire `/new`, `/status`, and prompts to the
+  OpenCode adapter (password loading from credentials/env, client session/message IDs, one active
+  run per session); when new text arrives during an active run, offer **Queue** and **Interrupt and
+  send** buttons; add SSE reconnect backoff/jitter and reconciliation via session messages and active
+  sessions without automatic prompt replay; replace stub replies.
 - **2.4 Telegram output.** Split messages over 4096 characters without breaking code blocks; render
   with entities or HTML and fall back to plain text (never MarkdownV2); send large diffs and logs via
   `sendDocument`.

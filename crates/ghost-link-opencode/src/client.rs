@@ -1,5 +1,6 @@
 //! Thin HTTP client for the OpenCode 2.7.0 server API.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::time::Duration;
@@ -19,7 +20,7 @@ use crate::error::OpencodeError;
 use crate::sse::EventStream;
 use crate::types::{
     CreateSessionRequest, InterruptResult, PINNED_OPENCODE_VERSION, PermissionDecision,
-    PromptInboxItem, PromptRequest, SavedPermission, ServerInfo, Session,
+    PromptInboxItem, PromptRequest, SavedPermission, ServerInfo, Session, SessionMessage,
 };
 
 const USERNAME: &str = "opencode";
@@ -143,6 +144,57 @@ impl OpencodeClient {
             .send_json(self.auth(self.http.post(url)).json(request))
             .await?;
         Ok(envelope.data)
+    }
+
+    /// Lists a session's messages with `GET /api/session/{id}/message`.
+    ///
+    /// Returns one default page in the order reported by OpenCode (newest
+    /// first). Every message must have a non-empty ID. This performs exactly
+    /// one HTTP request and never retries.
+    pub async fn session_messages(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<SessionMessage>, OpencodeError> {
+        ensure_non_empty("session_id", session_id)?;
+        let url = self.endpoint_url(&["api", "session", session_id, "message"], &[])?;
+        let envelope: SessionMessagesEnvelope =
+            self.send_json(self.auth(self.http.get(url))).await?;
+        if envelope
+            .data
+            .iter()
+            .any(|message| message.id.trim().is_empty())
+        {
+            return Err(OpencodeError::InvalidResponse(
+                "GET /api/session/{id}/message returned a message with an empty id".to_owned(),
+            ));
+        }
+        Ok(envelope.data)
+    }
+
+    /// Lists session IDs whose agent is running via `GET /api/session/active`.
+    ///
+    /// OpenCode returns `{"data":{}}` when idle and a map of session IDs to
+    /// `{"type":"running"}` while runs are active. IDs are returned in sorted
+    /// order. This performs exactly one HTTP request and never retries.
+    pub async fn active_sessions(&self) -> Result<Vec<String>, OpencodeError> {
+        let url = self.endpoint_url(&["api", "session", "active"], &[])?;
+        let envelope: ActiveSessionsEnvelope =
+            self.send_json(self.auth(self.http.get(url))).await?;
+        let mut sessions = Vec::with_capacity(envelope.data.len());
+        for (session_id, state) in envelope.data {
+            if session_id.trim().is_empty() {
+                return Err(OpencodeError::InvalidResponse(
+                    "GET /api/session/active returned an empty session id".to_owned(),
+                ));
+            }
+            if state.kind != "running" {
+                return Err(OpencodeError::InvalidResponse(
+                    "GET /api/session/active returned an unsupported session state".to_owned(),
+                ));
+            }
+            sessions.push(session_id);
+        }
+        Ok(sessions)
     }
 
     /// Sends a prompt with `POST /api/session/{id}/prompt` and returns the
@@ -397,6 +449,22 @@ impl OpencodeClient {
 #[derive(Debug, Deserialize)]
 struct DataEnvelope<T> {
     data: T,
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionMessagesEnvelope {
+    data: Vec<SessionMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ActiveSessionsEnvelope {
+    data: BTreeMap<String, ActiveSessionState>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ActiveSessionState {
+    #[serde(rename = "type")]
+    kind: String,
 }
 
 /// Removes the configured base URL, password, and Basic auth header value from text.

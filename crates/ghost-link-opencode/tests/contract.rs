@@ -3,10 +3,10 @@ use std::path::PathBuf;
 
 use ghost_link_opencode::{
     CreateSessionRequest, Delivery, FormCancelled, FormField, FormInfo, FormOption, FormReplied,
-    InterruptResult, PINNED_OPENCODE_VERSION, PermissionDecision, PermissionReplied,
-    PermissionRequest, PromptInboxItem, SavedPermission, ServerEvent, ServerInfo, Session,
-    SseParser, decode_form_cancelled, decode_form_created, decode_form_replied,
-    decode_permission_asked, decode_permission_replied,
+    InterruptResult, MessageContent, MessageError, PINNED_OPENCODE_VERSION, PermissionDecision,
+    PermissionReplied, PermissionRequest, PromptInboxItem, SavedPermission, ServerEvent,
+    ServerInfo, Session, SessionMessage, SseParser, assistant_text, decode_form_cancelled,
+    decode_form_created, decode_form_replied, decode_permission_asked, decode_permission_replied,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -367,6 +367,217 @@ fn sse_parser_handles_byte_by_byte_fixture_chunks() {
     events.extend(parser.finish().expect("finish"));
     assert_eq!(events.len(), 14);
     assert_eq!(events[13].kind, "session.execution.succeeded");
+}
+
+#[test]
+fn messages_text_fixture_parses_typed_messages_and_extracts_text() {
+    let fixture = fixture_json("messages-text.json");
+    let messages: Vec<SessionMessage> =
+        serde_json::from_value(fixture["data"].clone()).expect("decode messages-text.json");
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0].id, "msg_gen_002");
+    assert_eq!(messages[0].kind, "idle");
+    assert_eq!(
+        messages[0].time.and_then(|time| time.created),
+        Some(1_798_542_350_868)
+    );
+    assert_eq!(messages[0].outcome.as_deref(), Some("succeeded"));
+    assert!(messages[0].content.is_empty());
+    assert_eq!(messages[0].text(), None);
+    assert_eq!(messages[0].assistant_text(), None);
+
+    let assistant = &messages[1];
+    assert_eq!(assistant.id, "msg_gen_001");
+    assert_eq!(assistant.kind, "assistant");
+    let time = assistant.time.expect("assistant time");
+    assert_eq!(time.created, Some(1_798_542_350_817));
+    assert_eq!(time.first_token, Some(1_798_542_350_845));
+    assert_eq!(time.streamed, Some(1_798_542_350_851));
+    assert_eq!(time.completed, Some(1_798_542_350_862));
+    assert_eq!(assistant.finish.as_deref(), Some("stop"));
+    assert_eq!(assistant.error, None);
+    assert_eq!(assistant.outcome, None);
+    assert_eq!(
+        assistant.content,
+        vec![MessageContent {
+            kind: "text".to_owned(),
+            text: Some("MOCK_TEXT: hello from mock".to_owned()),
+            id: None,
+            name: None,
+            executed: None,
+            state: None,
+        }]
+    );
+    assert_eq!(
+        assistant.assistant_text().as_deref(),
+        Some("MOCK_TEXT: hello from mock")
+    );
+    assert_eq!(
+        assistant.text().as_deref(),
+        Some("MOCK_TEXT: hello from mock")
+    );
+
+    let user = &messages[2];
+    assert_eq!(user.id, "msg_test_1");
+    assert_eq!(user.kind, "user");
+    assert_eq!(user.text.as_deref(), Some("Hello spike"));
+    assert_eq!(
+        user.time.and_then(|time| time.created),
+        Some(1_798_542_350_798)
+    );
+    assert_eq!(user.text().as_deref(), Some("Hello spike"));
+    assert_eq!(user.assistant_text(), None);
+    assert!(user.content.is_empty());
+    assert_eq!(user.finish, None);
+    assert_eq!(user.error, None);
+    assert_eq!(user.outcome, None);
+
+    assert_eq!(
+        assistant_text(&messages).as_deref(),
+        Some("MOCK_TEXT: hello from mock")
+    );
+}
+
+#[test]
+fn tool_only_and_empty_assistant_messages_are_skipped_for_final_text() {
+    let permission_fixture = fixture_json("messages-permission-once.json");
+    let permission_messages: Vec<SessionMessage> =
+        serde_json::from_value(permission_fixture["data"].clone())
+            .expect("decode messages-permission-once.json");
+    assert_eq!(permission_messages.len(), 4);
+    let tool_assistant = &permission_messages[2];
+    assert_eq!(tool_assistant.id, "msg_gen_012");
+    assert_eq!(tool_assistant.finish.as_deref(), Some("tool-calls"));
+    assert_eq!(tool_assistant.assistant_text(), None);
+    assert_eq!(tool_assistant.text(), None);
+    let tool = &tool_assistant.content[0];
+    assert_eq!(tool.kind, "tool");
+    assert_eq!(tool.id.as_deref(), Some("call_test_005"));
+    assert_eq!(tool.name.as_deref(), Some("shell"));
+    assert_eq!(tool.executed, Some(false));
+    let state = tool.state.as_ref().expect("tool state");
+    assert_eq!(state["status"], "completed");
+    assert_eq!(state["input"]["description"], "spike harmless command");
+    assert_eq!(
+        assistant_text(&permission_messages).as_deref(),
+        Some("MOCK_TOOL_DONE results=1 last=spike-permission-ok\n")
+    );
+
+    let form_fixture = fixture_json("messages-form-reply.json");
+    let form_messages: Vec<SessionMessage> = serde_json::from_value(form_fixture["data"].clone())
+        .expect("decode messages-form-reply.json");
+    assert_eq!(form_messages.len(), 4);
+    let question_tool = &form_messages[2].content[0];
+    assert_eq!(question_tool.kind, "tool");
+    assert_eq!(question_tool.name.as_deref(), Some("question"));
+    assert_eq!(
+        assistant_text(&form_messages).as_deref(),
+        Some(
+            "MOCK_QUESTION_DONE last=User has answered your questions: \"Which spike option should be chosen?\"=\"Alpha\". You can now continue with the user's answers in mind."
+        )
+    );
+
+    let restart = fixture_json("restart-reconcile.json");
+    assert_eq!(
+        restart["after_restart"]["session_active"],
+        json!({"data": {}})
+    );
+    assert_eq!(restart["after_restart"]["inbox"], json!({"data": []}));
+    let restart_messages: Vec<SessionMessage> =
+        serde_json::from_value(restart["after_restart"]["messages"].clone())
+            .expect("decode restart messages");
+    assert_eq!(restart_messages.len(), 2);
+    let partial = &restart_messages[0];
+    assert_eq!(partial.id, "msg_gen_restart_partial");
+    assert_eq!(partial.kind, "assistant");
+    assert_eq!(partial.finish, None);
+    assert!(partial.error.is_none());
+    let partial_time = partial.time.expect("partial time");
+    assert_eq!(partial_time.created, Some(1_798_542_558_121));
+    assert_eq!(partial_time.first_token, Some(1_798_542_558_137));
+    assert_eq!(partial_time.completed, None);
+    assert_eq!(partial.content[0].kind, "text");
+    assert_eq!(partial.content[0].text.as_deref(), Some(""));
+    assert_eq!(partial.assistant_text(), None);
+    assert_eq!(partial.text(), None);
+    assert_eq!(restart_messages[1].id, "msg_restart_slow");
+    assert_eq!(restart_messages[1].kind, "user");
+    assert_eq!(
+        restart_messages[1].text.as_deref(),
+        Some("Run before crash")
+    );
+    assert_eq!(assistant_text(&restart_messages), None);
+}
+
+#[test]
+fn assistant_text_concatenates_parts_and_prefers_newest_reply() {
+    let message: SessionMessage = serde_json::from_value(json!({
+        "id": "msg_parts",
+        "type": "assistant",
+        "time": {"created": 10},
+        "content": [
+            {"type": "text", "text": "Hel"},
+            {"type": "reasoning", "text": "hidden reasoning"},
+            {"type": "text", "text": "lo"},
+            {
+                "type": "tool",
+                "id": "call_1",
+                "name": "shell",
+                "state": {"status": "completed", "input": {"command": "true"}}
+            }
+        ],
+        "finish": "stop",
+        "futureField": {"ignored": true}
+    }))
+    .expect("decode synthetic assistant message");
+    assert_eq!(message.assistant_text().as_deref(), Some("Hello"));
+    assert_eq!(message.text().as_deref(), Some("Hello"));
+
+    let errored: SessionMessage = serde_json::from_value(json!({
+        "id": "msg_error",
+        "type": "assistant",
+        "time": {"created": 20, "completed": 21},
+        "content": [{"type": "text", "text": "partial"}],
+        "finish": "error",
+        "error": {"type": "aborted", "message": "Step interrupted"}
+    }))
+    .expect("decode errored assistant message");
+    assert_eq!(
+        errored.error,
+        Some(MessageError {
+            kind: "aborted".to_owned(),
+            message: Some("Step interrupted".to_owned()),
+            status: None,
+            retry_after_ms: None,
+        })
+    );
+    assert_eq!(errored.assistant_text().as_deref(), Some("partial"));
+
+    let empty_partial: SessionMessage = serde_json::from_value(json!({
+        "id": "msg_partial",
+        "type": "assistant",
+        "time": {"created": 30},
+        "content": [{"type": "text", "text": ""}]
+    }))
+    .expect("decode partial assistant message");
+    let newest_tool_only: SessionMessage = serde_json::from_value(json!({
+        "id": "msg_tool",
+        "type": "assistant",
+        "time": {"created": 40},
+        "content": [{"type": "tool", "id": "call_2", "name": "shell", "state": {"status": "running"}}]
+    }))
+    .expect("decode tool-only message");
+    let newest_text: SessionMessage = serde_json::from_value(json!({
+        "id": "msg_final",
+        "type": "assistant",
+        "time": {"created": 50},
+        "content": [{"type": "text", "text": "final answer"}],
+        "finish": "stop"
+    }))
+    .expect("decode final message");
+    let older_text = message;
+    let messages = vec![empty_partial, newest_tool_only, newest_text, older_text];
+    assert_eq!(assistant_text(&messages).as_deref(), Some("final answer"));
 }
 
 #[test]

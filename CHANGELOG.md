@@ -110,6 +110,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   validation) using latest compatible `reqwest` 0.13.5, `serde` 1.0.230, `serde_json` 1.0.157,
   `thiserror` 2.0.27, `url` 2.5.9, and `base64` 0.23.1 with dev `tokio` 1.55.1; `deny.toml`
   unchanged. `ghost-linkd` is not wired to the adapter yet (Phase 2.3).
+- Phase 2.3a core run state machine, schema v2 persistence, and OpenCode read methods:
+  - `ghost-link-core::run`: pure `RunStatus`
+    (`running`/`awaiting_input`/`done`/`failed`/`aborted`) with `is_active`/`is_terminal`,
+    `can_transition_to`/`transition` (`running → awaiting_input|done|failed|aborted`,
+    `awaiting_input → running|failed|aborted`, no self-transitions, no terminal revival),
+    `RunTransitionError`, lowercase `as_str`/`Display`/`FromStr`/`TryFrom<&str>`;
+    `BusyChoice`/`PromptAction`/`decide_prompt_action` (`StartNow` when no active run,
+    `Queue`/`InterruptAndSend` for an explicit choice, `BusyChoiceRequired` when a prompt arrives
+    during an active run without a choice); `DispatchState::{NotSent, Uncertain, Accepted}` where
+    `automatic_retry_allowed` is true only for `NotSent`; 12 unit tests.
+  - `ghost-link-store` schema v2 (`SCHEMA_VERSION = 2`) with stepwise in-place v1→v2 migration
+    preserving existing inbox rows: `chat_state` (`chat_id` PK, nullable `session_id`, `updated_at`;
+    `get_session`/`set_session`/`clear_session`, blank session IDs rejected with
+    `StoreError::InvalidInput`) and `runs` (`id` autoincrement, `chat_id`, `session_id`, nullable
+    client `prompt_message_id`, CHECK-constrained status, `created_at`/`updated_at`, partial unique
+    index `runs_one_active_per_session` on `session_id` WHERE status IN
+    (`running`,`awaiting_input`)); `RunRecord` with safe manual `Debug`, `active_run`, `get_run`,
+    `create_run` (maps an existing or racing active run to `StoreError::ActiveRunExists`), and
+    `transition_run` (validated by the core state machine; invalid transitions return
+    `StoreError::InvalidRunTransition`, missing runs return `Ok(false)`, terminal runs never
+    revive); 8 new store tests.
+  - `ghost-link-opencode` read methods for reconciliation: `session_messages`
+    (`GET /api/session/{id}/message`, parses the actual `{data, cursor}` response into typed
+    `SessionMessage`/`MessageContent`/`MessageTime`/`MessageError`, rejects empty message IDs,
+    ignores `cursor` for now), `SessionMessage::assistant_text`/`text` and `assistant_text` helper
+    (concatenates assistant `content` text parts, ignores reasoning/tool parts, skips empty partial
+    messages, and returns the newest non-empty reply from newest-first lists), and `active_sessions`
+    (`GET /api/session/active`, parses `{data: {}}` idle and
+    `{data: {"ses...": {"type": "running"}}}` maps into sorted IDs, rejects unsupported states).
+    Both reads are single-attempt, Basic-authenticated, and sanitized; 8 new OpenCode tests (3
+    fixture contract, 5 loopback mock; workspace total 180). Fixture/schema evidence:
+    `messages-text.json`, `messages-permission-once.json`, `messages-form-reply.json`,
+    `restart-reconcile.json`, `interrupt-events.json`, and OpenAPI `SessionMessagesResponse`,
+    `Session.Message.Info` variants, and `SessionActive`. No new dependencies; `deny.toml`
+    unchanged. `ghost-linkd` and `ghost-link-tg` were not changed and the daemon is still not
+    wired to OpenCode.
 
 ### Changed
 
@@ -152,3 +188,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   HTTP/SSE adapter and contract tests are complete and mock/fixture-tested; Phase 2.3 (core run
   state machine and daemon wiring) is next, the daemon still returns stub replies, and Gate G1 /
   Phase 1.3 target-host verification remain pending.
+- Updated roadmap, README, `docs/architecture.md` §6, STATE, NEXT, and CHANGELOG for Phase 2.3a:
+  the core run state machine, schema v2 `chat_state`/`runs` persistence, and OpenCode read methods
+  for reconciliation are complete and mock/fixture-tested; Phase 2.3b daemon wiring (commands,
+  prompts, SSE reconnect/reconcile, busy UX) is next, the daemon still returns stub replies, and
+  Gate G1 / Phase 1.3 target-host verification remain pending.
