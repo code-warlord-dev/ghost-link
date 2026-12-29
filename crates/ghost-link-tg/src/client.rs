@@ -238,7 +238,7 @@ impl TelegramClient {
         validate_sent_message(result, "sendDocument")
     }
 
-    /// Sends a text message with an inline keyboard.
+    /// Sends a text message with an inline keyboard and returns its message ID.
     ///
     /// Each row in `buttons` becomes one row of the inline keyboard. Callback
     /// data must be 1–64 bytes; invalid keyboards are rejected with
@@ -248,7 +248,35 @@ impl TelegramClient {
         chat_id: i64,
         text: &str,
         buttons: &[Vec<InlineButton>],
-    ) -> Result<(), TelegramError> {
+    ) -> Result<i64, TelegramError> {
+        self.send_keyboard_message(chat_id, text, None, buttons)
+            .await
+    }
+
+    /// Sends a formatted text message with an inline keyboard and returns its
+    /// message ID.
+    ///
+    /// `parse_mode` is validated like [`Self::send_formatted_message`]. The
+    /// keyboard is validated like [`Self::send_message_with_keyboard`].
+    pub async fn send_formatted_message_with_keyboard(
+        &self,
+        chat_id: i64,
+        text: &str,
+        parse_mode: &str,
+        buttons: &[Vec<InlineButton>],
+    ) -> Result<i64, TelegramError> {
+        validate_parse_mode(parse_mode)?;
+        self.send_keyboard_message(chat_id, text, Some(parse_mode), buttons)
+            .await
+    }
+
+    async fn send_keyboard_message(
+        &self,
+        chat_id: i64,
+        text: &str,
+        parse_mode: Option<&str>,
+        buttons: &[Vec<InlineButton>],
+    ) -> Result<i64, TelegramError> {
         validate_inline_keyboard(buttons)?;
 
         #[derive(Serialize)]
@@ -260,12 +288,15 @@ impl TelegramClient {
         struct SendMessageWithKeyboardRequest<'a> {
             chat_id: i64,
             text: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            parse_mode: Option<&'a str>,
             reply_markup: InlineKeyboardMarkup<'a>,
         }
 
         let body = SendMessageWithKeyboardRequest {
             chat_id,
             text,
+            parse_mode,
             reply_markup: InlineKeyboardMarkup {
                 inline_keyboard: buttons,
             },
@@ -273,7 +304,70 @@ impl TelegramClient {
         let result: MessageResult = self
             .post_json("sendMessage", &body, DEFAULT_REQUEST_TIMEOUT)
             .await?;
-        validate_sent_message(result, "sendMessage")
+        validate_sent_message_id(result, "sendMessage")
+    }
+
+    /// Removes the inline keyboard from a message with `editMessageReplyMarkup`.
+    ///
+    /// `chat_id` and `message_id` must be positive. The request sends an empty
+    /// `inline_keyboard`, making stale buttons unclickable. Telegram may return
+    /// either `true` or the edited `Message`; both are accepted.
+    pub async fn edit_message_reply_markup(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+    ) -> Result<(), TelegramError> {
+        if chat_id <= 0 {
+            return Err(TelegramError::InvalidRequest(
+                "chat_id must be positive".to_owned(),
+            ));
+        }
+        if message_id <= 0 {
+            return Err(TelegramError::InvalidRequest(
+                "message_id must be positive".to_owned(),
+            ));
+        }
+
+        #[derive(Serialize)]
+        struct InlineKeyboardMarkup<'a> {
+            inline_keyboard: &'a [Vec<InlineButton>],
+        }
+
+        #[derive(Serialize)]
+        struct EditMessageReplyMarkupRequest<'a> {
+            chat_id: i64,
+            message_id: i64,
+            reply_markup: InlineKeyboardMarkup<'a>,
+        }
+
+        let empty: &[Vec<InlineButton>] = &[];
+        let body = EditMessageReplyMarkupRequest {
+            chat_id,
+            message_id,
+            reply_markup: InlineKeyboardMarkup {
+                inline_keyboard: empty,
+            },
+        };
+        let result: Value = self
+            .post_json("editMessageReplyMarkup", &body, DEFAULT_REQUEST_TIMEOUT)
+            .await?;
+        match result {
+            Value::Bool(true) => Ok(()),
+            Value::Object(object) => {
+                let edited_id = object.get("message_id").and_then(Value::as_i64);
+                if edited_id.is_some_and(|id| id > 0) {
+                    Ok(())
+                } else {
+                    Err(TelegramError::InvalidResponse(
+                        "editMessageReplyMarkup returned a message without a positive message_id"
+                            .to_owned(),
+                    ))
+                }
+            }
+            _ => Err(TelegramError::InvalidResponse(
+                "editMessageReplyMarkup returned an unexpected result".to_owned(),
+            )),
+        }
     }
 
     /// Answers a callback query, optionally showing a short notification text.
@@ -426,12 +520,16 @@ struct MessageResult {
 }
 
 fn validate_sent_message(result: MessageResult, method: &str) -> Result<(), TelegramError> {
+    validate_sent_message_id(result, method).map(|_| ())
+}
+
+fn validate_sent_message_id(result: MessageResult, method: &str) -> Result<i64, TelegramError> {
     if result.message_id <= 0 {
         return Err(TelegramError::InvalidResponse(format!(
             "{method} returned a non-positive message_id"
         )));
     }
-    Ok(())
+    Ok(result.message_id)
 }
 
 fn validate_parse_mode(parse_mode: &str) -> Result<(), TelegramError> {

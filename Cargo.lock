@@ -403,6 +403,7 @@ version = "0.1.0-alpha.0"
 dependencies = [
  "ghost-link-core",
  "rusqlite",
+ "serde_json",
  "tempfile",
  "thiserror",
 ]

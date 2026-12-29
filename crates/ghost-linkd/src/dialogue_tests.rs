@@ -11,23 +11,34 @@ use ghost_link_core::{
 };
 use ghost_link_opencode::{OpencodeClient, ServerEvent};
 use ghost_link_store::{
-    NewPendingAction, NewQueuedPrompt, PENDING_ACTION_KIND_BUSY_CHOICE, RunRecord, Store,
+    NewPendingAction, NewQueuedPrompt, PENDING_ACTION_KIND_BUSY_CHOICE,
+    PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM, PENDING_ACTION_KIND_PERMISSION_CHOICE,
+    PendingAction, PendingPermission, RunRecord, Store,
 };
 use ghost_link_tg::Url;
 use serde_json::{Value, json};
 
 use crate::dialogue::{
-    BUSY_SESSION_REPLY, CALLBACK_INTERRUPTING_REPLY, CALLBACK_QUEUED_REPLY,
-    CALLBACK_UNAVAILABLE_REPLY, CANCEL_NO_ACTIVE_REPLY, CANCEL_REQUESTED_REPLY, Dialogue,
-    FORMATTED_PARSE_MODE, HELP_REPLY, INTERRUPT_BUTTON_TEXT, NEW_BLOCKED_ACTIVE_RUN_REPLY,
-    NEW_SESSION_FAILED_REPLY, NEW_SESSION_REPLY, ONLY_TEXT_SUPPORTED_REPLY, PROMPT_FAILED_REPLY,
+    BUSY_SESSION_REPLY, CALLBACK_INTERRUPTING_REPLY, CALLBACK_PERMISSION_ALWAYS_ALLOWED_REPLY,
+    CALLBACK_PERMISSION_ALWAYS_CONFIRM_REPLY, CALLBACK_PERMISSION_DENIED_REPLY,
+    CALLBACK_PERMISSION_DOCUMENT_FAILED_REPLY, CALLBACK_PERMISSION_FAILED_REPLY,
+    CALLBACK_PERMISSION_ONCE_ALLOWED_REPLY, CALLBACK_QUEUED_REPLY, CALLBACK_UNAVAILABLE_REPLY,
+    CANCEL_NO_ACTIVE_REPLY, CANCEL_REQUESTED_REPLY, Dialogue, FORMATTED_PARSE_MODE, HELP_REPLY,
+    INTERRUPT_BUTTON_TEXT, NEW_BLOCKED_ACTIVE_RUN_REPLY, NEW_SESSION_FAILED_REPLY,
+    NEW_SESSION_REPLY, ONLY_TEXT_SUPPORTED_REPLY, PERMISSION_ALWAYS_BUTTON_TEXT,
+    PERMISSION_CONFIRM_ALWAYS_BUTTON_TEXT, PERMISSION_CONFIRM_DENY_BUTTON_TEXT,
+    PERMISSION_DENY_BUTTON_TEXT, PERMISSION_EXPIRED_NOTICE, PERMISSION_ONCE_BUTTON_TEXT,
+    PERMISSION_REQUEST_DOCUMENT_CAPTION, PERMISSION_REQUEST_DOCUMENT_FAILED_DENIED_NOTICE,
+    PERMISSION_REQUEST_DOCUMENT_PREFIX, PERMISSION_REQUEST_DOCUMENT_PROMPT,
+    PERMISSION_RULE_DOCUMENT_CAPTION, PERMISSION_RULE_DOCUMENT_FAILED_DENIED_NOTICE,
+    PERMISSION_RULE_DOCUMENT_PREFIX, PERMISSION_RULE_DOCUMENT_PROMPT, PROMPT_FAILED_REPLY,
     PROMPT_SESSION_FAILED_REPLY, QUEUE_BUTTON_TEXT, RESPONSE_DOCUMENT_CAPTION,
     RESPONSE_DOCUMENT_FILENAME, RUN_ABORTED_NOTICE, RUN_ENDED_WITHOUT_FINAL_ANSWER_NOTICE,
     RUN_FAILED_NOTICE, RUN_NO_ANSWER_NOTICE, RunOutcome, START_REPLY, classify_turn, lock_store,
     split_message,
 };
 use crate::format::{DOCUMENT_THRESHOLD_UTF16_UNITS, TELEGRAM_SAFE_MESSAGE_UTF16_UNITS, utf16_len};
-use crate::test_support::{MockOpencode, MockTelegram, success_messages_for_prompt};
+use crate::test_support::{MockOpencode, MockTelegram, success_messages_for_prompt, wait_for};
 
 const OWNER_ID: u64 = 123_456_789;
 const CHAT_ID: i64 = 123_456_789;
@@ -45,6 +56,10 @@ struct DialogueRig {
 
 impl DialogueRig {
     async fn new() -> Self {
+        Self::with_ttl(300).await
+    }
+
+    async fn with_ttl(ttl_secs: u64) -> Self {
         let telegram = MockTelegram::start().await;
         let opencode = MockOpencode::start().await;
         let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
@@ -53,7 +68,7 @@ impl DialogueRig {
             Arc::new(opencode.client()),
             Arc::clone(&store),
             PathBuf::from(PROJECT_DIR),
-            300,
+            ttl_secs,
         ));
         Self {
             telegram,
@@ -480,6 +495,8 @@ fn pending_for(
         from_id,
         session_id: Some(session_id.to_owned()),
         prompt_text: prompt_text.to_owned(),
+        message_id: None,
+        permission: None,
         created_at: now,
         expires_at,
     }
@@ -2070,4 +2087,1379 @@ async fn queued_prompt_final_answer_is_formatted_html() {
     assert_eq!(sent[1]["text"], json!("<b>queued answer</b>"));
     assert_eq!(rig.run(2).status, RunStatus::Done);
     assert!(rig.active_runs().is_empty());
+}
+
+fn permission_asked_event(
+    request_id: &str,
+    session_id: &str,
+    action: &str,
+    resources: &[&str],
+    save: &[&str],
+) -> ServerEvent {
+    serde_json::from_value(json!({
+        "id": "evt_perm_asked",
+        "type": "permission.asked",
+        "location": { "directory": PROJECT_DIR },
+        "data": {
+            "id": request_id,
+            "sessionID": session_id,
+            "action": action,
+            "resources": resources,
+            "save": save
+        }
+    }))
+    .expect("parse permission.asked event")
+}
+
+fn permission_replied_event(session_id: &str, request_id: &str, reply: &str) -> ServerEvent {
+    serde_json::from_value(json!({
+        "id": "evt_perm_replied",
+        "type": "permission.replied",
+        "data": {
+            "sessionID": session_id,
+            "requestID": request_id,
+            "reply": reply
+        }
+    }))
+    .expect("parse permission.replied event")
+}
+
+fn button_data(keyboard: &Value, text: &str) -> String {
+    keyboard["inline_keyboard"]
+        .as_array()
+        .expect("inline keyboard rows")
+        .iter()
+        .flat_map(|row| row.as_array().expect("inline keyboard row"))
+        .find(|button| button["text"].as_str() == Some(text))
+        .unwrap_or_else(|| panic!("button {text:?} not found in {keyboard}"))["callback_data"]
+        .as_str()
+        .expect("callback data")
+        .to_owned()
+}
+
+fn permission_pending(rig: &DialogueRig, key: &str) -> PendingAction {
+    lock_store(&rig.store)
+        .get_pending_action(key)
+        .expect("get pending action")
+        .expect("pending action exists")
+}
+
+async fn assert_edit_removed_keyboard(rig: &DialogueRig, chat_id: i64, message_id: i64) {
+    let edits = rig.telegram.edit_markup_requests();
+    assert!(
+        edits.iter().any(|edit| {
+            edit["chat_id"] == json!(chat_id)
+                && edit["message_id"] == json!(message_id)
+                && edit["reply_markup"] == json!({ "inline_keyboard": [] })
+        }),
+        "missing keyboard removal for message {message_id}: {edits:?}"
+    );
+}
+
+#[tokio::test]
+async fn permission_asked_renders_full_escaped_request_buttons_and_pending_action() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let event: ServerEvent = serde_json::from_value(json!({
+        "id": "evt_perm_1",
+        "type": "permission.asked",
+        "location": { "directory": PROJECT_DIR },
+        "data": {
+            "id": "per_1",
+            "sessionID": session_id,
+            "action": "shell",
+            "resources": ["printf '<b>&%s</b>'"],
+            "save": ["printf *"],
+            "metadata": { "description": "run <tag> & inspect" }
+        }
+    }))
+    .expect("parse event");
+    rig.dialogue
+        .handle_server_event(&event)
+        .await
+        .expect("handle permission.asked");
+
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 1);
+    assert_eq!(keyboards[0]["parse_mode"], json!("HTML"));
+    let text = keyboards[0]["text"].as_str().expect("permission text");
+    assert!(text.contains("Action: <code>shell</code>"), "{text}");
+    assert!(
+        text.contains(&format!("Working directory: <code>{PROJECT_DIR}</code>")),
+        "{text}"
+    );
+    assert!(
+        text.contains("Command:\n<pre>printf '&lt;b&gt;&amp;%s&lt;/b&gt;'</pre>"),
+        "{text}"
+    );
+    assert!(text.contains("Always allow: shell printf *"), "{text}");
+    assert!(text.contains("Details:"), "{text}");
+    assert!(
+        text.contains("run &lt;tag&gt; &amp; inspect"),
+        "metadata must be HTML-escaped: {text}"
+    );
+    assert!(
+        !text.contains("<b>&"),
+        "raw command HTML must be escaped: {text}"
+    );
+    assert!(!text.contains("run <tag>"), "{text}");
+
+    let keyboard = &keyboards[0]["reply_markup"];
+    let once = button_data(keyboard, PERMISSION_ONCE_BUTTON_TEXT);
+    let always = button_data(keyboard, PERMISSION_ALWAYS_BUTTON_TEXT);
+    let deny = button_data(keyboard, PERMISSION_DENY_BUTTON_TEXT);
+    assert!(once.starts_with("po:"));
+    assert!(always.starts_with("pa:"));
+    assert!(deny.starts_with("pd:"));
+    let key = once.strip_prefix("po:").expect("once key");
+    assert_eq!(always.strip_prefix("pa:"), Some(key));
+    assert_eq!(deny.strip_prefix("pd:"), Some(key));
+    assert_eq!(key.len(), 32);
+
+    let pending = permission_pending(&rig, key);
+    assert_eq!(pending.kind, PENDING_ACTION_KIND_PERMISSION_CHOICE);
+    assert_eq!(pending.chat_id, CHAT_ID);
+    assert_eq!(pending.from_id, OWNER_ID);
+    assert_eq!(pending.session_id.as_deref(), Some(session_id.as_str()));
+    assert_eq!(pending.prompt_text, "");
+    assert!(pending.message_id.is_some_and(|id| id > 0));
+    assert_eq!(pending.expires_at - pending.created_at, 300);
+    assert_eq!(pending.consumed_at, None);
+    let permission = pending.permission.as_ref().expect("permission context");
+    assert_eq!(permission.request_id, "per_1");
+    assert_eq!(permission.action, "shell");
+    assert_eq!(permission.resources, ["printf '<b>&%s</b>'"]);
+    assert_eq!(permission.save, ["printf *"]);
+    let debug = format!("{pending:?}");
+    assert!(debug.contains("[REDACTED]"), "{debug}");
+    assert!(!debug.contains(key), "{debug}");
+    assert!(!debug.contains("<b>&%s"), "{debug}");
+    assert!(!debug.contains("printf *"), "{debug}");
+
+    // Duplicate delivery of the same permission request does not duplicate UI.
+    rig.dialogue
+        .handle_server_event(&event)
+        .await
+        .expect("duplicate event ignored");
+    assert_eq!(rig.telegram.keyboard_messages().len(), 1);
+    assert_eq!(
+        lock_store(&rig.store)
+            .list_unconsumed_permission_actions()
+            .expect("list pending")
+            .len(),
+        1
+    );
+
+    // Unknown sessions and malformed payloads are ignored safely.
+    let unknown = permission_asked_event("per_unknown", "ses_missing", "shell", &["ls"], &["ls *"]);
+    rig.dialogue
+        .handle_server_event(&unknown)
+        .await
+        .expect("unknown session ignored");
+    let malformed: ServerEvent = serde_json::from_value(json!({
+        "id": "evt_bad",
+        "type": "permission.asked",
+        "data": { "unexpected": "sensitive payload" }
+    }))
+    .expect("parse malformed event");
+    rig.dialogue
+        .handle_server_event(&malformed)
+        .await
+        .expect("malformed event ignored");
+    let form: ServerEvent = serde_json::from_value(json!({
+        "id": "evt_form",
+        "type": "form.created",
+        "data": { "form": { "id": "frm_1", "sessionID": session_id, "title": "secret question" } }
+    }))
+    .expect("parse form event");
+    rig.dialogue
+        .handle_server_event(&form)
+        .await
+        .expect("form event ignored for Phase 3.1");
+    assert_eq!(rig.telegram.keyboard_messages().len(), 1);
+    assert_eq!(
+        lock_store(&rig.store)
+            .list_unconsumed_permission_actions()
+            .expect("list pending")
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn permission_once_callback_allows_once_removes_keyboard_and_rejects_double_or_unauthorized()
+{
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let event = permission_asked_event(
+        "per_once",
+        &session_id,
+        "shell",
+        &["printf 'spike-permission-ok\\n'"],
+        &["printf *"],
+    );
+    rig.dialogue
+        .handle_server_event(&event)
+        .await
+        .expect("asked");
+    let keyboard = rig
+        .telegram
+        .last_reply_markup()
+        .expect("permission keyboard");
+    let once_data = button_data(&keyboard, PERMISSION_ONCE_BUTTON_TEXT);
+    let key = once_data.strip_prefix("po:").expect("po prefix").to_owned();
+    let pending = permission_pending(&rig, &key);
+    let message_id = pending.message_id.expect("stored message id");
+
+    // Wrong prefix never consumes the permission action.
+    let wrong_prefix = accepted_callback(CallbackAction::Queue, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&wrong_prefix)
+        .await
+        .expect("wrong prefix callback");
+    assert!(rig.opencode.permission_reply_requests().is_empty());
+    assert_eq!(permission_pending(&rig, &key).consumed_at, None);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+
+    // Wrong user and wrong chat are rejected without consuming or calling OpenCode.
+    for (from_id, chat_id) in [(OTHER_CHAT_ID as u64, CHAT_ID), (OWNER_ID, OTHER_CHAT_ID)] {
+        let callback = accepted_callback(CallbackAction::PermissionOnce, &key, from_id, chat_id);
+        rig.dialogue
+            .handle_callback(&callback)
+            .await
+            .expect("unauthorized callback");
+        assert!(rig.opencode.permission_reply_requests().is_empty());
+        assert_eq!(permission_pending(&rig, &key).consumed_at, None);
+        assert_eq!(
+            rig.telegram
+                .answer_callback_requests()
+                .last()
+                .expect("answer")["text"],
+            json!(CALLBACK_UNAVAILABLE_REPLY)
+        );
+    }
+    assert!(rig.telegram.edit_markup_requests().is_empty());
+
+    let callback = accepted_callback(CallbackAction::PermissionOnce, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&callback)
+        .await
+        .expect("once callback");
+    let replies = rig.opencode.permission_reply_requests();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].path(),
+        format!("/api/session/{session_id}/permission/per_once/reply")
+    );
+    assert_eq!(replies[0].json(), json!({ "decision": "once" }));
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_PERMISSION_ONCE_ALLOWED_REPLY)
+    );
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_id).await;
+    assert!(permission_pending(&rig, &key).consumed_at.is_some());
+
+    // Double click never sends a second decision or another keyboard edit.
+    let edits_before = rig.telegram.edit_markup_requests().len();
+    rig.dialogue
+        .handle_callback(&callback)
+        .await
+        .expect("double click");
+    assert_eq!(rig.opencode.permission_reply_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+    assert_eq!(rig.telegram.edit_markup_requests().len(), edits_before);
+}
+
+#[tokio::test]
+async fn permission_deny_rejects_clears_siblings_keyboards_and_cleans_best_effort() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    for (request_id, command, save) in [
+        ("per_deny_a", "printf 'spike-two-a\\n'", "printf *"),
+        ("per_deny_b", "printf 'spike-two-b\\n'", "printf *"),
+    ] {
+        let event = permission_asked_event(request_id, &session_id, "shell", &[command], &[save]);
+        rig.dialogue
+            .handle_server_event(&event)
+            .await
+            .expect("asked");
+    }
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 2);
+    let key_a = button_data(&keyboards[0]["reply_markup"], PERMISSION_DENY_BUTTON_TEXT)
+        .strip_prefix("pd:")
+        .expect("pd prefix")
+        .to_owned();
+    let key_b = button_data(&keyboards[1]["reply_markup"], PERMISSION_ONCE_BUTTON_TEXT)
+        .strip_prefix("po:")
+        .expect("po prefix")
+        .to_owned();
+    let message_a = permission_pending(&rig, &key_a).message_id.expect("msg a");
+    let message_b = permission_pending(&rig, &key_b).message_id.expect("msg b");
+
+    // Keyboard removal failure is best-effort and never blocks the decision.
+    rig.telegram
+        .fail_next_edit(400, "Bad Request: message to edit not found");
+    let deny = accepted_callback(CallbackAction::PermissionDeny, &key_a, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&deny)
+        .await
+        .expect("deny callback");
+
+    let replies = rig.opencode.permission_reply_requests();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].path(),
+        format!("/api/session/{session_id}/permission/per_deny_a/reply")
+    );
+    assert_eq!(replies[0].json(), json!({ "decision": "reject" }));
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_PERMISSION_DENIED_REPLY)
+    );
+    assert!(permission_pending(&rig, &key_a).consumed_at.is_some());
+    assert!(permission_pending(&rig, &key_b).consumed_at.is_some());
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_a).await;
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_b).await;
+
+    // Sibling callbacks are locally invalidated and never reach OpenCode.
+    let sibling_callback =
+        accepted_callback(CallbackAction::PermissionOnce, &key_b, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&sibling_callback)
+        .await
+        .expect("sibling callback");
+    assert_eq!(rig.opencode.permission_reply_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn permission_always_preview_shows_exact_rule_and_confirm_saves_always() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    for (request_id, command) in [
+        ("per_always_a", "ls -la"),
+        ("per_always_b", "cat README.md"),
+    ] {
+        let event = permission_asked_event(
+            request_id,
+            &session_id,
+            "shell",
+            &[command],
+            &["ls *", "ls -la"],
+        );
+        rig.dialogue
+            .handle_server_event(&event)
+            .await
+            .expect("asked");
+    }
+    let initial_keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(initial_keyboards.len(), 2);
+    let always_data = button_data(
+        &initial_keyboards[0]["reply_markup"],
+        PERMISSION_ALWAYS_BUTTON_TEXT,
+    );
+    let original_key = always_data
+        .strip_prefix("pa:")
+        .expect("pa prefix")
+        .to_owned();
+    let original_message = permission_pending(&rig, &original_key)
+        .message_id
+        .expect("message id");
+    let sibling_key = button_data(
+        &initial_keyboards[1]["reply_markup"],
+        PERMISSION_ONCE_BUTTON_TEXT,
+    )
+    .strip_prefix("po:")
+    .expect("po prefix")
+    .to_owned();
+
+    let always = accepted_callback(
+        CallbackAction::PermissionAlways,
+        &original_key,
+        OWNER_ID,
+        CHAT_ID,
+    );
+    rig.dialogue
+        .handle_callback(&always)
+        .await
+        .expect("always preview");
+    assert!(
+        rig.opencode.permission_reply_requests().is_empty(),
+        "Always must not decide before confirmation"
+    );
+    assert!(
+        permission_pending(&rig, &original_key)
+            .consumed_at
+            .is_some()
+    );
+    assert_eq!(permission_pending(&rig, &sibling_key).consumed_at, None);
+    assert_edit_removed_keyboard(&rig, CHAT_ID, original_message).await;
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_PERMISSION_ALWAYS_CONFIRM_REPLY)
+    );
+
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 3);
+    let confirm_message = &keyboards[2];
+    assert_eq!(confirm_message["parse_mode"], json!("HTML"));
+    let confirm_text = confirm_message["text"].as_str().expect("confirm text");
+    assert!(
+        confirm_text.contains("Always allow: shell ls *"),
+        "{confirm_text}"
+    );
+    assert!(
+        confirm_text.contains("Always allow: shell ls -la"),
+        "{confirm_text}"
+    );
+    let confirm_key = button_data(
+        &confirm_message["reply_markup"],
+        PERMISSION_CONFIRM_ALWAYS_BUTTON_TEXT,
+    )
+    .strip_prefix("ya:")
+    .expect("ya prefix")
+    .to_owned();
+    let confirm_deny = button_data(
+        &confirm_message["reply_markup"],
+        PERMISSION_CONFIRM_DENY_BUTTON_TEXT,
+    );
+    assert_eq!(confirm_deny, format!("yn:{confirm_key}"));
+    assert_ne!(confirm_key, original_key);
+    let confirm_pending = permission_pending(&rig, &confirm_key);
+    assert_eq!(
+        confirm_pending.kind,
+        PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM
+    );
+    assert_eq!(
+        confirm_pending
+            .permission
+            .as_ref()
+            .expect("permission")
+            .request_id,
+        "per_always_a"
+    );
+    assert!(confirm_pending.message_id.is_some());
+    assert_eq!(confirm_pending.expires_at - confirm_pending.created_at, 300);
+
+    // Clicking an original key after consumption is rejected.
+    let reuse_original = accepted_callback(
+        CallbackAction::PermissionOnce,
+        &original_key,
+        OWNER_ID,
+        CHAT_ID,
+    );
+    rig.dialogue
+        .handle_callback(&reuse_original)
+        .await
+        .expect("reused original");
+    assert!(rig.opencode.permission_reply_requests().is_empty());
+
+    let confirm = accepted_callback(
+        CallbackAction::PermissionAlwaysConfirm,
+        &confirm_key,
+        OWNER_ID,
+        CHAT_ID,
+    );
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm always");
+    let replies = rig.opencode.permission_reply_requests();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].path(),
+        format!("/api/session/{session_id}/permission/per_always_a/reply")
+    );
+    assert_eq!(replies[0].json(), json!({ "decision": "always" }));
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_PERMISSION_ALWAYS_ALLOWED_REPLY)
+    );
+    assert_edit_removed_keyboard(
+        &rig,
+        CHAT_ID,
+        confirm_pending.message_id.expect("confirm message id"),
+    )
+    .await;
+    assert!(permission_pending(&rig, &confirm_key).consumed_at.is_some());
+    assert_eq!(
+        permission_pending(&rig, &sibling_key).consumed_at,
+        None,
+        "Always confirmation must not clear unrelated sibling requests"
+    );
+
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("double confirm");
+    assert_eq!(rig.opencode.permission_reply_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn permission_always_confirm_deny_rejects_and_clears_siblings() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    for request_id in ["per_always_deny_a", "per_always_deny_b"] {
+        let event = permission_asked_event(
+            request_id,
+            &session_id,
+            "edit",
+            &["src/main.rs"],
+            &["src/*"],
+        );
+        rig.dialogue
+            .handle_server_event(&event)
+            .await
+            .expect("asked");
+    }
+    let keyboards = rig.telegram.keyboard_messages();
+    let key_a = button_data(&keyboards[0]["reply_markup"], PERMISSION_ALWAYS_BUTTON_TEXT)
+        .strip_prefix("pa:")
+        .expect("pa")
+        .to_owned();
+    let key_b = button_data(&keyboards[1]["reply_markup"], PERMISSION_ONCE_BUTTON_TEXT)
+        .strip_prefix("po:")
+        .expect("po")
+        .to_owned();
+    let message_b = permission_pending(&rig, &key_b).message_id.expect("msg b");
+
+    let always = accepted_callback(CallbackAction::PermissionAlways, &key_a, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&always)
+        .await
+        .expect("always preview");
+    let confirm_keyboard = rig.telegram.last_reply_markup().expect("confirm keyboard");
+    let confirm_key = button_data(&confirm_keyboard, PERMISSION_CONFIRM_ALWAYS_BUTTON_TEXT)
+        .strip_prefix("ya:")
+        .expect("ya")
+        .to_owned();
+    let confirm_message = permission_pending(&rig, &confirm_key)
+        .message_id
+        .expect("confirm message");
+    let confirm_deny = accepted_callback(
+        CallbackAction::PermissionAlwaysDeny,
+        &confirm_key,
+        OWNER_ID,
+        CHAT_ID,
+    );
+    rig.dialogue
+        .handle_callback(&confirm_deny)
+        .await
+        .expect("confirm deny");
+
+    let replies = rig.opencode.permission_reply_requests();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].path(),
+        format!("/api/session/{session_id}/permission/per_always_deny_a/reply")
+    );
+    assert_eq!(replies[0].json(), json!({ "decision": "reject" }));
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_PERMISSION_DENIED_REPLY)
+    );
+    assert!(permission_pending(&rig, &confirm_key).consumed_at.is_some());
+    assert!(permission_pending(&rig, &key_b).consumed_at.is_some());
+    assert_edit_removed_keyboard(&rig, CHAT_ID, confirm_message).await;
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_b).await;
+
+    let sibling = accepted_callback(CallbackAction::PermissionOnce, &key_b, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&sibling)
+        .await
+        .expect("sibling");
+    assert_eq!(rig.opencode.permission_reply_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn permission_reply_failure_is_reported_without_retry_and_keyboard_is_removed() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let event = permission_asked_event(
+        "per_fail",
+        &session_id,
+        "shell",
+        &["touch file"],
+        &["touch *"],
+    );
+    rig.dialogue
+        .handle_server_event(&event)
+        .await
+        .expect("asked");
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let key = button_data(&keyboard, PERMISSION_ONCE_BUTTON_TEXT)
+        .strip_prefix("po:")
+        .expect("po")
+        .to_owned();
+    let message_id = permission_pending(&rig, &key).message_id.expect("msg");
+    rig.opencode.fail_permission_reply(500);
+
+    let callback = accepted_callback(CallbackAction::PermissionOnce, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&callback)
+        .await
+        .expect("failed permission reply");
+    assert_eq!(rig.opencode.permission_reply_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_PERMISSION_FAILED_REPLY)
+    );
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_id).await;
+    assert!(permission_pending(&rig, &key).consumed_at.is_some());
+
+    rig.dialogue
+        .handle_callback(&callback)
+        .await
+        .expect("double click after failure");
+    assert_eq!(rig.opencode.permission_reply_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn permission_replied_once_event_clears_matching_action_without_backend_call() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let event_a = permission_asked_event("per_reply_a", &session_id, "shell", &["ls"], &["ls *"]);
+    let event_b = permission_asked_event("per_reply_b", &session_id, "shell", &["pwd"], &["pwd"]);
+    rig.dialogue
+        .handle_server_event(&event_a)
+        .await
+        .expect("asked a");
+    rig.dialogue
+        .handle_server_event(&event_b)
+        .await
+        .expect("asked b");
+    let keyboards = rig.telegram.keyboard_messages();
+    let key_a = button_data(&keyboards[0]["reply_markup"], PERMISSION_ONCE_BUTTON_TEXT)
+        .strip_prefix("po:")
+        .expect("po")
+        .to_owned();
+    let key_b = button_data(&keyboards[1]["reply_markup"], PERMISSION_ONCE_BUTTON_TEXT)
+        .strip_prefix("po:")
+        .expect("po")
+        .to_owned();
+    let message_a = permission_pending(&rig, &key_a).message_id.expect("msg a");
+
+    let replied = permission_replied_event(&session_id, "per_reply_a", "once");
+    rig.dialogue
+        .handle_server_event(&replied)
+        .await
+        .expect("permission.replied once");
+    assert!(rig.opencode.permission_reply_requests().is_empty());
+    assert!(permission_pending(&rig, &key_a).consumed_at.is_some());
+    assert_eq!(permission_pending(&rig, &key_b).consumed_at, None);
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_a).await;
+
+    let callback_a = accepted_callback(CallbackAction::PermissionOnce, &key_a, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&callback_a)
+        .await
+        .expect("stale callback");
+    assert!(rig.opencode.permission_reply_requests().is_empty());
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn permission_replied_reject_event_clears_session_siblings() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let event_a = permission_asked_event("per_reject_a", &session_id, "shell", &["ls"], &["ls *"]);
+    let event_b = permission_asked_event("per_reject_b", &session_id, "shell", &["pwd"], &["pwd"]);
+    rig.dialogue
+        .handle_server_event(&event_a)
+        .await
+        .expect("asked a");
+    rig.dialogue
+        .handle_server_event(&event_b)
+        .await
+        .expect("asked b");
+    let keyboards = rig.telegram.keyboard_messages();
+    let key_a = button_data(&keyboards[0]["reply_markup"], PERMISSION_ONCE_BUTTON_TEXT)
+        .strip_prefix("po:")
+        .expect("po")
+        .to_owned();
+    let key_b = button_data(&keyboards[1]["reply_markup"], PERMISSION_ONCE_BUTTON_TEXT)
+        .strip_prefix("po:")
+        .expect("po")
+        .to_owned();
+    let message_a = permission_pending(&rig, &key_a).message_id.expect("msg a");
+    let message_b = permission_pending(&rig, &key_b).message_id.expect("msg b");
+
+    let replied = permission_replied_event(&session_id, "per_reject_a", "reject");
+    rig.dialogue
+        .handle_server_event(&replied)
+        .await
+        .expect("permission.replied reject");
+    assert!(rig.opencode.permission_reply_requests().is_empty());
+    assert!(permission_pending(&rig, &key_a).consumed_at.is_some());
+    assert!(permission_pending(&rig, &key_b).consumed_at.is_some());
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_a).await;
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_b).await;
+
+    let callback_b = accepted_callback(CallbackAction::PermissionOnce, &key_b, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&callback_b)
+        .await
+        .expect("stale sibling");
+    assert!(rig.opencode.permission_reply_requests().is_empty());
+}
+
+#[tokio::test]
+async fn permission_expiry_auto_denies_once_and_clears_siblings_and_keyboards() {
+    let rig = DialogueRig::with_ttl(1).await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let event_a = permission_asked_event("per_exp_a", &session_id, "shell", &["ls"], &["ls *"]);
+    let event_b = permission_asked_event("per_exp_b", &session_id, "shell", &["pwd"], &["pwd"]);
+    rig.dialogue
+        .handle_server_event(&event_a)
+        .await
+        .expect("asked a");
+    rig.dialogue
+        .handle_server_event(&event_b)
+        .await
+        .expect("asked b");
+    let keyboards = rig.telegram.keyboard_messages();
+    let key_a = button_data(&keyboards[0]["reply_markup"], PERMISSION_ONCE_BUTTON_TEXT)
+        .strip_prefix("po:")
+        .expect("po")
+        .to_owned();
+    let key_b = button_data(&keyboards[1]["reply_markup"], PERMISSION_ONCE_BUTTON_TEXT)
+        .strip_prefix("po:")
+        .expect("po")
+        .to_owned();
+    let message_a = permission_pending(&rig, &key_a).message_id.expect("msg a");
+    let message_b = permission_pending(&rig, &key_b).message_id.expect("msg b");
+
+    wait_for(Duration::from_secs(4), || {
+        rig.opencode.permission_reply_requests().len() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let replies = rig.opencode.permission_reply_requests();
+    assert_eq!(replies.len(), 1, "expiry must reject exactly once");
+    assert_eq!(replies[0].json(), json!({ "decision": "reject" }));
+    assert!(permission_pending(&rig, &key_a).consumed_at.is_some());
+    assert!(permission_pending(&rig, &key_b).consumed_at.is_some());
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_a).await;
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_b).await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == PERMISSION_EXPIRED_NOTICE),
+        "expired notice missing: {:?}",
+        rig.telegram.sent_texts()
+    );
+
+    // Clicking after expiry (or after sibling invalidation) sends no second decision.
+    let leftover = button_data(&keyboards[0]["reply_markup"], PERMISSION_ONCE_BUTTON_TEXT)
+        .strip_prefix("po:")
+        .expect("po")
+        .to_owned();
+    let callback = accepted_callback(CallbackAction::PermissionOnce, &leftover, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&callback)
+        .await
+        .expect("post-expiry callback");
+    assert_eq!(rig.opencode.permission_reply_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn always_confirmation_expiry_rejects_the_pending_request_once() {
+    let rig = DialogueRig::with_ttl(1).await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let event = permission_asked_event("per_always_exp", &session_id, "shell", &["ls"], &["ls *"]);
+    rig.dialogue
+        .handle_server_event(&event)
+        .await
+        .expect("asked");
+    let initial_keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let initial_key = button_data(&initial_keyboard, PERMISSION_ALWAYS_BUTTON_TEXT)
+        .strip_prefix("pa:")
+        .expect("pa")
+        .to_owned();
+    let always = accepted_callback(
+        CallbackAction::PermissionAlways,
+        &initial_key,
+        OWNER_ID,
+        CHAT_ID,
+    );
+    rig.dialogue
+        .handle_callback(&always)
+        .await
+        .expect("always preview");
+    let confirm_keyboard = rig.telegram.last_reply_markup().expect("confirm keyboard");
+    let confirm_key = button_data(&confirm_keyboard, PERMISSION_CONFIRM_ALWAYS_BUTTON_TEXT)
+        .strip_prefix("ya:")
+        .expect("ya")
+        .to_owned();
+    let confirm_message = permission_pending(&rig, &confirm_key)
+        .message_id
+        .expect("confirm message");
+    assert!(rig.opencode.permission_reply_requests().is_empty());
+
+    wait_for(Duration::from_secs(4), || {
+        rig.opencode.permission_reply_requests().len() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let replies = rig.opencode.permission_reply_requests();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].path(),
+        format!("/api/session/{session_id}/permission/per_always_exp/reply")
+    );
+    assert_eq!(replies[0].json(), json!({ "decision": "reject" }));
+    assert!(permission_pending(&rig, &confirm_key).consumed_at.is_some());
+    assert_edit_removed_keyboard(&rig, CHAT_ID, confirm_message).await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == PERMISSION_EXPIRED_NOTICE)
+    );
+
+    let confirm = accepted_callback(
+        CallbackAction::PermissionAlwaysConfirm,
+        &confirm_key,
+        OWNER_ID,
+        CHAT_ID,
+    );
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("late confirm");
+    assert_eq!(rig.opencode.permission_reply_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn long_permission_request_is_delivered_as_document_before_buttons() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let long_command = format!("echo START-MARKER {} END-MARKER", "x".repeat(4_000));
+    let event = permission_asked_event(
+        "per_long",
+        &session_id,
+        "shell",
+        &[long_command.as_str()],
+        &["echo *"],
+    );
+    rig.dialogue
+        .handle_server_event(&event)
+        .await
+        .expect("long permission asked");
+
+    let documents = rig.telegram.sent_documents();
+    assert_eq!(documents.len(), 1);
+    assert_eq!(documents[0].chat_id, CHAT_ID);
+    assert!(
+        documents[0]
+            .filename
+            .starts_with(PERMISSION_REQUEST_DOCUMENT_PREFIX)
+    );
+    assert!(documents[0].filename.ends_with(".txt"));
+    assert_eq!(
+        documents[0].caption.as_deref(),
+        Some(PERMISSION_REQUEST_DOCUMENT_CAPTION)
+    );
+    let document_text = String::from_utf8(documents[0].bytes.clone()).expect("UTF-8 document");
+    assert!(
+        document_text.contains(&long_command),
+        "full command missing"
+    );
+    assert!(document_text.contains("START-MARKER"));
+    assert!(document_text.contains("END-MARKER"));
+
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 1);
+    assert_eq!(
+        keyboards[0]["text"],
+        json!(PERMISSION_REQUEST_DOCUMENT_PROMPT)
+    );
+    assert_eq!(keyboards[0]["parse_mode"], json!("HTML"));
+    let key = button_data(&keyboards[0]["reply_markup"], PERMISSION_ONCE_BUTTON_TEXT)
+        .strip_prefix("po:")
+        .expect("po")
+        .to_owned();
+    assert!(permission_pending(&rig, &key).message_id.is_some());
+
+    // Document must be requested before the button message.
+    let requests = rig.telegram.requests();
+    let document_index = requests
+        .iter()
+        .position(|request| request.path() == "/bottest-token/sendDocument")
+        .expect("document request");
+    let keyboard_index = requests
+        .iter()
+        .position(|request| {
+            request.path() == "/bottest-token/sendMessage"
+                && request.json().get("reply_markup").is_some()
+        })
+        .expect("keyboard request");
+    assert!(document_index < keyboard_index);
+
+    let callback = accepted_callback(CallbackAction::PermissionOnce, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&callback)
+        .await
+        .expect("once after document");
+    let replies = rig.opencode.permission_reply_requests();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].json(), json!({ "decision": "once" }));
+}
+
+#[tokio::test]
+async fn long_permission_request_upload_failure_denies_without_showing_buttons() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.telegram.fail_next_document(500, "upload failed");
+    let long_command = format!("echo UNSEEN {}", "y".repeat(4_000));
+    let event = permission_asked_event(
+        "per_long_fail",
+        &session_id,
+        "shell",
+        &[long_command.as_str()],
+        &["echo *"],
+    );
+    rig.dialogue
+        .handle_server_event(&event)
+        .await
+        .expect("failed document delivery handled");
+
+    assert!(
+        rig.telegram.keyboard_messages().is_empty(),
+        "approval buttons must not appear when full content was not delivered"
+    );
+    let replies = rig.opencode.permission_reply_requests();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].path(),
+        format!("/api/session/{session_id}/permission/per_long_fail/reply")
+    );
+    assert_eq!(replies[0].json(), json!({ "decision": "reject" }));
+    assert!(
+        lock_store(&rig.store)
+            .list_unconsumed_permission_actions()
+            .expect("list")
+            .is_empty()
+    );
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == PERMISSION_REQUEST_DOCUMENT_FAILED_DENIED_NOTICE)
+    );
+}
+
+#[tokio::test]
+async fn long_always_rule_is_delivered_as_document_before_confirm_buttons() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let long_pattern = format!("echo CONFIRM-MARKER {}", "z".repeat(4_000));
+    let event = permission_asked_event(
+        "per_long_rule",
+        &session_id,
+        "shell",
+        &["echo test"],
+        &[long_pattern.as_str()],
+    );
+    rig.dialogue
+        .handle_server_event(&event)
+        .await
+        .expect("asked");
+    let initial_keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let initial_key = button_data(&initial_keyboard, PERMISSION_ALWAYS_BUTTON_TEXT)
+        .strip_prefix("pa:")
+        .expect("pa")
+        .to_owned();
+    let always = accepted_callback(
+        CallbackAction::PermissionAlways,
+        &initial_key,
+        OWNER_ID,
+        CHAT_ID,
+    );
+    rig.dialogue
+        .handle_callback(&always)
+        .await
+        .expect("always preview");
+    assert!(rig.opencode.permission_reply_requests().is_empty());
+
+    let documents = rig.telegram.sent_documents();
+    assert_eq!(
+        documents.len(),
+        2,
+        "expected the long request document and the long rule document"
+    );
+    assert!(
+        documents[0]
+            .filename
+            .starts_with(PERMISSION_REQUEST_DOCUMENT_PREFIX)
+    );
+    assert!(
+        documents[1]
+            .filename
+            .starts_with(PERMISSION_RULE_DOCUMENT_PREFIX)
+    );
+    assert!(documents[1].filename.ends_with(".txt"));
+    assert_eq!(
+        documents[1].caption.as_deref(),
+        Some(PERMISSION_RULE_DOCUMENT_CAPTION)
+    );
+    let document_text = String::from_utf8(documents[1].bytes.clone()).expect("UTF-8 document");
+    assert!(
+        document_text.contains(&long_pattern),
+        "full Always rule missing from document"
+    );
+    assert!(document_text.contains("CONFIRM-MARKER"));
+
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 2);
+    assert_eq!(keyboards[1]["text"], json!(PERMISSION_RULE_DOCUMENT_PROMPT));
+    let confirm_key = button_data(
+        &keyboards[1]["reply_markup"],
+        PERMISSION_CONFIRM_ALWAYS_BUTTON_TEXT,
+    )
+    .strip_prefix("ya:")
+    .expect("ya")
+    .to_owned();
+    let confirm_pending = permission_pending(&rig, &confirm_key);
+    assert_eq!(
+        confirm_pending.kind,
+        PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM
+    );
+    assert!(confirm_pending.message_id.is_some());
+
+    let requests = rig.telegram.requests();
+    let rule_document_index = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, request)| request.path() == "/bottest-token/sendDocument")
+        .nth(1)
+        .map(|(index, _)| index)
+        .expect("rule document request");
+    let confirm_keyboard_index = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, request)| {
+            request.path() == "/bottest-token/sendMessage"
+                && request.json().get("reply_markup").is_some()
+        })
+        .nth(1)
+        .map(|(index, _)| index)
+        .expect("confirm keyboard request");
+    assert!(rule_document_index < confirm_keyboard_index);
+
+    let confirm = accepted_callback(
+        CallbackAction::PermissionAlwaysConfirm,
+        &confirm_key,
+        OWNER_ID,
+        CHAT_ID,
+    );
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm always");
+    let replies = rig.opencode.permission_reply_requests();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].json(), json!({ "decision": "always" }));
+}
+
+#[tokio::test]
+async fn long_always_rule_upload_failure_denies_and_clears_siblings() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let long_pattern = format!("echo UNSEEN-RULE {}", "q".repeat(4_000));
+    let event_a = permission_asked_event(
+        "per_long_rule_fail_a",
+        &session_id,
+        "shell",
+        &["echo test"],
+        &[long_pattern.as_str()],
+    );
+    let event_b = permission_asked_event(
+        "per_long_rule_fail_b",
+        &session_id,
+        "shell",
+        &["ls"],
+        &["ls *"],
+    );
+    rig.dialogue
+        .handle_server_event(&event_a)
+        .await
+        .expect("asked a");
+    rig.dialogue
+        .handle_server_event(&event_b)
+        .await
+        .expect("asked b");
+    let keyboards = rig.telegram.keyboard_messages();
+    let key_a = button_data(&keyboards[0]["reply_markup"], PERMISSION_ALWAYS_BUTTON_TEXT)
+        .strip_prefix("pa:")
+        .expect("pa")
+        .to_owned();
+    let key_b = button_data(&keyboards[1]["reply_markup"], PERMISSION_ONCE_BUTTON_TEXT)
+        .strip_prefix("po:")
+        .expect("po")
+        .to_owned();
+    let message_b = permission_pending(&rig, &key_b).message_id.expect("msg b");
+    rig.telegram.fail_next_document(500, "upload failed");
+
+    let always = accepted_callback(CallbackAction::PermissionAlways, &key_a, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&always)
+        .await
+        .expect("failed rule document handled");
+    assert_eq!(rig.telegram.keyboard_messages().len(), 2);
+    let replies = rig.opencode.permission_reply_requests();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].path(),
+        format!("/api/session/{session_id}/permission/per_long_rule_fail_a/reply")
+    );
+    assert_eq!(replies[0].json(), json!({ "decision": "reject" }));
+    assert!(permission_pending(&rig, &key_a).consumed_at.is_some());
+    assert!(permission_pending(&rig, &key_b).consumed_at.is_some());
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_b).await;
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_PERMISSION_DOCUMENT_FAILED_REPLY)
+    );
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == PERMISSION_RULE_DOCUMENT_FAILED_DENIED_NOTICE)
+    );
+}
+
+#[tokio::test]
+async fn reconcile_expires_persisted_permission_actions_and_clears_siblings() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    let key_a = "abababababababababababababababab";
+    let key_b = "babababababababababababababababa";
+    for (key, request_id, message_id) in [
+        (key_a, "per_reconcile_a", 501),
+        (key_b, "per_reconcile_b", 502),
+    ] {
+        lock_store(&rig.store)
+            .create_pending_action(&NewPendingAction {
+                key: key.to_owned(),
+                kind: PENDING_ACTION_KIND_PERMISSION_CHOICE.to_owned(),
+                chat_id: CHAT_ID,
+                from_id: OWNER_ID,
+                session_id: Some(session_id.clone()),
+                prompt_text: String::new(),
+                message_id: Some(message_id),
+                permission: Some(PendingPermission {
+                    request_id: request_id.to_owned(),
+                    action: "shell".to_owned(),
+                    resources: vec!["printf 'reconcile'\n".to_owned()],
+                    save: vec!["printf *".to_owned()],
+                }),
+                created_at: 1,
+                expires_at: 2,
+            })
+            .expect("persisted permission action");
+    }
+
+    rig.dialogue.reconcile().await.expect("reconcile");
+
+    let replies = rig.opencode.permission_reply_requests();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].path(),
+        format!("/api/session/{session_id}/permission/per_reconcile_a/reply")
+    );
+    assert_eq!(replies[0].json(), json!({ "decision": "reject" }));
+    assert!(permission_pending(&rig, key_a).consumed_at.is_some());
+    assert!(permission_pending(&rig, key_b).consumed_at.is_some());
+    assert_edit_removed_keyboard(&rig, CHAT_ID, 501).await;
+    assert_edit_removed_keyboard(&rig, CHAT_ID, 502).await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == PERMISSION_EXPIRED_NOTICE)
+    );
+    assert_eq!(rig.active_runs().len(), 1, "active run remains active");
+
+    let stale = accepted_callback(CallbackAction::PermissionOnce, key_a, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&stale)
+        .await
+        .expect("stale callback after reconcile");
+    assert_eq!(rig.opencode.permission_reply_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn permission_replied_event_invalidates_open_always_confirmation_without_backend_call() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let event = permission_asked_event(
+        "per_replied_always",
+        &session_id,
+        "shell",
+        &["ls"],
+        &["ls *"],
+    );
+    rig.dialogue
+        .handle_server_event(&event)
+        .await
+        .expect("asked");
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let initial_key = button_data(&keyboard, PERMISSION_ALWAYS_BUTTON_TEXT)
+        .strip_prefix("pa:")
+        .expect("pa")
+        .to_owned();
+    let always = accepted_callback(
+        CallbackAction::PermissionAlways,
+        &initial_key,
+        OWNER_ID,
+        CHAT_ID,
+    );
+    rig.dialogue
+        .handle_callback(&always)
+        .await
+        .expect("always preview");
+    let confirm_keyboard = rig.telegram.last_reply_markup().expect("confirm keyboard");
+    let confirm_key = button_data(&confirm_keyboard, PERMISSION_CONFIRM_ALWAYS_BUTTON_TEXT)
+        .strip_prefix("ya:")
+        .expect("ya")
+        .to_owned();
+    let confirm_message = permission_pending(&rig, &confirm_key)
+        .message_id
+        .expect("confirm message id");
+    assert!(rig.opencode.permission_reply_requests().is_empty());
+
+    let replied = permission_replied_event(&session_id, "per_replied_always", "always");
+    rig.dialogue
+        .handle_server_event(&replied)
+        .await
+        .expect("permission.replied always");
+    assert!(rig.opencode.permission_reply_requests().is_empty());
+    assert!(permission_pending(&rig, &confirm_key).consumed_at.is_some());
+    assert_edit_removed_keyboard(&rig, CHAT_ID, confirm_message).await;
+
+    let confirm = accepted_callback(
+        CallbackAction::PermissionAlwaysConfirm,
+        &confirm_key,
+        OWNER_ID,
+        CHAT_ID,
+    );
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("stale confirm");
+    assert!(rig.opencode.permission_reply_requests().is_empty());
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
 }

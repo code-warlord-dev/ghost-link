@@ -9,6 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Phase 3.1 OpenCode permission confirmations: `ghost-link-core` extends `CallbackAction` with
+  `po:<key>` (Once), `pa:<key>` (Always preview), `pd:<key>` (Deny), `ya:<key>` (Confirm always), and
+  `yn:<key>` (Deny confirmation), all within the 64-byte callback-data limit with strict parsing and
+  `PermissionDecisionChoice` helpers. `ghost-link-store` schema v4 adds a stepwise v3→v4 migration
+  preserving existing rows: `pending_actions` gains `message_id`, permission request/action
+  context, JSON `resources`/`save` columns, request index, and a partial unique index for one active
+  permission action per request ID; new `permission_choice` and `permission_always_confirm` kinds,
+  kind-checked atomic takes, atomic expired-action-plus-session-sibling claims, invalidation by
+  request/session, duplicate request detection, message-ID updates, and redacted `Debug` for
+  permission resources/save. `ghost-link-tg` returns message IDs from keyboard sends, adds
+  `send_formatted_message_with_keyboard`, and adds `edit_message_reply_markup` (empty inline
+  keyboard, positive ID validation, accepts `true` or edited `Message`, token-safe errors).
+  `ghost-linkd` handles `permission.asked`/`permission.replied` for sessions with an active run:
+  escaped HTML shows action, directory, all resources/command, metadata, and `save[]`; content over
+  3500 UTF-16 units is sent as a document before buttons (delivery failure denies fail-closed with
+  no buttons); Once/Always/Deny callbacks are one-time, chat/from-bound, TTL-bounded, and
+  kind-checked; Always opens a fresh confirmation showing the exact `save[]` rule before
+  `reply_permission(always)`; Deny/reject sends one `reject`, invalidates session sibling permission
+  actions, and removes stale keyboards best-effort via `editMessageReplyMarkup`; background expiry
+  tasks atomically claim the expired action and siblings, send `reject` once, remove keyboards, and
+  notify the chat; `permission.replied` events and reconciliation clean local actions/keyboards
+  without duplicate decisions; terminal run finalization clears pending permission UI; form events
+  are ignored safely until Phase 3.2. Loopback mock tests cover schema v4 migration, callback data,
+  Telegram markup removal, Once/Always/Deny flows, sibling clearing, short-TTL expiry, duplicate
+  and out-of-band reply events, reconcile expiry, long-content documents, and failed uploads;
+  workspace total 319 tests plus 1 doctest (no real network or secrets; `deny.toml` unchanged;
+  `serde_json` already in the workspace is now an explicit `ghost-link-store` dependency).
+
 - Phase 2.4 Telegram output formatting, splitting, and document delivery: `ghost-link-tg` adds
   `send_formatted_message` (JSON `parse_mode` with non-empty/short validation) and multipart
   `sendDocument` uploads (validated simple filename, non-empty payload up to 50 MiB, caption up to
@@ -261,6 +289,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     remain.
 
 ### Changed
+
+- Phase 3.1 documentation and state: roadmap/README/STATE/NEXT/CHANGELOG updated for permission
+  confirmations, schema v4, and the next Phase 3.2–3.4 forms/questions and work-context step; live
+  redeploy/production caveats and Issue #33 backlog remain open.
 
 - Updated `README.md`, `docs/architecture.md`, `docs/roadmap.md`, `STATE.md`, `NEXT.md`, and
   `CHANGELOG.md` for Phase 2.4: safe Markdown→HTML output, code-fence-preserving UTF-16 splitting,

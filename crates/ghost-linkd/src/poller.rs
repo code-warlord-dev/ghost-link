@@ -251,9 +251,9 @@ mod tests {
     use super::*;
     use crate::dialogue::{
         BUSY_SESSION_REPLY, CALLBACK_INTERRUPT_FAILED_REPLY, CALLBACK_INTERRUPTING_REPLY,
-        CALLBACK_QUEUED_REPLY, CALLBACK_UNAVAILABLE_REPLY, CANCEL_FAILED_REPLY,
-        CANCEL_NO_ACTIVE_REPLY, CANCEL_REQUESTED_REPLY, Dialogue, PROMPT_FAILED_REPLY,
-        RUN_ABORTED_NOTICE, START_REPLY,
+        CALLBACK_PERMISSION_ONCE_ALLOWED_REPLY, CALLBACK_QUEUED_REPLY, CALLBACK_UNAVAILABLE_REPLY,
+        CANCEL_FAILED_REPLY, CANCEL_NO_ACTIVE_REPLY, CANCEL_REQUESTED_REPLY, Dialogue,
+        PROMPT_FAILED_REPLY, RUN_ABORTED_NOTICE, START_REPLY,
     };
     use crate::test_support::{
         MockOpencode, MockTelegram, TEST_TELEGRAM_TOKEN, success_messages_for_prompt,
@@ -1608,6 +1608,8 @@ mod tests {
                 from_id: OWNER_ID,
                 session_id: Some(session_id.clone()),
                 prompt_text: "expired prompt".to_owned(),
+                message_id: None,
+                permission: None,
                 created_at: 1,
                 expires_at: 1,
             })
@@ -1964,5 +1966,113 @@ mod tests {
         let second = rig.poller.poll_once().await.expect("second poll");
         assert_eq!(second.fetched, 0);
         assert_eq!(rig.get_updates_requests()[1].json()["offset"], json!(224));
+    }
+    #[tokio::test]
+    async fn permission_callbacks_via_poller_allow_once_and_drop_strangers_and_groups_silently() {
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let (session_id, _) = rig.start_active_run("first").await;
+        let event: ServerEvent = serde_json::from_value(json!({
+            "id": "evt_perm_poller",
+            "type": "permission.asked",
+            "data": {
+                "id": "per_poller_1",
+                "sessionID": session_id,
+                "action": "shell",
+                "resources": ["printf 'poller-permission\n'"],
+                "save": ["printf *"]
+            }
+        }))
+        .expect("parse permission event");
+        rig.dialogue
+            .handle_server_event(&event)
+            .await
+            .expect("permission asked");
+        let keyboard = rig
+            .telegram
+            .last_reply_markup()
+            .expect("permission keyboard");
+        let once_data = keyboard["inline_keyboard"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .flat_map(|row| row.as_array().expect("row"))
+            .find(|button| button["text"] == json!("Once"))
+            .expect("Once button")["callback_data"]
+            .as_str()
+            .expect("callback data")
+            .to_owned();
+        let key = once_data.strip_prefix("po:").expect("po prefix").to_owned();
+
+        // Stranger and group callbacks are rejected silently and do not consume.
+        rig.telegram.push_updates(json!([callback_update(
+            400,
+            "cb-perm-stranger",
+            STRANGER_ID,
+            STRANGER_CHAT_ID,
+            "private",
+            Some(&once_data),
+        )]));
+        let rejected_stranger = rig.poller.poll_once().await.expect("stranger poll");
+        assert_eq!(rejected_stranger.rejected, 1);
+        rig.telegram.push_updates(json!([callback_update(
+            401,
+            "cb-perm-group",
+            OWNER_ID,
+            GROUP_CHAT_ID,
+            "group",
+            Some(&once_data),
+        )]));
+        let rejected_group = rig.poller.poll_once().await.expect("group poll");
+        assert_eq!(rejected_group.rejected, 1);
+        assert!(rig.telegram.answer_callback_requests().is_empty());
+        assert!(rig.opencode.permission_reply_requests().is_empty());
+        assert!(rig.telegram.edit_markup_requests().is_empty());
+        assert_eq!(
+            lock_store(&rig.store)
+                .get_pending_action(&key)
+                .expect("get")
+                .expect("pending")
+                .consumed_at,
+            None
+        );
+
+        rig.telegram.push_updates(json!([callback_update(
+            402,
+            "cb-perm-owner",
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some(&once_data),
+        )]));
+        let accepted = rig.poller.poll_once().await.expect("owner poll");
+        assert_eq!(accepted.rejected, 0);
+        let replies = rig.opencode.permission_reply_requests();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(
+            replies[0].path(),
+            format!("/api/session/{session_id}/permission/per_poller_1/reply")
+        );
+        assert_eq!(replies[0].json(), json!({ "decision": "once" }));
+        assert_eq!(
+            rig.telegram.answer_callback_requests()[0]["text"],
+            json!(CALLBACK_PERMISSION_ONCE_ALLOWED_REPLY)
+        );
+        assert_eq!(rig.telegram.edit_markup_requests().len(), 1);
+        assert!(
+            lock_store(&rig.store)
+                .get_pending_action(&key)
+                .expect("get")
+                .expect("pending")
+                .consumed_at
+                .is_some()
+        );
+        rig.poller.poll_once().await.expect("offset poll");
+        assert_eq!(
+            rig.get_updates_requests()
+                .last()
+                .expect("getUpdates")
+                .json()["offset"],
+            json!(403)
+        );
     }
 }

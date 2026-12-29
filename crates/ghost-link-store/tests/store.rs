@@ -3,8 +3,9 @@ use std::fs;
 use ghost_link_core::{Admission, ChatKind, MessageUpdate, RunStatus, admit_update};
 use ghost_link_store::{
     InboxEntry, InboxStatus, NewInboxEntry, NewPendingAction, NewQueuedPrompt,
-    PENDING_ACTION_KIND_BUSY_CHOICE, QueuedPrompt, RunRecord, SCHEMA_VERSION, Store, StoreError,
-    TakePendingAction,
+    PENDING_ACTION_KIND_BUSY_CHOICE, PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM,
+    PENDING_ACTION_KIND_PERMISSION_CHOICE, PendingPermission, QueuedPrompt, RunRecord,
+    SCHEMA_VERSION, Store, StoreError, TakePendingAction, is_permission_action_kind,
 };
 use rusqlite::{Connection, params};
 use tempfile::tempdir;
@@ -68,7 +69,7 @@ fn in_memory_migration_creates_schema_and_user_version() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
 
     let mut statement = conn
         .prepare(
@@ -111,6 +112,33 @@ fn in_memory_migration_creates_schema_and_user_version() {
             "status",
             "received_at",
             "updated_at",
+        ]
+    );
+
+    let pending_columns: Vec<String> = conn
+        .prepare("PRAGMA table_info(pending_actions)")
+        .expect("prepare pending table_info")
+        .query_map([], |row| row.get::<_, String>(1))
+        .expect("query pending table_info")
+        .collect::<Result<_, _>>()
+        .expect("collect pending column names");
+    assert_eq!(
+        pending_columns,
+        [
+            "key",
+            "kind",
+            "chat_id",
+            "from_id",
+            "session_id",
+            "prompt_text",
+            "created_at",
+            "expires_at",
+            "consumed_at",
+            "message_id",
+            "permission_request_id",
+            "permission_action",
+            "permission_resources",
+            "permission_save",
         ]
     );
 
@@ -330,13 +358,18 @@ fn newer_database_schema_version_is_rejected() {
             error,
             StoreError::UnsupportedSchema {
                 found: 999,
-                supported: 3
+                supported: SCHEMA_VERSION
             }
         ),
         "unexpected error: {error:?}"
     );
     assert!(error.to_string().contains("999"), "{error}");
-    assert!(error.to_string().contains("3"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("supported version {SCHEMA_VERSION}")),
+        "{error}"
+    );
 
     let conn = Connection::open(&path).expect("open raw database");
     let version: i64 = conn
@@ -418,7 +451,7 @@ fn migrates_v1_database_in_place_preserving_inbox_rows() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     let inbox_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM inbox", [], |row| row.get(0))
         .expect("count inbox rows");
@@ -937,6 +970,33 @@ fn pending_action(key: &str, chat_id: i64, from_id: u64, expires_at: i64) -> New
         from_id,
         session_id: Some("ses_pending".to_owned()),
         prompt_text: "sensitive pending prompt".to_owned(),
+        message_id: None,
+        permission: None,
+        created_at: 1_000,
+        expires_at,
+    }
+}
+
+fn permission_choice_action(
+    key: &str,
+    session_id: &str,
+    request_id: &str,
+    expires_at: i64,
+) -> NewPendingAction {
+    NewPendingAction {
+        key: key.to_owned(),
+        kind: PENDING_ACTION_KIND_PERMISSION_CHOICE.to_owned(),
+        chat_id: CHAT_ID,
+        from_id: ALLOWED_ID,
+        session_id: Some(session_id.to_owned()),
+        prompt_text: String::new(),
+        message_id: None,
+        permission: Some(PendingPermission {
+            request_id: request_id.to_owned(),
+            action: "shell".to_owned(),
+            resources: vec!["printf 'sensitive permission command'".to_owned()],
+            save: vec!["printf *".to_owned()],
+        }),
         created_at: 1_000,
         expires_at,
     }
@@ -1028,7 +1088,7 @@ fn migrates_v2_database_in_place_preserving_all_rows_and_adds_v3_tables() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     let mut statement = conn
         .prepare(
             "SELECT name FROM sqlite_master
@@ -1333,4 +1393,857 @@ fn queued_prompts_clear_and_validation_and_debug_redaction() {
     ] {
         assert!(matches!(method, Err(StoreError::InvalidInput(_))));
     }
+}
+
+const V3_SCHEMA: &str = r"
+CREATE TABLE inbox (
+    update_id INTEGER PRIMARY KEY,
+    from_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL,
+    message_text TEXT NULL,
+    message_date INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('received','dispatching','done')),
+    received_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE chat_state (
+    chat_id INTEGER PRIMARY KEY,
+    session_id TEXT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    prompt_message_id TEXT NULL,
+    status TEXT NOT NULL CHECK(status IN ('running','awaiting_input','done','failed','aborted')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX runs_one_active_per_session
+    ON runs(session_id)
+    WHERE status IN ('running','awaiting_input');
+CREATE TABLE pending_actions (
+    key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    chat_id INTEGER NOT NULL,
+    from_id INTEGER NOT NULL,
+    session_id TEXT NULL,
+    prompt_text TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    consumed_at INTEGER NULL
+);
+CREATE INDEX pending_actions_expires_at
+    ON pending_actions(expires_at);
+CREATE TABLE queued_prompts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    prompt_text TEXT NOT NULL,
+    prompt_message_id TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX queued_prompts_next
+    ON queued_prompts(session_id, priority DESC, id ASC);
+";
+
+#[test]
+fn migrates_v3_database_in_place_preserving_busy_pending_actions_and_queued_prompts() {
+    const LEGACY_KEY: &str = "0123456789abcdef0123456789abcdef";
+    let dir = tempdir().expect("create tempdir");
+    let path = dir.path().join("ghost-link.db");
+    {
+        let conn = Connection::open(&path).expect("create v3 database");
+        conn.execute_batch(V3_SCHEMA).expect("apply v3 schema");
+        conn.execute(
+            "INSERT INTO pending_actions (
+                 key, kind, chat_id, from_id, session_id, prompt_text, created_at, expires_at,
+                 consumed_at
+             ) VALUES (?1, 'busy_choice', ?2, ?3, 'ses_legacy', 'legacy prompt', 100, 400, NULL)",
+            params![
+                LEGACY_KEY,
+                CHAT_ID,
+                i64::try_from(ALLOWED_ID).expect("id fits")
+            ],
+        )
+        .expect("insert v3 pending action");
+        conn.execute(
+            "INSERT INTO queued_prompts (
+                 chat_id, session_id, prompt_text, prompt_message_id, priority, created_at
+             ) VALUES (?1, 'ses_legacy', 'legacy queued prompt', 'msg_legacy', 1, 110)",
+            [CHAT_ID],
+        )
+        .expect("insert v3 queued prompt");
+        conn.pragma_update(None, "user_version", 3_i64)
+            .expect("set v3 user_version");
+    }
+
+    let store = Store::open(&path).expect("migrate v3 to v4");
+    let migrated = store
+        .get_pending_action(LEGACY_KEY)
+        .expect("pending lookup")
+        .expect("legacy pending action preserved");
+    assert_eq!(migrated.kind, PENDING_ACTION_KIND_BUSY_CHOICE);
+    assert_eq!(migrated.prompt_text, "legacy prompt");
+    assert_eq!(migrated.message_id, None);
+    assert_eq!(migrated.permission, None);
+    assert_eq!(migrated.consumed_at, None);
+    assert_eq!(store.queued_prompt_count("ses_legacy").expect("count"), 1);
+    let queued = store
+        .list_queued_prompts("ses_legacy")
+        .expect("list queued");
+    assert_eq!(queued[0].prompt_text, "legacy queued prompt");
+    assert_eq!(queued[0].priority, 1);
+
+    let permission = store
+        .create_pending_action(&permission_choice_action(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "ses_legacy",
+            "per_new_request",
+            2_000,
+        ))
+        .expect("create permission action on migrated schema");
+    assert!(permission.permission.is_some());
+    assert_eq!(
+        store
+            .list_unconsumed_permission_actions()
+            .expect("list permissions")
+            .len(),
+        1
+    );
+
+    drop(store);
+    let conn = Connection::open(&path).expect("open migrated raw database");
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("read user_version");
+    assert_eq!(version, 4);
+    let mut statement = conn
+        .prepare(
+            "SELECT name FROM sqlite_master
+             WHERE type = 'index' AND name NOT LIKE 'sqlite_%'
+             ORDER BY name",
+        )
+        .expect("prepare index list");
+    let indexes: Vec<String> = statement
+        .query_map([], |row| row.get(0))
+        .expect("query index list")
+        .collect::<Result<_, _>>()
+        .expect("collect indexes");
+    assert!(indexes.contains(&"pending_actions_expires_at".to_owned()));
+    assert!(indexes.contains(&"pending_actions_permission_request".to_owned()));
+    assert!(indexes.contains(&"pending_actions_one_active_permission".to_owned()));
+    assert!(indexes.contains(&"queued_prompts_next".to_owned()));
+    assert!(indexes.contains(&"runs_one_active_per_session".to_owned()));
+}
+
+#[test]
+fn permission_pending_action_round_trips_redacts_and_enforces_context_and_uniqueness() {
+    const KEY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const OTHER_KEY: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const REQUEST: &str = "per_request_1";
+    let store = Store::open_in_memory().expect("open store");
+    assert!(is_permission_action_kind(
+        PENDING_ACTION_KIND_PERMISSION_CHOICE
+    ));
+    assert!(is_permission_action_kind(
+        PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM
+    ));
+    assert!(!is_permission_action_kind(PENDING_ACTION_KIND_BUSY_CHOICE));
+
+    let mut new_action = permission_choice_action(KEY, "ses_perm", REQUEST, 2_000);
+    new_action.message_id = Some(77);
+    let new_debug = format!("{new_action:?}");
+    assert!(new_debug.contains("[REDACTED]"), "{new_debug}");
+    assert!(!new_debug.contains(KEY), "{new_debug}");
+    assert!(
+        !new_debug.contains("sensitive permission command"),
+        "{new_debug}"
+    );
+    assert!(!new_debug.contains("printf *"), "{new_debug}");
+
+    let created = store
+        .create_pending_action(&new_action)
+        .expect("create permission action");
+    assert_eq!(created.message_id, Some(77));
+    assert_eq!(
+        created.permission,
+        Some(PendingPermission {
+            request_id: REQUEST.to_owned(),
+            action: "shell".to_owned(),
+            resources: vec!["printf 'sensitive permission command'".to_owned()],
+            save: vec!["printf *".to_owned()],
+        })
+    );
+    assert_eq!(
+        store.get_pending_action(KEY).expect("get"),
+        Some(created.clone())
+    );
+    let created_debug = format!("{created:?}");
+    let permission_debug = format!("{:?}", created.permission.as_ref().expect("permission"));
+    for rendered in [&created_debug, &permission_debug] {
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        assert!(!rendered.contains(KEY), "{rendered}");
+        assert!(
+            !rendered.contains("sensitive permission command"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("printf *"), "{rendered}");
+    }
+
+    let mut duplicate_key = new_action.clone();
+    duplicate_key
+        .permission
+        .as_mut()
+        .expect("permission")
+        .request_id = "per_other".to_owned();
+    assert!(matches!(
+        store.create_pending_action(&duplicate_key),
+        Err(StoreError::PendingActionExists)
+    ));
+    let mut duplicate_request = permission_choice_action(OTHER_KEY, "ses_perm", REQUEST, 2_000);
+    duplicate_request.created_at = 1_100;
+    assert!(matches!(
+        store.create_pending_action(&duplicate_request),
+        Err(StoreError::PendingActionExists)
+    ));
+
+    let mut missing_permission = new_action.clone();
+    missing_permission.key = OTHER_KEY.to_owned();
+    missing_permission.permission = None;
+    assert!(matches!(
+        store.create_pending_action(&missing_permission),
+        Err(StoreError::InvalidInput(_))
+    ));
+    let mut busy_with_permission = pending_action(OTHER_KEY, CHAT_ID, ALLOWED_ID, 2_000);
+    busy_with_permission.permission = new_action.permission.clone();
+    assert!(matches!(
+        store.create_pending_action(&busy_with_permission),
+        Err(StoreError::InvalidInput(_))
+    ));
+    let mut bad_message_id = new_action.clone();
+    bad_message_id.key = OTHER_KEY.to_owned();
+    bad_message_id
+        .permission
+        .as_mut()
+        .expect("permission")
+        .request_id = "per_other_2".to_owned();
+    bad_message_id.message_id = Some(0);
+    assert!(matches!(
+        store.create_pending_action(&bad_message_id),
+        Err(StoreError::InvalidInput(_))
+    ));
+    let mut blank_request = new_action.clone();
+    blank_request.key = OTHER_KEY.to_owned();
+    blank_request
+        .permission
+        .as_mut()
+        .expect("permission")
+        .request_id = "   ".to_owned();
+    assert!(matches!(
+        store.create_pending_action(&blank_request),
+        Err(StoreError::InvalidInput(_))
+    ));
+    let mut blank_action = new_action.clone();
+    blank_action.key = OTHER_KEY.to_owned();
+    blank_action
+        .permission
+        .as_mut()
+        .expect("permission")
+        .request_id = "per_other_3".to_owned();
+    blank_action.permission.as_mut().expect("permission").action = String::new();
+    assert!(matches!(
+        store.create_pending_action(&blank_action),
+        Err(StoreError::InvalidInput(_))
+    ));
+
+    assert!(store.permission_request_seen(REQUEST).expect("seen"));
+    assert!(
+        !store
+            .permission_request_seen("per_unknown")
+            .expect("not seen")
+    );
+    assert!(matches!(
+        store.permission_request_seen("   "),
+        Err(StoreError::InvalidInput(_))
+    ));
+
+    let taken = store
+        .take_pending_action_for_kind(
+            KEY,
+            ALLOWED_ID,
+            CHAT_ID,
+            1_500,
+            PENDING_ACTION_KIND_PERMISSION_CHOICE,
+        )
+        .expect("take permission");
+    assert!(matches!(taken, TakePendingAction::Taken(_)));
+    // Consumed initial action releases the unique active-request slot so the
+    // Always confirmation action can use the same request ID.
+    let confirm = NewPendingAction {
+        key: OTHER_KEY.to_owned(),
+        kind: PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM.to_owned(),
+        chat_id: CHAT_ID,
+        from_id: ALLOWED_ID,
+        session_id: Some("ses_perm".to_owned()),
+        prompt_text: String::new(),
+        message_id: None,
+        permission: new_action.permission.clone(),
+        created_at: 1_600,
+        expires_at: 2_000,
+    };
+    store
+        .create_pending_action(&confirm)
+        .expect("create always confirmation after initial consumed");
+    assert!(store.permission_request_seen(REQUEST).expect("seen"));
+    assert!(
+        store
+            .set_pending_action_message_id(OTHER_KEY, 88)
+            .expect("set message id")
+    );
+    assert_eq!(
+        store
+            .get_pending_action(OTHER_KEY)
+            .expect("get")
+            .expect("row")
+            .message_id,
+        Some(88)
+    );
+    assert!(
+        !store
+            .set_pending_action_message_id("cccccccccccccccccccccccccccccccc", 89)
+            .expect("missing key")
+    );
+    assert!(matches!(
+        store.set_pending_action_message_id(OTHER_KEY, 0),
+        Err(StoreError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn permission_callbacks_are_bound_to_kind_user_chat_once_and_ttl() {
+    const BUSY_KEY: &str = "11111111111111111111111111111111";
+    const PERM_KEY: &str = "22222222222222222222222222222222";
+    const EXPIRED_KEY: &str = "33333333333333333333333333333333";
+    let store = Store::open_in_memory().expect("open store");
+    store
+        .create_pending_action(&pending_action(BUSY_KEY, CHAT_ID, ALLOWED_ID, 2_000))
+        .expect("create busy");
+    store
+        .create_pending_action(&permission_choice_action(
+            PERM_KEY, "ses_perm", "per_perm", 2_000,
+        ))
+        .expect("create permission");
+    store
+        .create_pending_action(&permission_choice_action(
+            EXPIRED_KEY,
+            "ses_perm",
+            "per_expired",
+            2_000,
+        ))
+        .expect("create expiring permission");
+
+    // Wrong action prefix never consumes another kind.
+    assert_eq!(
+        store
+            .take_pending_action_for_kind(
+                BUSY_KEY,
+                ALLOWED_ID,
+                CHAT_ID,
+                1_500,
+                PENDING_ACTION_KIND_PERMISSION_CHOICE,
+            )
+            .expect("wrong prefix for busy"),
+        TakePendingAction::NotFoundOrUnauthorized
+    );
+    assert_eq!(
+        store
+            .take_pending_action_for_kind(
+                PERM_KEY,
+                ALLOWED_ID,
+                CHAT_ID,
+                1_500,
+                PENDING_ACTION_KIND_BUSY_CHOICE,
+            )
+            .expect("wrong prefix for permission"),
+        TakePendingAction::NotFoundOrUnauthorized
+    );
+    assert_eq!(
+        store
+            .get_pending_action(BUSY_KEY)
+            .expect("busy row")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    assert_eq!(
+        store
+            .get_pending_action(PERM_KEY)
+            .expect("permission row")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+
+    // Wrong user and wrong chat are rejected without consuming.
+    for (from_id, chat_id) in [(ALLOWED_ID + 1, CHAT_ID), (ALLOWED_ID, CHAT_ID + 1)] {
+        assert_eq!(
+            store
+                .take_pending_action_for_kind(
+                    PERM_KEY,
+                    from_id,
+                    chat_id,
+                    1_500,
+                    PENDING_ACTION_KIND_PERMISSION_CHOICE,
+                )
+                .expect("wrong binding"),
+            TakePendingAction::NotFoundOrUnauthorized
+        );
+    }
+    assert_eq!(
+        store
+            .get_pending_action(PERM_KEY)
+            .expect("permission row")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+
+    // Expiry is checked without consuming; once claimed by the user it cannot
+    // be claimed again or by expiry.
+    assert_eq!(
+        store
+            .take_pending_action_for_kind(
+                EXPIRED_KEY,
+                ALLOWED_ID,
+                CHAT_ID,
+                2_000,
+                PENDING_ACTION_KIND_PERMISSION_CHOICE,
+            )
+            .expect("expired boundary"),
+        TakePendingAction::Expired
+    );
+    assert_eq!(
+        store
+            .get_pending_action(EXPIRED_KEY)
+            .expect("expired row")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    assert!(matches!(
+        store
+            .take_pending_action_for_kind(
+                PERM_KEY,
+                ALLOWED_ID,
+                CHAT_ID,
+                1_500,
+                PENDING_ACTION_KIND_PERMISSION_CHOICE,
+            )
+            .expect("first take"),
+        TakePendingAction::Taken(_)
+    ));
+    assert_eq!(
+        store
+            .take_pending_action_for_kind(
+                PERM_KEY,
+                ALLOWED_ID,
+                CHAT_ID,
+                1_501,
+                PENDING_ACTION_KIND_PERMISSION_CHOICE,
+            )
+            .expect("double take"),
+        TakePendingAction::NotFoundOrUnauthorized
+    );
+    assert_eq!(
+        store
+            .take_expired_permission_action(PERM_KEY, 2_001)
+            .expect("claim consumed permission"),
+        None
+    );
+
+    assert!(matches!(
+        store
+            .take_pending_action_for_kind(
+                BUSY_KEY,
+                ALLOWED_ID,
+                CHAT_ID,
+                1_500,
+                PENDING_ACTION_KIND_BUSY_CHOICE,
+            )
+            .expect("busy still untouched"),
+        TakePendingAction::Taken(_)
+    ));
+    assert!(matches!(
+        store.take_pending_action_for_kind(BUSY_KEY, ALLOWED_ID, CHAT_ID, 1_500, "  "),
+        Err(StoreError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn expired_permission_claim_is_atomic_and_never_touches_busy_choice() {
+    const BUSY_KEY: &str = "44444444444444444444444444444444";
+    const NOT_EXPIRED_KEY: &str = "55555555555555555555555555555555";
+    const EXPIRED_KEY: &str = "66666666666666666666666666666666";
+    const USER_TAKEN_KEY: &str = "77777777777777777777777777777777";
+    let store = Store::open_in_memory().expect("open store");
+    store
+        .create_pending_action(&pending_action(BUSY_KEY, CHAT_ID, ALLOWED_ID, 2_000))
+        .expect("busy");
+    store
+        .create_pending_action(&permission_choice_action(
+            NOT_EXPIRED_KEY,
+            "ses_a",
+            "per_not_expired",
+            2_000,
+        ))
+        .expect("not expired");
+    store
+        .create_pending_action(&permission_choice_action(
+            EXPIRED_KEY,
+            "ses_a",
+            "per_expired",
+            2_000,
+        ))
+        .expect("expired");
+    store
+        .create_pending_action(&permission_choice_action(
+            USER_TAKEN_KEY,
+            "ses_b",
+            "per_user_taken",
+            1_500,
+        ))
+        .expect("user taken");
+
+    // Busy choice never expires through the permission claim and stays
+    // unconsumed for its generic expired take behavior.
+    assert_eq!(
+        store
+            .take_expired_permission_action(BUSY_KEY, 9_999)
+            .expect("busy claim"),
+        None
+    );
+    assert_eq!(
+        store
+            .get_pending_action(BUSY_KEY)
+            .expect("busy row")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+
+    // Not yet expired: claim returns none and leaves row untouched.
+    assert_eq!(
+        store
+            .take_expired_permission_action(NOT_EXPIRED_KEY, 1_999)
+            .expect("not expired"),
+        None
+    );
+
+    // User takes one before expiry; expiry claim cannot take it afterwards.
+    assert!(matches!(
+        store
+            .take_pending_action_for_kind(
+                USER_TAKEN_KEY,
+                ALLOWED_ID,
+                CHAT_ID,
+                1_400,
+                PENDING_ACTION_KIND_PERMISSION_CHOICE,
+            )
+            .expect("user take"),
+        TakePendingAction::Taken(_)
+    ));
+    assert_eq!(
+        store
+            .take_expired_permission_action(USER_TAKEN_KEY, 1_500)
+            .expect("expiry after user take"),
+        None
+    );
+
+    // Expired unconsumed row: explicit take reports Expired without consuming,
+    // then the atomic expiry claim succeeds exactly once.
+    assert_eq!(
+        store
+            .take_pending_action_for_kind(
+                EXPIRED_KEY,
+                ALLOWED_ID,
+                CHAT_ID,
+                2_000,
+                PENDING_ACTION_KIND_PERMISSION_CHOICE,
+            )
+            .expect("expired take"),
+        TakePendingAction::Expired
+    );
+    let claimed = store
+        .take_expired_permission_action(EXPIRED_KEY, 2_000)
+        .expect("claim")
+        .expect("claimed expired permission");
+    assert_eq!(claimed.consumed_at, Some(2_000));
+    assert_eq!(
+        claimed.permission.expect("context").request_id,
+        "per_expired"
+    );
+    assert_eq!(
+        store
+            .take_expired_permission_action(EXPIRED_KEY, 2_000)
+            .expect("double claim"),
+        None
+    );
+    assert_eq!(
+        store
+            .take_pending_action_for_kind(
+                EXPIRED_KEY,
+                ALLOWED_ID,
+                CHAT_ID,
+                2_001,
+                PENDING_ACTION_KIND_PERMISSION_CHOICE,
+            )
+            .expect("take after expiry claim"),
+        TakePendingAction::NotFoundOrUnauthorized
+    );
+
+    // Unconsumed permission list includes only active permission rows, never
+    // consumed ones or busy choices.
+    let remaining: Vec<String> = store
+        .list_unconsumed_permission_actions()
+        .expect("list")
+        .into_iter()
+        .map(|action| action.key)
+        .collect();
+    assert_eq!(remaining, [NOT_EXPIRED_KEY.to_owned()]);
+}
+
+#[test]
+fn invalidate_permission_actions_by_session_and_request_clears_only_permission_kinds() {
+    const BUSY_S1: &str = "88888888888888888888888888888881";
+    const PERM_A: &str = "88888888888888888888888888888882";
+    const PERM_B: &str = "88888888888888888888888888888883";
+    const CONFIRM_C: &str = "88888888888888888888888888888884";
+    const PERM_OTHER_SESSION: &str = "88888888888888888888888888888885";
+    const BUSY_S2: &str = "88888888888888888888888888888886";
+    let store = Store::open_in_memory().expect("open store");
+    let mut busy_s1 = pending_action(BUSY_S1, CHAT_ID, ALLOWED_ID, 2_000);
+    busy_s1.session_id = Some("ses_s1".to_owned());
+    store.create_pending_action(&busy_s1).expect("busy s1");
+    store
+        .create_pending_action(&permission_choice_action(PERM_A, "ses_s1", "per_a", 2_000))
+        .expect("perm a");
+    store
+        .create_pending_action(&permission_choice_action(PERM_B, "ses_s1", "per_b", 2_000))
+        .expect("perm b");
+    let mut confirm_c = permission_choice_action(CONFIRM_C, "ses_s1", "per_c", 2_000);
+    confirm_c.kind = PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM.to_owned();
+    store.create_pending_action(&confirm_c).expect("confirm c");
+    store
+        .create_pending_action(&permission_choice_action(
+            PERM_OTHER_SESSION,
+            "ses_s2",
+            "per_d",
+            2_000,
+        ))
+        .expect("perm other session");
+    let mut busy_s2 = pending_action(BUSY_S2, CHAT_ID, ALLOWED_ID, 2_000);
+    busy_s2.session_id = Some("ses_s2".to_owned());
+    store.create_pending_action(&busy_s2).expect("busy s2");
+    store
+        .enqueue_prompt(&queued_prompt("ses_s1", "msg_q1", "queued", 0, 100))
+        .expect("queued");
+
+    let invalidated = store
+        .invalidate_pending_permissions_for_session("ses_s1", 1_500)
+        .expect("invalidate session");
+    let keys: Vec<&str> = invalidated
+        .iter()
+        .map(|action| action.key.as_str())
+        .collect();
+    assert_eq!(keys, [PERM_A, PERM_B, CONFIRM_C]);
+    for action in &invalidated {
+        assert_eq!(action.consumed_at, Some(1_500));
+    }
+    assert_eq!(
+        store
+            .invalidate_pending_permissions_for_session("ses_s1", 1_600)
+            .expect("second invalidate"),
+        Vec::new()
+    );
+    for key in [PERM_A, PERM_B, CONFIRM_C] {
+        assert_eq!(
+            store
+                .get_pending_action(key)
+                .expect("get")
+                .expect("exists")
+                .consumed_at,
+            Some(1_500)
+        );
+    }
+    assert_eq!(
+        store
+            .get_pending_action(BUSY_S1)
+            .expect("busy s1 row")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    assert_eq!(
+        store
+            .get_pending_action(BUSY_S2)
+            .expect("busy s2 row")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    assert_eq!(
+        store
+            .get_pending_action(PERM_OTHER_SESSION)
+            .expect("other permission")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    assert_eq!(
+        store.queued_prompt_count("ses_s1").expect("queued count"),
+        1
+    );
+
+    let by_request = store
+        .invalidate_pending_permissions_for_request("per_d", 1_700)
+        .expect("invalidate request");
+    assert_eq!(by_request.len(), 1);
+    assert_eq!(by_request[0].key, PERM_OTHER_SESSION);
+    assert_eq!(by_request[0].consumed_at, Some(1_700));
+    assert!(
+        store
+            .invalidate_pending_permissions_for_request("per_d", 1_800)
+            .expect("second request invalidation")
+            .is_empty()
+    );
+    assert!(store.permission_request_seen("per_d").expect("seen"));
+    assert!(matches!(
+        store.invalidate_pending_permissions_for_session("   ", 1_900),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.invalidate_pending_permissions_for_request("   ", 1_900),
+        Err(StoreError::InvalidInput(_))
+    ));
+
+    // Busy-choice action remains usable after permission cleanup.
+    assert!(matches!(
+        store
+            .take_pending_action_for_kind(
+                BUSY_S1,
+                ALLOWED_ID,
+                CHAT_ID,
+                1_900,
+                PENDING_ACTION_KIND_BUSY_CHOICE,
+            )
+            .expect("busy take"),
+        TakePendingAction::Taken(_)
+    ));
+}
+
+#[test]
+fn claim_expired_permission_action_consumes_session_siblings_atomically() {
+    const PERM_A: &str = "99999999999999999999999999999991";
+    const PERM_B: &str = "99999999999999999999999999999992";
+    const PERM_OTHER: &str = "99999999999999999999999999999993";
+    const BUSY: &str = "99999999999999999999999999999994";
+    let store = Store::open_in_memory().expect("open store");
+    store
+        .create_pending_action(&permission_choice_action(
+            PERM_A,
+            "ses_s1",
+            "per_claim_a",
+            2_000,
+        ))
+        .expect("perm a");
+    store
+        .create_pending_action(&permission_choice_action(
+            PERM_B,
+            "ses_s1",
+            "per_claim_b",
+            2_000,
+        ))
+        .expect("perm b");
+    store
+        .create_pending_action(&permission_choice_action(
+            PERM_OTHER,
+            "ses_s2",
+            "per_claim_other",
+            2_000,
+        ))
+        .expect("perm other");
+    let mut busy = pending_action(BUSY, CHAT_ID, ALLOWED_ID, 2_000);
+    busy.session_id = Some("ses_s1".to_owned());
+    store.create_pending_action(&busy).expect("busy");
+
+    assert!(
+        store
+            .claim_expired_permission_action(PERM_A, 1_999)
+            .expect("not expired")
+            .is_none()
+    );
+    let claimed = store
+        .claim_expired_permission_action(PERM_A, 2_000)
+        .expect("claim")
+        .expect("claimed expired action");
+    assert_eq!(claimed.action.key, PERM_A);
+    assert_eq!(claimed.action.consumed_at, Some(2_000));
+    let sibling_keys: Vec<&str> = claimed
+        .siblings
+        .iter()
+        .map(|sibling| sibling.key.as_str())
+        .collect();
+    assert_eq!(sibling_keys, [PERM_B]);
+    assert_eq!(claimed.siblings[0].consumed_at, Some(2_000));
+    assert!(
+        store
+            .claim_expired_permission_action(PERM_A, 2_000)
+            .expect("double claim")
+            .is_none()
+    );
+    assert!(
+        store
+            .claim_expired_permission_action(PERM_B, 2_000)
+            .expect("sibling already claimed")
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .get_pending_action(PERM_B)
+            .expect("get sibling")
+            .expect("exists")
+            .consumed_at,
+        Some(2_000)
+    );
+    assert_eq!(
+        store
+            .get_pending_action(PERM_OTHER)
+            .expect("get other")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    assert_eq!(
+        store
+            .get_pending_action(BUSY)
+            .expect("get busy")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    let other_claim = store
+        .claim_expired_permission_action(PERM_OTHER, 2_000)
+        .expect("claim other")
+        .expect("other expired");
+    assert!(other_claim.siblings.is_empty());
+    // Busy choices are never expired through the permission claim path.
+    assert!(
+        store
+            .claim_expired_permission_action(BUSY, 9_999)
+            .expect("busy claim")
+            .is_none()
+    );
 }

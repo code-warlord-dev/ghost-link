@@ -1,23 +1,85 @@
 # STATE — GhostLink
 
 Обновлено: 2026-12-29
-Текущий этап: Phase 2.4 завершён (2026-12-29: safe Markdown→HTML форматирование финальных
-ответов с plain fallback, UTF-16-aware splitting с сохранением code fences, `sendDocument` для
-ответов >12 000 UTF-16 единиц с chunked fallback); следующий — Phase 3.1 (permission confirmations:
-one-time TTL кнопки, полная команда/`save[0]`, `reject` очищает siblings, stale keyboard cleanup).
+Текущий этап: Phase 3.1 завершён (2026-12-29: OpenCode permission confirmations — полный
+контент/документ до кнопок, одноразовые TTL-кнопки Once/Always/Deny, Always preview точного правила
+`save[]`, reject очищает siblings и клавиатуры, expiry auto-deny, `editMessageReplyMarkup` cleanup,
+SQLite schema v4); следующий — Phase 3.2–3.4 (forms/questions + work context: `/projects`,
+`/project`, `/sessions`, `/resume`, `/models`, `/model`, более богатый `/status`).
 Статус проекта: pre-alpha; Cargo workspace, fail-fast TOML-конфигурация, редактируемое логирование,
 deploy-шаблоны sandbox/OpenCode/systemd, проверка baseline permissions в bubblewrap, pure ingress
 filter/парсинг команд включая `/cancel` (`/stop`), token-safe Telegram Bot API клиент с inline
-keyboard, `answerCallbackQuery`, formatted message и multipart `sendDocument`, SQLite schema v3
-(`inbox`, `chat_state`, `runs`, `pending_actions`, `queued_prompts`) с миграциями, single-instance
-lock, long-polling runtime, OpenCode HTTP/SSE адаптер и диалог с busy-кнопками, локальной очередью,
-`/cancel`, reconnect/reconcile и formatted output/документами готовы (mock-tested); streaming
-(draft), outbox и permission/form confirmations ещё не реализованы. Gate G1 закрыт, Phase 1
-завершён (включая live-run Phase 1.3 с реальным тестовым токеном и mock OpenCode); production
-caveats сохраняются.
+keyboard, `answerCallbackQuery`, formatted message, multipart `sendDocument` и
+`editMessageReplyMarkup`, SQLite schema v4 (`inbox`, `chat_state`, `runs`, `pending_actions`,
+`queued_prompts`) с миграциями, single-instance lock, long-polling runtime, OpenCode HTTP/SSE
+адаптер, диалог с busy-кнопками, локальной очередью, `/cancel`, permission confirmations
+(one-time TTL кнопки, Always preview, reject siblings, expiry auto-deny, stale keyboard cleanup),
+reconnect/reconcile и formatted output/документами готовы (mock-tested). Streaming (draft), outbox и
+form/questions/work context ещё не реализованы. Gate G1 закрыт, Phase 1 завершён (включая live-run
+Phase 1.3 с реальным тестовым токеном и mock OpenCode); production caveats сохраняются.
 
 ## Сейчас
 
+- Phase 3.1 завершён (2026-12-29): OpenCode permission confirmations, one-time TTL кнопки,
+  Always preview, reject sibling clearing, expiry auto-deny и stale keyboard cleanup реализованы и
+  покрыты loopback mock-тестами.
+  - `ghost-link-core::ingress`: `CallbackAction` расширен `po`/`pa`/`pd`/`ya`/`yn`
+    (Once / Always preview / Deny / Confirm always / Deny confirmation; ключ 16–32 lowercase hex,
+    callback_data ≤64 байт, строгий парсер); `PermissionDecisionChoice` и
+    `permission_decision()` helpers; `admit_callback` по-прежнему проверяет allowlist → private
+    chat → data.
+  - `ghost-link-store` schema v4 (`SCHEMA_VERSION = 4`): пошаговая миграция v3→v4 сохраняет
+    существующие строки и добавляет в `pending_actions` `message_id`, `permission_request_id`,
+    `permission_action`, `permission_resources` (JSON), `permission_save` (JSON), индекс по request
+    и partial unique index на один активный permission request; busy_choice и queued_prompts не
+    затрагиваются. Виды `permission_choice` и `permission_always_confirm`; `PendingPermission` с
+    redacted `Debug` (resources/save скрыты). Добавлены `take_pending_action_for_kind` (защита от
+    неверного префикса), `take_expired_permission_action`, атомарный
+    `claim_expired_permission_action` (истёкшее действие + siblings сессии в одной транзакции),
+    `invalidate_pending_permissions_for_session/request`, `permission_request_seen`,
+    `set_pending_action_message_id`, `list_unconsumed_permission_actions`; `Debug` редактирует
+    key/prompt/resources/save.
+  - `ghost-link-tg`: `send_message_with_keyboard` возвращает message_id; добавлен
+    `send_formatted_message_with_keyboard` (HTML `parse_mode` + inline keyboard) и
+    `edit_message_reply_markup(chat_id, message_id)` (проверка ID > 0, пустой `inline_keyboard`,
+    принимает `true` или Message, token-safe ошибки).
+  - `ghost-linkd`: `handle_server_event` обрабатывает `permission.asked`/`permission.replied`
+    (form.* безопасно игнорируются до Phase 3.2); permission запрос обрабатывается только для
+    сессии с активным run, duplicate request ID игнорируется через store; HTML-сообщение показывает
+    action, каталог, все resources (полный `resources[0]`), save-правила и metadata с экранированием;
+    контент >3500 UTF-16 единиц отправляется документом `permission-request-<short>.txt` до кнопок;
+    ошибка доставки документа/кнопок не показывает approval-кнопки и отклоняет запрос fail-closed
+    (`reject`) с уведомлением. Кнопки Once/Always/Deny (`po/pa/pd`) с TTL
+    `timeouts.confirmation_ttl_secs`, привязаны к from.id/chat, одноразовые, проверяются по kind:
+    Once → `reply_permission(once)`; Deny → `reply_permission(reject)` + инвалидация sibling
+    permission actions и клавиатур; Always → новое действие `permission_always_confirm` с точным
+    правилом `save[]` (кнопки Confirm always/Deny `ya/yn`, документ
+    `permission-rule-<short>.txt` для длинного правила, ошибка документа → reject); Confirm →
+    `reply_permission(always)`; Deny/Cancel → `reject` + sibling cleanup; клавиатуры снимаются
+    best-effort через `editMessageReplyMarkup`. Фоновые expiry-задачи (tokio, `AbortHandle`) спят до
+    `expires_at`, атомарно claim-ят истёкшее действие и siblings, один раз шлют `reject`,
+    уведомляют «Permission request expired and was denied.» и снимают клавиатуры;
+    `permission.replied` инвалидирует локальные действия (reject — всю сессию) и снимает
+    клавиатуры без повторного решения; reconcile подхватывает/истекает сохранённые permission
+    actions после рестарта; завершение run очищает permission UI сессии.
+  - Инварианты/безопасность: I4/I7 сохранены — нет `--auto`; approval только по одноразовому
+    pending action с TTL, привязанному к from.id/chat; кнопки появляются только после полного
+    содержимого (документ при >3500 UTF-16); при ошибке доставки полного контента или кнопок
+    запрос отклоняется без auto-approve; секреты/содержимое не логируются, permission resources
+    редактируются в Debug и хранятся в БД только на TTL действия.
+  - Тесты: 319 тестов + 1 doctest (core 36, opencode 57, store 30, tg 28, ghost-linkd 159 unit +
+    9 CLI); новые: core callback actions/decisions +1, store schema v4/migration/claims/invalidation
+    +6, tg editMessageReplyMarkup/formatted keyboard +4, ghost-linkd permission flows +16, format
+    escape +1, poller permission callback admission +1. Реальная сеть/секреты не использовались;
+    новых внешних зависимостей нет (`serde_json` уже в workspace, добавлен в ghost-link-store,
+    Cargo.lock обновлён для локальной зависимости); `deny.toml` не менялся.
+  - Ограничения Phase 3.1: pending action потребляется до вызова OpenCode — узкое crash-окно может
+    потерять решение, но не дублирует его; при ошибке `reply_permission` повтора нет, а reject-путь
+    всё равно локально очищает siblings (возможен pending request на стороне OpenCode до
+    interrupt/expiry); `permission.asked` без активного GhostLink run игнорируется; формы
+    (`form.*`), richer `/status` и `/project` ещё впереди; live stack на целевом хосте всё ещё на
+    main `a7d4073` (Phase 2.3b) и не передеплоен на Phase 2.3c/2.4/3.1 — передеплой выполняет
+    оркестратор после merge.
 - Phase 2.4 завершён (2026-12-29): Telegram output formatting, splitting и document delivery
   реализованы и покрыты loopback mock-тестами.
   - `ghost-linkd::format`: pure `markdown_to_telegram_html` (безопасный Telegram HTML subset:
@@ -48,7 +110,7 @@ caveats сохраняются.
     и strikethrough деградируют в текст; MarkdownV2 не используется); HTML rejection fallback идёт
     без повтора HTML, но при частичной ошибке chunked-доставки reconcile может повторить
     информационные chunks (outbox — Phase 4); streaming drafts ещё не реализованы; live stack на
-    целевом хосте не передеплоен на Phase 2.4 (и на Phase 2.3c — остаётся сборка из main
+    целевом хосте не передеплоен на Phase 2.4/3.1 (и на Phase 2.3c — остаётся сборка из main
     `a7d4073`, Phase 2.3b), передеплой выполняет оркестратор после merge.
 - Phase 2.3c завершён (2026-12-29): busy-session controls, callback routing, local queue и
   `/cancel` (`/stop`) реализованы и покрыты loopback mock-тестами.
@@ -103,10 +165,10 @@ caveats сохраняются.
     сообщений ещё впереди, ошибка `sendMessage` оставляет inbox в `dispatching`, а ошибка
     доставки финального ответа оставляет run активным до reconcile; старые inline-кнопки остаются
     видимыми до нажатия/TTL (повтор отклоняется сервером); при ошибке queued prompt остаток
-    очереди не стартует автоматически; события `permission.asked`/form и native
-    `stopped_message_generation` пока не обрабатываются; `/status` не показывает pending
-    confirmations/project/model; `/project` ещё не реализован (используется первый проект из
-    `[projects]`). Live stack на целевом хосте всё ещё работает на бинаре из main `a7d4073`
+    очереди не стартует автоматически; на момент Phase 2.3c события `permission.asked`/form и
+    native `stopped_message_generation` не обрабатывались (`permission.asked` реализован в Phase
+    3.1, form — впереди); `/status` не показывает pending confirmations/project/model; `/project`
+    ещё не реализован (используется первый проект из `[projects]`). Live stack на целевом хосте всё ещё работает на бинаре из main `a7d4073`
     (Phase 2.3b) и не передеплоен на Phase 2.3c/2.4 — передеплой выполняет оркестратор после merge.
 - Phase 1 завершён и Gate G1 закрыт (2026-12-29): целевой хост проверен (отдельные OS-пользователи
   `agent`/`ghostlink`, ACL, исправленный `opencode.service` с `XDG_CONFIG_HOME=/etc`,
@@ -127,16 +189,16 @@ caveats сохраняются.
 
 ## Последний значимый шаг
 
-- 2026-12-29 — Phase 2.4: безопасное Markdown→HTML форматирование, UTF-16-aware splitting с
-  сохранением code fences, `sendDocument` для длинных ответов с plain/chunked fallback, тесты и
-  документация ([Issue #36](https://github.com/code-warlord-dev/ghost-link/issues/36),
-  [PR #37](https://github.com/code-warlord-dev/ghost-link/pull/37)).
+- 2026-12-29 — Phase 3.1: OpenCode permission confirmations (one-time TTL кнопки, Always preview,
+  reject sibling clearing, expiry auto-deny, stale keyboard cleanup, schema v4), тесты и
+  документация ([Issue #38](https://github.com/code-warlord-dev/ghost-link/issues/38),
+  [PR #39](https://github.com/code-warlord-dev/ghost-link/pull/39)).
 
 ## Блокеры
 
 - Блокеров для разработки нет.
 - Production readiness (caveats, не блокеры): см. выше — mock provider, disabled units, судьба
-  тестовых credentials, live redeploy текущего main на целевой хост после merge Phase 2.4.
+  тестовых credentials, live redeploy текущего main на целевой хост после merge Phase 3.1.
 
 ## Открытые решения
 

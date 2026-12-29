@@ -195,6 +195,27 @@ pub enum CallbackAction {
     Queue,
     /// Interrupt the active run and send the prompt next.
     InterruptAndSend,
+    /// Allow the permission request exactly once.
+    PermissionOnce,
+    /// Open the Always-rule confirmation (does not decide yet).
+    PermissionAlways,
+    /// Deny the permission request.
+    PermissionDeny,
+    /// Confirm saving the Always rule.
+    PermissionAlwaysConfirm,
+    /// Deny/cancel the Always-rule confirmation (rejects the request).
+    PermissionAlwaysDeny,
+}
+
+/// Final OpenCode permission decision represented by a callback action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionDecisionChoice {
+    /// Allow this single request.
+    Once,
+    /// Allow and save the project-scoped rule.
+    Always,
+    /// Reject the request.
+    Reject,
 }
 
 /// Error returned when a pending-action key cannot be encoded in callback data.
@@ -215,10 +236,47 @@ impl CallbackAction {
         match self {
             Self::Queue => "q",
             Self::InterruptAndSend => "x",
+            Self::PermissionOnce => "po",
+            Self::PermissionAlways => "pa",
+            Self::PermissionDeny => "pd",
+            Self::PermissionAlwaysConfirm => "ya",
+            Self::PermissionAlwaysDeny => "yn",
         }
     }
 
-    /// Builds compact callback data (`q:<key>` or `x:<key>`).
+    /// Whether this action belongs to the busy-session Queue / Interrupt UI.
+    pub const fn is_busy_choice(self) -> bool {
+        matches!(self, Self::Queue | Self::InterruptAndSend)
+    }
+
+    /// Whether this action belongs to the permission confirmation UI.
+    pub const fn is_permission(self) -> bool {
+        matches!(
+            self,
+            Self::PermissionOnce
+                | Self::PermissionAlways
+                | Self::PermissionDeny
+                | Self::PermissionAlwaysConfirm
+                | Self::PermissionAlwaysDeny
+        )
+    }
+
+    /// Final OpenCode decision represented by this action, when it decides.
+    ///
+    /// [`Self::PermissionAlways`] only opens the Always-rule confirmation and
+    /// therefore has no final decision; busy-session actions return `None` too.
+    pub const fn permission_decision(self) -> Option<PermissionDecisionChoice> {
+        match self {
+            Self::PermissionOnce => Some(PermissionDecisionChoice::Once),
+            Self::PermissionAlwaysConfirm => Some(PermissionDecisionChoice::Always),
+            Self::PermissionDeny | Self::PermissionAlwaysDeny => {
+                Some(PermissionDecisionChoice::Reject)
+            }
+            Self::PermissionAlways | Self::Queue | Self::InterruptAndSend => None,
+        }
+    }
+
+    /// Builds compact callback data (`<prefix>:<key>`).
     ///
     /// The key must be 16–32 lowercase ASCII hex characters, so the resulting
     /// callback data is at most 34 bytes and always within Telegram's 64-byte
@@ -247,6 +305,11 @@ impl CallbackAction {
         let action = match prefix {
             "q" => Self::Queue,
             "x" => Self::InterruptAndSend,
+            "po" => Self::PermissionOnce,
+            "pa" => Self::PermissionAlways,
+            "pd" => Self::PermissionDeny,
+            "ya" => Self::PermissionAlwaysConfirm,
+            "yn" => Self::PermissionAlwaysDeny,
             _ => return None,
         };
         Some((action, key.to_owned()))
@@ -317,7 +380,7 @@ pub enum CallbackRejectReason {
     NotPrivateChat,
     /// The callback query had no associated chat/message.
     MissingChat,
-    /// The callback data is missing, too long, or not a valid `q:`/`x:` action.
+    /// The callback data is missing, too long, or not a supported `<prefix>:<key>` action.
     MalformedData,
 }
 
@@ -794,6 +857,11 @@ mod tests {
         for (action, prefix) in [
             (CallbackAction::Queue, "q"),
             (CallbackAction::InterruptAndSend, "x"),
+            (CallbackAction::PermissionOnce, "po"),
+            (CallbackAction::PermissionAlways, "pa"),
+            (CallbackAction::PermissionDeny, "pd"),
+            (CallbackAction::PermissionAlwaysConfirm, "ya"),
+            (CallbackAction::PermissionAlwaysDeny, "yn"),
         ] {
             for key in [KEY_16, KEY_32] {
                 let data = action.callback_data(key).expect("valid callback data");
@@ -806,9 +874,16 @@ mod tests {
             }
             assert_eq!(
                 action.callback_data(KEY_32).expect("max key fits").len(),
-                34
+                prefix.len() + 1 + KEY_32.len()
             );
         }
+        assert!(
+            CallbackAction::PermissionAlwaysConfirm
+                .callback_data(KEY_32)
+                .expect("max key fits")
+                .len()
+                <= CALLBACK_DATA_MAX_BYTES
+        );
 
         for invalid in [
             "",
@@ -831,10 +906,53 @@ mod tests {
     }
 
     #[test]
+    fn callback_actions_classify_busy_and_permission_decisions() {
+        assert!(CallbackAction::Queue.is_busy_choice());
+        assert!(CallbackAction::InterruptAndSend.is_busy_choice());
+        for action in [
+            CallbackAction::PermissionOnce,
+            CallbackAction::PermissionAlways,
+            CallbackAction::PermissionDeny,
+            CallbackAction::PermissionAlwaysConfirm,
+            CallbackAction::PermissionAlwaysDeny,
+        ] {
+            assert!(action.is_permission());
+            assert!(!action.is_busy_choice());
+        }
+        assert_eq!(CallbackAction::Queue.permission_decision(), None);
+        assert_eq!(CallbackAction::InterruptAndSend.permission_decision(), None);
+        assert_eq!(CallbackAction::PermissionAlways.permission_decision(), None);
+        assert_eq!(
+            CallbackAction::PermissionOnce.permission_decision(),
+            Some(PermissionDecisionChoice::Once)
+        );
+        assert_eq!(
+            CallbackAction::PermissionAlwaysConfirm.permission_decision(),
+            Some(PermissionDecisionChoice::Always)
+        );
+        assert_eq!(
+            CallbackAction::PermissionDeny.permission_decision(),
+            Some(PermissionDecisionChoice::Reject)
+        );
+        assert_eq!(
+            CallbackAction::PermissionAlwaysDeny.permission_decision(),
+            Some(PermissionDecisionChoice::Reject)
+        );
+    }
+
+    #[test]
     fn callback_admission_accepts_valid_actions_and_exposes_safe_fields() {
         for (action, data) in [
             (CallbackAction::Queue, format!("q:{KEY_32}")),
             (CallbackAction::InterruptAndSend, format!("x:{KEY_16}")),
+            (CallbackAction::PermissionOnce, format!("po:{KEY_32}")),
+            (CallbackAction::PermissionAlways, format!("pa:{KEY_32}")),
+            (CallbackAction::PermissionDeny, format!("pd:{KEY_32}")),
+            (
+                CallbackAction::PermissionAlwaysConfirm,
+                format!("ya:{KEY_32}"),
+            ),
+            (CallbackAction::PermissionAlwaysDeny, format!("yn:{KEY_32}")),
         ] {
             let query = callback(
                 Some(ALLOWED_USER),
@@ -927,6 +1045,13 @@ mod tests {
             Some("q:0123456789ABCDEF"),
             Some("q:0123456789abcdeg"),
             Some("q:0123456789abcdef:extra"),
+            Some("p:0123456789abcdef"),
+            Some("PO:0123456789abcdef"),
+            Some("po:0123456789abcde"),
+            Some("pa:0123456789abcdef0123456789abcdef0"),
+            Some("pd:0123456789ABCDEF"),
+            Some("ya:0123456789abcdeg"),
+            Some("yn:0123456789abcdef:extra"),
             Some(too_long.as_str()),
         ];
         for data in malformed {
