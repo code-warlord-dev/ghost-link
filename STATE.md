@@ -191,7 +191,8 @@ Phase 1.3 с реальным тестовым токеном и mock OpenCode);
 
 - 2026-12-29 — Phase 3.1: OpenCode permission confirmations (one-time TTL кнопки, Always preview,
   reject sibling clearing, expiry auto-deny, stale keyboard cleanup, schema v4), тесты и
-  документация ([Issue #38](https://github.com/code-warlord-dev/ghost-link/issues/38), PR #TBD).
+  документация ([Issue #38](https://github.com/code-warlord-dev/ghost-link/issues/38),
+  [PR #39](https://github.com/code-warlord-dev/ghost-link/pull/39)).
 
 ## Блокеры
 
