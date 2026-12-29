@@ -1,0 +1,154 @@
+# Security model
+
+> **Status:** target design, pre-alpha. These requirements are binding for every implementation PR.
+> A change that weakens an invariant needs an accepted ADR and explicit maintainer approval.
+> Report vulnerabilities privately as described in [`SECURITY.md`](../SECURITY.md).
+
+## 1. Security objectives
+
+1. Only explicitly allowlisted Telegram users can command the agent.
+2. The agent cannot read the bot token, daemon credentials, `~/.ssh`, or files outside its allowed
+   projects, even if a model is tricked by prompt injection.
+3. No privileged action (file edit, shell command, push, destructive operation) happens without an
+   explicit, current confirmation that shows what is being approved.
+4. Crashes, timeouts, sleep, and duplicate deliveries never silently replay a prompt or an action.
+5. Credentials never enter Git history, logs, Telegram messages, fixtures, or CI artifacts.
+
+## 2. Assets
+
+| Asset | Why it matters |
+| --- | --- |
+| Telegram bot token | Full control of the bot; can read updates and send messages as the bot. |
+| OpenCode server password | Grants access to an agent that can edit files and run shell commands. |
+| Host projects and files | Source code, uncommitted work, and possibly unrelated private data. |
+| Host secrets (`~/.ssh`, browser profiles, env files) | Must stay unreachable from the agent user. |
+| Control over privileged actions | Approving a command is equivalent to running it locally. |
+| SQLite state | Chat/session mappings, pending actions, and message text needed for delivery. |
+| Optional heartbeat secret | Allows posting heartbeats to the Cloudflare Worker; prevents forged silence or spoofed liveness. |
+
+## 3. Trust boundaries
+
+```text
+Untrusted network input
+Telegram servers ──Bot API over HTTPS──▶ ghost-linkd  [service OS user]
+                                              │
+                                              │ 127.0.0.1 + HTTP Basic auth
+                                              ▼
+                                      opencode serve  [agent OS user]
+                                              │
+                                              ▼
+                                  allowed projects + OS permissions
+```
+
+- **Telegram → daemon.** Telegram authenticates the bot API channel, but anyone who finds the bot
+  can send updates. Authorization is GhostLink's numeric `from.id` allowlist. Private chats only.
+- **Daemon → OpenCode.** Loopback only, protected with HTTP Basic auth. OpenCode is privileged.
+- **Agent OS user → host.** The agent is treated as an untrusted workload. The OS user, ACLs, or a
+  container form the real boundary; model instructions and prompt-level rules do not.
+- **Repository/web content → model context.** Any file or web page the agent reads is untrusted and
+  may contain prompt injection.
+- **CI/GitHub → repository.** `main` only changes through reviewed, CI-verified pull requests;
+  workflows use least-privilege tokens and pinned actions.
+
+## 4. Invariants
+
+| ID | Invariant | How compliance is shown |
+| --- | --- | --- |
+| **I1** | **Allowlist by numeric `from.id` is mandatory.** Unknown users are discarded before command parsing or any agent action; they receive no reply. | Unit test with unknown user; logs contain no text; no backend call. |
+| **I2** | **Only personal chats are served.** Group and channel updates are dropped. | Unit/contract test with group chat update. |
+| **I3** | **Daemon and agent run as different OS users.** The agent cannot read the bot token, daemon database, `~/.ssh`, or files outside allowed projects. | `isolation-check` evidence on the target host, not just unit files. |
+| **I4** | **No `--auto` for OpenCode.** Edits and shell commands use `ask`; dangerous operations are denied by rules; confirmation happens in Telegram. | Effective OpenCode rules tested with real permission events. |
+| **I5** | **One active run per session.** New text during a run offers Queue or Interrupt and send. | State-machine tests and backend call assertions. |
+| **I6** | **A prompt is never replayed automatically after a failure.** Uncertain dispatch (`dispatching`) is resolved by asking the user. | Crash/timeout recovery test; no second prompt call without confirmation. |
+| **I7** | **Confirmation buttons are one-time, bound to `from.id`, and expire by TTL.** A user cannot confirm what was not shown in full. | Callback tests: wrong user, double click, expired key, truncated command. |
+| **I8** | **Projects come only from trusted configuration.** User-supplied paths are never accepted. | Command tests with `/project ../../etc` and unknown names. |
+| **I9** | **Inbox is written before acknowledgement, and duplicate `update_id` values are ignored.** When webhooks are used (alternative branch), HTTP 200 is returned only after the inbox write. | Persistence-order and duplicate-update tests. |
+| **I10** | **Secrets are delivered by environment or systemd `LoadCredential=` and never stored in the repository or logs.** | `gitleaks`, secret scanning, log review, `docs/secrets.md` checklist. |
+| **I11** | **Logs contain identifiers and statuses only.** No message text, prompts, token values, or raw update payloads at default level. | Log-field review and redaction tests. |
+| **I12** | **Stale updates are not executed silently.** After a long offline gap the bot asks before acting and reports gaps over 24 hours. | Recovery tests with old `message.date` and simulated downtime. |
+
+Additional limits:
+
+- `callback_data` is limited to 64 bytes; it carries a short random key, never a command or path.
+- The "Always" option first shows the exact rule that will be saved.
+- A command longer than one Telegram message is delivered as a file before any approval buttons.
+- Responses may duplicate after an ambiguous `sendMessage` timeout; actions and approvals must not.
+- Outbox retries respect Telegram `retry_after` on HTTP 429 and use backoff.
+
+## 5. Threat scenarios and controls
+
+| Threat | Primary controls | Residual risk / notes |
+| --- | --- | --- |
+| A stranger finds the bot and sends `/start` or a prompt | I1, I2; silence and a content-free log entry | Telegram username discovery is out of scope; the bot must not advertise itself in groups. |
+| Forged, replayed, or double-clicked callback | I7; validate `from.id`; random key; single-use row update; TTL | Old messages with inline keyboards remain visible; TTL limits reuse. |
+| Owner's Telegram account is taken over | Telegram cloud password (2FA), `deny` rules for destructive commands, full-command confirmation, short TTL | Account compromise is treated as owner compromise within approved limits. |
+| Prompt injection from repository or web page | OS isolation (I3); OpenCode `ask`/`deny` rules (I4); explicit Telegram confirmation; rollback via worktree/snapshot | The user may still approve a malicious command after reading it; presentation must be clear and complete. |
+| Agent tries to read bot token, `~/.ssh`, or other projects | Separate OS users, file modes, ACLs or container mounts, sanitized environment, `external_directory` deny, `*.env` read deny, `git push` deny | Requires `isolation-check` on the real host; container/host misconfiguration can break the boundary. |
+| Secret committed to Git or pasted into an issue/PR | `.gitignore`, pre-commit hook, gitleaks CI, GitHub secret scanning and push protection; private reporting | If a secret was ever pushed, treat it as compromised and rotate it. |
+| Secret appears in logs or outbound messages | I10, I11; structured logging allowlist; redaction; review of error paths | Debug modes must be opt-in and still redact tokens. |
+| Duplicate Telegram update or redelivery | I9; unique `update_id`; inbox status transitions | Telegram may redeliver on slow acknowledgement; duplicates are ignored. |
+| Crash or timeout while sending a prompt | I6; persist `dispatching`; reconcile with OpenCode; ask user | Reconciliation cannot always prove the prompt was not accepted; asking is the safe default. |
+| Laptop sleeps for hours and wakes | I12; check `message.date`; report gaps over 24 hours; reconcile active runs | Telegram retention may drop older updates; the gap is reported. |
+| Telegram outage or rate limiting | Outbox with backoff, `retry_after`, idempotent actions | Responses may be delayed or duplicated; never lose an approval decision. |
+| Leaked workflow token or malicious dependency | Least-privilege `permissions: contents: read`, pinned action SHAs, Dependabot, protected `main`, no `pull_request_target` | Review dependency and workflow changes carefully. |
+| Local database or config read by another user | Service-user-only directory (`0700`), database (`0600`), config and credentials inaccessible to agent user | Backups must preserve restrictive permissions. |
+
+## 6. OpenCode permission baseline
+
+The following rules are the starting point for the agent OS user; the last matching rule wins. They
+are a usability and defense-in-depth layer, **not** the security boundary — the OS user or container
+is. Effective behavior must be verified with real tool calls on a test repository.
+
+```jsonc
+"permissions": [
+  { "action": "read",  "resource": "*",     "effect": "allow" },
+  { "action": "read",  "resource": "*.env", "effect": "deny"  },
+  { "action": "edit",  "resource": "*",     "effect": "ask"   },
+  { "action": "shell", "resource": "*",     "effect": "ask"   },
+  { "action": "shell", "resource": "git status *", "effect": "allow" },
+  { "action": "shell", "resource": "git push *",   "effect": "deny"  },
+  { "action": "external_directory", "resource": "*", "effect": "deny" }
+]
+```
+
+Command templates are convenience, not a boundary. Do not use `--auto`. Confirm that no
+auto-approval mode or environment variable silently bypasses the rules.
+
+## 7. Deployment checklist
+
+Before connecting a production bot to real projects:
+
+- [ ] `opencode serve` binds `127.0.0.1` only and uses a unique password stored as a systemd credential.
+- [ ] Bot token and OpenCode password are not readable by the agent OS user.
+- [ ] Allowlist contains only the owner's numeric Telegram user ID; the bot cannot be added to groups
+      (BotFather setting).
+- [ ] Telegram bot token is revoked immediately if it ever appears outside its credential file.
+- [ ] SQLite directory is `0700`, database is `0600`, and the daemon runs as its own OS user with a
+      dedicated systemd unit.
+- [ ] `isolation-check` has been run on the target host with recorded evidence.
+- [ ] OpenCode rules were exercised with real edit/shell permission events, including `git push` and
+      `*.env` denial.
+- [ ] Rollback path exists (separate git worktree or filesystem snapshot).
+- [ ] Confirmation TTL and stale-message threshold are configured and tested.
+- [ ] Logs were sampled and contain no message text, prompts, tokens, or real user IDs beyond what is
+      operationally required.
+- [ ] OpenCode version is pinned and contract tests pass.
+
+## 8. When a security review is required
+
+Run the `security-check` skill (and `isolation-check` where relevant) for any change touching:
+
+- allowlist, personal-chat filtering, callback authorization, confirmation UX, or TTL handling;
+- OpenCode permissions, OS users, file modes, systemd units, environment variables, or secrets;
+- persistence of updates, runs, pending actions, or outbox retries;
+- logging, error reporting, or message rendering of untrusted content;
+- CI workflows, branch rulesets, dependencies, or release automation;
+- a new network endpoint or external service.
+
+## 9. Out of scope
+
+- Vulnerabilities in Telegram, OpenCode, Cloudflare, the OS, or the model provider itself (report them
+  upstream).
+- An attacker with root/physical access to the laptop or control of the owner's unlocked Telegram
+  session beyond the deny/confirmation limits above.
+- The correctness or safety of code the owner explicitly approved the agent to run.

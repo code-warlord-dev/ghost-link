@@ -1,0 +1,44 @@
+# Documentation
+
+GhostLink's public documentation is written in **English**, the primary language of the repository.
+Agent operating files — [`AGENTS.md`](../AGENTS.md), [`STATE.md`](../STATE.md),
+[`NEXT.md`](../NEXT.md), and [`.agents/`](../.agents/README.md) — are kept in **Russian**, the working
+language of the maintainer and the orchestrator.
+
+## Start here
+
+| Document | What it covers |
+| --- | --- |
+| [Architecture](architecture.md) | Target components, data flows, persistence, failure semantics, open decisions. |
+| [Roadmap](roadmap.md) | Phases, gates, and exit criteria from research to release. |
+| [Security model](security.md) | Assets, trust boundaries, threat controls, invariants, review triggers. |
+| [Secrets](secrets.md) | Credential inventory, local and production storage, rotation, leak response. |
+| [Repository settings](repository-settings.md) | Rulesets, required checks, merge policy, labels, security features. |
+| [ADRs](adr/README.md) | Accepted architecture decisions and the record template. |
+| [API spikes](spikes/README.md) | How time-boxed research and sanitized fixtures are stored. |
+| [Contributing](../CONTRIBUTING.md) | Issues, branches, commits, PR flow, local checks, definition of done. |
+| [Security policy](../SECURITY.md) | How to report a vulnerability privately. |
+
+## Source planning notes (Russian)
+
+These files are the original working notes kept verbatim for provenance:
+
+- [Development plan](<./Telegram-пульт для локального AI-агента план разработки.md>) — the revised
+  phase plan that the canonical roadmap and architecture are based on.
+- [Earlier architecture proposal](<./Архитектурный план.md>) — the first Cloudflare Workers + Open
+  WebUI concept, including its later revision toward OpenCode. Several of its assumptions were
+  corrected by the development plan.
+
+The source notes are **not normative** where they differ from the documents above. They use the old
+working name `tg-agentd` and earlier architecture ideas (a Cloudflare Worker webhook, Open WebUI as
+the hub). The current target is `ghost-linkd` with outbound-only long polling and a direct OpenCode
+API adapter, subject to the ADRs still open in Phase 0.
+
+## Documentation rules
+
+- Public documents, templates, code comments, commit messages, and PR/issue text are written in English.
+- Public behavior and security invariants must match [Security model](security.md); if a change
+  alters a decision, add or update an ADR in [`docs/adr/`](adr/README.md).
+- No real secrets, tokens, passwords, private message contents, or personal user IDs in examples,
+  fixtures, or screenshots. Use `.env.example`-style placeholders.
+- Relative links are preferred so documents render correctly in forks.

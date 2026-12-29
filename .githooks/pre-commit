@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Local safety net: block staged files and common secret patterns before commit.
+# CI runs a full gitleaks history scan in addition to this hook.
+set -euo pipefail
+
+failed=0
+refuse() {
+  printf 'pre-commit: %s\n' "$*" >&2
+  failed=1
+}
+
+mapfile -t staged < <(git diff --cached --name-only --diff-filter=ACMR)
+if ((${#staged[@]} == 0)); then
+  exit 0
+fi
+
+for file in "${staged[@]}"; do
+  case "$file" in
+    .env.example)
+      ;;
+    .env | .env.* | .envrc | .direnv/* | secrets/* | .secrets/* | .ssh/* | config/*.local.*)
+      refuse "refusing to stage local secret/config file: $file"
+      continue
+      ;;
+  esac
+
+  base="$(basename "$file")"
+  case "$base" in
+    id_rsa* | id_ed25519* | id_ecdsa* | id_dsa* | *.pem | *.key | *.p12 | *.pfx | *.jks | *.keystore | *.db | *.sqlite | *.sqlite3 | *.secret | *.token | credentials*.json | *service-account*.json)
+      refuse "refusing to stage secret or runtime file: $file"
+      ;;
+  esac
+done
+
+# Inspect added lines only. Patterns are intentionally duplicated from
+# .gitleaks.toml by design: this hook works without installing extra tools.
+added="$(git diff --cached --unified=0 --no-color --diff-filter=ACMR | grep -E '^\+' | grep -vE '^\+\+\+' || true)"
+
+if [[ -n "$added" ]]; then
+  secret_checks=(
+    "Telegram bot token|[0-9]{8,10}:[A-Za-z0-9_-]{35}"
+    "GitHub token|gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}"
+    "private key block|-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----"
+    "AWS access key|AKIA[0-9A-Z]{16}"
+  )
+
+  for check in "${secret_checks[@]}"; do
+    label="${check%%|*}"
+    regex="${check#*|}"
+    if grep -Eq -- "$regex" <<<"$added"; then
+      refuse "possible $label found in staged changes. Remove it and rotate it if it was ever real."
+    fi
+  done
+fi
+
+if ((failed != 0)); then
+  printf 'pre-commit: commit blocked. Use `git diff --cached` to inspect staged changes.\n' >&2
+  exit 1
+fi

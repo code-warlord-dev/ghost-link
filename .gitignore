@@ -1,0 +1,81 @@
+# ---------------------------------------------------------------------------
+# Secrets and credentials — never commit real values
+# ---------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa*
+id_ed25519*
+id_ecdsa*
+id_dsa*
+.ssh/
+.secrets/
+secrets/
+credentials*.json
+*service-account*.json
+*.secret
+*.token
+age.key
+
+# Local configuration overrides
+config/*.local.toml
+config/*.local.json
+.envrc
+.direnv/
+
+# ---------------------------------------------------------------------------
+# Rust / Cargo
+# ---------------------------------------------------------------------------
+/target/
+**/*.rs.bk
+# Cargo.lock is intentionally tracked: GhostLink is an application, not a library.
+/coverage/
+lcov.info
+*.profraw
+*.profdata
+
+# ---------------------------------------------------------------------------
+# Runtime data and logs
+# ---------------------------------------------------------------------------
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.log
+logs/
+
+# ---------------------------------------------------------------------------
+# Build output, archives, temporary files
+# ---------------------------------------------------------------------------
+/dist/
+*.deb
+*.rpm
+*.tar.gz
+*.zip
+*.tmp
+*.bak
+*.orig
+*.swp
+*~
+
+# ---------------------------------------------------------------------------
+# Editors, operating systems, local tooling
+# ---------------------------------------------------------------------------
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+node_modules/
+__pycache__/
+*.py[cod]

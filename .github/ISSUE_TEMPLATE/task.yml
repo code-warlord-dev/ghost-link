@@ -1,0 +1,84 @@
+name: Task
+description: A small, well-scoped implementation or maintenance task ready for a PR.
+title: "task: <short description>"
+labels:
+  - task
+  - triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for atomic tasks created by the orchestrator from the development plan.
+        One task should fit in one focused pull request.
+
+  - type: input
+    id: plan-ref
+    attributes:
+      label: Plan reference
+      description: Phase, stage, or issue this task comes from.
+      placeholder: "Phase 0.2.1 / docs/roadmap.md"
+    validations:
+      required: true
+
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: One or two sentences describing the outcome.
+    validations:
+      required: true
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope
+      description: What is included. List what is explicitly out of scope if useful.
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Verifiable conditions for "done". Use a checklist where possible.
+      placeholder: |
+        - [ ] ...
+        - [ ] ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: security
+    attributes:
+      label: Security and isolation impact
+      description: Which invariants apply? Does this need security-check or isolation-check?
+      placeholder: Allowlist, callback validation, OS permissions, OpenCode permissions, secrets, logging...
+    validations:
+      required: true
+
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification plan
+      description: Tests, commands, fixtures, or manual checks that prove the criteria are met.
+    validations:
+      required: true
+
+  - type: input
+    id: dependencies
+    attributes:
+      label: Dependencies
+      description: Issues or decisions that must be resolved first.
+      placeholder: "None / #12 / ADR-..."
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Pre-submission checks
+      options:
+        - label: The task is atomic and fits in one pull request.
+          required: true
+        - label: The task contains no secrets or private data.
+          required: true

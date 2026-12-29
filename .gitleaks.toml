@@ -1,0 +1,12 @@
+title = "GhostLink gitleaks configuration"
+
+# Extend the upstream ruleset so provider tokens, private keys, and generic
+# high-entropy credentials are caught in addition to GhostLink-specific rules.
+[extend]
+useDefault = true
+
+[[rules]]
+id = "ghostlink-telegram-bot-token"
+description = "Telegram Bot API token (8-10 digit bot ID, colon, 35-character secret)"
+regex = '''\b[0-9]{8,10}:[A-Za-z0-9_-]{35}\b'''
+tags = ["secret", "telegram"]

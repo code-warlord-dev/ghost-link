@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/code-warlord-dev/ghost-link/security/advisories/new
+    about: Report vulnerabilities privately. Never open a public issue or paste secrets.
+  - name: Read the documentation
+    url: https://github.com/code-warlord-dev/ghost-link/tree/main/docs
+    about: Architecture, roadmap, security model, secrets handling, and agent workflow.
+  - name: Contributing guide
+    url: https://github.com/code-warlord-dev/ghost-link/blob/main/CONTRIBUTING.md
+    about: Branching, commits, pull requests, local checks, and the definition of done.

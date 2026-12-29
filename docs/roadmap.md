@@ -1,0 +1,164 @@
+# Roadmap
+
+> **Current stage:** repository bootstrap is complete; **Phase 0 — Research and decisions** is next.
+>
+> This roadmap follows the Russian development plan and turns it into phase outcomes, gates, and
+> exit criteria. Phase sizes are relative (`S`, `M`, `L`), not calendar promises.
+
+## Principles
+
+- **MVP first.** Phases 0–3 form the MVP. Without explicit confirmations the bot is either useless
+  or dangerous.
+- **Security gates are real gates.** A phase does not close on configuration alone; it closes on
+  verified behavior, preferably demonstrated in a test environment.
+- **Scope discipline.** Voice, web UI, multi-user support, and other expansions wait until after
+  Phase 6.
+- **One focused change at a time.** Work is split into atomic issues and PRs; the orchestrator keeps
+  [`STATE.md`](../STATE.md), [`NEXT.md`](../NEXT.md), and [`CHANGELOG.md`](../CHANGELOG.md) current.
+
+## Phase overview
+
+| Phase | Size | Outcome | Status |
+| --- | --- | --- | --- |
+| Bootstrap | S | Public repository, governance, CI baseline, security hygiene, agent workspace. | Done |
+| 0. Research and decisions | S | Open decisions recorded as ADRs; OpenCode API fixtures captured. | Next |
+| 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | Planned |
+| 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | Planned |
+| 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | Planned |
+| 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Planned |
+| 5. External heartbeat | S | Optional Cloudflare Worker alert when the laptop goes silent. | Optional |
+| 6. Verification and release | M | Tests, attack scenarios, checklist, runbook, first release. | Planned |
+
+## Phase 0 — Research and decisions
+
+**Goal:** reduce uncertainty before writing production code.
+
+- **0.1 Evaluate existing bots.** Run `opencode serve` on a test repository and evaluate candidate
+  Telegram bots (`grinev/opencode-telegram-bot`, `jaygupta17/opencode2-telegram`, and others) against
+  the scenarios. Read the code first: allowlist, token storage, what runs with the bot's privileges.
+  Never point a candidate at real projects or production tokens.
+- **0.2 OpenCode API spike.** Exercise `GET /api/info`, session creation, prompt submission, the SSE
+  event stream, permission and form responses, and interrupt. Save sanitized fixtures. Verify that
+  health checks parse JSON because old paths can return HTML with HTTP 200. Test SSE disconnect and
+  server restart, reconciling state via API. Confirm Telegram library support for
+  `sendMessageDraft`, `can_stop`, and `stopped_message_generation` if streaming is planned.
+- **0.3 Open WebUI only if needed.** Verify whether `opencode/...` with `terminal_id` can be
+  controlled without a browser WebSocket. If not, Open WebUI stays a chat UI only.
+- **0.4 Record decisions.** Accept ADRs for D1–D4: adopt/fork/build, backend, transport, language.
+
+**Gate G0:** accepted ADRs exist, a real permission request has been observed, and sanitized API
+fixtures are committed (or linked) with a pinned OpenCode version. If an existing bot is adopted, its
+gaps are listed and Phases 2–3 are reframed as modifications.
+
+**Exit criteria:** decisions recorded; API spec and SSE samples stored; adopt/build decision made.
+
+## Phase 1 — Foundation and isolation
+
+**Goal:** a safe skeleton before any chat feature works.
+
+- **1.1 Repository and workspace.** Cargo workspace matching the planned crates; CI runs `fmt`,
+  `clippy -D warnings`, `test`, and `cargo deny` (or `cargo audit` until `cargo-deny` is configured);
+  Cargo Dependabot enabled. TOML configuration with fail-fast validation for allowlist, project list,
+  and backend URL. `tracing` logs identifiers and statuses only — never message text or tokens.
+- **1.2 Agent sandbox.** Separate OS user for `opencode serve`; access only to allowed projects via
+  ACL or container bind mounts. Daemon runs as another user and cannot be read by the agent. Apply
+  OpenCode permission rules with `ask` on edit/shell, `deny` on `*.env`, `git push`, and
+  `external_directory`. Verify effective rules in practice. Rollback path: dedicated git worktree or
+  filesystem snapshot.
+- **1.3 Bot and secrets.** Create the bot with @BotFather and disallow adding it to groups. Deliver
+  token and OpenCode password via systemd `LoadCredential=` (see [Secrets](secrets.md)). Put the
+  owner's numeric Telegram user ID in the allowlist config.
+
+**Gate G1 (isolation):** demonstrated with commands, not assumed — the agent OS user cannot read the
+bot token, the daemon's database, `~/.ssh`, or files outside allowed projects.
+
+## Phase 2 — MVP dialogue
+
+**Goal:** a question from the phone reaches the agent and the answer comes back safely.
+
+- **2.1 Telegram adapter.** `getUpdates` loop; call `deleteWebhook` on startup; strictly one daemon
+  instance. Filter `from.id` and personal chat before command parsing. Inbox: persist update, then
+  confirm offset, then dispatch; ignore duplicate `update_id`. Commands `/start`, `/help`, `/new`,
+  `/status`; register commands with `setMyCommands`.
+- **2.2 OpenCode adapter.** HTTP client with Basic auth, timeouts, and typed errors. Create session,
+  send prompt, subscribe to events with reconnect, backoff, and jitter. Reconcile after reconnect.
+  Log unknown event types without crashing.
+- **2.3 Core.** Ports and fakes for tests; run state machine; when new text arrives during an active
+  run, offer **Queue** and **Interrupt and send** buttons.
+- **2.4 Telegram output.** Split messages over 4096 characters without breaking code blocks; render
+  with entities or HTML and fall back to plain text (never MarkdownV2); send large diffs and logs via
+  `sendDocument`.
+
+**Gate G2:** `/new`, a question, and an answer work from the phone; an unauthorized account gets
+silence; restarting the daemon does not duplicate a prompt.
+
+## Phase 3 — Agent control
+
+**Goal:** the agent can do real work under explicit human control.
+
+- **3.1 Permission confirmations.** Full command, directory, and context; short callback keys mapped
+  to `pending_actions`; verify `from.id` on every callback; one-time use with TTL; "Always" shows the
+  rule that will be saved; long commands are sent as a file before buttons appear.
+- **3.2 Agent questions.** Forms with option buttons or free-text answers; cancellation supported.
+- **3.3 Cancellation.** `/cancel` maps to OpenCode interrupt (`/stop` is an alias). Support the native
+  draft Stop button if the client supports `can_stop` and `stopped_message_generation`.
+- **3.4 Work context.** `/projects` and `/project` accept only values from trusted config, never raw
+  paths; `/sessions` and `/resume`; `/models` and `/model`; `/status` reports backend, active run,
+  pending confirmations, project, and model. `/system` and `/tools` are out of MVP scope.
+
+**Gate G3:** a task such as "fix the failing test and run it" completes from the phone end-to-end,
+including one denied permission and one cancelled run.
+
+## Phase 4 — Reliability
+
+**Goal:** survive real laptop life without manual database surgery.
+
+- **4.1 Streaming.** `sendMessageDraft` with throttling; final answer as a normal message; tool calls
+  shown as a short line, not raw JSON.
+- **4.2 Delivery.** Outbox respects `retry_after` on HTTP 429 and retries after network loss.
+  Ambiguous `sendMessage` timeouts may duplicate informational messages, never actions.
+- **4.3 Recovery.** On startup reconcile active runs and open confirmations with OpenCode. Messages
+  older than a threshold (by `message.date`) require confirmation instead of executing silently.
+  Report gaps longer than 24 hours.
+- **4.4 Laptop operations.** systemd units with `Restart=on-failure` and `WatchdogSec`; inhibit sleep
+  during an active run (`systemd-inhibit` or D-Bus logind); handle lid close, power, and network
+  loss; notify on long-task completion or crash.
+
+**Gate G4:** after `kill -9`, an OpenCode restart, and laptop sleep, GhostLink returns to a consistent
+state and reports the truth without manual cleanup.
+
+## Phase 5 — External heartbeat (optional)
+
+**Goal:** notice silence from outside the laptop.
+
+- **5.1 Worker.** TypeScript Cloudflare Worker: `POST /heartbeat` with a shared secret; `last_seen`
+  in D1.
+- **5.2 Cron.** Every 5 minutes; if silence exceeds 15 minutes, send one alert directly through the
+  Telegram Bot API; send one recovery message when the laptop returns. One alert per incident.
+- **5.3 Daemon side.** Send a heartbeat every 5 minutes over outbound HTTPS (about 288 requests/day,
+  well within Cloudflare's free tier).
+
+**Gate G5:** turning off the laptop produces exactly one alert; turning it back on produces one
+recovery message.
+
+## Phase 6 — Verification and release
+
+**Goal:** confidence, documentation, and a repeatable release.
+
+- **6.1 Tests.** Unit tests for core on fake ports; contract tests for adapters on fixtures from Phase
+  0.2; smoke test against a real `opencode serve`.
+- **6.2 Failure and attack scenarios.** Verify the matrix in the development plan: `kill -9` mid-run,
+  OpenCode restart, 10 minutes offline, double-clicked button, unknown user, prompt injection that
+  asks the agent to read `~/.ssh`. The last one must be denied by the OS, not by model luck.
+- **6.3 Release.** Security checklist and verified token rotation (`/revoke` in BotFather); pin the
+  OpenCode version and update it only after contract tests pass; README and a "bot is silent" runbook;
+  first tagged release with generated release notes.
+
+**Gate G6:** all tests and the attack matrix pass; release notes and artifacts are published; the
+runbook is tested by someone other than its author where possible.
+
+## Scope after Phase 6
+
+Voice messages, web dashboard, multi-user support, workspace picker, richer notifications, and other
+ideas are evaluated only after Phase 6 closes. They require new ADRs and a security review before
+implementation.

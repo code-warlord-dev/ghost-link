@@ -1,0 +1,4 @@
+# Default owner for every path. CODEOWNERS review is requested automatically;
+# branch protection requires CI and a PR, while the solo maintainer performs
+# the review without a second GitHub account.
+* @code-warlord-dev

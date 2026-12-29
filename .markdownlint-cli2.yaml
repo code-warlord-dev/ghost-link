@@ -1,0 +1,15 @@
+globs:
+  - "**/*.md"
+
+config:
+  default: true
+  MD013: false
+  MD033: false
+  MD041: false
+  MD024:
+    siblings_only: true
+
+ignores:
+  # Original Russian planning notes are kept verbatim for provenance.
+  - "docs/Архитектурный план.md"
+  - "docs/Telegram-пульт для локального AI-агента план разработки.md"

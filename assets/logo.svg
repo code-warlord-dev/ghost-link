@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="ghostlink-title ghostlink-desc">
+  <title id="ghostlink-title">GhostLink</title>
+  <desc id="ghostlink-desc">A friendly white ghost with a teal chain-link badge on a dark rounded tile.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0B1220"/>
+      <stop offset="0.55" stop-color="#101B2E"/>
+      <stop offset="1" stop-color="#0A1626"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.42" r="0.55">
+      <stop offset="0" stop-color="#2DD4BF" stop-opacity="0.42"/>
+      <stop offset="0.6" stop-color="#22D3EE" stop-opacity="0.10"/>
+      <stop offset="1" stop-color="#22D3EE" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ghost" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.62" stop-color="#E8F4F8"/>
+      <stop offset="1" stop-color="#BFD9E4"/>
+    </linearGradient>
+    <linearGradient id="link" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5EEAD4"/>
+      <stop offset="1" stop-color="#22D3EE"/>
+    </linearGradient>
+    <filter id="soft" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="7"/>
+    </filter>
+  </defs>
+
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#bg)"/>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="none" stroke="#2DD4BF" stroke-opacity="0.35" stroke-width="2"/>
+  <circle cx="124" cy="112" r="106" fill="url(#glow)"/>
+
+  <!-- Soft glow beneath the ghost -->
+  <ellipse cx="120" cy="188" rx="58" ry="14" fill="#22D3EE" opacity="0.20" filter="url(#soft)"/>
+
+  <!-- Ghost body -->
+  <path d="M66 110 C66 73 88 48 120 48 C152 48 174 73 174 110 L174 190 Q165 202 156 190 Q147 178 138 190 Q129 202 120 190 Q111 178 102 190 Q93 202 84 190 Q75 178 66 190 Z" fill="url(#ghost)"/>
+  <path d="M66 110 C66 73 88 48 120 48 C152 48 174 73 174 110" fill="none" stroke="#FFFFFF" stroke-opacity="0.65" stroke-width="2"/>
+
+  <!-- Eyes -->
+  <circle cx="101" cy="107" r="8.5" fill="#0B1626"/>
+  <circle cx="139" cy="107" r="8.5" fill="#0B1626"/>
+  <circle cx="98.5" cy="104.5" r="2.2" fill="#FFFFFF" fill-opacity="0.9"/>
+  <circle cx="136.5" cy="104.5" r="2.2" fill="#FFFFFF" fill-opacity="0.9"/>
+
+  <!-- Chain-link badge -->
+  <circle cx="188" cy="188" r="35" fill="#0A1422" stroke="url(#link)" stroke-width="3.5"/>
+  <g transform="rotate(-32 188 188)" fill="none">
+    <rect x="161" y="179" width="29" height="18" rx="9" stroke="url(#link)" stroke-width="4.5"/>
+    <rect x="186" y="179" width="29" height="18" rx="9" stroke="#0A1422" stroke-width="10"/>
+    <rect x="186" y="179" width="29" height="18" rx="9" stroke="url(#link)" stroke-width="4.5"/>
+  </g>
+
+  <!-- Small signal accents -->
+  <circle cx="194" cy="62" r="2.6" fill="#5EEAD4" fill-opacity="0.75"/>
+  <circle cx="209" cy="80" r="1.6" fill="#22D3EE" fill-opacity="0.60"/>
+</svg>

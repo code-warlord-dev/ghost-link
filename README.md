@@ -1,0 +1,164 @@
+<div align="center">
+  <img src="assets/logo.svg" alt="GhostLink logo" width="112" height="112">
+
+# GhostLink
+
+  **Your local coding agent, in your pocket — without opening a port.**
+
+  [![CI](https://img.shields.io/github/actions/workflow/status/code-warlord-dev/ghost-link/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=white)](https://github.com/code-warlord-dev/ghost-link/actions/workflows/ci.yml)
+  [![License](https://img.shields.io/github/license/code-warlord-dev/ghost-link?style=flat-square&label=license&color=2ea44f&logo=opensourceinitiative&logoColor=white)](LICENSE)
+  [![Status](https://img.shields.io/badge/status-pre--alpha-f97316?style=flat-square)](docs/roadmap.md)
+  [![Commits](https://img.shields.io/badge/commits-Conventional%20Commits-fe5196?style=flat-square&logo=conventionalcommits&logoColor=white)](CONTRIBUTING.md#commits-and-pr-titles)
+  [![Security](https://img.shields.io/badge/security-policy-2ea44f?style=flat-square&logo=github&logoColor=white)](SECURITY.md)
+
+  [![Rust](https://img.shields.io/badge/target-Rust%202024-000000?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+  [![SQLite](https://img.shields.io/badge/state-SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white)](https://www.sqlite.org/)
+  [![Telegram](https://img.shields.io/badge/control-Telegram%20Bot%20API-26A5E4?style=flat-square&logo=telegram&logoColor=white)](https://core.telegram.org/bots/api)
+  [![OpenCode](https://img.shields.io/badge/agent-OpenCode-111827?style=flat-square)](https://opencode.ai/)
+  [![Linux](https://img.shields.io/badge/host-Linux%20%C2%B7%20systemd-FCC624?style=flat-square&logo=linux&logoColor=black)](https://systemd.io/)
+</div>
+
+> [!NOTE]
+> **Pre-alpha.** Repository governance, security baseline, documentation, and CI are in place.
+> The daemon is not implemented yet. See [the roadmap](docs/roadmap.md) for what comes next.
+
+**GhostLink** puts a local [OpenCode](https://opencode.ai/) coding agent behind a private Telegram bot.
+The daemon runs on your laptop, talks to Telegram using **outbound-only long polling**, and exposes no
+ports to the internet. The agent keeps working on your files locally; you approve privileged actions
+from your phone.
+
+The repository is `ghost-link` and the daemon is `ghost-linkd`. Early planning notes used the working
+name `tg-agentd`; they are preserved for provenance under [`docs/`](docs/README.md).
+
+## Why GhostLink
+
+- **Phone as a remote control.** Start tasks, inspect status, approve commands, and cancel runs from
+  Telegram while the agent works on your laptop.
+- **No inbound surface.** The machine makes outbound requests to Telegram and `127.0.0.1`; there is no
+  public webhook, tunnel, or open port in the default design.
+- **Consent is explicit.** Editing files and running shell commands require approval in Telegram.
+  Destructive or privileged actions are never auto-approved.
+- **Safety is enforced below the model.** Prompt injection from a repository or the web is contained by
+  OS users, filesystem permissions, and OpenCode permission rules — not by hoping the model behaves.
+- **State survives interruptions.** SQLite inbox/outbox queues, idempotent updates, and reconciliation
+  after restarts keep the bot consistent after sleep, crashes, or network loss.
+
+## How it fits together
+
+```text
+Phone (Telegram)
+      ▲
+      │ outbound only: getUpdates / sendMessage / editMessageDraft
+┌─────┴──────────────────── laptop ─────────────────────┐
+│ ghost-linkd                         [service OS user] │
+│   transport ──▶ core ──▶ backend                      │
+│                  └──▶ SQLite (inbox, runs, outbox)    │
+│         │ 127.0.0.1 + HTTP Basic auth                 │
+│ opencode serve                      [agent OS user]   │
+└─────┬─────────────────────────────────────────────────┘
+      │ optional heartbeat (Phase 5)
+      ▼
+Cloudflare Worker + Cron + D1 ──▶ alert if the laptop goes silent
+```
+
+| Component | Responsibility |
+| --- | --- |
+| **ghost-linkd** | Rust daemon: Telegram transport, domain state machine, adapters, configuration. |
+| **Telegram adapter** | Long polling, allowlist filter, commands, inline confirmations, message rendering. |
+| **OpenCode adapter** | Typed HTTP client, SSE event subscription, permission and question responses. |
+| **Core** | Run state machine and ports; independent of Telegram, OpenCode, and SQLite. |
+| **SQLite store** | `chat_state`, `inbox`, `runs`, `pending_actions`, `outbox`. |
+| **Optional heartbeat** | Cloudflare Worker, Cron, and D1 for "laptop is offline" alerts without inbound ports. |
+
+More detail: [Architecture](docs/architecture.md) and [Security model](docs/security.md).
+
+## Security invariants
+
+These are non-negotiable product requirements, not nice-to-have features:
+
+1. **Allowlist by numeric `from.id` is mandatory.** Unknown users get silence, discarded before any
+   command parsing or logging of message content. Personal chats only.
+2. **The agent and the bot daemon run as different OS users.** The agent cannot read the bot token,
+   `~/.ssh`, or files outside its allowed projects.
+3. **No `--auto` for OpenCode.** Privileged actions stay behind explicit permission rules and
+   Telegram confirmation.
+4. **One active run per session.**
+5. **A prompt is never replayed automatically after a failure.** If delivery is uncertain, GhostLink
+   asks the user.
+6. **Confirmation buttons are one-time and expire (TTL).** A user cannot confirm what was not shown
+   in full.
+
+The full threat model and controls live in [Security model](docs/security.md); reporting a
+vulnerability is covered by [SECURITY.md](SECURITY.md).
+
+## Planned commands
+
+| Command | Purpose |
+| --- | --- |
+| `/start`, `/help` | Register an allowed user and show available commands. |
+| `/new` | Start a fresh OpenCode session. |
+| `/status` | Show backend health, active run, pending confirmations, project, and model. |
+| `/projects`, `/project` | Switch between projects listed in the trusted config. |
+| `/sessions`, `/resume` | Inspect and resume existing sessions. |
+| `/models`, `/model` | Switch the model for the current session. |
+| `/cancel` (`/stop`) | Interrupt the active run. |
+| Any text | Send a prompt to the agent. |
+| Inline buttons | Approve, deny, choose, or answer an agent question. |
+
+## Roadmap
+
+| Phase | Outcome | Status |
+| --- | --- | --- |
+| **Bootstrap** | Repository, governance, CI baseline, security hygiene, agent workspace. | Done |
+| **0. Research & decisions** | Four open ADRs, OpenCode API spike, sanitized fixtures. | Next |
+| **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | Planned |
+| **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | Planned |
+| **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | Planned |
+| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Planned |
+| **5. Heartbeat (optional)** | External offline alert via Cloudflare Worker, Cron, D1. | Optional |
+| **6. Verification & release** | Tests, attack scenarios, security checklist, runbook, release. | Planned |
+
+The MVP is Phases 0–3: without confirmations the bot is either useless or dangerous. Details and exit
+criteria are in [Roadmap](docs/roadmap.md).
+
+## Repository map
+
+```text
+.agents/            Agent skills and usage notes (Russian, working language)
+.github/            CI, rulesets, templates, CODEOWNERS, Dependabot, release notes config
+assets/             Logo and visual assets
+docs/               Architecture, roadmap, security, secrets, ADRs, source planning notes
+scripts/            Local checks reused by CI
+.githooks/          Pre-commit secret and file guard
+AGENTS.md           Orchestrator rules (Russian)
+STATE.md / NEXT.md  Current working state and next 1-3 steps (Russian)
+CHANGELOG.md        Notable changes (English, Keep a Changelog)
+```
+
+## Documentation
+
+| Document | What it covers |
+| --- | --- |
+| [Architecture](docs/architecture.md) | Target components, data flows, state, storage, and open decisions. |
+| [Roadmap](docs/roadmap.md) | Phases, gates, and definition of done. |
+| [Security model](docs/security.md) | Assets, trust boundaries, threats, and invariants. |
+| [Secrets](docs/secrets.md) | How credentials are stored, delivered, rotated, and redacted. |
+| [Repository settings](docs/repository-settings.md) | Rulesets, required checks, merge policy, labels, security features. |
+| [ADRs](docs/adr/README.md) | Accepted decisions and the template for new records. |
+| [Contributing](CONTRIBUTING.md) | Issues, branches, Conventional Commits, PR flow, local checks. |
+| [Agent workspace](.agents/README.md) | Skills available to the orchestrator and how they are used. |
+| [Changelog](CHANGELOG.md) | What has changed, by release. |
+
+## Contributing
+
+Contributions are welcome. Work happens in short-lived branches created from `main`; `main` is
+protected and accepts changes only through pull requests with green CI and squash merges. Read
+[CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
+
+- Report bugs and propose features through the issue templates.
+- Report vulnerabilities privately via [SECURITY.md](SECURITY.md).
+- Never commit real tokens, passwords, user IDs, message contents, or database files.
+
+## License
+
+[MIT](LICENSE) © 2026 GhostLink contributors.
