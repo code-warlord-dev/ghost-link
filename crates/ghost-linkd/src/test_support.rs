@@ -781,6 +781,10 @@ struct OpencodeMockState {
     form_reply_error: Option<u16>,
     form_cancel_error: Option<u16>,
     messages: HashMap<String, Value>,
+    pending_permissions: HashMap<String, Vec<Value>>,
+    pending_forms: HashMap<String, Vec<Value>>,
+    permission_list_errors: HashMap<String, u16>,
+    form_list_errors: HashMap<String, u16>,
     active: Vec<String>,
     active_error: Option<u16>,
     sse_bodies: VecDeque<String>,
@@ -833,6 +837,10 @@ impl MockOpencode {
             form_reply_error: None,
             form_cancel_error: None,
             messages: HashMap::new(),
+            pending_permissions: HashMap::new(),
+            pending_forms: HashMap::new(),
+            permission_list_errors: HashMap::new(),
+            form_list_errors: HashMap::new(),
             active: Vec::new(),
             active_error: None,
             sse_bodies: VecDeque::new(),
@@ -1039,6 +1047,37 @@ impl MockOpencode {
     /// Makes `GET /api/session/active` fail with an HTTP error.
     pub fn set_active_error(&self, status: u16) {
         lock(&self.state).active_error = Some(status);
+    }
+
+    /// Sets the `data` array returned by `GET /api/session/{id}/permission`.
+    ///
+    /// Unconfigured sessions return 404 so existing tests that do not
+    /// configure confirmation lists exercise the reconciliation fail-safe.
+    pub fn set_pending_permissions(&self, session_id: &str, permissions: &[Value]) {
+        lock(&self.state)
+            .pending_permissions
+            .insert(session_id.to_owned(), permissions.to_vec());
+    }
+
+    /// Sets the `data` array returned by `GET /api/session/{id}/form`.
+    pub fn set_pending_forms(&self, session_id: &str, forms: &[Value]) {
+        lock(&self.state)
+            .pending_forms
+            .insert(session_id.to_owned(), forms.to_vec());
+    }
+
+    /// Makes `GET /api/session/{id}/permission` fail with an HTTP error.
+    pub fn fail_permission_list(&self, session_id: &str, status: u16) {
+        lock(&self.state)
+            .permission_list_errors
+            .insert(session_id.to_owned(), status);
+    }
+
+    /// Makes `GET /api/session/{id}/form` fail with an HTTP error.
+    pub fn fail_form_list(&self, session_id: &str, status: u16) {
+        lock(&self.state)
+            .form_list_errors
+            .insert(session_id.to_owned(), status);
     }
 
     /// Appends one raw SSE body to the `/api/event` queue.
@@ -1456,6 +1495,66 @@ async fn handle_opencode(mut stream: TcpStream, state: Arc<Mutex<OpencodeMockSta
                         .unwrap_or_else(|| json!([]));
                     let response = json!({ "data": messages, "cursor": {} });
                     (200, "application/json", response.to_string().into_bytes())
+                }
+                ("GET", ["api", "session", session_id, "permission"]) => {
+                    let session_id = *session_id;
+                    if let Some(status) = state.permission_list_errors.get(session_id).copied() {
+                        (
+                            status,
+                            "application/json",
+                            json!({
+                                "_tag": "InternalError",
+                                "message": "permission list failed"
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    } else if let Some(permissions) =
+                        state.pending_permissions.get(session_id).cloned()
+                    {
+                        let response = json!({ "data": permissions });
+                        (200, "application/json", response.to_string().into_bytes())
+                    } else {
+                        (
+                            404,
+                            "application/json",
+                            json!({
+                                "_tag": "NotFoundError",
+                                "message": "unknown mock route"
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    }
+                }
+                ("GET", ["api", "session", session_id, "form"]) => {
+                    let session_id = *session_id;
+                    if let Some(status) = state.form_list_errors.get(session_id).copied() {
+                        (
+                            status,
+                            "application/json",
+                            json!({
+                                "_tag": "InternalError",
+                                "message": "form list failed"
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    } else if let Some(forms) = state.pending_forms.get(session_id).cloned() {
+                        let response = json!({ "data": forms });
+                        (200, "application/json", response.to_string().into_bytes())
+                    } else {
+                        (
+                            404,
+                            "application/json",
+                            json!({
+                                "_tag": "NotFoundError",
+                                "message": "unknown mock route"
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    }
                 }
                 ("GET", ["api", "event"]) => {
                     if let Some(sse_body) = state.sse_bodies.pop_front() {

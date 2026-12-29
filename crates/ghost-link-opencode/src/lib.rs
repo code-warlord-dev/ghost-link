@@ -5,7 +5,8 @@
 //! `opencode` and a redacted password, strict JSON/version health checks,
 //! session and prompt calls with client IDs and no automatic retries,
 //! interrupts, permissions, forms, read endpoints for reconciliation session
-//! messages and active sessions, and an incremental SSE event stream.
+//! messages, active sessions, pending permissions, and pending forms, and an
+//! incremental SSE event stream.
 //!
 //! The daemon wires this adapter for dialogue, SSE events, and reconciliation;
 //! the adapter is covered by contract tests from the Phase 0.2 sanitized

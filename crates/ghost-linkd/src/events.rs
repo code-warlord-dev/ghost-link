@@ -482,6 +482,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sse_connect_and_reconnect_reconcile_pending_permissions_and_forms() {
+        let rig = EventRig::new().await;
+        rig.send_prompt("hello").await;
+        let session_id = rig.session_id();
+        rig.opencode.set_active_sessions(&[session_id.as_str()]);
+        rig.opencode.set_pending_permissions(
+            &session_id,
+            &[json!({
+                "id": "per_sse_reconcile",
+                "sessionID": session_id,
+                "action": "shell",
+                "resources": ["echo sse reconcile"],
+                "save": ["echo *"]
+            })],
+        );
+        rig.opencode.set_pending_forms(
+            &session_id,
+            &[json!({
+                "id": "frm_sse_reconcile",
+                "sessionID": session_id,
+                "title": "SSE reconcile form",
+                "fields": [{
+                    "key": "q0",
+                    "title": "Pick",
+                    "type": "string",
+                    "options": [{ "value": "Alpha", "label": "Alpha" }],
+                    "custom": false
+                }]
+            })],
+        );
+        rig.opencode
+            .push_sse_events(&[event("server.connected", json!({ "stream": "fake" }))]);
+        rig.opencode
+            .push_sse_events(&[event("server.connected", json!({ "stream": "fake" }))]);
+
+        let task = rig.start_runtime(Duration::from_millis(10), Duration::from_millis(40));
+        wait_for(Duration::from_secs(2), || {
+            rig.telegram.keyboard_messages().len() == 2
+                && rig.opencode.event_stream_requests().len() >= 2
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(rig.telegram.keyboard_messages().len(), 2);
+        assert_eq!(rig.opencode.permission_reply_requests().len(), 0);
+        assert_eq!(rig.opencode.form_reply_requests().len(), 0);
+        assert_eq!(rig.opencode.form_cancel_requests().len(), 0);
+        assert_eq!(rig.opencode.prompt_requests().len(), 1);
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
     async fn sse_handle_reports_failure_and_stream_reconnects() {
         let rig = EventRig::new().await;
         rig.send_prompt("fail me").await;

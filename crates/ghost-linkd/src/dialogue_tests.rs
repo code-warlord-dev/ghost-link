@@ -46,15 +46,15 @@ use crate::dialogue::{
     ONLY_TEXT_SUPPORTED_REPLY, PERMISSION_ALWAYS_BUTTON_TEXT,
     PERMISSION_CONFIRM_ALWAYS_BUTTON_TEXT, PERMISSION_CONFIRM_DENY_BUTTON_TEXT,
     PERMISSION_DENY_BUTTON_TEXT, PERMISSION_EXPIRED_NOTICE, PERMISSION_ONCE_BUTTON_TEXT,
-    PERMISSION_REQUEST_DOCUMENT_CAPTION, PERMISSION_REQUEST_DOCUMENT_FAILED_DENIED_NOTICE,
-    PERMISSION_REQUEST_DOCUMENT_PREFIX, PERMISSION_REQUEST_DOCUMENT_PROMPT,
-    PERMISSION_RULE_DOCUMENT_CAPTION, PERMISSION_RULE_DOCUMENT_FAILED_DENIED_NOTICE,
-    PERMISSION_RULE_DOCUMENT_PREFIX, PERMISSION_RULE_DOCUMENT_PROMPT,
-    PROJECT_ALREADY_SELECTED_PREFIX, PROJECT_BLOCKED_ACTIVE_RUN_REPLY,
-    PROJECT_INVALID_ARGUMENT_REPLY, PROJECT_SELECTED_PREFIX, PROJECT_UNKNOWN_REPLY,
-    PROJECT_USAGE_REPLY, PROJECTS_HEADER, PROMPT_FAILED_REPLY, PROMPT_SESSION_FAILED_REPLY,
-    QUEUE_BUTTON_TEXT, RESPONSE_DOCUMENT_CAPTION, RESPONSE_DOCUMENT_FILENAME,
-    RESUME_ACTIVE_CHECK_FAILED_REPLY, RESUME_BLOCKED_ACTIVE_RUN_REPLY,
+    PERMISSION_REQUEST_DELIVERY_FAILED_DENIED_NOTICE, PERMISSION_REQUEST_DOCUMENT_CAPTION,
+    PERMISSION_REQUEST_DOCUMENT_FAILED_DENIED_NOTICE, PERMISSION_REQUEST_DOCUMENT_PREFIX,
+    PERMISSION_REQUEST_DOCUMENT_PROMPT, PERMISSION_RULE_DOCUMENT_CAPTION,
+    PERMISSION_RULE_DOCUMENT_FAILED_DENIED_NOTICE, PERMISSION_RULE_DOCUMENT_PREFIX,
+    PERMISSION_RULE_DOCUMENT_PROMPT, PROJECT_ALREADY_SELECTED_PREFIX,
+    PROJECT_BLOCKED_ACTIVE_RUN_REPLY, PROJECT_INVALID_ARGUMENT_REPLY, PROJECT_SELECTED_PREFIX,
+    PROJECT_UNKNOWN_REPLY, PROJECT_USAGE_REPLY, PROJECTS_HEADER, PROMPT_FAILED_REPLY,
+    PROMPT_SESSION_FAILED_REPLY, QUEUE_BUTTON_TEXT, RESPONSE_DOCUMENT_CAPTION,
+    RESPONSE_DOCUMENT_FILENAME, RESUME_ACTIVE_CHECK_FAILED_REPLY, RESUME_BLOCKED_ACTIVE_RUN_REPLY,
     RESUME_INVALID_ARGUMENT_REPLY, RESUME_SESSION_ACTIVE_REPLY, RESUME_SESSION_FAILED_REPLY,
     RESUME_SESSION_NOT_FOUND_REPLY, RESUME_USAGE_REPLY, RESUME_WRONG_PROJECT_REPLY,
     RESUMED_SESSION_PREFIX, RUN_ABORTED_NOTICE, RUN_ENDED_WITHOUT_FINAL_ANSWER_NOTICE,
@@ -68,8 +68,8 @@ use crate::dialogue::{
 };
 use crate::format::{DOCUMENT_THRESHOLD_UTF16_UNITS, TELEGRAM_SAFE_MESSAGE_UTF16_UNITS, utf16_len};
 use crate::test_support::{
-    LogCapture, MockOpencode, MockTelegram, TestClock, drain_outbox, drain_outbox_at,
-    success_messages_for_prompt, unix_now_secs, wait_for,
+    LogCapture, MockOpencode, MockTelegram, TEST_OPENCODE_PASSWORD, TestClock, drain_outbox,
+    drain_outbox_at, success_messages_for_prompt, unix_now_secs, wait_for,
 };
 
 const OWNER_ID: u64 = 123_456_789;
@@ -8277,5 +8277,1723 @@ async fn stale_confirmation_and_expiry_logs_never_include_content_or_keys() {
     );
     for secret in [secret_text, secret_expired, &key, &second_key] {
         assert!(!logs.contains(secret), "log leaked secret: {logs}");
+    }
+}
+
+fn permission_list_item(
+    request_id: &str,
+    session_id: &str,
+    action: &str,
+    resources: &[&str],
+    save: &[&str],
+) -> Value {
+    json!({
+        "id": request_id,
+        "sessionID": session_id,
+        "action": action,
+        "resources": resources,
+        "save": save
+    })
+}
+
+fn form_list_item(
+    form_id: &str,
+    session_id: &str,
+    title: &str,
+    fields: Value,
+    state_status: Option<&str>,
+) -> Value {
+    let mut item = json!({
+        "id": form_id,
+        "sessionID": session_id,
+        "title": title,
+        "metadata": { "kind": "question" },
+        "fields": fields,
+        "futureField": { "ignored": true }
+    });
+    if let Some(status) = state_status {
+        item["state"] = json!({ "status": status });
+    }
+    item
+}
+
+fn set_pending_confirmations(
+    rig: &DialogueRig,
+    session_id: &str,
+    permissions: &[Value],
+    forms: &[Value],
+) {
+    rig.opencode
+        .set_pending_permissions(session_id, permissions);
+    rig.opencode.set_pending_forms(session_id, forms);
+}
+
+fn create_active_run_for_session(rig: &DialogueRig, session_id: &str) {
+    lock_store(&rig.store)
+        .create_run(
+            CHAT_ID,
+            session_id,
+            Some(&format!("msg_{session_id}")),
+            unix_now_secs(),
+        )
+        .expect("create active run");
+}
+
+fn button_keyboard_count(rig: &DialogueRig) -> usize {
+    rig.telegram
+        .successful_sent_messages()
+        .iter()
+        .filter(|message| message.get("reply_markup").is_some())
+        .count()
+}
+
+#[tokio::test]
+async fn reconcile_recovers_pending_permission_missed_by_sse_and_dedups() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    set_pending_confirmations(
+        &rig,
+        &session_id,
+        &[permission_list_item(
+            "per_reconcile_new",
+            &session_id,
+            "shell",
+            &["printf '<b>&ok</b>'"],
+            &["printf *"],
+        )],
+        &[],
+    );
+
+    rig.dialogue.reconcile().await.expect("first reconcile");
+    rig.dialogue.reconcile().await.expect("second reconcile");
+
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 1, "reconcile must not duplicate UI");
+    let keyboard = keyboards[0]["reply_markup"].clone();
+    let text = keyboards[0]["text"].as_str().expect("permission text");
+    assert!(
+        text.contains("printf '&lt;b&gt;&amp;ok&lt;/b&gt;'"),
+        "{text}"
+    );
+    assert!(text.contains("printf *"), "{text}");
+    assert_eq!(keyboards[0]["parse_mode"], json!(FORMATTED_PARSE_MODE));
+    assert!(rig.opencode.permission_reply_requests().is_empty());
+
+    let key = button_data(&keyboard, PERMISSION_ONCE_BUTTON_TEXT)
+        .strip_prefix("po:")
+        .expect("po key")
+        .to_owned();
+    let pending = permission_pending(&rig, &key);
+    assert_eq!(pending.kind, PENDING_ACTION_KIND_PERMISSION_CHOICE);
+    assert_eq!(
+        pending
+            .permission
+            .as_ref()
+            .expect("permission context")
+            .request_id,
+        "per_reconcile_new"
+    );
+    assert!(pending.message_id.is_some());
+    assert!(pending.consumed_at.is_none());
+    assert!(pending.expires_at > unix_now_secs());
+
+    let once = accepted_callback(CallbackAction::PermissionOnce, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&once)
+        .await
+        .expect("permission once callback");
+    let replies = rig.opencode.permission_reply_requests();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].path(),
+        format!("/api/session/{session_id}/permission/per_reconcile_new/reply")
+    );
+    assert_eq!(replies[0].json(), json!({ "decision": "once" }));
+
+    let replay = accepted_callback(CallbackAction::PermissionOnce, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&replay)
+        .await
+        .expect("replayed callback");
+    assert_eq!(rig.opencode.permission_reply_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn reconcile_recovers_long_permission_with_document_before_buttons() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    let long_command = format!("echo {}", "x".repeat(4000));
+    set_pending_confirmations(
+        &rig,
+        &session_id,
+        &[permission_list_item(
+            "per_reconcile_long",
+            &session_id,
+            "shell",
+            &[long_command.as_str()],
+            &["echo *"],
+        )],
+        &[],
+    );
+
+    rig.dialogue.reconcile().await.expect("reconcile");
+
+    let documents = rig.telegram.sent_documents();
+    assert_eq!(documents.len(), 1);
+    assert!(
+        documents[0]
+            .filename
+            .starts_with(PERMISSION_REQUEST_DOCUMENT_PREFIX)
+    );
+    assert!(
+        String::from_utf8_lossy(&documents[0].bytes).contains(&long_command),
+        "document must contain the full command"
+    );
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 1);
+    assert_eq!(
+        keyboards[0]["text"],
+        json!(PERMISSION_REQUEST_DOCUMENT_PROMPT)
+    );
+    let requests = rig.telegram.requests();
+    let document_index = requests
+        .iter()
+        .position(|request| request.path() == "/bottest-token/sendDocument")
+        .expect("document request");
+    let keyboard_index = requests
+        .iter()
+        .position(|request| {
+            request.path() == "/bottest-token/sendMessage"
+                && request.json().get("reply_markup").is_some()
+        })
+        .expect("keyboard request");
+    assert!(
+        document_index < keyboard_index,
+        "document must be sent before buttons"
+    );
+    assert!(rig.opencode.permission_reply_requests().is_empty());
+    let keyboard = &keyboards[0]["reply_markup"];
+    let key = button_data(keyboard, PERMISSION_ONCE_BUTTON_TEXT)
+        .strip_prefix("po:")
+        .expect("po key")
+        .to_owned();
+    assert_eq!(
+        permission_pending(&rig, &key)
+            .permission
+            .expect("permission context")
+            .request_id,
+        "per_reconcile_long"
+    );
+}
+
+#[tokio::test]
+async fn reconcile_permission_delivery_failure_rejects_fail_closed() {
+    // Long document upload failure: reject once, no buttons, notice.
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    let long_command = format!("echo {}", "y".repeat(4000));
+    set_pending_confirmations(
+        &rig,
+        &session_id,
+        &[permission_list_item(
+            "per_reconcile_doc_fail",
+            &session_id,
+            "shell",
+            &[long_command.as_str()],
+            &["echo *"],
+        )],
+        &[],
+    );
+    rig.telegram.fail_next_document(500, "upload failed");
+    rig.dialogue
+        .reconcile()
+        .await
+        .expect("doc failure reconcile");
+    let replies = rig.opencode.permission_reply_requests();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].path(),
+        format!("/api/session/{session_id}/permission/per_reconcile_doc_fail/reply")
+    );
+    assert_eq!(replies[0].json(), json!({ "decision": "reject" }));
+    assert_eq!(button_keyboard_count(&rig), 0);
+    rig.drain_outbox().await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == PERMISSION_REQUEST_DOCUMENT_FAILED_DENIED_NOTICE)
+    );
+    assert!(
+        lock_store(&rig.store)
+            .list_unconsumed_permission_actions()
+            .expect("list")
+            .is_empty()
+    );
+
+    // Keyboard send failure for short content: action consumed, reject once, notice.
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    set_pending_confirmations(
+        &rig,
+        &session_id,
+        &[permission_list_item(
+            "per_reconcile_send_fail",
+            &session_id,
+            "shell",
+            &["ls -la"],
+            &["ls *"],
+        )],
+        &[],
+    );
+    rig.telegram.fail_next_send(500, "buttons failed");
+    rig.dialogue
+        .reconcile()
+        .await
+        .expect("send failure reconcile");
+    let replies = rig.opencode.permission_reply_requests();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].path(),
+        format!("/api/session/{session_id}/permission/per_reconcile_send_fail/reply")
+    );
+    assert_eq!(replies[0].json(), json!({ "decision": "reject" }));
+    assert_eq!(button_keyboard_count(&rig), 0);
+    rig.drain_outbox().await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == PERMISSION_REQUEST_DELIVERY_FAILED_DENIED_NOTICE)
+    );
+    assert!(
+        lock_store(&rig.store)
+            .permission_request_seen("per_reconcile_send_fail")
+            .expect("seen")
+    );
+}
+
+#[tokio::test]
+async fn reconcile_invalidates_local_permission_absent_from_server_without_backend_call() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    let event = permission_asked_event(
+        "per_local_stale",
+        &session_id,
+        "shell",
+        &["ls -la"],
+        &["ls *"],
+    );
+    rig.dialogue
+        .handle_server_event(&event)
+        .await
+        .expect("local permission");
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let key = button_data(&keyboard, PERMISSION_ONCE_BUTTON_TEXT)
+        .strip_prefix("po:")
+        .expect("po key")
+        .to_owned();
+    let message_id = permission_pending(&rig, &key)
+        .message_id
+        .expect("message id");
+
+    set_pending_confirmations(&rig, &session_id, &[], &[]);
+    rig.dialogue.reconcile().await.expect("reconcile");
+
+    assert!(permission_pending(&rig, &key).consumed_at.is_some());
+    assert!(rig.opencode.permission_reply_requests().is_empty());
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_id).await;
+    rig.drain_outbox().await;
+    assert!(
+        !rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == PERMISSION_EXPIRED_NOTICE)
+    );
+
+    let stale = accepted_callback(CallbackAction::PermissionOnce, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&stale)
+        .await
+        .expect("stale callback");
+    assert_eq!(rig.opencode.permission_reply_requests().len(), 0);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+
+    // A local pending action for a session with no active run is still
+    // reconciled and invalidated without any backend decision.
+    let rig = DialogueRig::new().await;
+    let session_id = "ses_local_without_run";
+    let key = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    lock_store(&rig.store)
+        .create_pending_action(&NewPendingAction {
+            key: key.to_owned(),
+            kind: PENDING_ACTION_KIND_PERMISSION_CHOICE.to_owned(),
+            chat_id: CHAT_ID,
+            from_id: OWNER_ID,
+            session_id: Some(session_id.to_owned()),
+            prompt_text: String::new(),
+            message_id: Some(701),
+            permission: Some(PendingPermission {
+                request_id: "per_local_orphan".to_owned(),
+                action: "shell".to_owned(),
+                resources: vec!["ls".to_owned()],
+                save: vec!["ls *".to_owned()],
+            }),
+            form_id: None,
+            created_at: unix_now_secs(),
+            expires_at: unix_now_secs() + 300,
+        })
+        .expect("orphan permission");
+    set_pending_confirmations(&rig, session_id, &[], &[]);
+    rig.dialogue.reconcile().await.expect("orphan reconcile");
+    assert!(permission_pending(&rig, key).consumed_at.is_some());
+    assert_edit_removed_keyboard(&rig, CHAT_ID, 701).await;
+    assert!(rig.opencode.permission_reply_requests().is_empty());
+}
+
+#[tokio::test]
+async fn reconcile_preserves_local_permission_when_server_still_pending_and_always_confirm_works() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    for (request_id, command) in [
+        ("per_reconcile_keep_a", "echo a"),
+        ("per_reconcile_keep_b", "echo b"),
+    ] {
+        let event =
+            permission_asked_event(request_id, &session_id, "shell", &[command], &["echo *"]);
+        rig.dialogue
+            .handle_server_event(&event)
+            .await
+            .expect("local permission");
+    }
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 2);
+    let key_a = button_data(&keyboards[0]["reply_markup"], PERMISSION_ALWAYS_BUTTON_TEXT)
+        .strip_prefix("pa:")
+        .expect("pa")
+        .to_owned();
+    let key_b = button_data(&keyboards[1]["reply_markup"], PERMISSION_ONCE_BUTTON_TEXT)
+        .strip_prefix("po:")
+        .expect("po")
+        .to_owned();
+    let always = accepted_callback(CallbackAction::PermissionAlways, &key_a, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&always)
+        .await
+        .expect("always preview");
+    let confirm_keyboard = rig.telegram.last_reply_markup().expect("confirm keyboard");
+    let confirm_key = button_data(&confirm_keyboard, PERMISSION_CONFIRM_ALWAYS_BUTTON_TEXT)
+        .strip_prefix("ya:")
+        .expect("ya")
+        .to_owned();
+    let confirm_message = permission_pending(&rig, &confirm_key)
+        .message_id
+        .expect("confirm message");
+    let preview_count = rig.telegram.keyboard_messages().len();
+    assert_eq!(preview_count, 3);
+
+    set_pending_confirmations(
+        &rig,
+        &session_id,
+        &[
+            permission_list_item(
+                "per_reconcile_keep_a",
+                &session_id,
+                "shell",
+                &["echo a"],
+                &["echo *"],
+            ),
+            permission_list_item(
+                "per_reconcile_keep_b",
+                &session_id,
+                "shell",
+                &["echo b"],
+                &["echo *"],
+            ),
+        ],
+        &[],
+    );
+    rig.dialogue.reconcile().await.expect("reconcile");
+    rig.dialogue.reconcile().await.expect("second reconcile");
+
+    assert_eq!(
+        rig.telegram.keyboard_messages().len(),
+        preview_count,
+        "existing keyboards must be preserved without duplicates"
+    );
+    assert!(permission_pending(&rig, &confirm_key).consumed_at.is_none());
+    assert!(permission_pending(&rig, &key_b).consumed_at.is_none());
+    assert_eq!(
+        permission_pending(&rig, &confirm_key).message_id,
+        Some(confirm_message)
+    );
+    assert!(rig.opencode.permission_reply_requests().is_empty());
+
+    let confirm = accepted_callback(
+        CallbackAction::PermissionAlwaysConfirm,
+        &confirm_key,
+        OWNER_ID,
+        CHAT_ID,
+    );
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm always");
+    let replies = rig.opencode.permission_reply_requests();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].path(),
+        format!("/api/session/{session_id}/permission/per_reconcile_keep_a/reply")
+    );
+    assert_eq!(replies[0].json(), json!({ "decision": "always" }));
+    assert!(permission_pending(&rig, &key_b).consumed_at.is_none());
+
+    let once_b = accepted_callback(CallbackAction::PermissionOnce, &key_b, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&once_b)
+        .await
+        .expect("sibling still usable");
+    let replies = rig.opencode.permission_reply_requests();
+    assert_eq!(replies.len(), 2);
+    assert_eq!(
+        replies[1].path(),
+        format!("/api/session/{session_id}/permission/per_reconcile_keep_b/reply")
+    );
+    assert_eq!(replies[1].json(), json!({ "decision": "once" }));
+}
+
+#[tokio::test]
+async fn reconcile_permission_fetch_error_preserves_local_and_reconciles_other_session() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_one = rig.session().expect("session");
+    let session_two = "ses_reconcile_second";
+    create_active_run_for_session(&rig, session_two);
+    rig.opencode
+        .set_active_sessions(&[session_one.as_str(), session_two]);
+    let local_event = permission_asked_event(
+        "per_local_keep",
+        &session_one,
+        "shell",
+        &["echo keep"],
+        &["echo *"],
+    );
+    rig.dialogue
+        .handle_server_event(&local_event)
+        .await
+        .expect("local permission");
+    let local_key = button_data(
+        &rig.telegram.last_reply_markup().expect("keyboard"),
+        PERMISSION_ONCE_BUTTON_TEXT,
+    )
+    .strip_prefix("po:")
+    .expect("po")
+    .to_owned();
+    let local_message_id = permission_pending(&rig, &local_key)
+        .message_id
+        .expect("message id");
+
+    // Permissions list succeeds empty for session one, but forms list fails:
+    // the session must fail safe and keep its local confirmation untouched.
+    rig.opencode.set_pending_permissions(&session_one, &[]);
+    rig.opencode.fail_form_list(&session_one, 503);
+    set_pending_confirmations(
+        &rig,
+        session_two,
+        &[permission_list_item(
+            "per_other_session",
+            session_two,
+            "shell",
+            &["echo other"],
+            &["echo *"],
+        )],
+        &[],
+    );
+
+    rig.dialogue.reconcile().await.expect("reconcile");
+
+    assert!(permission_pending(&rig, &local_key).consumed_at.is_none());
+    assert!(
+        !rig.telegram
+            .edit_markup_requests()
+            .iter()
+            .any(|request| { request["message_id"] == json!(local_message_id) })
+    );
+    assert!(rig.opencode.permission_reply_requests().is_empty());
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(
+        keyboards.len(),
+        2,
+        "other session confirmation must be sent"
+    );
+    let other_key = button_data(&keyboards[1]["reply_markup"], PERMISSION_ONCE_BUTTON_TEXT)
+        .strip_prefix("po:")
+        .expect("po")
+        .to_owned();
+    assert_eq!(
+        permission_pending(&rig, &other_key)
+            .permission
+            .expect("context")
+            .request_id,
+        "per_other_session"
+    );
+    assert_eq!(
+        rig.opencode
+            .requests_matching("GET", |path| {
+                path == format!("/api/session/{session_one}/permission")
+            })
+            .len(),
+        1
+    );
+    assert_eq!(
+        rig.opencode
+            .requests_matching("GET", |path| {
+                path == format!("/api/session/{session_one}/form")
+            })
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn reconcile_malformed_confirmation_response_preserves_local_state() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    let event = permission_asked_event(
+        "per_local_malformed",
+        &session_id,
+        "shell",
+        &["echo keep"],
+        &["echo *"],
+    );
+    rig.dialogue
+        .handle_server_event(&event)
+        .await
+        .expect("local permission");
+    let key = button_data(
+        &rig.telegram.last_reply_markup().expect("keyboard"),
+        PERMISSION_ONCE_BUTTON_TEXT,
+    )
+    .strip_prefix("po:")
+    .expect("po")
+    .to_owned();
+    set_pending_confirmations(
+        &rig,
+        &session_id,
+        &[json!({
+            "id": "   ",
+            "sessionID": session_id,
+            "action": "shell",
+            "resources": ["echo bad"]
+        })],
+        &[],
+    );
+    rig.dialogue.reconcile().await.expect("malformed reconcile");
+    assert!(permission_pending(&rig, &key).consumed_at.is_none());
+    assert!(rig.opencode.permission_reply_requests().is_empty());
+    assert_eq!(rig.telegram.keyboard_messages().len(), 1);
+}
+
+#[tokio::test]
+async fn reconcile_ignores_server_pending_for_session_without_active_run() {
+    let rig = DialogueRig::new().await;
+    let session_id = "ses_orphan_inactive";
+    set_pending_confirmations(
+        &rig,
+        session_id,
+        &[permission_list_item(
+            "per_orphan",
+            session_id,
+            "shell",
+            &["echo orphan"],
+            &["echo *"],
+        )],
+        &[form_list_item(
+            "frm_orphan",
+            session_id,
+            "Orphan form",
+            json!([form_field(
+                "q0",
+                "Pick",
+                None,
+                form_options(&[("Alpha", "Alpha", None)]),
+                false,
+            )]),
+            None,
+        )],
+    );
+    rig.dialogue.reconcile().await.expect("reconcile");
+
+    assert!(rig.telegram.sent_messages().is_empty());
+    assert!(rig.opencode.permission_reply_requests().is_empty());
+    assert_no_form_backend_calls(&rig);
+    assert!(
+        rig.opencode
+            .requests_matching("GET", |path| path.contains(session_id))
+            .is_empty(),
+        "inactive sessions without local confirmations must not be queried"
+    );
+}
+
+#[tokio::test]
+async fn reconcile_recovers_pending_form_missed_by_sse_dedups_preserves_progress_and_answers() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    let fields = json!([
+        form_field(
+            "q0",
+            "Pick one",
+            Some("Choose <one>"),
+            form_options(&[("Alpha", "Alpha", None), ("Beta", "Beta", None)]),
+            false,
+        ),
+        form_field("q1", "Describe", None, json!([]), true),
+    ]);
+    set_pending_confirmations(
+        &rig,
+        &session_id,
+        &[],
+        &[form_list_item(
+            "frm_reconcile_1",
+            &session_id,
+            "Questions <b>&",
+            fields,
+            Some("pending"),
+        )],
+    );
+
+    rig.dialogue.reconcile().await.expect("first reconcile");
+    rig.dialogue.reconcile().await.expect("second reconcile");
+
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 1, "reconcile must not duplicate form UI");
+    let text = keyboards[0]["text"].as_str().expect("form text");
+    assert!(text.contains("Questions &lt;b&gt;&amp;"), "{text}");
+    assert!(text.contains("Pick one"), "{text}");
+    assert_eq!(keyboards[0]["parse_mode"], json!(FORMATTED_PARSE_MODE));
+    let first_keyboard = keyboards[0]["reply_markup"].clone();
+    let first_key = form_cancel_key(&first_keyboard);
+    let first_action = form_action_for(&rig, &first_key);
+    assert_eq!(first_action.kind, PENDING_ACTION_KIND_FORM_CHOICE);
+    assert!(first_action.message_id.is_some());
+    assert!(first_action.consumed_at.is_none());
+    let form = form_pending(&rig, "frm_reconcile_1");
+    assert_eq!(form.status, FormStatus::Active);
+    assert_eq!(form.current_field, 0);
+    assert!(form.expires_at > unix_now_secs());
+    assert_no_form_backend_calls(&rig);
+
+    let (same_key, option_index) = form_option_button_data(&first_keyboard, "Alpha");
+    assert_eq!(same_key, first_key);
+    let choice = accepted_form_option_callback(&first_key, option_index, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&choice)
+        .await
+        .expect("option answer");
+    assert_no_form_backend_calls(&rig);
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 2);
+    let form = form_pending(&rig, "frm_reconcile_1");
+    assert_eq!(form.current_field, 1);
+    assert_eq!(form.answers.get("q0"), Some(&json!("Alpha")));
+    let second_keyboard = keyboards[1]["reply_markup"].clone();
+    let second_key = form_cancel_key(&second_keyboard);
+    assert_ne!(second_key, first_key);
+
+    // A repeated reconcile while the server still reports the form must keep
+    // the advanced field, accumulated answer, and current action untouched.
+    rig.dialogue.reconcile().await.expect("progress reconcile");
+    assert_eq!(rig.telegram.keyboard_messages().len(), 2);
+    let form = form_pending(&rig, "frm_reconcile_1");
+    assert_eq!(form.current_field, 1);
+    assert_eq!(form.answers.get("q0"), Some(&json!("Alpha")));
+    assert!(form_action_for(&rig, &second_key).consumed_at.is_none());
+    assert_no_form_backend_calls(&rig);
+
+    rig.handle(2, Some("free form answer")).await;
+    let replies = rig.opencode.form_reply_requests();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].path(),
+        format!("/api/session/{session_id}/form/frm_reconcile_1/reply")
+    );
+    assert_eq!(
+        replies[0].json(),
+        json!({ "answer": { "q0": "Alpha", "q1": "free form answer" } })
+    );
+    assert_eq!(
+        form_pending(&rig, "frm_reconcile_1").status,
+        FormStatus::Settled
+    );
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert!(rig.opencode.form_cancel_requests().is_empty());
+}
+
+#[tokio::test]
+async fn reconcile_recovered_long_form_document_and_delivery_failures_cancel_fail_safe() {
+    // Long form content: document before controls.
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    let long_description = "z".repeat(4000);
+    let fields = json!([form_field(
+        "q0",
+        "Long question",
+        Some(long_description.as_str()),
+        json!([]),
+        true,
+    )]);
+    set_pending_confirmations(
+        &rig,
+        &session_id,
+        &[],
+        &[form_list_item(
+            "frm_reconcile_long",
+            &session_id,
+            "Long form",
+            fields,
+            None,
+        )],
+    );
+    rig.dialogue.reconcile().await.expect("long form reconcile");
+    let documents = rig.telegram.sent_documents();
+    assert_eq!(documents.len(), 1);
+    assert!(
+        documents[0]
+            .filename
+            .starts_with(FORM_REQUEST_DOCUMENT_PREFIX)
+    );
+    assert!(String::from_utf8_lossy(&documents[0].bytes).contains(&long_description));
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 1);
+    assert!(
+        keyboards[0]["text"]
+            .as_str()
+            .expect("text")
+            .contains("attached above")
+    );
+    let requests = rig.telegram.requests();
+    let document_index = requests
+        .iter()
+        .position(|request| request.path() == "/bottest-token/sendDocument")
+        .expect("document request");
+    let controls_index = requests
+        .iter()
+        .position(|request| {
+            request.path() == "/bottest-token/sendMessage"
+                && request.json().get("reply_markup").is_some()
+        })
+        .expect("controls request");
+    assert!(document_index < controls_index);
+    assert_no_form_backend_calls(&rig);
+
+    // Long document failure: no controls, cancel fail-safe once, notice.
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    let long_description = "w".repeat(4000);
+    let fields = json!([form_field(
+        "q0",
+        "Long failure",
+        Some(long_description.as_str()),
+        json!([]),
+        true,
+    )]);
+    set_pending_confirmations(
+        &rig,
+        &session_id,
+        &[],
+        &[form_list_item(
+            "frm_reconcile_doc_fail",
+            &session_id,
+            "Long failure form",
+            fields,
+            None,
+        )],
+    );
+    rig.telegram.fail_next_document(500, "upload failed");
+    rig.dialogue.reconcile().await.expect("form doc failure");
+    assert_eq!(button_keyboard_count(&rig), 0);
+    let cancels = rig.opencode.form_cancel_requests();
+    assert_eq!(cancels.len(), 1);
+    assert_eq!(
+        response_query_value(&cancels[0].target, "message").as_deref(),
+        Some(FORM_DELIVERY_FAILED_CANCEL_MESSAGE)
+    );
+    assert_eq!(
+        form_pending(&rig, "frm_reconcile_doc_fail").status,
+        FormStatus::Cancelled
+    );
+    assert!(rig.opencode.form_reply_requests().is_empty());
+    rig.drain_outbox().await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == FORM_REQUEST_DOCUMENT_FAILED_CANCELLED_NOTICE)
+    );
+
+    // Short form controls failure: no answer buttons, cancel fail-safe once.
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    let fields = json!([form_field(
+        "q0",
+        "Pick",
+        None,
+        form_options(&[("Alpha", "Alpha", None)]),
+        false,
+    )]);
+    set_pending_confirmations(
+        &rig,
+        &session_id,
+        &[],
+        &[form_list_item(
+            "frm_reconcile_send_fail",
+            &session_id,
+            "Short failure form",
+            fields,
+            None,
+        )],
+    );
+    rig.telegram.fail_next_send(500, "controls failed");
+    rig.dialogue
+        .reconcile()
+        .await
+        .expect("form controls failure");
+    assert_eq!(button_keyboard_count(&rig), 0);
+    let cancels = rig.opencode.form_cancel_requests();
+    assert_eq!(cancels.len(), 1);
+    assert_eq!(
+        response_query_value(&cancels[0].target, "message").as_deref(),
+        Some(FORM_DELIVERY_FAILED_CANCEL_MESSAGE)
+    );
+    assert_eq!(
+        form_pending(&rig, "frm_reconcile_send_fail").status,
+        FormStatus::Cancelled
+    );
+    assert!(rig.opencode.form_reply_requests().is_empty());
+    rig.drain_outbox().await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == FORM_REQUEST_CONTROLS_FAILED_CANCELLED_NOTICE)
+    );
+}
+
+#[tokio::test]
+async fn reconcile_invalidates_local_form_absent_from_server_and_never_recreates_terminal() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    let fields = json!([form_field(
+        "q0",
+        "Pick",
+        None,
+        form_options(&[("Alpha", "Alpha", None)]),
+        false,
+    )]);
+    rig.dialogue
+        .handle_server_event(&form_created_event(
+            "frm_local_stale",
+            &session_id,
+            "Local stale form",
+            fields.clone(),
+        ))
+        .await
+        .expect("local form");
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let key = form_cancel_key(&keyboard);
+    let message_id = form_action_for(&rig, &key).message_id.expect("message id");
+    let key_count = rig.telegram.keyboard_messages().len();
+    assert_eq!(key_count, 1);
+
+    set_pending_confirmations(&rig, &session_id, &[], &[]);
+    rig.dialogue.reconcile().await.expect("reconcile");
+
+    let form = form_pending(&rig, "frm_local_stale");
+    assert_eq!(form.status, FormStatus::Cancelled);
+    assert!(form.title.is_empty());
+    assert!(form.fields.is_empty());
+    assert!(form.answers.is_empty());
+    assert!(form_action_for(&rig, &key).consumed_at.is_some());
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_id).await;
+    assert_no_form_backend_calls(&rig);
+    rig.drain_outbox().await;
+    assert!(
+        !rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == FORM_EXPIRED_NOTICE || text == FORM_CANCELLED_NOTICE)
+    );
+
+    let stale = accepted_callback(CallbackAction::FormCancel, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&stale)
+        .await
+        .expect("stale callback");
+    assert_no_form_backend_calls(&rig);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+
+    // Even if the server still reports the terminal form ID as pending, local
+    // terminal state is preserved and the form is never recreated or re-shown.
+    set_pending_confirmations(
+        &rig,
+        &session_id,
+        &[],
+        &[form_list_item(
+            "frm_local_stale",
+            &session_id,
+            "Local stale form",
+            fields.clone(),
+            None,
+        )],
+    );
+    rig.dialogue.reconcile().await.expect("terminal reconcile");
+    assert_eq!(rig.telegram.keyboard_messages().len(), key_count);
+    assert_eq!(
+        form_pending(&rig, "frm_local_stale").status,
+        FormStatus::Cancelled
+    );
+    assert_no_form_backend_calls(&rig);
+
+    // A local active form for a session without an active run is queried and
+    // invalidated without a backend cancel call.
+    let rig = DialogueRig::new().await;
+    let session_id = "ses_form_orphan";
+    let key = "efefefefefefefefefefefefefefefef";
+    lock_store(&rig.store)
+        .create_pending_form(&NewPendingForm {
+            form_id: "frm_orphan".to_owned(),
+            session_id: session_id.to_owned(),
+            chat_id: CHAT_ID,
+            from_id: OWNER_ID,
+            title: "Orphan form".to_owned(),
+            fields: vec![PendingFormField {
+                key: "q0".to_owned(),
+                title: "Pick".to_owned(),
+                description: None,
+                kind: "string".to_owned(),
+                options: vec![PendingFormOption {
+                    value: "Alpha".to_owned(),
+                    label: "Alpha".to_owned(),
+                    description: None,
+                }],
+                custom: false,
+            }],
+            created_at: unix_now_secs(),
+            expires_at: unix_now_secs() + 300,
+        })
+        .expect("orphan form");
+    lock_store(&rig.store)
+        .create_pending_action(&NewPendingAction {
+            key: key.to_owned(),
+            kind: PENDING_ACTION_KIND_FORM_CHOICE.to_owned(),
+            chat_id: CHAT_ID,
+            from_id: OWNER_ID,
+            session_id: Some(session_id.to_owned()),
+            prompt_text: String::new(),
+            message_id: Some(801),
+            permission: None,
+            form_id: Some("frm_orphan".to_owned()),
+            created_at: unix_now_secs(),
+            expires_at: unix_now_secs() + 300,
+        })
+        .expect("orphan form action");
+    set_pending_confirmations(&rig, session_id, &[], &[]);
+    rig.dialogue
+        .reconcile()
+        .await
+        .expect("orphan form reconcile");
+    assert_eq!(
+        form_pending(&rig, "frm_orphan").status,
+        FormStatus::Cancelled
+    );
+    assert_edit_removed_keyboard(&rig, CHAT_ID, 801).await;
+    assert_no_form_backend_calls(&rig);
+}
+
+#[tokio::test]
+async fn reconcile_treats_non_pending_form_state_as_settled_not_pending() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    let fields = json!([form_field(
+        "q0",
+        "Pick",
+        None,
+        form_options(&[("Alpha", "Alpha", None)]),
+        false,
+    )]);
+    rig.dialogue
+        .handle_server_event(&form_created_event(
+            "frm_state_answered",
+            &session_id,
+            "Answered form",
+            fields.clone(),
+        ))
+        .await
+        .expect("local form");
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let key = form_cancel_key(&keyboard);
+    let message_id = form_action_for(&rig, &key).message_id.expect("message id");
+    set_pending_confirmations(
+        &rig,
+        &session_id,
+        &[],
+        &[
+            form_list_item(
+                "frm_state_answered",
+                &session_id,
+                "Answered form",
+                fields.clone(),
+                Some("answered"),
+            ),
+            form_list_item(
+                "frm_state_cancelled_new",
+                &session_id,
+                "Cancelled form",
+                fields,
+                Some("cancelled"),
+            ),
+        ],
+    );
+
+    rig.dialogue.reconcile().await.expect("state reconcile");
+
+    assert_eq!(
+        form_pending(&rig, "frm_state_answered").status,
+        FormStatus::Cancelled
+    );
+    assert!(form_action_for(&rig, &key).consumed_at.is_some());
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_id).await;
+    assert_eq!(rig.telegram.keyboard_messages().len(), 1);
+    let missing = lock_store(&rig.store)
+        .get_pending_form("frm_state_cancelled_new")
+        .expect("get form");
+    assert!(
+        missing.is_none(),
+        "non-pending server form must not be shown"
+    );
+    assert_no_form_backend_calls(&rig);
+}
+
+#[tokio::test]
+async fn reconcile_preserves_submitting_form_cleanup_when_server_still_pending() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    let now = unix_now_secs();
+    let key = "fafafafafafafafafafafafafafafafa";
+    lock_store(&rig.store)
+        .create_pending_form(&NewPendingForm {
+            form_id: "frm_submitting_pending".to_owned(),
+            session_id: session_id.clone(),
+            chat_id: CHAT_ID,
+            from_id: OWNER_ID,
+            title: "Submitting form".to_owned(),
+            fields: vec![PendingFormField {
+                key: "q0".to_owned(),
+                title: "Pick".to_owned(),
+                description: None,
+                kind: "string".to_owned(),
+                options: vec![PendingFormOption {
+                    value: "Alpha".to_owned(),
+                    label: "Alpha".to_owned(),
+                    description: None,
+                }],
+                custom: false,
+            }],
+            created_at: now,
+            expires_at: now + 300,
+        })
+        .expect("form");
+    lock_store(&rig.store)
+        .create_pending_action(&NewPendingAction {
+            key: key.to_owned(),
+            kind: PENDING_ACTION_KIND_FORM_CHOICE.to_owned(),
+            chat_id: CHAT_ID,
+            from_id: OWNER_ID,
+            session_id: Some(session_id.clone()),
+            prompt_text: String::new(),
+            message_id: Some(901),
+            permission: None,
+            form_id: Some("frm_submitting_pending".to_owned()),
+            created_at: now,
+            expires_at: now + 300,
+        })
+        .expect("action");
+    lock_store(&rig.store)
+        .set_pending_form_message_id("frm_submitting_pending", 901)
+        .expect("form message");
+    let submitted = lock_store(&rig.store)
+        .answer_form_option_by_key(
+            key,
+            OWNER_ID,
+            CHAT_ID,
+            0,
+            "fbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfb",
+            now + 300,
+            now,
+        )
+        .expect("claim submit");
+    assert!(matches!(
+        submitted,
+        ghost_link_store::FormOptionOutcome::Submit { .. }
+    ));
+    set_pending_confirmations(
+        &rig,
+        &session_id,
+        &[],
+        &[form_list_item(
+            "frm_submitting_pending",
+            &session_id,
+            "Submitting form",
+            json!([form_field(
+                "q0",
+                "Pick",
+                None,
+                form_options(&[("Alpha", "Alpha", None)]),
+                false,
+            )]),
+            None,
+        )],
+    );
+    rig.dialogue
+        .reconcile()
+        .await
+        .expect("submitting reconcile");
+    assert_eq!(
+        form_pending(&rig, "frm_submitting_pending").status,
+        FormStatus::Cancelled
+    );
+    assert_edit_removed_keyboard(&rig, CHAT_ID, 901).await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == FORM_SUBMITTING_RECONCILE_NOTICE)
+    );
+    assert_no_form_backend_calls(&rig);
+    rig.dialogue.reconcile().await.expect("second reconcile");
+    assert_eq!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .filter(|text| *text == FORM_SUBMITTING_RECONCILE_NOTICE)
+            .count(),
+        1
+    );
+    assert_eq!(rig.telegram.keyboard_messages().len(), 0);
+}
+
+#[tokio::test]
+async fn reconcile_form_fetch_error_preserves_local_form_and_reconciles_other_session() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_one = rig.session().expect("session");
+    let session_two = "ses_reconcile_form_second";
+    create_active_run_for_session(&rig, session_two);
+    rig.opencode
+        .set_active_sessions(&[session_one.as_str(), session_two]);
+    let fields_one = json!([form_field(
+        "q0",
+        "Local pick",
+        None,
+        form_options(&[("Alpha", "Alpha", None)]),
+        false,
+    )]);
+    rig.dialogue
+        .handle_server_event(&form_created_event(
+            "frm_local_keep",
+            &session_one,
+            "Local keep form",
+            fields_one,
+        ))
+        .await
+        .expect("local form");
+    let local_keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let local_key = form_cancel_key(&local_keyboard);
+    let local_message_id = form_action_for(&rig, &local_key)
+        .message_id
+        .expect("message id");
+
+    rig.opencode.set_pending_permissions(&session_one, &[]);
+    rig.opencode.fail_form_list(&session_one, 500);
+    let fields_two = json!([form_field(
+        "q0",
+        "Other pick",
+        None,
+        form_options(&[("Beta", "Beta", None)]),
+        false,
+    )]);
+    set_pending_confirmations(
+        &rig,
+        session_two,
+        &[],
+        &[form_list_item(
+            "frm_other_session",
+            session_two,
+            "Other form",
+            fields_two,
+            None,
+        )],
+    );
+
+    rig.dialogue.reconcile().await.expect("reconcile");
+
+    assert_eq!(
+        form_pending(&rig, "frm_local_keep").status,
+        FormStatus::Active
+    );
+    assert!(form_action_for(&rig, &local_key).consumed_at.is_none());
+    assert!(
+        !rig.telegram
+            .edit_markup_requests()
+            .iter()
+            .any(|request| { request["message_id"] == json!(local_message_id) })
+    );
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 2);
+    let other_keyboard = keyboards[1]["reply_markup"].clone();
+    let other_key = form_cancel_key(&other_keyboard);
+    assert_eq!(
+        form_pending(&rig, "frm_other_session").status,
+        FormStatus::Active
+    );
+    assert!(form_action_for(&rig, &other_key).consumed_at.is_none());
+    assert_no_form_backend_calls(&rig);
+}
+
+#[tokio::test]
+async fn reconcile_does_not_recreate_or_resubmit_seen_permission_and_terminal_form() {
+    // A permission request whose reply failed remains "seen" locally; the
+    // server may still report it pending, but reconcile must not re-show or
+    // resubmit a decision automatically.
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    let event = permission_asked_event(
+        "per_failed_reply",
+        &session_id,
+        "shell",
+        &["echo once"],
+        &["echo *"],
+    );
+    rig.dialogue
+        .handle_server_event(&event)
+        .await
+        .expect("local permission");
+    let key = button_data(
+        &rig.telegram.last_reply_markup().expect("keyboard"),
+        PERMISSION_ONCE_BUTTON_TEXT,
+    )
+    .strip_prefix("po:")
+    .expect("po")
+    .to_owned();
+    rig.opencode.fail_permission_reply(500);
+    let once = accepted_callback(CallbackAction::PermissionOnce, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&once)
+        .await
+        .expect("failed permission reply");
+    assert_eq!(rig.opencode.permission_reply_requests().len(), 1);
+    assert!(permission_pending(&rig, &key).consumed_at.is_some());
+    let keyboard_count = rig.telegram.keyboard_messages().len();
+
+    set_pending_confirmations(
+        &rig,
+        &session_id,
+        &[permission_list_item(
+            "per_failed_reply",
+            &session_id,
+            "shell",
+            &["echo once"],
+            &["echo *"],
+        )],
+        &[],
+    );
+    rig.dialogue
+        .reconcile()
+        .await
+        .expect("seen permission reconcile");
+    assert_eq!(rig.telegram.keyboard_messages().len(), keyboard_count);
+    assert_eq!(rig.opencode.permission_reply_requests().len(), 1);
+    assert!(permission_pending(&rig, &key).consumed_at.is_some());
+
+    // A form whose answer reply failed is terminal locally; reconcile must not
+    // recreate its UI, resubmit, or call cancel_form when the server still
+    // reports it pending.
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    let fields = json!([form_field(
+        "q0",
+        "Pick",
+        None,
+        form_options(&[("Alpha", "Alpha", None)]),
+        false,
+    )]);
+    rig.dialogue
+        .handle_server_event(&form_created_event(
+            "frm_failed_reply",
+            &session_id,
+            "Failed reply form",
+            fields.clone(),
+        ))
+        .await
+        .expect("local form");
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let key = form_cancel_key(&keyboard);
+    let (_, option_index) = form_option_button_data(&keyboard, "Alpha");
+    rig.opencode.fail_form_reply(500);
+    let choice = accepted_form_option_callback(&key, option_index, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&choice)
+        .await
+        .expect("failed form reply");
+    assert_eq!(rig.opencode.form_reply_requests().len(), 1);
+    assert_eq!(
+        form_pending(&rig, "frm_failed_reply").status,
+        FormStatus::Cancelled
+    );
+    let keyboard_count = rig.telegram.keyboard_messages().len();
+
+    set_pending_confirmations(
+        &rig,
+        &session_id,
+        &[],
+        &[form_list_item(
+            "frm_failed_reply",
+            &session_id,
+            "Failed reply form",
+            fields,
+            None,
+        )],
+    );
+    rig.dialogue
+        .reconcile()
+        .await
+        .expect("terminal form reconcile");
+    assert_eq!(rig.telegram.keyboard_messages().len(), keyboard_count);
+    assert_eq!(rig.opencode.form_reply_requests().len(), 1);
+    assert!(rig.opencode.form_cancel_requests().is_empty());
+    assert_eq!(
+        form_pending(&rig, "frm_failed_reply").status,
+        FormStatus::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn reconcile_schedules_expiry_for_recovered_permission_and_form() {
+    let rig = DialogueRig::with_ttl(1).await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    let fields = json!([form_field(
+        "q0",
+        "Pick",
+        None,
+        form_options(&[("Alpha", "Alpha", None)]),
+        false,
+    )]);
+    set_pending_confirmations(
+        &rig,
+        &session_id,
+        &[permission_list_item(
+            "per_reconcile_expiring",
+            &session_id,
+            "shell",
+            &["echo expiring"],
+            &["echo *"],
+        )],
+        &[form_list_item(
+            "frm_reconcile_expiring",
+            &session_id,
+            "Expiring form",
+            fields,
+            None,
+        )],
+    );
+    rig.dialogue.reconcile().await.expect("reconcile");
+    assert_eq!(rig.telegram.keyboard_messages().len(), 2);
+
+    wait_for(Duration::from_secs(8), || {
+        rig.opencode.permission_reply_requests().len() == 1
+            && rig.opencode.form_cancel_requests().len() == 1
+    })
+    .await;
+    let replies = rig.opencode.permission_reply_requests();
+    assert_eq!(
+        replies[0].path(),
+        format!("/api/session/{session_id}/permission/per_reconcile_expiring/reply")
+    );
+    assert_eq!(replies[0].json(), json!({ "decision": "reject" }));
+    let cancels = rig.opencode.form_cancel_requests();
+    assert_eq!(
+        response_query_value(&cancels[0].target, "message").as_deref(),
+        Some(FORM_EXPIRED_CANCEL_MESSAGE)
+    );
+    assert_eq!(
+        form_pending(&rig, "frm_reconcile_expiring").status,
+        FormStatus::Cancelled
+    );
+    rig.drain_outbox().await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == PERMISSION_EXPIRED_NOTICE)
+    );
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == FORM_EXPIRED_NOTICE)
+    );
+}
+
+#[tokio::test]
+async fn reconcile_expires_persisted_confirmations_that_server_still_lists() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    let now = unix_now_secs();
+    let key = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+    lock_store(&rig.store)
+        .create_pending_action(&NewPendingAction {
+            key: key.to_owned(),
+            kind: PENDING_ACTION_KIND_PERMISSION_CHOICE.to_owned(),
+            chat_id: CHAT_ID,
+            from_id: OWNER_ID,
+            session_id: Some(session_id.clone()),
+            prompt_text: String::new(),
+            message_id: Some(951),
+            permission: Some(PendingPermission {
+                request_id: "per_expired_present".to_owned(),
+                action: "shell".to_owned(),
+                resources: vec!["echo expired".to_owned()],
+                save: vec!["echo *".to_owned()],
+            }),
+            form_id: None,
+            created_at: now - 500,
+            expires_at: now - 100,
+        })
+        .expect("expired permission");
+    lock_store(&rig.store)
+        .create_pending_form(&NewPendingForm {
+            form_id: "frm_expired_present".to_owned(),
+            session_id: session_id.clone(),
+            chat_id: CHAT_ID,
+            from_id: OWNER_ID,
+            title: "Expired present form".to_owned(),
+            fields: vec![PendingFormField {
+                key: "q0".to_owned(),
+                title: "Pick".to_owned(),
+                description: None,
+                kind: "string".to_owned(),
+                options: vec![PendingFormOption {
+                    value: "Alpha".to_owned(),
+                    label: "Alpha".to_owned(),
+                    description: None,
+                }],
+                custom: false,
+            }],
+            created_at: now - 500,
+            expires_at: now - 100,
+        })
+        .expect("expired form");
+    lock_store(&rig.store)
+        .create_pending_action(&NewPendingAction {
+            key: "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2".to_owned(),
+            kind: PENDING_ACTION_KIND_FORM_CHOICE.to_owned(),
+            chat_id: CHAT_ID,
+            from_id: OWNER_ID,
+            session_id: Some(session_id.clone()),
+            prompt_text: String::new(),
+            message_id: Some(952),
+            permission: None,
+            form_id: Some("frm_expired_present".to_owned()),
+            created_at: now - 500,
+            expires_at: now - 100,
+        })
+        .expect("expired form action");
+    set_pending_confirmations(
+        &rig,
+        &session_id,
+        &[permission_list_item(
+            "per_expired_present",
+            &session_id,
+            "shell",
+            &["echo expired"],
+            &["echo *"],
+        )],
+        &[form_list_item(
+            "frm_expired_present",
+            &session_id,
+            "Expired present form",
+            json!([form_field(
+                "q0",
+                "Pick",
+                None,
+                form_options(&[("Alpha", "Alpha", None)]),
+                false,
+            )]),
+            None,
+        )],
+    );
+
+    rig.dialogue.reconcile().await.expect("reconcile");
+    let replies = rig.opencode.permission_reply_requests();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].path(),
+        format!("/api/session/{session_id}/permission/per_expired_present/reply")
+    );
+    assert_eq!(replies[0].json(), json!({ "decision": "reject" }));
+    let cancels = rig.opencode.form_cancel_requests();
+    assert_eq!(cancels.len(), 1);
+    assert_eq!(
+        response_query_value(&cancels[0].target, "message").as_deref(),
+        Some(FORM_EXPIRED_CANCEL_MESSAGE)
+    );
+    assert_eq!(
+        form_pending(&rig, "frm_expired_present").status,
+        FormStatus::Cancelled
+    );
+    assert!(permission_pending(&rig, key).consumed_at.is_some());
+    rig.drain_outbox().await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == PERMISSION_EXPIRED_NOTICE)
+    );
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == FORM_EXPIRED_NOTICE)
+    );
+}
+
+#[tokio::test]
+async fn reconcile_confirmation_logs_include_no_content_or_keys() {
+    let capture = LogCapture::start();
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    rig.opencode.set_active_sessions(&[session_id.as_str()]);
+    let secret_command = "SECRET_RECONCILE_COMMAND";
+    let secret_form_title = "SECRET_RECONCILE_FORM_TITLE";
+    let secret_field = "SECRET_RECONCILE_FIELD_TEXT";
+    set_pending_confirmations(
+        &rig,
+        &session_id,
+        &[permission_list_item(
+            "per_reconcile_log",
+            &session_id,
+            "shell",
+            &[secret_command],
+            &[secret_command],
+        )],
+        &[form_list_item(
+            "frm_reconcile_log",
+            &session_id,
+            secret_form_title,
+            json!([form_field(
+                "q0",
+                secret_field,
+                Some(secret_field),
+                json!([]),
+                true,
+            )]),
+            None,
+        )],
+    );
+    rig.dialogue.reconcile().await.expect("create reconcile");
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 2);
+    let permission_key = button_data(&keyboards[0]["reply_markup"], PERMISSION_ONCE_BUTTON_TEXT)
+        .strip_prefix("po:")
+        .expect("po")
+        .to_owned();
+    let form_key = form_cancel_key(&keyboards[1]["reply_markup"]);
+
+    // Now the server reports nothing pending: local actions are cleared.
+    set_pending_confirmations(&rig, &session_id, &[], &[]);
+    rig.dialogue
+        .reconcile()
+        .await
+        .expect("invalidate reconcile");
+
+    // Then a fetch failure exercises the fail-safe logging path.
+    rig.opencode.fail_permission_list(&session_id, 500);
+    rig.dialogue.reconcile().await.expect("error reconcile");
+
+    let logs = capture.contents();
+    assert!(
+        logs.contains("stale local permission actions cleared"),
+        "{logs}"
+    );
+    assert!(logs.contains("stale local forms cleared"), "{logs}");
+    assert!(
+        logs.contains("OpenCode confirmation query failed"),
+        "{logs}"
+    );
+    for secret in [
+        secret_command,
+        secret_form_title,
+        secret_field,
+        permission_key.as_str(),
+        form_key.as_str(),
+        TEST_OPENCODE_PASSWORD,
+    ] {
+        assert!(!logs.contains(secret), "log leaked secret {secret}: {logs}");
     }
 }

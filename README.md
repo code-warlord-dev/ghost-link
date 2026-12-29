@@ -49,13 +49,17 @@
 > network loss/timeouts/5xx with bounded backoff and Telegram HTTP 429 `retry_after` honored,
 > startup recovery of interrupted sends, HTML plain fallback, document-to-chunk fallback,
 > deterministic final-answer dedupe, terminal payload scrubbing; action keyboards, callback
-> answers, and drafts remain direct/ephemeral), and **recovery part 1** (schema v8 `runtime_state`:
+> answers, and drafts remain direct/ephemeral), **recovery part 1** (schema v8 `runtime_state`:
 > admitted messages whose `message.date` is older than `timeouts.stale_message_secs` are not
 > executed silently — the full original message is shown (a document before the buttons when long)
 > with one-time TTL **Send anyway** / **Discard** buttons, and confirmed messages dispatch once
 > through the normal path; after an offline gap over 24 hours the next successful poll reports once
-> to allowlisted private chats through the outbox that Telegram may have dropped updates) — all
-> mock-tested. Gate G1
+> to allowlisted private chats through the outbox that Telegram may have dropped updates), and
+> **recovery part 2 / open-confirmation reconciliation** (startup and SSE-reconnect session-scoped
+> reads of pending OpenCode permissions/forms recover missed confirmation UI with the normal full
+> content/document-before-buttons/TTL flow, clear stale local actions/forms absent server-side
+> without backend decisions, preserve local progress, and fail safe on read errors with no
+> automatic approvals/answers) — all mock-tested. Gate G1
 > isolation is closed on the target host and Phase 1
 > is complete (a real Telegram dialogue with the test bot and mock OpenCode backend was verified
 > on 2026-12-29). On the target host, `ghost-linkd` and the systemd units were updated to main
@@ -69,12 +73,13 @@
 > can be empty until the first session triggers provider catalog warm-up. Phase 3.4 (work context
 > and models) is complete, Phase 4.1 (throttled ephemeral streaming drafts with short tool lines)
 > is complete and mock-tested, Phase 4.2 (durable delivery/outbox with `retry_after`, network
-> retries, startup recovery, and payload scrubbing; schema v7) is complete and mock-tested, and
+> retries, startup recovery, and payload scrubbing; schema v7) is complete and mock-tested,
 > Phase 4.3a (stale-update confirmation and >24-hour offline gap reporting; schema v8) is complete
-> and mock-tested. Remaining Phase 4.3.1 reconciliation of open confirmations with OpenCode, Phase
-> 4.4 laptop/systemd operations, and native draft Stop support remain pending. The target host
-> has not yet been redeployed with Phase 4.1/4.2/4.3a and still runs the previous `33445d4` build
-> with schema v6 (temporary stack stopped, units disabled). See
+> and mock-tested, and Phase 4.3.1 (startup/SSE-reconnect reconciliation of pending permissions/
+> forms with stale local action/form cleanup and fail-safe reads; schema stays v8) is complete and
+> mock-tested. Remaining Phase 4.4 laptop/systemd operations, native draft Stop support, and Gate
+> G4 remain pending. The target host has not yet been redeployed with Phase 4.1–4.3.1 and still
+> runs the previous `33445d4` build with schema v6 (temporary stack stopped, units disabled). See
 > [the roadmap](docs/roadmap.md) for what comes next.
 
 **GhostLink** puts a local [OpenCode](https://opencode.ai/) coding agent behind a private Telegram bot.

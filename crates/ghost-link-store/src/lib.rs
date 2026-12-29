@@ -2535,6 +2535,60 @@ impl Store {
         Ok(actions)
     }
 
+    /// Atomically consumes one unconsumed permission action when it belongs to
+    /// `session_id`, without touching any other session, kind, or sibling.
+    ///
+    /// Used during server-confirmation reconciliation when OpenCode no longer
+    /// reports a pending request. Busy-choice, form, and stale actions are
+    /// never affected. Returns the consumed action when this call performed
+    /// the transition, or `None` when it was already consumed, missing, or not
+    /// a permission action for the given session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a blank key or session ID, or
+    /// [`StoreError`] if the transaction, read, or update fails or stored data
+    /// is invalid.
+    pub fn invalidate_pending_permission_action_for_session(
+        &self,
+        key: &str,
+        session_id: &str,
+        now: i64,
+    ) -> Result<Option<PendingAction>, StoreError> {
+        validate_non_blank("pending action key must not be empty", key)?;
+        validate_session_id(session_id)?;
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let Some(mut action) = load_pending_action(&transaction, key)? else {
+            return Ok(None);
+        };
+        if action.consumed_at.is_some()
+            || !is_permission_action_kind(&action.kind)
+            || action.session_id.as_deref() != Some(session_id)
+        {
+            return Ok(None);
+        }
+        let changed = transaction
+            .execute(
+                "UPDATE pending_actions
+                 SET consumed_at = ?3
+                 WHERE key = ?1
+                   AND session_id = ?2
+                   AND consumed_at IS NULL
+                   AND kind IN ('permission_choice', 'permission_always_confirm')",
+                params![key, session_id, now],
+            )
+            .map_err(StoreError::Write)?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        transaction.commit().map_err(StoreError::Write)?;
+        action.consumed_at = Some(now);
+        Ok(Some(action))
+    }
+
     /// Returns whether any pending action was ever created for a permission
     /// request ID.
     ///

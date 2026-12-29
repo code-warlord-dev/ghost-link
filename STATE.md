@@ -1,23 +1,23 @@
 # STATE — GhostLink
 
 Обновлено: 2026-12-30
-Текущий этап: Phase 4.3a завершён (2026-12-30): recovery part 1 — подтверждение stale Telegram
-update и отчёт о >24 ч offline gap, SQLite schema v8 (`runtime_state` с `last_poll_at`). Stale
-сообщения старше `timeouts.stale_message_secs` не исполняются молча: durable one-time TTL
-подтверждение Send anyway / Discard с полным исходным текстом (HTML-escaped; длинный контент —
-документ до кнопок), подтверждение исполняет исходное сообщение ровно один раз через обычный
-fresh path (команды/plain text/busy/queue/форма), discard ничего не меняет; expired/wrong-user/
-group/replayed callbacks не исполняются. Первый успешный poll после gap >24 ч (строго)
-отправляет одно outbox-уведомление на каждый allowlisted numeric ID (private chat) с
-per-incident dedupe; first start, gap ≤24 ч и failed polls не отчитываются и не обновляют
-`last_poll_at`. Phase 4.2 (durable outbox, schema v7) и Phase 4.1 (streaming drafts) остаются
-завершёнными; Phase 4.3.1 (reconcile открытых подтверждений с OpenCode: pending permissions/
-forms, invalidation/UI) — pending; Phase 4.4 (laptop/systemd ops) и native Stop (Phase 3.3) —
-pending; Gate G4 pending.
+Текущий этап: Phase 4.3 завершён (2026-12-30): recovery — Phase 4.3a (подтверждение stale
+Telegram update и отчёт о >24 ч offline gap) и Phase 4.3.1 (reconcile открытых подтверждений
+с OpenCode на startup/SSE reconnect), SQLite schema v8 (`runtime_state` с `last_poll_at`).
+Phase 4.3.1 сверяет pending permissions/forms с OpenCode для relevant-сессий (active runs,
+локальные unconsumed permission actions, active forms; safe session IDs, dedup, cap 64):
+server-pending, которых нет локально, показываются через обычный полный UI/документ до
+кнопок/TTL/fail-closed; локальные actions/forms, которых нет на сервере, атомарно
+инвалидируются/очищаются без backend decision/cancel; при ошибке/malformed любого из двух
+чтений сессия fail-safe сохраняет локальное состояние, логирует только статические ID/kind/
+status и не отправляет авторешений; локальный прогресс/Always/siblings/submitting/terminal
+сохраняются, seen/consumed не пересоздаются. Phase 4.2 (durable outbox, schema v7) и Phase 4.1
+(streaming drafts) остаются завершёнными; Phase 4.4 (laptop/systemd ops), native Stop (Phase
+3.3) и Gate G4 — pending.
 Phase 4.1 (streaming drafts) завершён ранее 2026-12-30. Phase 3.4 (work context/models) и live
 redeploy на целевой хост выполнены 2026-12-29 (main `33445d4`, schema v6, startup smoke с mock
-provider; временный стек остановлен, units disabled; хост ещё не обновлён до Phase 4.1/4.2 и
-остаётся на схеме v6).
+provider; временный стек остановлен, units disabled; хост ещё не обновлён до Phase 4.1/4.2/
+4.3a/4.3.1 и остаётся на схеме v6).
 Статус проекта: pre-alpha; Cargo workspace, fail-fast TOML-конфигурация, редактируемое
 логирование, deploy-шаблоны sandbox/OpenCode/systemd, проверка baseline permissions в bubblewrap,
 pure ingress/парсинг команд включая `/cancel` (`/stop`), команды work context и models
@@ -25,20 +25,67 @@ pure ingress/парсинг команд включая `/cancel` (`/stop`), к�
 `retry_after` metadata), SQLite schema v8 (`inbox`, `chat_state` с выбранным проектом, `runs`,
 `pending_actions`, `pending_forms`, `queued_prompts`, `outbox`, `runtime_state`) с пошаговыми
 миграциями v1→v8, single-instance lock, long-polling runtime, OpenCode HTTP/SSE адаптер
-(включая list/get sessions, model catalog, выбор модели и streaming-декодеры text/tool событий),
-busy-кнопки/очередь, formatted output/документы через outbox, permission confirmations (Phase
-3.1), form/questions (Phase 3.2), trusted project/session context (Phase 3.4a), models + status
-model line (Phase 3.4b), streaming drafts (Phase 4.1), durable outbox worker (Phase 4.2) и
-recovery part 1 (Phase 4.3a: stale confirmation + >24 ч gap) готовы (mock-tested).
+(включая list/get sessions, model catalog, выбор модели, session pending permissions/forms и
+streaming-декодеры text/tool событий), busy-кнопки/очередь, formatted output/документы через
+outbox, permission confirmations (Phase 3.1), form/questions (Phase 3.2), trusted project/
+session context (Phase 3.4a), models + status model line (Phase 3.4b), streaming drafts (Phase
+4.1), durable outbox worker (Phase 4.2), recovery part 1 (Phase 4.3a: stale confirmation + >24 ч
+gap) и open-confirmation reconciliation (Phase 4.3.1) готовы (mock-tested).
 Live redeploy Phase 3.4 на целевой хост выполнен 2026-12-29 (main `33445d4`, schema v6, startup
 smoke с mock provider; временный стек остановлен, units disabled; см.
-`docs/isolation/2026-12-29-live-redeploy-3.4.md`). Phase 4.1/4.2/4.3a на целевой хост не
-выкатывались (там `33445d4`, schema v6, units disabled); Phase 4.3.1, laptop ops (4.4) и
-native Stop ещё не выполнены; interactive owner-driven live smoke и production decisions
-остаются. Gate G1 закрыт, Phase 1 завершён (включая live-run Phase 1.3 с тестовым токеном и
-mock OpenCode); production caveats сохраняются.
+`docs/isolation/2026-12-29-live-redeploy-3.4.md`). Phase 4.1/4.2/4.3a/4.3.1 на целевой хост не
+выкатывались (там `33445d4`, schema v6, units disabled); laptop ops (4.4) и native Stop ещё не
+выполнены; interactive owner-driven live smoke и production decisions остаются. Gate G1 закрыт,
+Phase 1 завершён (включая live-run Phase 1.3 с тестовым токеном и mock OpenCode); production
+caveats сохраняются.
 
 ## Сейчас
+
+- Phase 4.3.1 завершён (2026-12-30, Issue #54): reconcile открытых подтверждений с OpenCode на
+  startup и каждом SSE reconnect; schema остаётся v8 (миграции нет), инварианты I1/I2/I4/I5/I7/
+  I10/I11/I12 сохранены.
+  - `ghost-link-opencode`: добавлены `session_permissions(session_id)` (`GET
+    /api/session/{id}/permission`) и `session_forms(session_id)` (`GET /api/session/{id}/form`):
+    safe session-ID валидация до построения пути, один HTTP-запрос без retry, Basic auth,
+    разбор `{data:[...]}`, отклонение blank ID/несовпадающего sessionID, safe form IDs,
+    tolerant к optional `state` и неизвестным полям, ошибки санитизированы/scrubbed (session ID,
+    пароль, Basic auth, base URL) и token-safe. Loopback mock/contract/fixture/validation тесты
+    покрывают пути/auth/парсинг/unknown fields/malformed/unsafe IDs/API+transport errors/no retry.
+  - `ghost-link-store`: добавлен атомарный `invalidate_pending_permission_action_for_session`
+    (только unconsumed permission kind, key+session match; busy/form/stale/other-session не
+    затрагиваются) без изменения схемы; store-тест проверяет kind/session/one-time изоляцию.
+  - `ghost-linkd::dialogue`: `reconcile_server_confirmations` вызывается в `reconcile` до
+    локального expiry/resume и финализации run. Relevant-сессии: `active_runs`, unconsumed
+    permission actions, active forms (BTreeSet deterministic, safe session IDs, cap 64). Для
+    каждой сессии — по одному `session_permissions` и `session_forms` без удержания mutex store
+    на await. Если любой из двух вызовов упал (transport/API/malformed) — fail-safe на сессию:
+    локальные permissions/forms/UI не трогаются, логируются только session_id + статические
+    error kind/HTTP status, авторешений/cancel нет, другие сессии продолжают, локальный expiry/
+    resume работает. При успехе обоих чтений: локальные permission actions с request_id вне
+    server pending атомарно consume-ятся (expiry task aborted, keyboard чистый best-effort, без
+    `reply_permission`); локальные active forms вне server pending (или с non-`pending` state)
+    инвалидируются в cancelled с очисткой контента/actions, abort expiry и снятием клавиатур
+    без `cancel_form`. Server-pending permissions/forms, неизвестные локально, проходят обычные
+    обработчики (active run + positive private owner, полный escaped контент/документ до кнопок,
+    TTL actions/expiry, fail-closed deny/cancel, без auto decision); дубли/seen
+    (`permission_request_seen`, `get_pending_form`) и active/submitting/terminal не пересоздаются, локальный
+    прогресс/keyboards/Always/siblings/form current_field+answers сохраняются, `submitting`
+    cleanup идёт без resubmit. Порядок: stale expiry → server confirmations → local form
+    reconcile → local permission reconcile → outbox/run finalization. Тесты: 467 тестов + 1
+    doctest (core 43, opencode 80, store 49, tg 32, ghost-linkd 254 unit + 9 CLI); новые +26:
+    opencode +6, store +1, ghost-linkd +19 (reconcile recovery/dedup/long documents/delivery
+    failures/fetch+malformed fail-safe/multi-session/inactive/seen+terminal/submitting/TTL expiry/
+    no-content logs + SSE connect/reconnect integration). Валидация: fmt, clippy -D warnings,
+    workspace tests (повторные прогоны стабильны), check-repo/check-config; CI 5 checks green.
+    Реальная сеть/секреты/хост не использовались; новых крейтов нет (`deny.toml` не менялся);
+    целевой хост остаётся на `33445d4`/schema v6/units disabled.
+  - Ограничения Phase 4.3.1: reconcile выполняется только на startup/SSE reconnect (не
+    постоянный poller); при ошибке чтения локальный UI остаётся до следующего успешного
+    reconcile или TTL expiry; recovered permission UI не содержит строку `Working directory:`
+    (session list endpoint не отдаёт event location); pending permission/form после неудачного
+    reply остаётся на сервере до завершения/interrupt/expiry run, но не пересоздаётся и не
+    переотправляется автоматически; узкие crash-окна между server-read и созданием action/
+    отправкой клавиатуры; Phase 4.4, native Stop и Gate G4 pending.
 
 - Phase 4.3a завершён (2026-12-30, Issue #52): recovery part 1 (stale-update confirmation и
   >24 ч offline-gap reporting) реализован и покрыт loopback mock-тестами; schema v8 добавляет
@@ -111,8 +158,8 @@ mock OpenCode); production caveats сохраняются.
     stale action→отправки клавиатуры (action может истечь без показанного prompt) и consume→
     dispatch (одноразово, без дублей); stale сообщения без текста получают статический ответ
     без action; `last_poll_at` хранит только числовой timestamp (без контента); target host
-    остаётся на `33445d4`/schema v6, Phase 4.1/4.2/4.3a не выкатывались; Phase 4.3.1
-    (reconcile открытых подтверждений с OpenCode), Phase 4.4 и native Stop pending.
+    остаётся на `33445d4`/schema v6, Phase 4.1/4.2/4.3a не выкатывались; Phase 4.3.1 завершён
+    выше; Phase 4.4, native Stop и Gate G4 pending.
 
 - Phase 4.2 завершён (2026-12-30, Issue #50): durable Telegram delivery outbox реализован и
   покрыт loopback mock-тестами; финальные ответы, ответы и уведомления доставляются через SQLite
