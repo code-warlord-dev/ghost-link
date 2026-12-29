@@ -1,28 +1,30 @@
 # Roadmap
 
-> **Current stage:** **Phase 2.3b minimal dialogue wiring complete (mock-tested) — `/new`, prompts,
-> `/status`, SSE reconnect/reconcile, and final Telegram delivery**; next is **Phase 2.3c — inline
-> Queue / Interrupt-and-send buttons, callback routing with pending-action TTL, and `/cancel`**. The
-> daemon now loads the OpenCode password, creates sessions in the deterministic trusted project,
-> sends prompts once, reconciles active runs on SSE connect/reconnect via the OpenCode read methods,
-> and delivers final answers or failure notices without automatic prompt replay. Phase 2.1 is
-> complete (2026-12-29): the Telegram adapter and ingress filter (2.1a) plus the SQLite inbox,
-> single-instance lock, token loading, polling loop, offset-after-inbox ordering, and duplicate
-> suppression (2.1b) are implemented and tested against a local mock Bot API; no live Telegram token
-> or network calls were used. Phase 2.2 is complete (2026-12-29): the thin `ghost-link-opencode`
-> adapter is fixture/mock-tested (loopback Basic auth, pinned OpenCode 2.7.0 JSON health,
-> session/prompt/interrupt/permissions/forms, incremental SSE parser and stream, read methods); no
-> live OpenCode server was used. Phase 1.2 dev sandbox and templates are complete (2026-12-29):
-> bubblewrap isolation checks, the OpenCode 2.7.0 permission baseline, deploy templates, and the
-> sanitized [bubblewrap sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md) are published.
-> **Gate G1 (isolation) is closed on the target host (2026-12-29):** real OS users/ACLs, the fixed
+> **Current stage:** **Phase 1 complete (2026-12-29)** — Gate G1 isolation is closed and the
+> Phase 1.3 live bot run passed with a real test bot token and a mock OpenCode provider (`/start`,
+> `/new`, `/status`, plain-text prompt → mock reply). Production caveat: replace the mock provider in
+> `/etc/opencode/opencode.json` with a real trusted provider before real use, decide whether to keep
+> or rotate test credentials, and decide whether to enable the units (currently disabled at boot).
+> **Phase 2.3b minimal dialogue wiring complete (mock-tested) — `/new`, prompts, `/status`, SSE
+> reconnect/reconcile, and final Telegram delivery**; next is **Phase 2.3c — inline Queue /
+> Interrupt-and-send buttons, callback routing with pending-action TTL, and `/cancel`**. The daemon
+> now loads the OpenCode password, creates sessions in the deterministic trusted project, sends
+> prompts once, reconciles active runs on SSE connect/reconnect via the OpenCode read methods, and
+> delivers final answers or failure notices without automatic prompt replay. Phase 2.1 is complete
+> (2026-12-29): the Telegram adapter and ingress filter (2.1a) plus the SQLite inbox, single-instance
+> lock, token loading, polling loop, offset-after-inbox ordering, and duplicate suppression (2.1b)
+> are implemented and tested against a local mock Bot API. Phase 2.2 is complete (2026-12-29): the
+> thin `ghost-link-opencode` adapter is fixture/mock-tested (loopback Basic auth, pinned OpenCode
+> 2.7.0 JSON health, session/prompt/interrupt/permissions/forms, incremental SSE parser and stream,
+> read methods). Phase 1.2 dev sandbox and templates are complete (2026-12-29): bubblewrap isolation
+> checks, the OpenCode 2.7.0 permission baseline, deploy templates, and the sanitized
+> [bubblewrap sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md) are published. **Gate G1
+> (isolation) is closed on the target host (2026-12-29):** real OS users/ACLs, the fixed
 > `opencode.service` (`XDG_CONFIG_HOME=/etc`), effective permissions and live tool calls,
-> `LoadCredential=`, rollback, and cleanup were verified with test-only credentials and a mock
-> provider; see the
-> [target-host verification report](isolation/2026-12-29-target-host-verification.md). **Phase 1.3
-> remains pending:** replace the placeholder Telegram token, real allowlist, and mock provider
-> config, then run the live `ghost-linkd.service`/bot test on the target host. Phase 0 is complete
-> (2026-12-29): D1–D4 are accepted, the
+> `LoadCredential=`, rollback, and cleanup were verified; Phase 1.3 then verified the real Telegram
+> flow with a test bot token and a mock provider; see the
+> [target-host verification report](isolation/2026-12-29-target-host-verification.md). Phase 0 is
+> complete (2026-12-29): D1–D4 are accepted, the
 > [OpenCode 2.7.0 API spike](spikes/2026-12-29-opencode-v2.7.0-api/README.md) and fixtures are
 > published, and **Gate G0 is closed**.
 >
@@ -46,7 +48,7 @@
 | --- | --- | --- | --- |
 | Bootstrap | S | Public repository, governance, CI baseline, security hygiene, agent workspace. | Done |
 | 0. Research and decisions | S | Planning decisions D1–D4 accepted as ADRs; OpenCode 2.7.0 API fixtures captured. | Done — Gate G0 closed |
-| 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | In progress — Gate G1 isolation closed on target host (2026-12-29); Phase 1.3 live token/daemon run and real provider config pending |
+| 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | Done — Gate G1 closed; Phase 1.3 live bot run passed (mock OpenCode provider); replace mock provider before production |
 | 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | In progress — Phase 2.1 Telegram polling/inbox, Phase 2.2 OpenCode adapter, Phase 2.3a core run state/persistence, and Phase 2.3b minimal dialogue/SSE/reconcile done (mock-tested); Phase 2.3c busy UX/callbacks/cancel next |
 | 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | Planned |
 | 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Planned |
@@ -129,16 +131,18 @@ findings verified and documented; build decision made (D1).
   and 16/16 live tool-call checks, `LoadCredential=` delivery via a transient `ghostlink` unit, and
   worktree rollback and 27/27 cleanup checks; evidence is in the
   [target-host verification report](isolation/2026-12-29-target-host-verification.md).
-- **1.3 Bot and secrets — pending live run (requires a real test bot token).** Create the bot with
-  @BotFather and disallow adding it to groups. Deliver token and OpenCode password via systemd
-  `LoadCredential=` (see [Secrets](secrets.md)). Put the owner's numeric Telegram user ID in the
-  allowlist config. On the target host the root-only Telegram token file is currently
-  empty/placeholder, `/etc/opencode/opencode.json` has a test-only mock provider, and the installed
-  units are disabled/inactive. Replace the placeholder token and mock provider, set the real numeric
-  allowlist, rebuild/install the current `ghost-linkd`, start `ghost-linkd.service` and
-  `opencode.service`, and verify the real Telegram flow, `LoadCredential=`, and live isolation; see
-  the [target-host report](isolation/2026-12-29-target-host-verification.md#gate-status). Phase 2
-  code work can proceed while the live target-host run is pending.
+- **1.3 Bot and secrets — done (2026-12-29, live test with mock OpenCode provider).** The bot token
+  was delivered via systemd `LoadCredential=` from the root-only credential file, the owner's numeric
+  Telegram user ID allowlist was configured, and `ghost-linkd` was rebuilt/installed from main
+  `a7d4073` (Phase 2.3b). The fixed `opencode.service` and `ghost-linkd.service` were started
+  manually (units remain disabled at boot), with a mock provider on `127.0.0.1:14099` and OpenCode
+  2.7.0 on `127.0.0.1:4096`; real Telegram `/start`, `/new`, `/status` (connected, version 2.7.0),
+  and a plain-text prompt → mock reply were verified, and logs/SQLite state confirmed the daemon
+  active with completed inbox/runs and no active run. **Production note:** replace the test-only
+  mock provider in `/etc/opencode/opencode.json` with a real trusted provider (preserving the 10-rule
+  baseline), decide whether to keep or rotate the test token/credentials, and decide whether to
+  enable the units; see the
+  [target-host report](isolation/2026-12-29-target-host-verification.md#live-telegram-run-phase-13-2026-12-29).
 
 **Gate G1 (isolation) — closed on the target host (2026-12-29).** Demonstrated with commands, not
 assumed — the agent OS user cannot read the bot token, the daemon's database, `~/.ssh`, or files
@@ -147,8 +151,9 @@ outside allowed projects. Dev-sandbox evidence (bubblewrap smoke test 9/9 and li
 OS-user/ACL/systemd/credential verification (42/42 OS isolation checks, 20/20 unit runtime checks,
 16/16 live tool-call checks, `LoadCredential=` delivery, rollback/cleanup) is in the
 [target-host verification report](isolation/2026-12-29-target-host-verification.md). Criteria and
-repeat commands are in [Isolation](isolation.md#gate-g1-status). Phase 1.3 live token/daemon start
-remains pending and does not reopen Gate G1.
+repeat commands are in [Isolation](isolation.md#gate-g1-status). The Phase 1.3 live bot run was
+completed after Gate G1 closed (2026-12-29) with a test bot token and mock provider; Gate G1 stays
+closed.
 
 ## Phase 2 — MVP dialogue
 

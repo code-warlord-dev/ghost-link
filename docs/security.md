@@ -173,8 +173,9 @@ Before connecting a production bot to real projects:
 - [ ] `isolation-check` has been run on the target host with recorded evidence (Gate G1 isolation is
       closed on the target host as of 2026-12-29; see the
       [target-host report](isolation/2026-12-29-target-host-verification.md) and the
-      [bubblewrap dev sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md); repeat for the
-      production host configuration and complete the pending Phase 1.3 live token run).
+      [bubblewrap dev sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md); the Phase 1.3 live
+      run with a test bot token and mock provider passed on 2026-12-29; repeat for the production
+      host configuration).
 - [ ] OpenCode rules were exercised on the target host with real edit/shell permission events,
       including `git push` and `*.env`/`*.env.*` denial (target-host and dev-sandbox checks passed
       2026-12-29 with a mock provider).
