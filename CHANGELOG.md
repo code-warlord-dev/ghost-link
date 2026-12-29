@@ -9,6 +9,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Phase 3.3 native Telegram draft Stop (2026-12-30): `ghost-link-tg` adds `DraftOptions`
+  (`can_stop`/`keep_on_stop`, omitted from JSON when `false`) and
+  `send_message_draft_with_options` while keeping the existing `send_message_draft` call shape
+  compatible; streaming drafts request both flags `true` so Telegram shows the Stop button and
+  keeps the draft visible on stop. `getUpdates` parses `stopped_message_generation` into a typed
+  `Update::StoppedMessageGeneration` carrying only `update_id`, optional numeric `chat.id`/chat
+  kind, positive `draft_id`, and optional positive `message_thread_id` (no `from.id` or raw
+  payload; extra fields ignored, malformed/missing fields stay absent or become `Unsupported`).
+  `ghost-link-core::ingress` adds pure `admit_stopped_generation` requiring a strictly private
+  chat with a positive numeric `chat.id` in the allowlist and a positive `draft_id`, with silent
+  rejection reasons for missing/invalid chat, non-private chats, non-allowlisted chats, and
+  missing/non-positive draft IDs; existing `admit_update`/`admit_callback` semantics are
+  unchanged. The `ghost-linkd` poller handles stopped updates without `inbox` rows: rejected
+  updates advance the offset with no Telegram/backend action, admitted stops call
+  `Dialogue::handle_stopped_generation(chat_id, draft_id)` before acknowledging, and
+  `PollReport.stopped` counts admitted stops (rejected/unsupported counts unchanged otherwise).
+  Only an active run with `id == draft_id` and `run.chat_id == chat_id` is eligible; an atomic
+  per-run native-stop claim allows at most one OpenCode interrupt (`?resume=false`) per run.
+  Stops stop and suppress drafts for that run (including after interrupt failure), clear queued
+  prompts on success (aligned with `/cancel`), send no immediate chat reply or callback answer,
+  and leave terminal cleanup/`RUN_ABORTED_NOTICE` to the interrupted SSE event or reconciliation.
+  Duplicate, replayed, unknown, inactive, wrong-chat, malformed, stranger, and group/channel
+  stops are ignored safely without extra interrupts or state mutation. Interrupt failure keeps
+  the run and queue unchanged, logs only identifiers and static error kind/status, enqueues one
+  static informational notice through the outbox, and never retries automatically; duplicate
+  stops cannot re-interrupt or re-notify. Schema stays v8 (no migration), no new crates
+  (`deny.toml` unchanged), and no real network/secrets/host changes; the target host remains on
+  `33445d4`/schema v6/units disabled. Workspace total: 481 tests plus 1 doctest (new +14: core
+  +3 admission tests, Telegram +3 stopped-parsing/draft-flag/validation tests, daemon +8
+  dialogue/poller/events tests including draft suppression, queue policy, one-interrupt claim,
+  failure notice, offset advancement, no-content logs, and SSE aborted notice). Limitations: the
+  native-stop claim and draft suppression are in memory (a crash after a successful interrupt
+  before offset acknowledgement allows a redelivered stop to interrupt once more after restart);
+  an already in-flight draft request may reach Telegram once at stop; a stop racing with normal
+  completion may still deliver the final answer; the interrupt-failure informational notice is
+  outboxed and may be delayed or retried.
 - Phase 4.3.1 open-confirmation reconciliation (2026-12-30): `ghost-link-opencode` adds
   `session_permissions` (`GET /api/session/{id}/permission`) and `session_forms`
   (`GET /api/session/{id}/form`) with safe session-ID validation before path creation,

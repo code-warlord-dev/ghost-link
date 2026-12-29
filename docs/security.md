@@ -54,8 +54,8 @@ Telegram servers ──Bot API over HTTPS──▶ ghost-linkd  [service OS user
 
 | ID | Invariant | How compliance is shown |
 | --- | --- | --- |
-| **I1** | **Allowlist by numeric `from.id` is mandatory.** Unknown users are discarded before command parsing or any agent action; they receive no reply. | Unit test with unknown user; logs contain no text; no backend call. |
-| **I2** | **Only personal chats are served.** Group and channel updates are dropped. | Unit/contract test with group chat update. |
+| **I1** | **Allowlist by numeric `from.id` is mandatory.** Unknown users are discarded before command parsing or any agent action; they receive no reply. Native draft-stop updates have no `from.id`, so they are authorized against the same numeric allowlist using the strictly private numeric `chat.id` (the user ID in a private chat); strangers, groups, and channels are dropped silently. | Unit test with unknown user; logs contain no text; no backend call; stopped-generation admission tests for stranger/group/channel/missing/malformed fields. |
+| **I2** | **Only personal chats are served.** Group, supergroup, and channel updates are dropped, including native draft-stop updates whose chat type is not strictly private. | Unit/contract test with group chat update and stopped-generation non-private admission tests. |
 | **I3** | **Daemon and agent run as different OS users.** The agent cannot read the bot token, daemon database, `~/.ssh`, or files outside allowed projects. | `isolation-check` evidence on the target host, not just unit files. |
 | **I4** | **No `--auto` for OpenCode.** Edits and shell commands use `ask`; dangerous operations are denied by rules; confirmation happens in Telegram. | Effective OpenCode rules tested with real permission events. |
 | **I5** | **One active run per session.** New text during a run offers Queue or Interrupt and send. | State-machine tests and backend call assertions. |
@@ -71,6 +71,11 @@ Additional limits:
 
 - `callback_data` is limited to 64 bytes; it carries a short random key and action prefix, never a
   command or path.
+- Native draft Stop is an interactive action: `stopped_message_generation` is not persisted in
+  `inbox`, the interrupt is a single direct OpenCode request (no outbox retry or automatic
+  retry), and the per-run claim/one-interrupt guarantee is in memory (reset on daemon restart);
+  only the resulting terminal aborted notice and an interrupt-failure informational notice use
+  the durable outbox.
 - The "Always" option first shows the exact rule that will be saved.
 - A command longer than one Telegram message is delivered as a file before any approval buttons;
   if the full content cannot be delivered, approval buttons are not shown and the request is denied.
@@ -164,10 +169,34 @@ Additional limits:
   duplicate/stale events are ignored at debug level without content, and draft send failures are
   non-fatal and logged with static error kind/code only. Pending drafts are aborted before final
   normal-message delivery, terminal notices, cancellation/interrupt, queued next runs, and stale
-  drafts are dropped during reconciliation; the final answer invariant is unchanged and still uses
-  the normal `sendMessage`/document pipeline. The Telegram client validates positive private
-  `chat_id`, positive `draft_id`, UTF-16 text length, strict `true` result, and single-attempt
-  sanitized errors. Native draft Stop (`can_stop` / `stopped_message_generation`) remains pending.
+  drafts are dropped during reconciliation; stopped draft streams stay suppressed for that run ID,
+  so late streaming events cannot respawn drafts after a stop or finalization. The final answer
+  invariant is unchanged and still uses the normal `sendMessage`/document pipeline. The Telegram
+  client validates positive private `chat_id`, positive `draft_id`, UTF-16 text length, strict
+  `true` result, and single-attempt sanitized errors. Streaming drafts request `can_stop: true`
+  and `keep_on_stop: true`; false flags are omitted from the JSON body.
+- Native draft Stop (Phase 3.3): Telegram's `stopped_message_generation` update has **no
+  `from.id`**, so authorization validates the numeric private `chat.id` against the allowlist and
+  requires the chat type to be strictly private. Strangers, groups, supergroups, channels,
+  missing/non-positive chat IDs, invalid chat kinds, and missing/non-positive `draft_id` values
+  are rejected silently before any handler, state mutation, Telegram send, or backend call; the
+  update is not written to `inbox`, and the polling offset advances after rejection. The adapter
+  parses only `update_id`, numeric `chat.id`, chat type, numeric `draft_id` (admission requires
+  it to be positive), and optional positive `message_thread_id`; it never stores or logs raw
+  payloads/extra fields. An admitted
+  stop can affect only an active run whose `id == draft_id` and whose `run.chat_id` equals the
+  admitted `chat.id`; unknown, inactive, or wrong-chat draft IDs are ignored. A per-run atomic
+  native-stop claim allows at most one OpenCode interrupt call per run; duplicate/replayed stops
+  do nothing and no automatic retry occurs (including after interrupt failure). The interrupt is
+  a direct interactive single attempt, never outboxed or retried; on success drafts are stopped
+  and suppressed and queued prompts for the session are cleared (aligned with `/cancel`), with no
+  immediate chat reply/callback answer and with the normal `RUN_ABORTED_NOTICE` delivered later
+  through the outbox from the terminal interrupted event/reconciliation. On interrupt failure the
+  handler keeps the run and queue unchanged, keeps drafts suppressed, logs only identifiers and
+  static error kind/status, enqueues one static informational notice through the outbox, and
+  ignores duplicate stops. Stop handling logs contain only run/session/chat/draft identifiers and
+  static statuses/error kinds — never request/update payloads, prompts, tokens, or error
+  descriptions. Schema stays v8; no persisted stop state is added.
 - Stale-message confirmation (Phase 4.3a): admitted message updates are checked against the
   allowlist/private-chat admission first, then `message.date` is compared strictly against
   `timeouts.stale_message_secs` (`now - message_date > stale_message_secs`; equal threshold and
@@ -251,7 +280,8 @@ Additional limits:
 | Agent uses Code Mode or `opencode_api` to call the OpenCode server or widen its own access | `opencode_api` deny, `execute` deny gate, curated `opencode://` allowlist (no permission-reply or session-permission mutations), OS isolation | If the operator enables `opencode_api`, curated routes (including form replies and session prompts) remain reachable; no permission self-approval was observed. |
 | Secret committed to Git or pasted into an issue/PR | `.gitignore`, pre-commit hook, gitleaks CI, GitHub secret scanning and push protection; private reporting | If a secret was ever pushed, treat it as compromised and rotate it. |
 | Secret appears in logs or outbound messages | I10, I11; structured logging allowlist; redaction; review of error paths; streaming drafts are ephemeral, private-chat/active-run only, capped, and never log assistant text/tool payloads; outbox worker logs only IDs/kinds/statuses/numeric API codes/static error kinds, redacts `Debug`, and scrubs terminal payloads | Debug modes must be opt-in and still redact tokens; pending outbox content remains in the 0600 SQLite file only until terminal delivery/failure. |
-| Malformed or foreign streaming event leaks content or targets another chat | Active-run session lookup plus positive private chat ID; tolerant decoders with redacted `Debug`; strict tool-name allowlist and short status-only line; malformed/unknown/other-session/duplicate events ignored without content logs; draft send failures non-fatal; final answer remains normal message | A compromised local OpenCode process can emit events for its own active sessions within the existing trust boundary. |
+| Malformed or foreign streaming event leaks content or targets another chat | Active-run session lookup plus positive private chat ID; tolerant decoders with redacted `Debug`; strict tool-name allowlist and short status-only line; malformed/unknown/other-session/duplicate events ignored without content logs; stopped runs suppress new drafts; draft send failures non-fatal; final answer remains normal message | A compromised local OpenCode process can emit events for its own active sessions within the existing trust boundary. |
+| Forged, replayed, or double native draft Stop (`stopped_message_generation` has no `from.id`), or stop interrupt failure | Require strictly private chat type and allowlisted numeric `chat.id`; reject missing/invalid chat or draft silently before any action; parse only identifiers/chat kind with no raw payload/log; `draft_id` (run ID) must match an active run with `run.chat_id == chat.id`; atomic per-run native-stop claim allows one direct interrupt call, no automatic retry; success stops/suppresses drafts and clears queue, failure leaves run/queue unchanged, logs static fields only, and enqueues one informational outbox notice; duplicate/replay is a no-op | A stop racing with normal completion may still deliver the final answer; a process crash after interrupt before offset acknowledgement can cause a redelivered stop to interrupt again after restart because the claim is in memory only; an already in-flight draft request may reach Telegram once at stop; informational failure notice may be delayed/retried via the outbox. |
 | Missed volatile permission/form events, stale Telegram confirmation keyboards, or malformed confirmation list responses after restart/reconnect | Session-scoped single-attempt reads for validated safe session IDs only; fail-safe per session on any error/malformed response (keep local state, static logs, no auto decision); server-pending entries re-enter the normal owner/private/active-run full-content/document-before-buttons TTL flow; stale local actions/forms absent server-side are invalidated locally without backend decision/cancel; seen/consumed/terminal entries are never re-shown or resubmitted; bounded 64-session pass; no content/keys/tokens logged | A confirmation whose reply failed earlier may remain pending in OpenCode until the run ends/interrupts/expires; fail-safe keeps stale local UI until a later successful reconciliation or TTL expiry; recovered permission UI has no event `location.directory` line because the session list endpoint does not carry it; reconciliation runs on startup/reconnect, not as a continuous poller. |
 | Duplicate Telegram update or redelivery | I9; unique `update_id`; inbox status transitions | Telegram may redeliver on slow acknowledgement; duplicates are ignored. |
 | Crash or timeout while sending a prompt | I6; persist `dispatching`; reconcile with OpenCode; ask user | Reconciliation cannot always prove the prompt was not accepted; asking is the safe default. |

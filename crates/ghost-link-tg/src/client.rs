@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use ghost_link_core::{
     CALLBACK_DATA_MAX_BYTES, CallbackQueryUpdate, ChatKind, MessageUpdate, Redacted,
+    StoppedGenerationUpdate,
 };
 use reqwest::multipart::{Form, Part};
 use reqwest::redirect::Policy;
@@ -15,7 +16,7 @@ use serde_json::{Map, Value};
 use url::{Host, Url};
 
 use crate::error::TelegramError;
-use crate::types::{BotCommand, InlineButton, Update};
+use crate::types::{BotCommand, DraftOptions, InlineButton, Update};
 
 const DEFAULT_BASE_URL: &str = "https://api.telegram.org/";
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -108,8 +109,9 @@ impl TelegramClient {
     /// `offset` is omitted from the JSON body when `None`. The per-request
     /// HTTP timeout is `timeout_secs + 10` seconds, saturating on overflow.
     /// Message updates are reduced to [`Update::Message`], callback queries to
-    /// [`Update::CallbackQuery`], and every other update type becomes
-    /// [`Update::Unsupported`] so the caller can advance its offset.
+    /// [`Update::CallbackQuery`], `stopped_message_generation` to
+    /// [`Update::StoppedMessageGeneration`], and every other update type
+    /// becomes [`Update::Unsupported`] so the caller can advance its offset.
     pub async fn get_updates(
         &self,
         offset: Option<i64>,
@@ -195,11 +197,34 @@ impl TelegramClient {
     /// boolean `true` on success; any other result is rejected. Drafts are
     /// ephemeral and never replace the final message, which callers must still
     /// send with [`Self::send_message`] or [`Self::send_formatted_message`].
+    ///
+    /// This convenience method omits the optional native Stop flags, preserving
+    /// the original request shape. Use [`Self::send_message_draft_with_options`]
+    /// with [`DraftOptions::stoppable`] to enable `can_stop`/`keep_on_stop`.
     pub async fn send_message_draft(
         &self,
         chat_id: i64,
         draft_id: i64,
         text: &str,
+    ) -> Result<(), TelegramError> {
+        self.send_message_draft_with_options(chat_id, draft_id, text, DraftOptions::default())
+            .await
+    }
+
+    /// Sends an ephemeral draft preview with optional native Stop flags.
+    ///
+    /// Validation is identical to [`Self::send_message_draft`]: positive
+    /// `chat_id` and `draft_id`, and `text` limited to 4096 UTF-16 code units.
+    /// `can_stop` and `keep_on_stop` are omitted from the JSON body when
+    /// `false`; `keep_on_stop` only has an effect when `can_stop` is `true`.
+    /// The strict `true` result requirement, single-attempt behavior, and
+    /// token-safe sanitized errors are unchanged.
+    pub async fn send_message_draft_with_options(
+        &self,
+        chat_id: i64,
+        draft_id: i64,
+        text: &str,
+        options: DraftOptions,
     ) -> Result<(), TelegramError> {
         if chat_id <= 0 {
             return Err(TelegramError::InvalidRequest(
@@ -222,12 +247,18 @@ impl TelegramClient {
             chat_id: i64,
             draft_id: i64,
             text: &'a str,
+            #[serde(skip_serializing_if = "is_false")]
+            can_stop: bool,
+            #[serde(skip_serializing_if = "is_false")]
+            keep_on_stop: bool,
         }
 
         let body = SendMessageDraftRequest {
             chat_id,
             draft_id,
             text,
+            can_stop: options.can_stop,
+            keep_on_stop: options.keep_on_stop,
         };
         let result: bool = self
             .post_json("sendMessageDraft", &body, DEFAULT_REQUEST_TIMEOUT)
@@ -598,6 +629,10 @@ fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 fn validate_parse_mode(parse_mode: &str) -> Result<(), TelegramError> {
     if parse_mode.trim().is_empty() {
         return Err(TelegramError::InvalidRequest(
@@ -782,6 +817,9 @@ fn parse_update(value: &Value) -> Result<Update, TelegramError> {
         if let Some(callback_value) = object.get("callback_query") {
             return parse_callback_query(update_id, callback_value);
         }
+        if let Some(stopped_value) = object.get("stopped_message_generation") {
+            return Ok(parse_stopped_message_generation(update_id, stopped_value));
+        }
         return Ok(Update::Unsupported { update_id });
     };
     let message = message_value
@@ -795,13 +833,7 @@ fn parse_update(value: &Value) -> Result<Update, TelegramError> {
         .get("id")
         .and_then(Value::as_i64)
         .ok_or_else(|| invalid_update("message chat id is missing or not an integer"))?;
-    let chat_kind = match chat.get("type").and_then(Value::as_str) {
-        Some("private") => ChatKind::Private,
-        Some("group") => ChatKind::Group,
-        Some("supergroup") => ChatKind::Supergroup,
-        Some("channel") => ChatKind::Channel,
-        _ => ChatKind::Unknown,
-    };
+    let chat_kind = map_chat_kind(chat.get("type").and_then(Value::as_str));
     let from_id = message
         .get("from")
         .and_then(Value::as_object)
@@ -869,13 +901,8 @@ fn parse_callback_query(update_id: i64, value: &Value) -> Result<Update, Telegra
                 ),
             };
             let chat_id = chat.and_then(|chat| chat.get("id")).and_then(Value::as_i64);
-            let chat_kind = chat.map(|chat| match chat.get("type").and_then(Value::as_str) {
-                Some("private") => ChatKind::Private,
-                Some("group") => ChatKind::Group,
-                Some("supergroup") => ChatKind::Supergroup,
-                Some("channel") => ChatKind::Channel,
-                _ => ChatKind::Unknown,
-            });
+            let chat_kind =
+                chat.map(|chat| map_chat_kind(chat.get("type").and_then(Value::as_str)));
             (chat_id, message_id, chat_kind)
         }
     };
@@ -889,6 +916,46 @@ fn parse_callback_query(update_id: i64, value: &Value) -> Result<Update, Telegra
         chat_kind,
         data,
     }))
+}
+
+fn map_chat_kind(value: Option<&str>) -> ChatKind {
+    match value {
+        Some("private") => ChatKind::Private,
+        Some("group") => ChatKind::Group,
+        Some("supergroup") => ChatKind::Supergroup,
+        Some("channel") => ChatKind::Channel,
+        _ => ChatKind::Unknown,
+    }
+}
+
+/// Parses `stopped_message_generation` tolerantly into identifiers only.
+///
+/// A non-object payload becomes [`Update::Unsupported`]. Missing or malformed
+/// chat/draft fields stay `None` so the pure ingress admission rejects the
+/// update silently instead of failing the whole poll batch. Extra chat fields
+/// and unknown update fields are ignored; no raw payload is retained.
+fn parse_stopped_message_generation(update_id: i64, value: &Value) -> Update {
+    let Some(object) = value.as_object() else {
+        return Update::Unsupported { update_id };
+    };
+    let chat = object.get("chat").and_then(Value::as_object);
+    let chat_id = chat.and_then(|chat| chat.get("id")).and_then(Value::as_i64);
+    let chat_kind = chat
+        .and_then(|chat| chat.get("type"))
+        .and_then(Value::as_str)
+        .map(|kind| map_chat_kind(Some(kind)));
+    let draft_id = object.get("draft_id").and_then(Value::as_i64);
+    let message_thread_id = object
+        .get("message_thread_id")
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0);
+    Update::StoppedMessageGeneration(StoppedGenerationUpdate {
+        update_id,
+        chat_id,
+        chat_kind,
+        draft_id,
+        message_thread_id,
+    })
 }
 
 fn invalid_update(reason: &'static str) -> TelegramError {

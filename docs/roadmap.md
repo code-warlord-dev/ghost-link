@@ -1,7 +1,7 @@
 # Roadmap
 
-> **Current stage:** **Phase 4.3 complete (2026-12-30, mock-tested) — recovery: stale Telegram
-> updates, long offline gaps, and open-confirmation reconciliation.**
+> **Current stage:** **Phase 3.3 native draft Stop complete (2026-12-30, mock-tested); Phase 4.3
+> recovery complete (2026-12-30, mock-tested).**
 > Phase 4.3a (schema v8 `runtime_state`, strict stale `message.date` confirmation with full
 > content/document before one-time TTL Send anyway / Discard, and >24-hour offline gap notice
 > through the durable outbox once per incident) remains implemented as described below. Phase
@@ -17,10 +17,9 @@
 > remains complete (schema v7 durable outbox with normalized 429 `retry_after`, bounded
 > network/5xx backoff+jitter, startup recovery, HTML/document fallbacks, and final-answer dedupe;
 > interactive UI stays direct/ephemeral) and Phase 4.1 streaming drafts remain as implemented.
-> Schema remains v8 (Phase 4.3.1 adds no migration). Remaining: **Phase 4.4** laptop/systemd
-> operations; native draft Stop (`can_stop` / `stopped_message_generation`, Phase 3.3); and Gate
-> G4. The target host remains on `33445d4`/schema v6 and has not been redeployed with Phase
-> 4.1–4.3.1. Phase 3.4 (trusted work context and models) and its live
+> Schema remains v8 (Phase 4.3.1 and native draft Stop add no migration). Remaining: **Phase 4.4**
+> laptop/systemd operations and Gate G4. The target host remains on `33445d4`/schema v6 and has not
+> been redeployed with Phase 3.3/4.1–4.3.1. Phase 3.4 (trusted work context and models) and its live
 > redeploy were completed on 2026-12-29: `/projects`, `/project <name>`, `/sessions`,
 > `/resume <session-id>`, `/models`, `/model <provider/model>`, selected-project `/new` and
 > auto-create sessions, richer `/status` with project/session/model and pending counts, SQLite
@@ -29,11 +28,14 @@
 > from v3 to v6 preserving all rows, and a startup smoke with OpenCode 2.7.0 and the loopback mock
 > provider passed; see the [live redeploy report](isolation/2026-12-29-live-redeploy-3.4.md). The
 > temporary stack was stopped after the smoke, both units remain disabled at boot, and the host
-> has not yet been redeployed with Phase 4.1/4.2/4.3a/4.3.1 (host remains `33445d4`, schema v6). Interactive
+> has not yet been redeployed with Phase 3.3/4.1/4.2/4.3a/4.3.1 (host remains `33445d4`, schema v6). Interactive
 > owner-driven live Telegram smoke (permissions/forms/context/models/streaming/outbox/stale/gap),
 > replacing the mock provider with a real trusted provider, and test credentials/rotation and
-> unit-enablement decisions remain open production-readiness items. Phase 3.3 basic cancellation
-> (`/cancel` / `/stop`) shipped in Phase 2.3c; native draft Stop support remains pending. Phase 2
+> unit-enablement decisions remain open production-readiness items. Phase 3.3 is complete: basic
+> cancellation (`/cancel` / `/stop`) shipped in Phase 2.3c, and native draft Stop (`can_stop` /
+> `keep_on_stop`, typed `stopped_message_generation` with allowlisted private `chat.id` admission,
+> one interrupt per run, draft suppression, and queue clear on success) was completed on
+> 2026-12-30 (mock-tested). Phase 2
 > is complete: Phase 2.1–2.4 cover the Telegram polling runtime, SQLite inbox/queue, OpenCode
 > HTTP/SSE adapter, `/new`, plain-text prompts, `/status`, `/cancel` (`/stop`), busy-session
 > Queue / Interrupt-and-send buttons, one-time TTL pending actions, local queued prompts,
@@ -104,8 +106,8 @@
 | 0. Research and decisions | S | Planning decisions D1–D4 accepted as ADRs; OpenCode 2.7.0 API fixtures captured. | Done — Gate G0 closed |
 | 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | Done — Gate G1 closed; Phase 1.3 live bot run passed (mock OpenCode provider); replace mock provider before production |
 | 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | Done — Phase 2.1–2.4 complete (dialogue, busy controls/queue/`/cancel`, formatted output/documents; mock-tested) |
-| 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | In progress — Phase 3.1 permissions, Phase 3.2 forms/questions, and Phase 3.4 trusted project/session/model context done; target-host redeploy to `33445d4` and schema v6 startup smoke passed with mock provider (temporary stack stopped; interactive smoke pending); Phase 3.3 native Stop support pending; Phase 4.1 streaming drafts and Phase 4.2 outbox done |
-| 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | In progress — Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale confirmations + >24h gap reporting, and Phase 4.3.1 open-confirmation reconciliation done (mock-tested, schema v8); Phase 4.4 and Gate G4 pending |
+| 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | Implementation done (mock-tested) — Phase 3.1 permissions, Phase 3.2 forms/questions, Phase 3.3 `/cancel` + native draft Stop, and Phase 3.4 trusted project/session/model context done; target-host redeploy/live smoke pending |
+| 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | In progress — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale confirmations + >24h gap reporting, and Phase 4.3.1 open-confirmation reconciliation done (mock-tested, schema v8); Phase 4.4 and Gate G4 pending |
 | 5. External heartbeat | S | Optional Cloudflare Worker alert when the laptop goes silent. | Optional |
 | 6. Verification and release | M | Tests, attack scenarios, checklist, runbook, first release. | Planned |
 
@@ -338,9 +340,38 @@ silence; restarting the daemon does not duplicate a prompt.
   long-form documents/failures, option/free-text multi-field flows, Cancel/expiry races,
   settlement events, reconcile/restart, and poller admission; workspace total 339 tests plus 1
   doctest.
-- **3.3 Cancellation — partially done.** Basic `/cancel` (and `/stop` alias) via OpenCode interrupt
-  shipped in Phase 2.3c. Native draft Stop button support if the client supports `can_stop` and
-  `stopped_message_generation` remains pending.
+- **3.3 Cancellation — done (2026-12-30, mock-tested).** Basic `/cancel` (`/stop`) via OpenCode
+  interrupt shipped in Phase 2.3c; native draft Stop completes Phase 3.3:
+  `ghost-link-tg` adds `DraftOptions` (`can_stop`/`keep_on_stop`, omitted from JSON when false)
+  and `send_message_draft_with_options` while keeping `send_message_draft` compatible; streaming
+  drafts send both flags `true` so Telegram shows the Stop button and keeps the draft visible on
+  stop. `getUpdates` parses `stopped_message_generation` into a typed update carrying only
+  `update_id`, optional numeric `chat.id`/chat kind, positive `draft_id`, and optional
+  `message_thread_id` (no `from.id`, no raw payloads; malformed fields stay absent or become
+  `Unsupported`). `ghost-link-core::ingress` adds pure `admit_stopped_generation` requiring a
+  strictly private chat with positive numeric `chat.id` in the allowlist and a positive
+  `draft_id`, rejecting strangers, groups, channels, and missing/malformed chat or draft fields
+  silently. The poller handles stopped updates without `inbox` rows: rejected updates advance
+  the offset with no backend/Telegram action, and admitted stops call
+  `Dialogue::handle_stopped_generation(chat_id, draft_id)` before acknowledging and increment
+  `PollReport.stopped`. Only an active run with `id == draft_id` and `run.chat_id == chat_id` is
+  eligible; an atomic per-run native-stop claim allows at most one interrupt
+  (`?resume=false`) per run, duplicate/replayed/unknown/inactive/wrong-chat stops are ignored,
+  drafts are stopped and suppressed for that run, queued prompts are cleared on success (aligned
+  with `/cancel`), no immediate chat/callback reply is sent, and the terminal aborted notice still
+  comes from the interrupted event/reconciliation. Interrupt failure leaves the run and queue
+  unchanged, logs only identifiers and static error kind/status, enqueues one static informational
+  notice through the outbox, and never retries automatically; duplicate stops cannot re-interrupt
+  or re-notify. Loopback mock/unit tests cover Telegram parsing/flag serialization/validation,
+  core admission cases, and daemon success/failure/duplicate/wrong-chat/inactive/queue/
+  draft-suppression/offset/SSE-notice/log redaction flows. Workspace total after this change:
+  481 tests plus 1 doctest (new +14: core +3, Telegram +3, daemon +8). Schema stays v8; no new
+  crates, real network, secrets, or host changes; target host remains `33445d4`/schema v6/units
+  disabled. Limitations: the per-run native-stop claim is in memory (a crash after a successful
+  interrupt before offset acknowledgement allows one redelivered stop to interrupt again after
+  restart); an already in-flight draft request may reach Telegram once at stop; a stop racing with
+  normal completion may still deliver the final answer; an interrupt-failure informational notice
+  is outboxed and may be delayed/retried.
 - **3.4a Trusted project/session context — done (2026-12-29, mock-tested).** `/projects`,
   `/project <name>`, `/sessions`, `/resume <session-id>`, selected-project `/new` and plain-text
   auto-create sessions, and richer `/status` context are implemented. `ghost-link-core` adds
@@ -429,7 +460,8 @@ including one denied permission and one cancelled run.
   doctest (new +19: Telegram client +3, OpenCode contract +2, daemon controller + integration
   +14); no new dependencies (`deny.toml` unchanged), no real network/secrets, and no live redeploy
   for Phase 4.1 yet (target host remains on `33445d4` / units disabled). Native draft Stop
-  (`can_stop` / `stopped_message_generation`) remains pending in Phase 3.3.
+  (`can_stop` / `keep_on_stop` / `stopped_message_generation`) was completed in Phase 3.3 on
+  2026-12-30; streaming drafts now include both Stop flags.
 - **4.2 Delivery — done (2026-12-30, mock-tested).** Adds schema v7 `outbox` via stepwise
   v6→v7 migration preserving existing rows, with text/HTML/document payloads, fallback payloads,
   notification/final-answer/run-notice purposes, deterministic dedupe keys, statuses
@@ -551,9 +583,10 @@ including one denied permission and one cancelled run.
   loss; notify on long-task completion or crash.
 
 **Gate G4 (pending):** after `kill -9`, an OpenCode restart, and laptop sleep, GhostLink returns to a
-consistent state and reports the truth without manual cleanup. Phase 4.1 streaming drafts, Phase
-4.2 durable outbox, Phase 4.3a stale confirmation + >24h gap reporting, and Phase 4.3.1
-open-confirmation reconciliation are complete; Phase 4.4 remains before the gate can be evaluated.
+consistent state and reports the truth without manual cleanup. Phase 3.3 native draft Stop, Phase
+4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale confirmation + >24h gap
+reporting, and Phase 4.3.1 open-confirmation reconciliation are complete; Phase 4.4 remains before
+the gate can be evaluated.
 
 ## Phase 5 — External heartbeat (optional)
 

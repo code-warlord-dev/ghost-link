@@ -2,9 +2,11 @@
 //!
 //! A per-run background task wakes on streaming text/tool events and sends at
 //! most one throttled `sendMessageDraft` update per interval, always using the
-//! latest coalesced preview. Drafts are best-effort and ephemeral: failures are
-//! logged without content and never affect SSE handling or final delivery. The
-//! final answer still travels through the normal `sendMessage`/document path.
+//! latest coalesced preview. Each draft enables the native Stop button
+//! (`can_stop` and `keep_on_stop`). Drafts are best-effort and ephemeral:
+//! failures are logged without content and never affect SSE handling or final
+//! delivery. The final answer still travels through the normal
+//! `sendMessage`/document path.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -13,7 +15,7 @@ use std::time::Duration;
 use ghost_link_opencode::{
     SessionTextDelta, SessionTextEnded, SessionTextStarted, SessionToolEvent, ToolEventStatus,
 };
-use ghost_link_tg::{TelegramClient, TelegramError};
+use ghost_link_tg::{DraftOptions, TelegramClient, TelegramError};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
@@ -532,7 +534,14 @@ async fn draft_worker(
                 draft_id,
                 text,
             } => {
-                let result = telegram.send_message_draft(chat_id, draft_id, &text).await;
+                let result = telegram
+                    .send_message_draft_with_options(
+                        chat_id,
+                        draft_id,
+                        &text,
+                        DraftOptions::stoppable(),
+                    )
+                    .await;
                 let now_ms = elapsed_ms(started);
                 {
                     let mut controller = lock_controller(&state);

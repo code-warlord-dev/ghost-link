@@ -365,6 +365,12 @@ pub const CANCEL_REQUESTED_REPLY: &str =
 /// Reply when `/cancel` or `/stop` could not request an interrupt.
 pub const CANCEL_FAILED_REPLY: &str =
     "Could not interrupt the active run. It is still running; please try again.";
+/// Notice when the native draft Stop button could not interrupt the active run.
+///
+/// The stop action is never retried automatically; the run and queue remain
+/// unchanged, and the user can still use `/cancel` explicitly.
+pub const STOP_FAILED_NOTICE: &str =
+    "Could not stop the active run. It is still running; use /cancel to try again.";
 /// Reply when an admitted message has no usable text payload.
 pub const ONLY_TEXT_SUPPORTED_REPLY: &str = "Only text prompts are supported.";
 /// Notice sent when a run fails.
@@ -427,6 +433,8 @@ pub struct Dialogue {
     queue_start_lock: Mutex<()>,
     canceling_sessions: Mutex<HashSet<String>>,
     finalizing_runs: Mutex<HashSet<i64>>,
+    native_stop_runs: Mutex<HashSet<i64>>,
+    suppressed_draft_runs: Mutex<HashSet<i64>>,
     expiry_tasks: Mutex<HashMap<String, AbortHandle>>,
     draft_throttle: Duration,
     draft_streams: Mutex<HashMap<i64, DraftHandle>>,
@@ -461,6 +469,8 @@ impl Dialogue {
             queue_start_lock: Mutex::new(()),
             canceling_sessions: Mutex::new(HashSet::new()),
             finalizing_runs: Mutex::new(HashSet::new()),
+            native_stop_runs: Mutex::new(HashSet::new()),
+            suppressed_draft_runs: Mutex::new(HashSet::new()),
             expiry_tasks: Mutex::new(HashMap::new()),
             draft_throttle: DEFAULT_DRAFT_THROTTLE,
             draft_streams: Mutex::new(HashMap::new()),
@@ -4172,6 +4182,131 @@ impl Dialogue {
         }
     }
 
+    /// Handles an admitted native Telegram draft Stop update.
+    ///
+    /// `draft_id` is the positive GhostLink run ID used when the draft was
+    /// created; `chat_id` is the allowlisted private chat confirmed by ingress
+    /// admission. Only an active run with `id == draft_id` and
+    /// `run.chat_id == chat_id` can be affected. A successful interrupt request
+    /// stops and suppresses further drafts for that run, clears queued prompts
+    /// for its session (aligned with `/cancel`), and leaves terminal cleanup and
+    /// the aborted notice to the interrupted event or reconciliation. A failed
+    /// interrupt leaves the run and queue unchanged, never retries
+    /// automatically, and enqueues one static informational notice through the
+    /// outbox. Double, replayed, unknown, mismatched-chat, and inactive stops
+    /// are ignored without another interrupt.
+    pub async fn handle_stopped_generation(
+        self: &Arc<Self>,
+        chat_id: i64,
+        draft_id: i64,
+    ) -> Result<(), RuntimeError> {
+        let result = self
+            .handle_stopped_generation_inner(chat_id, draft_id)
+            .await;
+        #[cfg(test)]
+        self.auto_drain_outbox().await;
+        result
+    }
+
+    async fn handle_stopped_generation_inner(
+        &self,
+        chat_id: i64,
+        draft_id: i64,
+    ) -> Result<(), RuntimeError> {
+        if chat_id <= 0 || draft_id <= 0 {
+            tracing::debug!(
+                chat_id,
+                draft_id,
+                "native draft stop ignored for non-positive identifiers"
+            );
+            return Ok(());
+        }
+        let run = { lock_store(&self.store).get_run(draft_id)? };
+        let Some(run) = run else {
+            tracing::debug!(
+                chat_id,
+                draft_id,
+                "native draft stop ignored; no matching run"
+            );
+            return Ok(());
+        };
+        if !run.status.is_active() {
+            tracing::debug!(
+                chat_id,
+                draft_id,
+                status = run.status.as_str(),
+                "native draft stop ignored; run is not active"
+            );
+            return Ok(());
+        }
+        if run.chat_id != chat_id {
+            tracing::debug!(
+                chat_id,
+                run_id = run.id,
+                run_chat_id = run.chat_id,
+                "native draft stop ignored; owner chat mismatch"
+            );
+            return Ok(());
+        }
+        if !self.claim_native_stop(run.id) {
+            tracing::debug!(
+                chat_id,
+                run_id = run.id,
+                session_id = %run.session_id,
+                "native draft stop already requested for run"
+            );
+            return Ok(());
+        }
+        self.mark_canceling(&run.session_id);
+        self.stop_streaming(run.id).await;
+        let interrupt_result = self.opencode.interrupt(&run.session_id, false).await;
+        match interrupt_result {
+            Ok(_) => {
+                let cleared_result = {
+                    let store = lock_store(&self.store);
+                    store.clear_queued_prompts(&run.session_id)
+                };
+                self.clear_canceling(&run.session_id);
+                let cleared = match cleared_result {
+                    Ok(cleared) => cleared,
+                    Err(error) => {
+                        tracing::warn!(
+                            chat_id,
+                            run_id = run.id,
+                            session_id = %run.session_id,
+                            error = %error,
+                            "failed to clear queued prompts after native draft stop"
+                        );
+                        return Err(error.into());
+                    }
+                };
+                tracing::info!(
+                    chat_id,
+                    run_id = run.id,
+                    session_id = %run.session_id,
+                    cleared_queued = cleared,
+                    "OpenCode interrupt requested by native draft stop"
+                );
+                Ok(())
+            }
+            Err(error) => {
+                self.clear_canceling(&run.session_id);
+                let (error_kind, status) = opencode_error_fields(&error);
+                tracing::warn!(
+                    chat_id,
+                    run_id = run.id,
+                    session_id = %run.session_id,
+                    error_kind,
+                    status,
+                    "OpenCode interrupt request failed for native draft stop; leaving run and queue unchanged"
+                );
+                self.send_notice_best_effort(run.chat_id, STOP_FAILED_NOTICE)
+                    .await;
+                Ok(())
+            }
+        }
+    }
+
     async fn handle_cancel(&self, chat_id: i64) -> Result<(), RuntimeError> {
         let session_id = { lock_store(&self.store).get_session(chat_id)? };
         let Some(session_id) = session_id else {
@@ -4301,6 +4436,14 @@ impl Dialogue {
             );
             return Ok(());
         }
+        if lock_run_set(&self.suppressed_draft_runs).contains(&run.id) {
+            tracing::debug!(
+                kind = %event.kind,
+                run_id = run.id,
+                "streaming event ignored after draft stop was requested"
+            );
+            return Ok(());
+        }
 
         let stale_handle = {
             let mut streams = lock_draft_streams(&self.draft_streams);
@@ -4332,6 +4475,14 @@ impl Dialogue {
         let event_id = event.id.as_deref();
         let changed = {
             let mut streams = lock_draft_streams(&self.draft_streams);
+            if lock_run_set(&self.suppressed_draft_runs).contains(&run.id) {
+                tracing::debug!(
+                    kind = %event.kind,
+                    run_id = run.id,
+                    "streaming event ignored after draft stop was requested"
+                );
+                return Ok(());
+            }
             let handle = streams.entry(run.id).or_insert_with(|| {
                 DraftHandle::spawn(
                     Arc::clone(&self.telegram),
@@ -4359,6 +4510,7 @@ impl Dialogue {
     }
 
     async fn stop_streaming(&self, run_id: i64) {
+        lock_run_set(&self.suppressed_draft_runs).insert(run_id);
         let handle = { lock_draft_streams(&self.draft_streams).remove(&run_id) };
         if let Some(handle) = handle {
             handle.stop().await;
@@ -4367,6 +4519,8 @@ impl Dialogue {
     }
 
     async fn stop_stale_streams(&self, active_run_ids: &HashSet<i64>) {
+        lock_run_set(&self.suppressed_draft_runs).retain(|run_id| active_run_ids.contains(run_id));
+        lock_run_set(&self.native_stop_runs).retain(|run_id| active_run_ids.contains(run_id));
         let stale = {
             let mut streams = lock_draft_streams(&self.draft_streams);
             let stale_ids: Vec<i64> = streams
@@ -4759,27 +4913,43 @@ impl Dialogue {
 
     fn transition_run(&self, run_id: i64, target: RunStatus) -> Result<bool, StoreError> {
         let now = self.now();
-        let store = lock_store(&self.store);
-        let Some(run) = store.get_run(run_id)? else {
-            return Ok(false);
-        };
-        if run.status.is_terminal() {
-            return Ok(false);
-        }
-        if run.status == RunStatus::AwaitingInput
-            && target == RunStatus::Done
-            && !store.transition_run(run_id, RunStatus::Running, now)?
-        {
-            return Ok(false);
-        }
-        match store.transition_run(run_id, target, now) {
-            Ok(changed) => Ok(changed),
-            Err(StoreError::InvalidRunTransition { from, to }) => {
-                tracing::debug!(run_id, from = %from, to = %to, "skipping invalid run transition");
-                Ok(false)
+        let changed = {
+            let store = lock_store(&self.store);
+            let Some(run) = store.get_run(run_id)? else {
+                return Ok(false);
+            };
+            if run.status.is_terminal() {
+                return Ok(false);
             }
-            Err(error) => Err(error),
+            if run.status == RunStatus::AwaitingInput
+                && target == RunStatus::Done
+                && !store.transition_run(run_id, RunStatus::Running, now)?
+            {
+                return Ok(false);
+            }
+            match store.transition_run(run_id, target, now) {
+                Ok(changed) => changed,
+                Err(StoreError::InvalidRunTransition { from, to }) => {
+                    tracing::debug!(
+                        run_id,
+                        from = %from,
+                        to = %to,
+                        "skipping invalid run transition"
+                    );
+                    false
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        if changed && target.is_terminal() {
+            lock_run_set(&self.suppressed_draft_runs).remove(&run_id);
+            lock_run_set(&self.native_stop_runs).remove(&run_id);
         }
+        Ok(changed)
+    }
+
+    fn claim_native_stop(&self, run_id: i64) -> bool {
+        lock_run_set(&self.native_stop_runs).insert(run_id)
     }
 
     fn run_is_active(&self, run_id: i64) -> Result<bool, StoreError> {
@@ -4848,6 +5018,18 @@ fn lock_draft_streams(
     streams: &Mutex<HashMap<i64, DraftHandle>>,
 ) -> MutexGuard<'_, HashMap<i64, DraftHandle>> {
     streams.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn opencode_error_fields(error: &OpencodeError) -> (&'static str, Option<u16>) {
+    match error {
+        OpencodeError::InvalidBaseUrl => ("invalid_base_url", None),
+        OpencodeError::InvalidTimeout => ("invalid_timeout", None),
+        OpencodeError::InvalidRequest(_) => ("invalid_request", None),
+        OpencodeError::Transport(_) => ("transport", None),
+        OpencodeError::Api { status, .. } => ("api", Some(*status)),
+        OpencodeError::InvalidResponse(_) => ("invalid_response", None),
+        OpencodeError::VersionMismatch { .. } => ("version_mismatch", None),
+    }
 }
 
 fn is_streaming_event_kind(kind: &str) -> bool {

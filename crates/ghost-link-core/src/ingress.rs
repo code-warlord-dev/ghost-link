@@ -4,9 +4,12 @@
 //! incoming message update must pass through [`admit_update`] before its text
 //! is parsed as a command or handed to any backend. Every callback query must
 //! pass through [`admit_callback`] before its callback data is parsed or
-//! acted upon. Both checks the allowlist by numeric `from.id` first and
+//! acted upon. Both check the allowlist by numeric `from.id` first and
 //! require a personal chat; message text and callback data are never stored in
-//! rejection reasons and never logged here.
+//! rejection reasons and never logged here. Native draft-stop updates
+//! (`stopped_message_generation`) have no `from.id`, so they pass through
+//! [`admit_stopped_generation`], which requires a private chat whose numeric
+//! `chat.id` is in the same allowlist and a positive `draft_id`.
 
 use std::fmt;
 
@@ -628,6 +631,171 @@ pub fn admit_callback(query: &CallbackQueryUpdate, allowed_user_ids: &[u64]) -> 
         action,
         key,
         option_index,
+    })
+}
+
+/// Stopped-generation update reduced to the fields needed for ingress admission.
+///
+/// Telegram sends `stopped_message_generation` when the user presses the draft
+/// Stop button. The update carries no `from.id`; in a private chat `chat.id` is
+/// the user's numeric Telegram identifier. Missing or malformed fields are
+/// represented as `None` so admission can reject them silently. The manual
+/// [`fmt::Debug`] implementation prints identifiers and chat kind only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoppedGenerationUpdate {
+    /// Telegram update identifier.
+    pub update_id: i64,
+    /// Numeric chat identifier from the update's `chat` object, when present.
+    pub chat_id: Option<i64>,
+    /// Chat kind from the update's `chat.type`, when present.
+    pub chat_kind: Option<ChatKind>,
+    /// Positive draft identifier requested to be stopped, when present.
+    pub draft_id: Option<i64>,
+    /// Optional Telegram message thread identifier, when positive.
+    pub message_thread_id: Option<i64>,
+}
+
+impl fmt::Debug for StoppedGenerationUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoppedGenerationUpdate")
+            .field("update_id", &self.update_id)
+            .field("chat_id", &self.chat_id)
+            .field("chat_kind", &self.chat_kind)
+            .field("draft_id", &self.draft_id)
+            .field("message_thread_id", &self.message_thread_id)
+            .finish()
+    }
+}
+
+/// Reason a stopped-generation update was rejected by ingress admission.
+///
+/// Rejection reasons never include identifiers, draft contents, or raw update
+/// payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoppedGenerationRejectReason {
+    /// The update had no usable positive numeric `chat.id`.
+    MissingChat,
+    /// The numeric `chat.id` is not in the configured allowlist.
+    NotAllowlisted,
+    /// The update did not come from a personal chat.
+    NotPrivateChat,
+    /// The update had no usable positive `draft_id`.
+    InvalidDraftId,
+}
+
+impl fmt::Display for StoppedGenerationRejectReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MissingChat => "stopped generation update has no usable chat id",
+            Self::NotAllowlisted => "stopped generation chat is not allowlisted",
+            Self::NotPrivateChat => "stopped generation chat is not a private chat",
+            Self::InvalidDraftId => "stopped generation draft id is missing or not positive",
+        })
+    }
+}
+
+/// A stopped-generation update that passed ingress admission.
+///
+/// Fields are private so values can only be produced by
+/// [`admit_stopped_generation`] within this crate.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AcceptedStoppedGeneration {
+    update_id: i64,
+    chat_id: i64,
+    draft_id: i64,
+    message_thread_id: Option<i64>,
+}
+
+impl AcceptedStoppedGeneration {
+    /// Telegram update identifier.
+    pub const fn update_id(&self) -> i64 {
+        self.update_id
+    }
+
+    /// Numeric Telegram private-chat identifier confirmed by the allowlist.
+    pub const fn chat_id(&self) -> i64 {
+        self.chat_id
+    }
+
+    /// Positive draft identifier requested to be stopped.
+    pub const fn draft_id(&self) -> i64 {
+        self.draft_id
+    }
+
+    /// Optional positive Telegram message thread identifier.
+    pub const fn message_thread_id(&self) -> Option<i64> {
+        self.message_thread_id
+    }
+}
+
+impl fmt::Debug for AcceptedStoppedGeneration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcceptedStoppedGeneration")
+            .field("update_id", &self.update_id)
+            .field("chat_id", &self.chat_id)
+            .field("draft_id", &self.draft_id)
+            .field("message_thread_id", &self.message_thread_id)
+            .finish()
+    }
+}
+
+/// Result of checking a stopped-generation update against ingress policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoppedGenerationAdmission {
+    /// The update targets an allowlisted private chat with a valid draft id.
+    Accepted(AcceptedStoppedGeneration),
+    /// The update must be dropped silently.
+    Rejected(StoppedGenerationRejectReason),
+}
+
+/// Applies allowlist, private-chat, and draft-id admission to a stopped update.
+///
+/// Telegram's `stopped_message_generation` update has no `from.id`, so
+/// authorization relies on the numeric `chat.id` of a strictly private chat
+/// being present in `allowed_user_ids` (in a private chat that ID is the user's
+/// Telegram ID). Rules, in order:
+///
+/// 1. A missing `chat` identifier is rejected with
+///    [`StoppedGenerationRejectReason::MissingChat`].
+/// 2. Any chat other than [`ChatKind::Private`] (group, supergroup, channel,
+///    unknown, or missing type) is rejected with
+///    [`StoppedGenerationRejectReason::NotPrivateChat`].
+/// 3. A non-positive private `chat.id` is rejected with
+///    [`StoppedGenerationRejectReason::MissingChat`].
+/// 4. A `chat.id` not present in `allowed_user_ids` is rejected with
+///    [`StoppedGenerationRejectReason::NotAllowlisted`].
+/// 5. A missing or non-positive `draft_id` is rejected with
+///    [`StoppedGenerationRejectReason::InvalidDraftId`].
+/// 6. Otherwise the safe fields are returned in [`AcceptedStoppedGeneration`].
+///
+/// This function does not log, inspect message content, or call any backend.
+pub fn admit_stopped_generation(
+    update: &StoppedGenerationUpdate,
+    allowed_user_ids: &[u64],
+) -> StoppedGenerationAdmission {
+    let Some(chat_id) = update.chat_id else {
+        return StoppedGenerationAdmission::Rejected(StoppedGenerationRejectReason::MissingChat);
+    };
+    if update.chat_kind != Some(ChatKind::Private) {
+        return StoppedGenerationAdmission::Rejected(StoppedGenerationRejectReason::NotPrivateChat);
+    }
+    if chat_id <= 0 {
+        return StoppedGenerationAdmission::Rejected(StoppedGenerationRejectReason::MissingChat);
+    }
+    let Ok(chat_user_id) = u64::try_from(chat_id) else {
+        return StoppedGenerationAdmission::Rejected(StoppedGenerationRejectReason::MissingChat);
+    };
+    if !allowed_user_ids.contains(&chat_user_id) {
+        return StoppedGenerationAdmission::Rejected(StoppedGenerationRejectReason::NotAllowlisted);
+    }
+    let Some(draft_id) = update.draft_id.filter(|id| *id > 0) else {
+        return StoppedGenerationAdmission::Rejected(StoppedGenerationRejectReason::InvalidDraftId);
+    };
+    StoppedGenerationAdmission::Accepted(AcceptedStoppedGeneration {
+        update_id: update.update_id,
+        chat_id,
+        draft_id,
+        message_thread_id: update.message_thread_id,
     })
 }
 
@@ -2123,5 +2291,178 @@ mod tests {
         let reason = CallbackRejectReason::MalformedData;
         assert_eq!(reason.to_string(), "callback data is malformed");
         assert!(!format!("{reason:?}").contains(KEY_32));
+    }
+
+    #[test]
+    fn stopped_generation_admission_accepts_allowlisted_private_chat() {
+        let update = StoppedGenerationUpdate {
+            update_id: 77,
+            chat_id: Some(PRIVATE_CHAT),
+            chat_kind: Some(ChatKind::Private),
+            draft_id: Some(7),
+            message_thread_id: Some(42),
+        };
+        let accepted = match admit_stopped_generation(&update, ALLOWED) {
+            StoppedGenerationAdmission::Accepted(accepted) => accepted,
+            StoppedGenerationAdmission::Rejected(reason) => {
+                panic!("expected accepted stopped update, got rejection: {reason}")
+            }
+        };
+        assert_eq!(accepted.update_id(), 77);
+        assert_eq!(accepted.chat_id(), PRIVATE_CHAT);
+        assert_eq!(accepted.draft_id(), 7);
+        assert_eq!(accepted.message_thread_id(), Some(42));
+        assert_eq!(
+            format!("{accepted:?}"),
+            "AcceptedStoppedGeneration { update_id: 77, chat_id: 123456789, draft_id: 7, message_thread_id: Some(42) }"
+        );
+
+        let without_thread = StoppedGenerationUpdate {
+            update_id: 78,
+            chat_id: Some(OTHER_ALLOWED_USER as i64),
+            chat_kind: Some(ChatKind::Private),
+            draft_id: Some(1),
+            message_thread_id: None,
+        };
+        let accepted = match admit_stopped_generation(&without_thread, ALLOWED) {
+            StoppedGenerationAdmission::Accepted(accepted) => accepted,
+            StoppedGenerationAdmission::Rejected(reason) => {
+                panic!("expected accepted stopped update, got rejection: {reason}")
+            }
+        };
+        assert_eq!(accepted.chat_id(), OTHER_ALLOWED_USER as i64);
+        assert_eq!(accepted.message_thread_id(), None);
+    }
+
+    #[test]
+    fn stopped_generation_admission_rejects_strangers_and_non_private_chats() {
+        let stranger = StoppedGenerationUpdate {
+            update_id: 80,
+            chat_id: Some(STRANGER as i64),
+            chat_kind: Some(ChatKind::Private),
+            draft_id: Some(7),
+            message_thread_id: None,
+        };
+        assert_eq!(
+            admit_stopped_generation(&stranger, ALLOWED),
+            StoppedGenerationAdmission::Rejected(StoppedGenerationRejectReason::NotAllowlisted)
+        );
+        let allowed_but_empty_allowlist = StoppedGenerationUpdate {
+            update_id: 81,
+            chat_id: Some(ALLOWED_USER as i64),
+            chat_kind: Some(ChatKind::Private),
+            draft_id: Some(7),
+            message_thread_id: None,
+        };
+        assert_eq!(
+            admit_stopped_generation(&allowed_but_empty_allowlist, &[]),
+            StoppedGenerationAdmission::Rejected(StoppedGenerationRejectReason::NotAllowlisted)
+        );
+
+        for chat_kind in [
+            Some(ChatKind::Group),
+            Some(ChatKind::Supergroup),
+            Some(ChatKind::Channel),
+            Some(ChatKind::Unknown),
+            None,
+        ] {
+            for chat_id in [PRIVATE_CHAT, -100_123_456] {
+                let update = StoppedGenerationUpdate {
+                    update_id: 82,
+                    chat_id: Some(chat_id),
+                    chat_kind,
+                    draft_id: Some(7),
+                    message_thread_id: None,
+                };
+                assert_eq!(
+                    admit_stopped_generation(&update, ALLOWED),
+                    StoppedGenerationAdmission::Rejected(
+                        StoppedGenerationRejectReason::NotPrivateChat
+                    ),
+                    "chat_kind={chat_kind:?} chat_id={chat_id}"
+                );
+            }
+        }
+
+        let missing_chat_kind = StoppedGenerationUpdate {
+            update_id: 83,
+            chat_id: None,
+            chat_kind: Some(ChatKind::Private),
+            draft_id: Some(7),
+            message_thread_id: None,
+        };
+        assert_eq!(
+            admit_stopped_generation(&missing_chat_kind, ALLOWED),
+            StoppedGenerationAdmission::Rejected(StoppedGenerationRejectReason::MissingChat)
+        );
+        let reason = StoppedGenerationRejectReason::NotAllowlisted;
+        assert_eq!(
+            reason.to_string(),
+            "stopped generation chat is not allowlisted"
+        );
+        assert!(!format!("{reason:?}").contains(&PRIVATE_CHAT.to_string()));
+    }
+
+    #[test]
+    fn stopped_generation_admission_rejects_missing_and_malformed_draft_and_chat() {
+        for chat_id in [Some(0), Some(-1), Some(i64::MIN)] {
+            let update = StoppedGenerationUpdate {
+                update_id: 90,
+                chat_id,
+                chat_kind: Some(ChatKind::Private),
+                draft_id: Some(7),
+                message_thread_id: None,
+            };
+            assert_eq!(
+                admit_stopped_generation(&update, ALLOWED),
+                StoppedGenerationAdmission::Rejected(StoppedGenerationRejectReason::MissingChat),
+                "chat_id={chat_id:?}"
+            );
+        }
+        for draft_id in [None, Some(0), Some(-1), Some(i64::MIN)] {
+            let update = StoppedGenerationUpdate {
+                update_id: 91,
+                chat_id: Some(PRIVATE_CHAT),
+                chat_kind: Some(ChatKind::Private),
+                draft_id,
+                message_thread_id: None,
+            };
+            assert_eq!(
+                admit_stopped_generation(&update, ALLOWED),
+                StoppedGenerationAdmission::Rejected(StoppedGenerationRejectReason::InvalidDraftId),
+                "draft_id={draft_id:?}"
+            );
+        }
+        let stranger_with_bad_draft = StoppedGenerationUpdate {
+            update_id: 92,
+            chat_id: Some(STRANGER as i64),
+            chat_kind: Some(ChatKind::Private),
+            draft_id: None,
+            message_thread_id: None,
+        };
+        assert_eq!(
+            admit_stopped_generation(&stranger_with_bad_draft, ALLOWED),
+            StoppedGenerationAdmission::Rejected(StoppedGenerationRejectReason::NotAllowlisted)
+        );
+        let debug = format!(
+            "{:?}",
+            StoppedGenerationUpdate {
+                update_id: 93,
+                chat_id: Some(PRIVATE_CHAT),
+                chat_kind: Some(ChatKind::Private),
+                draft_id: Some(7),
+                message_thread_id: Some(5),
+            }
+        );
+        assert!(debug.contains("StoppedGenerationUpdate"));
+        assert!(debug.contains("draft_id: Some(7)"));
+        for reason in [
+            StoppedGenerationRejectReason::MissingChat,
+            StoppedGenerationRejectReason::NotAllowlisted,
+            StoppedGenerationRejectReason::NotPrivateChat,
+            StoppedGenerationRejectReason::InvalidDraftId,
+        ] {
+            assert!(!reason.to_string().contains("123456789"));
+        }
     }
 }

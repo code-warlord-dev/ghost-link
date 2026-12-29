@@ -63,8 +63,8 @@ use crate::dialogue::{
     STALE_MESSAGE_DISCARD_BUTTON_TEXT, STALE_MESSAGE_DOCUMENT_CAPTION,
     STALE_MESSAGE_DOCUMENT_FAILED_DISCARDED_NOTICE, STALE_MESSAGE_DOCUMENT_PREFIX,
     STALE_MESSAGE_DOCUMENT_PROMPT, STALE_MESSAGE_EXPIRED_NOTICE, STALE_MESSAGE_SEND_BUTTON_TEXT,
-    START_REPLY, UNEXPECTED_ARGUMENTS_REPLY, UNKNOWN_COMMAND_REPLY, classify_turn, lock_store,
-    split_message,
+    START_REPLY, STOP_FAILED_NOTICE, UNEXPECTED_ARGUMENTS_REPLY, UNKNOWN_COMMAND_REPLY,
+    classify_turn, lock_store, split_message,
 };
 use crate::format::{DOCUMENT_THRESHOLD_UTF16_UNITS, TELEGRAM_SAFE_MESSAGE_UTF16_UNITS, utf16_len};
 use crate::test_support::{
@@ -6673,7 +6673,13 @@ async fn streaming_text_and_tool_events_send_drafts_then_normal_final_answer() {
         .expect("first draft request");
     assert_eq!(
         first,
-        json!({ "chat_id": CHAT_ID, "draft_id": 1, "text": "Hello" })
+        json!({
+            "chat_id": CHAT_ID,
+            "draft_id": 1,
+            "text": "Hello",
+            "can_stop": true,
+            "keep_on_stop": true
+        })
     );
 
     let called = streaming_event(
@@ -6753,6 +6759,8 @@ async fn streaming_text_and_tool_events_send_drafts_then_normal_final_answer() {
     for draft in rig.telegram.sent_drafts() {
         assert_eq!(draft["chat_id"], json!(CHAT_ID));
         assert_eq!(draft["draft_id"], json!(1));
+        assert_eq!(draft["can_stop"], json!(true));
+        assert_eq!(draft["keep_on_stop"], json!(true));
         let rendered = draft.to_string();
         assert!(!rendered.contains("SECRET_TOOL_COMMAND"), "{rendered}");
         assert!(!rendered.contains("SECRET_TOOL_ERROR"), "{rendered}");
@@ -7055,7 +7063,13 @@ async fn cancel_aborts_pending_draft_and_queued_next_run_uses_distinct_draft_id(
     .await;
     assert_eq!(
         rig.telegram.sent_drafts()[0],
-        json!({ "chat_id": CHAT_ID, "draft_id": 1, "text": "Run one" })
+        json!({
+            "chat_id": CHAT_ID,
+            "draft_id": 1,
+            "text": "Run one",
+            "can_stop": true,
+            "keep_on_stop": true
+        })
     );
 
     // Pending behind the long throttle; /cancel must discard it.
@@ -7112,7 +7126,13 @@ async fn cancel_aborts_pending_draft_and_queued_next_run_uses_distinct_draft_id(
     let drafts = rig.telegram.sent_drafts();
     assert_eq!(
         drafts[1],
-        json!({ "chat_id": CHAT_ID, "draft_id": 2, "text": "Run two" })
+        json!({
+            "chat_id": CHAT_ID,
+            "draft_id": 2,
+            "text": "Run two",
+            "can_stop": true,
+            "keep_on_stop": true
+        })
     );
     assert!(drafts[0]["draft_id"] != drafts[1]["draft_id"]);
     assert_eq!(rig.run(1).status, RunStatus::Aborted);
@@ -7203,11 +7223,23 @@ async fn queued_next_run_uses_distinct_draft_id_and_discards_previous_pending_dr
     let drafts = rig.telegram.sent_drafts();
     assert_eq!(
         drafts[0],
-        json!({ "chat_id": CHAT_ID, "draft_id": 1, "text": "First" })
+        json!({
+            "chat_id": CHAT_ID,
+            "draft_id": 1,
+            "text": "First",
+            "can_stop": true,
+            "keep_on_stop": true
+        })
     );
     assert_eq!(
         drafts[1],
-        json!({ "chat_id": CHAT_ID, "draft_id": 2, "text": "Two" })
+        json!({
+            "chat_id": CHAT_ID,
+            "draft_id": 2,
+            "text": "Two",
+            "can_stop": true,
+            "keep_on_stop": true
+        })
     );
     assert!(drafts[0]["draft_id"] != drafts[1]["draft_id"]);
     assert!(
@@ -7440,7 +7472,9 @@ async fn streaming_drafts_are_isolated_per_chat_and_session() {
         json!({
             "chat_id": CHAT_ID,
             "draft_id": 1,
-            "text": "Chat one preview"
+            "text": "Chat one preview",
+            "can_stop": true,
+            "keep_on_stop": true
         })
     );
     assert_eq!(
@@ -7448,11 +7482,330 @@ async fn streaming_drafts_are_isolated_per_chat_and_session() {
         json!({
             "chat_id": OTHER_CHAT_ID,
             "draft_id": 2,
-            "text": "Chat two preview"
+            "text": "Chat two preview",
+            "can_stop": true,
+            "keep_on_stop": true
         })
     );
     assert_ne!(drafts[0]["chat_id"], drafts[1]["chat_id"]);
     assert_ne!(drafts[0]["draft_id"], drafts[1]["draft_id"]);
+}
+
+#[tokio::test]
+async fn native_draft_stop_interrupts_once_clears_queue_suppresses_drafts_and_notifies_on_event() {
+    let rig =
+        DialogueRig::with_projects_and_throttle(default_projects(), 300, Duration::from_secs(60))
+            .await;
+    rig.handle(200, Some("slow work")).await;
+    let session_id = rig.session().expect("session");
+    assert_eq!(rig.run(1).id, 1);
+    lock_store(&rig.store)
+        .enqueue_prompt(&NewQueuedPrompt {
+            chat_id: CHAT_ID,
+            session_id: session_id.clone(),
+            prompt_text: "queued to clear".to_owned(),
+            prompt_message_id: "msg_queued_native_stop".to_owned(),
+            priority: 0,
+            created_at: MESSAGE_DATE,
+        })
+        .expect("enqueue queued prompt");
+
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_stop_first",
+            &session_id,
+            "msg_gen_stop",
+            0,
+            "Working",
+        ))
+        .await
+        .expect("first delta");
+    wait_for(Duration::from_secs(2), || {
+        rig.telegram.sent_drafts().len() == 1
+    })
+    .await;
+    assert_eq!(rig.telegram.sent_drafts()[0]["can_stop"], json!(true));
+    assert_eq!(rig.telegram.sent_drafts()[0]["keep_on_stop"], json!(true));
+    // Pending behind the long throttle; the native stop must discard it.
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_stop_pending",
+            &session_id,
+            "msg_gen_stop",
+            0,
+            " pending",
+        ))
+        .await
+        .expect("pending delta");
+
+    rig.dialogue
+        .handle_stopped_generation(CHAT_ID, 1)
+        .await
+        .expect("native stop");
+    assert_eq!(rig.opencode.interrupt_requests().len(), 1);
+    assert_eq!(
+        rig.opencode.interrupt_requests()[0].target,
+        format!("/api/session/{session_id}/interrupt?resume=false")
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .queued_prompt_count(&session_id)
+            .expect("queue count"),
+        0
+    );
+    assert_eq!(rig.run(1).status, RunStatus::Running);
+    assert_eq!(rig.active_runs().len(), 1);
+    assert!(rig.telegram.sent_texts().is_empty());
+    assert!(rig.telegram.answer_callback_requests().is_empty());
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(rig.telegram.sent_drafts().len(), 1);
+
+    // New streaming events for the stopped run cannot respawn drafts.
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_stop_after",
+            &session_id,
+            "msg_gen_stop",
+            0,
+            " after stop",
+        ))
+        .await
+        .expect("late delta ignored");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(rig.telegram.sent_drafts().len(), 1);
+
+    // Duplicate/replayed stops cannot interrupt a second time.
+    rig.dialogue
+        .handle_stopped_generation(CHAT_ID, 1)
+        .await
+        .expect("duplicate native stop");
+    assert_eq!(rig.opencode.interrupt_requests().len(), 1);
+    assert!(rig.telegram.sent_texts().is_empty());
+
+    rig.dialogue
+        .handle_server_event(&execution_event(
+            "session.execution.interrupted",
+            &session_id,
+        ))
+        .await
+        .expect("interrupted event");
+    rig.drain_outbox().await;
+    assert_eq!(rig.run(1).status, RunStatus::Aborted);
+    assert!(rig.active_runs().is_empty());
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![RUN_ABORTED_NOTICE.to_owned()]
+    );
+    assert_eq!(rig.telegram.sent_drafts().len(), 1);
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn native_draft_stop_ignores_unknown_inactive_wrong_chat_and_invalid_ids() {
+    let rig = DialogueRig::new().await;
+
+    // No active run and invalid identifiers do nothing.
+    rig.dialogue
+        .handle_stopped_generation(CHAT_ID, 1)
+        .await
+        .expect("no active run ignored");
+    rig.dialogue
+        .handle_stopped_generation(CHAT_ID, 0)
+        .await
+        .expect("zero draft id ignored");
+    rig.dialogue
+        .handle_stopped_generation(CHAT_ID, -1)
+        .await
+        .expect("negative draft id ignored");
+    rig.dialogue
+        .handle_stopped_generation(0, 1)
+        .await
+        .expect("non-positive chat ignored");
+    assert!(rig.opencode.interrupt_requests().is_empty());
+    assert!(rig.telegram.sent_texts().is_empty());
+
+    rig.handle(201, Some("protected work")).await;
+    let session_id = rig.session().expect("session");
+    assert_eq!(rig.run(1).id, 1);
+
+    // A different allowlisted private chat cannot stop chat 1's run.
+    rig.dialogue
+        .handle_stopped_generation(OTHER_CHAT_ID, 1)
+        .await
+        .expect("wrong chat ignored");
+    // Unknown draft/run IDs are ignored.
+    rig.dialogue
+        .handle_stopped_generation(CHAT_ID, 999)
+        .await
+        .expect("unknown draft ignored");
+    assert!(rig.opencode.interrupt_requests().is_empty());
+    assert!(rig.telegram.sent_texts().is_empty());
+    assert_eq!(rig.run(1).status, RunStatus::Running);
+
+    rig.dialogue
+        .handle_stopped_generation(CHAT_ID, 1)
+        .await
+        .expect("valid stop");
+    assert_eq!(rig.opencode.interrupt_requests().len(), 1);
+    assert_eq!(rig.telegram.answer_callback_requests().len(), 0);
+
+    rig.dialogue
+        .handle_server_event(&execution_event(
+            "session.execution.interrupted",
+            &session_id,
+        ))
+        .await
+        .expect("interrupted event");
+    rig.drain_outbox().await;
+    assert_eq!(rig.run(1).status, RunStatus::Aborted);
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![RUN_ABORTED_NOTICE.to_owned()]
+    );
+
+    // Inactive run IDs are ignored after terminal finalization too.
+    rig.dialogue
+        .handle_stopped_generation(CHAT_ID, 1)
+        .await
+        .expect("inactive draft ignored");
+    assert_eq!(rig.opencode.interrupt_requests().len(), 1);
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![RUN_ABORTED_NOTICE.to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn native_draft_stop_interrupt_failure_notifies_once_without_retry_and_keeps_queue() {
+    let rig =
+        DialogueRig::with_projects_and_throttle(default_projects(), 300, Duration::from_secs(60))
+            .await;
+    rig.handle(202, Some("work that fails to stop")).await;
+    let session_id = rig.session().expect("session");
+    let prompt_id = rig.run(1).prompt_message_id.expect("prompt id");
+    lock_store(&rig.store)
+        .enqueue_prompt(&NewQueuedPrompt {
+            chat_id: CHAT_ID,
+            session_id: session_id.clone(),
+            prompt_text: "kept queued".to_owned(),
+            prompt_message_id: "msg_kept_after_stop_failure".to_owned(),
+            priority: 0,
+            created_at: MESSAGE_DATE,
+        })
+        .expect("enqueue queued prompt");
+    rig.opencode.fail_interrupt(503);
+
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_stop_fail_first",
+            &session_id,
+            "msg_gen_stop_fail",
+            0,
+            "Still running",
+        ))
+        .await
+        .expect("first delta");
+    wait_for(Duration::from_secs(2), || {
+        rig.telegram.sent_drafts().len() == 1
+    })
+    .await;
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_stop_fail_pending",
+            &session_id,
+            "msg_gen_stop_fail",
+            0,
+            " pending",
+        ))
+        .await
+        .expect("pending delta");
+
+    rig.dialogue
+        .handle_stopped_generation(CHAT_ID, 1)
+        .await
+        .expect("failed interrupt handled");
+    rig.drain_outbox().await;
+    assert_eq!(rig.opencode.interrupt_requests().len(), 1);
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![STOP_FAILED_NOTICE.to_owned()]
+    );
+    assert_eq!(rig.run(1).status, RunStatus::Running);
+    assert_eq!(
+        lock_store(&rig.store)
+            .queued_prompt_count(&session_id)
+            .expect("queue count"),
+        1
+    );
+    assert_eq!(rig.telegram.sent_drafts().len(), 1);
+
+    // Drafts stay stopped and duplicate stops neither retry nor re-notify.
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_stop_fail_after",
+            &session_id,
+            "msg_gen_stop_fail",
+            0,
+            " after failure",
+        ))
+        .await
+        .expect("late delta ignored");
+    rig.dialogue
+        .handle_stopped_generation(CHAT_ID, 1)
+        .await
+        .expect("duplicate stop ignored");
+    rig.drain_outbox().await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(rig.opencode.interrupt_requests().len(), 1);
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![STOP_FAILED_NOTICE.to_owned()]
+    );
+    assert_eq!(rig.telegram.sent_drafts().len(), 1);
+
+    // The preserved queue still runs after the active run finishes normally.
+    rig.opencode
+        .set_messages(&session_id, success_messages_for_prompt(&prompt_id));
+    rig.dialogue
+        .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
+        .await
+        .expect("success event");
+    rig.drain_outbox().await;
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(
+        prompts[1].json()["id"],
+        json!("msg_kept_after_stop_failure")
+    );
+    assert_eq!(prompts[1].json()["text"], json!("kept queued"));
+    let active = rig.active_runs();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, 2);
+    assert_eq!(active[0].status, RunStatus::Running);
+    assert_eq!(rig.opencode.interrupt_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn native_draft_stop_logs_identifiers_and_static_fields_only() {
+    let capture = LogCapture::start();
+    let rig = DialogueRig::new().await;
+    rig.handle(203, Some("SECRET_NATIVE_STOP_PROMPT")).await;
+    rig.opencode.fail_interrupt(503);
+
+    rig.dialogue
+        .handle_stopped_generation(CHAT_ID, 1)
+        .await
+        .expect("failed interrupt handled");
+    rig.drain_outbox().await;
+
+    let logs = capture.contents();
+    assert!(logs.contains("native draft stop"), "{logs}");
+    assert!(logs.contains("error_kind"), "{logs}");
+    assert!(logs.contains("status"), "{logs}");
+    assert!(!logs.contains("SECRET_NATIVE_STOP_PROMPT"), "{logs}");
+    assert!(!logs.contains("InternalError"), "{logs}");
+    assert!(!logs.contains("interrupt failed"), "{logs}");
 }
 
 fn stale_confirm_data(keyboard: &Value) -> String {
