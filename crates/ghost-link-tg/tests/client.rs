@@ -324,7 +324,8 @@ async fn set_my_commands_serializes_commands() {
     assert_eq!(
         names,
         [
-            "start", "help", "projects", "project", "new", "sessions", "resume", "status", "cancel"
+            "start", "help", "projects", "project", "new", "sessions", "resume", "models", "model",
+            "status", "cancel"
         ]
     );
     assert!(

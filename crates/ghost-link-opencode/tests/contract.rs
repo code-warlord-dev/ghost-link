@@ -3,9 +3,9 @@ use std::path::PathBuf;
 
 use ghost_link_opencode::{
     CreateSessionRequest, Delivery, FormCancelled, FormField, FormInfo, FormOption, FormReplied,
-    InterruptResult, MessageContent, MessageError, PINNED_OPENCODE_VERSION, PermissionDecision,
-    PermissionReplied, PermissionRequest, PromptInboxItem, SavedPermission, ServerEvent,
-    ServerInfo, Session, SessionInfo, SessionMessage, SseParser, assistant_text,
+    InterruptResult, MessageContent, MessageError, ModelInfo, ModelRef, PINNED_OPENCODE_VERSION,
+    PermissionDecision, PermissionReplied, PermissionRequest, PromptInboxItem, SavedPermission,
+    ServerEvent, ServerInfo, Session, SessionInfo, SessionMessage, SseParser, assistant_text,
     decode_form_cancelled, decode_form_created, decode_form_replied, decode_permission_asked,
     decode_permission_replied,
 };
@@ -76,6 +76,7 @@ fn session_create_response_fixture_parses_session() {
     assert_eq!(session.id, "ses_test_1");
     assert_eq!(session.project_id.as_deref(), Some("proj_test_1"));
     assert_eq!(session.title.as_deref(), Some("Spike session 1"));
+    assert_eq!(session.model, None);
     assert_eq!(
         session
             .location
@@ -86,6 +87,112 @@ fn session_create_response_fixture_parses_session() {
     let time = session.time.expect("session time");
     assert_eq!(time.created, Some(1_798_542_339_680));
     assert_eq!(time.updated, Some(1_798_542_339_680));
+}
+
+#[test]
+fn model_ref_and_session_model_round_trip_wire_shape() {
+    let reference = json!({ "id": "mock-model", "providerID": "mockmock" });
+    let decoded: ModelRef = serde_json::from_value(reference.clone()).expect("decode Model.Ref");
+    assert_eq!(decoded.id, "mock-model");
+    assert_eq!(decoded.provider_id, "mockmock");
+    assert_eq!(decoded.variant, None);
+    assert_eq!(
+        serde_json::to_value(&decoded).expect("serialize Model.Ref"),
+        reference
+    );
+
+    let with_variant = json!({
+        "id": "claude-sonnet",
+        "providerID": "anthropic",
+        "variant": "high"
+    });
+    let decoded: ModelRef =
+        serde_json::from_value(with_variant.clone()).expect("decode variant Model.Ref");
+    assert_eq!(decoded.variant.as_deref(), Some("high"));
+    assert_eq!(
+        serde_json::to_value(&decoded).expect("serialize variant Model.Ref"),
+        with_variant
+    );
+
+    let session: Session = serde_json::from_value(json!({
+        "id": "ses_model",
+        "title": "Model session",
+        "model": { "id": "mock-model", "providerID": "mockmock", "variant": "high" },
+        "location": { "directory": "/home/test/project" }
+    }))
+    .expect("decode session with model");
+    assert_eq!(
+        session.model,
+        Some(ModelRef {
+            id: "mock-model".to_owned(),
+            provider_id: "mockmock".to_owned(),
+            variant: Some("high".to_owned()),
+        })
+    );
+}
+
+#[test]
+fn model_info_parses_full_and_minimal_catalog_entries() {
+    let full: ModelInfo = serde_json::from_value(json!({
+        "id": "mockmock/mock-model",
+        "modelID": "mock-model",
+        "providerID": "mockmock",
+        "name": "Mock Model",
+        "capabilities": { "toolcall": true, "reasoning": true },
+        "variants": [{ "id": "low" }, { "id": "medium" }, { "id": "high" }],
+        "time": { "released": 1_798_542_339_680u64 },
+        "cost": { "input": 0, "output": 0 },
+        "status": "active",
+        "enabled": true,
+        "limit": { "context": 64_000, "output": 4_096 },
+        "unknownFutureField": { "nested": [1, 2, 3] }
+    }))
+    .expect("decode full Model.Info");
+    assert_eq!(full.id, "mockmock/mock-model");
+    assert_eq!(full.model_id, "mock-model");
+    assert_eq!(full.provider_id, "mockmock");
+    assert_eq!(full.name.as_deref(), Some("Mock Model"));
+    assert_eq!(full.enabled, Some(true));
+    assert_eq!(full.status.as_deref(), Some("active"));
+
+    let minimal: ModelInfo = serde_json::from_value(json!({
+        "id": "minimal/minimal",
+        "modelID": "minimal",
+        "providerID": "minimal"
+    }))
+    .expect("decode minimal Model.Info");
+    assert_eq!(minimal.name, None);
+    assert_eq!(minimal.enabled, None);
+    assert_eq!(minimal.status, None);
+
+    let disabled: ModelInfo = serde_json::from_value(json!({
+        "id": "other/disabled",
+        "modelID": "disabled",
+        "providerID": "other",
+        "name": "Disabled",
+        "status": "deprecated",
+        "enabled": false
+    }))
+    .expect("decode disabled Model.Info");
+    assert_eq!(disabled.enabled, Some(false));
+    assert_eq!(disabled.status.as_deref(), Some("deprecated"));
+
+    assert!(
+        serde_json::from_value::<ModelInfo>(json!({
+            "id": "missing-model-id",
+            "providerID": "mockmock"
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ModelInfo>(json!({
+            "id": "mockmock/mock-model",
+            "modelID": "mock-model",
+            "providerID": "mockmock",
+            "enabled": "yes"
+        }))
+        .is_err()
+    );
 }
 
 #[test]

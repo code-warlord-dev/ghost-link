@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use ghost_link_core::{Redacted, is_valid_session_id};
+use ghost_link_core::{
+    Redacted, is_valid_model_id, is_valid_model_provider_id, is_valid_model_variant,
+    is_valid_session_id,
+};
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use reqwest::redirect::Policy;
 use reqwest::{Client, RequestBuilder, StatusCode};
@@ -19,9 +22,9 @@ use url::{Host, Url};
 use crate::error::OpencodeError;
 use crate::sse::EventStream;
 use crate::types::{
-    CreateSessionRequest, InterruptResult, PINNED_OPENCODE_VERSION, PermissionDecision,
-    PromptInboxItem, PromptRequest, SavedPermission, ServerInfo, Session, SessionInfo,
-    SessionMessage,
+    CreateSessionRequest, InterruptResult, ModelInfo, ModelRef, PINNED_OPENCODE_VERSION,
+    PermissionDecision, PromptInboxItem, PromptRequest, SavedPermission, ServerInfo, Session,
+    SessionInfo, SessionMessage,
 };
 
 const USERNAME: &str = "opencode";
@@ -229,6 +232,61 @@ impl OpencodeClient {
             ));
         }
         Ok(envelope.data)
+    }
+
+    /// Lists chat models for a trusted project directory with
+    /// `GET /api/model?location[directory]=...&types=chat`.
+    ///
+    /// `directory` must be a non-root absolute UTF-8 path without `..`
+    /// components; it is sent with URL query encoding exactly as provided and
+    /// never canonicalized. Every returned model must carry safe, bounded,
+    /// non-empty catalog ID, model ID, and provider ID. Unknown metadata fields
+    /// are ignored. This performs exactly one HTTP request and never retries.
+    pub async fn list_models(&self, directory: &Path) -> Result<Vec<ModelInfo>, OpencodeError> {
+        let directory = validate_directory(directory)?;
+        let query = [("location[directory]", directory), ("types", "chat")];
+        let url = self.endpoint_url(&["api", "model"], &query)?;
+        let result: Result<ModelListEnvelope, OpencodeError> =
+            self.send_json(self.auth(self.http.get(url))).await;
+        let envelope = match result {
+            Ok(envelope) => envelope,
+            Err(error) => return Err(scrub_directory_from_error(error, directory)),
+        };
+        if envelope.data.iter().any(|model| {
+            !is_valid_model_id(&model.id)
+                || !is_valid_model_id(&model.model_id)
+                || !is_valid_model_provider_id(&model.provider_id)
+        }) {
+            return Err(OpencodeError::InvalidResponse(
+                "GET /api/model returned a model with an invalid id or provider".to_owned(),
+            ));
+        }
+        Ok(envelope.data)
+    }
+
+    /// Sets the model for a session with `POST /api/session/{id}/model`.
+    ///
+    /// The request body is `{"model":{"id":...,"providerID":...}}` with an
+    /// optional `variant`. The session ID, model ID, provider ID, and optional
+    /// variant are validated before any network call; OpenCode must answer
+    /// `204 No Content`. API errors are scrubbed of the model values and
+    /// credentials. This performs exactly one HTTP request and never retries.
+    pub async fn set_session_model(
+        &self,
+        session_id: &str,
+        model: &ModelRef,
+    ) -> Result<(), OpencodeError> {
+        ensure_safe_session_id(session_id)?;
+        validate_model_ref(model)?;
+        let url = self.endpoint_url(&["api", "session", session_id, "model"], &[])?;
+        #[derive(Serialize)]
+        struct SetModelRequest<'a> {
+            model: &'a ModelRef,
+        }
+        let body = SetModelRequest { model };
+        self.send_no_content(self.auth(self.http.post(url)).json(&body))
+            .await
+            .map_err(|error| scrub_model_from_error(error, model))
     }
 
     /// Lists a session's messages with `GET /api/session/{id}/message`.
@@ -541,6 +599,13 @@ struct SessionListEnvelope {
     data: Vec<SessionInfo>,
 }
 
+/// Response body of `GET /api/model`: `{location, data: [Model.Info]}`.
+/// `location` is optional response metadata and is ignored.
+#[derive(Debug, Deserialize)]
+struct ModelListEnvelope {
+    data: Vec<ModelInfo>,
+}
+
 #[derive(Debug, Deserialize)]
 struct SessionMessagesEnvelope {
     data: Vec<SessionMessage>,
@@ -666,17 +731,65 @@ fn validate_directory(directory: &Path) -> Result<&str, OpencodeError> {
     Ok(value)
 }
 
+fn validate_model_ref(model: &ModelRef) -> Result<(), OpencodeError> {
+    if !is_valid_model_id(&model.id) {
+        return Err(OpencodeError::InvalidRequest(
+            "model id is invalid".to_owned(),
+        ));
+    }
+    if !is_valid_model_provider_id(&model.provider_id) {
+        return Err(OpencodeError::InvalidRequest(
+            "model provider id is invalid".to_owned(),
+        ));
+    }
+    if let Some(variant) = &model.variant
+        && !is_valid_model_variant(variant)
+    {
+        return Err(OpencodeError::InvalidRequest(
+            "model variant is invalid".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn scrub_directory_from_error(error: OpencodeError, directory: &str) -> OpencodeError {
+    scrub_strings_from_error(error, &[directory])
+}
+
+fn scrub_model_from_error(error: OpencodeError, model: &ModelRef) -> OpencodeError {
+    let combined = format!("{}/{}", model.provider_id, model.id);
+    let mut values = vec![
+        model.id.as_str(),
+        model.provider_id.as_str(),
+        combined.as_str(),
+    ];
+    if let Some(variant) = &model.variant {
+        values.push(variant.as_str());
+    }
+    scrub_strings_from_error(error, &values)
+}
+
+fn scrub_strings_from_error(error: OpencodeError, values: &[&str]) -> OpencodeError {
     match error {
         OpencodeError::Api {
             status,
             tag,
             message,
-        } => OpencodeError::Api {
-            status,
-            tag: tag.map(|value| value.replace(directory, "[REDACTED]")),
-            message: message.map(|value| value.replace(directory, "[REDACTED]")),
-        },
+        } => {
+            let scrub = |mut value: String| {
+                for secret in values {
+                    if !secret.is_empty() {
+                        value = value.replace(secret, "[REDACTED]");
+                    }
+                }
+                value
+            };
+            OpencodeError::Api {
+                status,
+                tag: tag.map(scrub),
+                message: message.map(scrub),
+            }
+        }
         other => other,
     }
 }

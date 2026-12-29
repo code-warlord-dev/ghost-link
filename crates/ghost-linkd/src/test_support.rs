@@ -556,6 +556,9 @@ struct OpencodeMockState {
     session_list_error: Option<u16>,
     session_get_error: Option<u16>,
     sessions: Vec<Value>,
+    model_list_error: Option<u16>,
+    models: Vec<Value>,
+    session_model_error: Option<u16>,
     prompt_error: Option<u16>,
     interrupt_error: Option<u16>,
     permission_reply_error: Option<u16>,
@@ -605,6 +608,9 @@ impl MockOpencode {
             session_list_error: None,
             session_get_error: None,
             sessions: Vec::new(),
+            model_list_error: None,
+            models: Vec::new(),
+            session_model_error: None,
             prompt_error: None,
             interrupt_error: None,
             permission_reply_error: None,
@@ -701,6 +707,31 @@ impl MockOpencode {
         lock(&self.state).session_get_error = None;
     }
 
+    /// Sets the `data` array returned by `GET /api/model`.
+    pub fn set_models(&self, models: &[Value]) {
+        lock(&self.state).models = models.to_vec();
+    }
+
+    /// Makes `GET /api/model` fail with an HTTP error.
+    pub fn fail_model_list(&self, status: u16) {
+        lock(&self.state).model_list_error = Some(status);
+    }
+
+    /// Restores successful `GET /api/model`.
+    pub fn allow_model_list(&self) {
+        lock(&self.state).model_list_error = None;
+    }
+
+    /// Makes `POST /api/session/{id}/model` fail with an HTTP error.
+    pub fn fail_session_model(&self, status: u16) {
+        lock(&self.state).session_model_error = Some(status);
+    }
+
+    /// Restores successful `POST /api/session/{id}/model`.
+    pub fn allow_session_model(&self) {
+        lock(&self.state).session_model_error = None;
+    }
+
     /// Returns all session list requests.
     pub fn session_list_requests(&self) -> Vec<MockRequest> {
         self.requests_matching("GET", |path| path == "/api/session")
@@ -712,6 +743,18 @@ impl MockOpencode {
             path.starts_with("/api/session/")
                 && path != "/api/session/active"
                 && !path.ends_with("/message")
+        })
+    }
+
+    /// Returns all model catalog GET requests.
+    pub fn model_list_requests(&self) -> Vec<MockRequest> {
+        self.requests_matching("GET", |path| path == "/api/model")
+    }
+
+    /// Returns all session model POST requests.
+    pub fn session_model_requests(&self) -> Vec<MockRequest> {
+        self.requests_matching("POST", |path| {
+            path.starts_with("/api/session/") && path.ends_with("/model")
         })
     }
 
@@ -1069,6 +1112,51 @@ async fn handle_opencode(mut stream: TcpStream, state: Arc<Mutex<OpencodeMockSta
                             }
                         });
                         (200, "application/json", response.to_string().into_bytes())
+                    }
+                }
+                ("GET", ["api", "model"]) => {
+                    if let Some(status) = state.model_list_error {
+                        (
+                            status,
+                            "application/json",
+                            json!({
+                                "_tag": "InternalError",
+                                "message": "model listing failed"
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    } else {
+                        let response = json!({
+                            "location": {},
+                            "data": state.models
+                        });
+                        (200, "application/json", response.to_string().into_bytes())
+                    }
+                }
+                ("POST", ["api", "session", session_id, "model"]) => {
+                    let session_id = *session_id;
+                    if let Some(status) = state.session_model_error {
+                        (
+                            status,
+                            "application/json",
+                            json!({
+                                "_tag": "InternalError",
+                                "message": "session model update failed"
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    } else {
+                        let payload = request.json();
+                        let model = payload.get("model").cloned().unwrap_or(Value::Null);
+                        if let Some(session) = state.sessions.iter_mut().find(|session| {
+                            session.get("id").and_then(Value::as_str) == Some(session_id)
+                        }) && let Some(object) = session.as_object_mut()
+                        {
+                            object.insert("model".to_owned(), model);
+                        }
+                        (204, "application/json", Vec::new())
                     }
                 }
                 ("GET", ["api", "session"]) => {

@@ -34,6 +34,8 @@ impl BotCommand {
             Self::new("new", "Start a new OpenCode session"),
             Self::new("sessions", "List sessions in the current project"),
             Self::new("resume", "Resume a session from the current project"),
+            Self::new("models", "List available models"),
+            Self::new("model", "Set model for current session"),
             Self::new("status", "Show GhostLink status"),
             Self::new("cancel", "Cancel the active run"),
         ]

@@ -36,19 +36,24 @@ use crate::dialogue::{
     FORM_REQUEST_CONTROLS_FAILED_CANCELLED_NOTICE, FORM_REQUEST_DOCUMENT_CAPTION,
     FORM_REQUEST_DOCUMENT_FAILED_CANCELLED_NOTICE, FORM_REQUEST_DOCUMENT_PREFIX,
     FORM_SUBMIT_FAILED_NOTICE, FORM_SUBMITTING_RECONCILE_NOTICE, FORMATTED_PARSE_MODE, HELP_REPLY,
-    INTERRUPT_BUTTON_TEXT, NEW_BLOCKED_ACTIVE_RUN_REPLY, NEW_SESSION_FAILED_REPLY,
-    NEW_SESSION_REPLY, NO_PROJECTS_REPLY, NO_SESSIONS_PREFIX, ONLY_TEXT_SUPPORTED_REPLY,
-    PERMISSION_ALWAYS_BUTTON_TEXT, PERMISSION_CONFIRM_ALWAYS_BUTTON_TEXT,
-    PERMISSION_CONFIRM_DENY_BUTTON_TEXT, PERMISSION_DENY_BUTTON_TEXT, PERMISSION_EXPIRED_NOTICE,
-    PERMISSION_ONCE_BUTTON_TEXT, PERMISSION_REQUEST_DOCUMENT_CAPTION,
-    PERMISSION_REQUEST_DOCUMENT_FAILED_DENIED_NOTICE, PERMISSION_REQUEST_DOCUMENT_PREFIX,
-    PERMISSION_REQUEST_DOCUMENT_PROMPT, PERMISSION_RULE_DOCUMENT_CAPTION,
-    PERMISSION_RULE_DOCUMENT_FAILED_DENIED_NOTICE, PERMISSION_RULE_DOCUMENT_PREFIX,
-    PERMISSION_RULE_DOCUMENT_PROMPT, PROJECT_ALREADY_SELECTED_PREFIX,
-    PROJECT_BLOCKED_ACTIVE_RUN_REPLY, PROJECT_INVALID_ARGUMENT_REPLY, PROJECT_SELECTED_PREFIX,
-    PROJECT_UNKNOWN_REPLY, PROJECT_USAGE_REPLY, PROJECTS_HEADER, PROMPT_FAILED_REPLY,
-    PROMPT_SESSION_FAILED_REPLY, QUEUE_BUTTON_TEXT, RESPONSE_DOCUMENT_CAPTION,
-    RESPONSE_DOCUMENT_FILENAME, RESUME_ACTIVE_CHECK_FAILED_REPLY, RESUME_BLOCKED_ACTIVE_RUN_REPLY,
+    INTERRUPT_BUTTON_TEXT, MODEL_BLOCKED_ACTIVE_RUN_REPLY, MODEL_INVALID_ARGUMENT_REPLY,
+    MODEL_LIST_LIMIT, MODEL_NAME_MAX_CHARS, MODEL_NO_SESSION_REPLY, MODEL_SELECTED_PREFIX,
+    MODEL_SESSION_FAILED_REPLY, MODEL_SESSION_NOT_FOUND_REPLY, MODEL_SET_FAILED_REPLY,
+    MODEL_UNKNOWN_REPLY, MODEL_USAGE_REPLY, MODEL_WRONG_PROJECT_REPLY, MODELS_ERROR_REPLY,
+    MODELS_HEADER_PREFIX, NEW_BLOCKED_ACTIVE_RUN_REPLY, NEW_SESSION_FAILED_REPLY,
+    NEW_SESSION_REPLY, NO_MODELS_PREFIX, NO_PROJECTS_REPLY, NO_SESSIONS_PREFIX,
+    ONLY_TEXT_SUPPORTED_REPLY, PERMISSION_ALWAYS_BUTTON_TEXT,
+    PERMISSION_CONFIRM_ALWAYS_BUTTON_TEXT, PERMISSION_CONFIRM_DENY_BUTTON_TEXT,
+    PERMISSION_DENY_BUTTON_TEXT, PERMISSION_EXPIRED_NOTICE, PERMISSION_ONCE_BUTTON_TEXT,
+    PERMISSION_REQUEST_DOCUMENT_CAPTION, PERMISSION_REQUEST_DOCUMENT_FAILED_DENIED_NOTICE,
+    PERMISSION_REQUEST_DOCUMENT_PREFIX, PERMISSION_REQUEST_DOCUMENT_PROMPT,
+    PERMISSION_RULE_DOCUMENT_CAPTION, PERMISSION_RULE_DOCUMENT_FAILED_DENIED_NOTICE,
+    PERMISSION_RULE_DOCUMENT_PREFIX, PERMISSION_RULE_DOCUMENT_PROMPT,
+    PROJECT_ALREADY_SELECTED_PREFIX, PROJECT_BLOCKED_ACTIVE_RUN_REPLY,
+    PROJECT_INVALID_ARGUMENT_REPLY, PROJECT_SELECTED_PREFIX, PROJECT_UNKNOWN_REPLY,
+    PROJECT_USAGE_REPLY, PROJECTS_HEADER, PROMPT_FAILED_REPLY, PROMPT_SESSION_FAILED_REPLY,
+    QUEUE_BUTTON_TEXT, RESPONSE_DOCUMENT_CAPTION, RESPONSE_DOCUMENT_FILENAME,
+    RESUME_ACTIVE_CHECK_FAILED_REPLY, RESUME_BLOCKED_ACTIVE_RUN_REPLY,
     RESUME_INVALID_ARGUMENT_REPLY, RESUME_SESSION_ACTIVE_REPLY, RESUME_SESSION_FAILED_REPLY,
     RESUME_SESSION_NOT_FOUND_REPLY, RESUME_USAGE_REPLY, RESUME_WRONG_PROJECT_REPLY,
     RESUMED_SESSION_PREFIX, RUN_ABORTED_NOTICE, RUN_ENDED_WITHOUT_FINAL_ANSWER_NOTICE,
@@ -89,12 +94,13 @@ fn status_text(
     backend: &str,
     project: &str,
     session: &str,
+    model: &str,
     run: &str,
     confirmations: usize,
     forms: usize,
 ) -> String {
     format!(
-        "GhostLink is running.\n{backend}\nProject: {project}\nSession: {session}\nActive run: {run}\nPending confirmations: {confirmations}\nPending forms: {forms}"
+        "GhostLink is running.\n{backend}\nProject: {project}\nSession: {session}\nModel: {model}\nActive run: {run}\nPending confirmations: {confirmations}\nPending forms: {forms}"
     )
 }
 
@@ -314,6 +320,8 @@ async fn start_and_help_replies_are_static_and_do_not_touch_opencode() {
         "/new",
         "/sessions",
         "/resume",
+        "/models",
+        "/model",
         "/status",
         "/cancel",
         "/stop",
@@ -1188,6 +1196,7 @@ async fn status_online_reports_version_and_active_run_states() {
             PROJECT_NAME,
             "none",
             "none",
+            "none",
             0,
             0
         )]
@@ -1220,10 +1229,18 @@ async fn status_online_reports_version_and_active_run_states() {
     assert_eq!(
         rig.telegram.sent_texts(),
         vec![
-            status_text(backend, PROJECT_NAME, "none", "none", 0, 0),
-            status_text(backend, PROJECT_NAME, &session_id, "running", 0, 0),
-            status_text(backend, PROJECT_NAME, &session_id, "awaiting input", 0, 0),
-            status_text(backend, PROJECT_NAME, &session_id, "none", 0, 0),
+            status_text(backend, PROJECT_NAME, "none", "none", "none", 0, 0),
+            status_text(backend, PROJECT_NAME, &session_id, "none", "running", 0, 0),
+            status_text(
+                backend,
+                PROJECT_NAME,
+                &session_id,
+                "none",
+                "awaiting input",
+                0,
+                0
+            ),
+            status_text(backend, PROJECT_NAME, &session_id, "none", "none", 0, 0),
         ]
     );
     let health_requests = rig
@@ -1242,6 +1259,7 @@ async fn status_reports_unavailable_on_health_error() {
         vec![status_text(
             "OpenCode: unavailable",
             PROJECT_NAME,
+            "none",
             "none",
             "none",
             0,
@@ -1292,6 +1310,7 @@ async fn status_works_when_opencode_is_offline_and_shows_active_run() {
             "OpenCode: unavailable",
             PROJECT_NAME,
             "ses_offline",
+            "unavailable",
             "running",
             0,
             0
@@ -5793,6 +5812,7 @@ async fn status_shows_project_session_pending_counts_without_paths_or_contents()
         "OpenCode: connected (version 2.7.0)",
         SECOND_PROJECT_NAME,
         &session_id,
+        "none",
         "running",
         1,
         1,
@@ -5819,12 +5839,24 @@ async fn malformed_unknown_and_extra_argument_commands_are_rejected_without_prom
         ("/stop now", UNEXPECTED_ARGUMENTS_REPLY),
         ("/projects extra", UNEXPECTED_ARGUMENTS_REPLY),
         ("/sessions extra", UNEXPECTED_ARGUMENTS_REPLY),
+        ("/models extra", UNEXPECTED_ARGUMENTS_REPLY),
         ("/project", PROJECT_USAGE_REPLY),
         ("/project a b", PROJECT_USAGE_REPLY),
         ("/project /etc", PROJECT_INVALID_ARGUMENT_REPLY),
         ("/resume", RESUME_USAGE_REPLY),
         ("/resume ses_a ses_b", RESUME_USAGE_REPLY),
         ("/resume ../etc", RESUME_INVALID_ARGUMENT_REPLY),
+        ("/model", MODEL_USAGE_REPLY),
+        ("/model a b", MODEL_USAGE_REPLY),
+        ("/model provider", MODEL_INVALID_ARGUMENT_REPLY),
+        ("/model ../etc", MODEL_INVALID_ARGUMENT_REPLY),
+        ("/model /etc/passwd", MODEL_INVALID_ARGUMENT_REPLY),
+        (
+            "/model http://example.com/model",
+            MODEL_INVALID_ARGUMENT_REPLY,
+        ),
+        ("/model provider/../secret", MODEL_INVALID_ARGUMENT_REPLY),
+        ("/model provider/model?x=1", MODEL_INVALID_ARGUMENT_REPLY),
     ];
     for (index, (text, expected)) in cases.into_iter().enumerate() {
         rig.handle(index as i64 + 1, Some(text)).await;
@@ -5833,6 +5865,18 @@ async fn malformed_unknown_and_extra_argument_commands_are_rejected_without_prom
             expected,
             "unexpected reply for {text:?}"
         );
+    }
+    for reply in rig.telegram.sent_texts() {
+        for raw in [
+            "../etc",
+            "/etc/passwd",
+            "http://",
+            "secret",
+            "?x=1",
+            PROJECT_DIR,
+        ] {
+            assert!(!reply.contains(raw), "raw argument leaked: {reply}");
+        }
     }
     assert!(rig.opencode.requests().is_empty());
     assert!(rig.active_runs().is_empty());
@@ -5847,6 +5891,8 @@ async fn empty_trusted_project_map_replies_safely_without_paths_or_backend_mutat
         "/project ghostlink",
         "/sessions",
         "/resume ses_x",
+        "/models",
+        "/model mockmock/mock-model",
     ]
     .into_iter()
     .enumerate()
@@ -5861,4 +5907,554 @@ async fn empty_trusted_project_map_replies_safely_without_paths_or_backend_mutat
     assert!(rig.opencode.session_create_requests().is_empty());
     assert!(rig.opencode.session_list_requests().is_empty());
     assert!(rig.opencode.session_get_requests().is_empty());
+    assert!(rig.opencode.model_list_requests().is_empty());
+    assert!(rig.opencode.session_model_requests().is_empty());
+}
+
+fn mock_model(
+    provider: &str,
+    model_id: &str,
+    catalog_id: &str,
+    name: Option<&str>,
+    enabled: Option<bool>,
+) -> Value {
+    let mut model = json!({
+        "id": catalog_id,
+        "modelID": model_id,
+        "providerID": provider,
+    });
+    if let Some(name) = name {
+        model["name"] = json!(name);
+    }
+    if let Some(enabled) = enabled {
+        model["enabled"] = json!(enabled);
+    }
+    model
+}
+
+#[tokio::test]
+async fn models_lists_enabled_sorted_sanitized_models_with_current_marker_and_active_run() {
+    let rig = DialogueRig::with_projects(two_projects(), 300).await;
+    rig.handle(1, Some("/new")).await;
+    let session_id = rig.session().expect("session created");
+    rig.opencode.put_session(json!({
+        "id": session_id,
+        "location": { "directory": PROJECT_DIR },
+        "model": { "id": "mock-model", "providerID": "mockmock" }
+    }));
+    let long_name = format!("  Long\nName {}  ", "N".repeat(MODEL_NAME_MAX_CHARS + 10));
+    rig.opencode.set_models(&[
+        mock_model(
+            "mockmock",
+            "mock-model",
+            "mockmock/mock-model",
+            Some("Mock\n\tModel"),
+            Some(true),
+        ),
+        mock_model(
+            "other",
+            "disabled-model",
+            "other/disabled-model",
+            Some("Hidden disabled model"),
+            Some(false),
+        ),
+        mock_model(
+            "alpha",
+            "alpha-2",
+            "alpha/alpha-2",
+            Some("Alpha Two"),
+            Some(true),
+        ),
+        mock_model("alpha", "alpha-1", "alpha/alpha-1", None, None),
+        mock_model(
+            "alpha",
+            "alpha-1",
+            "alpha/alpha-0",
+            Some("Duplicate ignored"),
+            Some(true),
+        ),
+        mock_model("zeta", "long", "zeta/long", Some(&long_name), Some(true)),
+    ]);
+
+    rig.handle(2, Some("/models")).await;
+    let reply = &rig.telegram.sent_texts()[1];
+    let expected = format!(
+        "{MODELS_HEADER_PREFIX}{PROJECT_NAME}:\n- alpha/alpha-1 — Duplicate ignored\n- alpha/alpha-2 — Alpha Two\n- mockmock/mock-model — Mock Model (current)\n- zeta/long — Long Name {}…",
+        "N".repeat(MODEL_NAME_MAX_CHARS - "Long Name ".len())
+    );
+    assert_eq!(reply, &expected);
+    assert!(!reply.contains("disabled-model"), "{reply}");
+    assert!(!reply.contains("Hidden disabled model"), "{reply}");
+    assert!(!reply.contains(PROJECT_DIR), "{reply}");
+    assert!(
+        !reply.contains(&"N".repeat(MODEL_NAME_MAX_CHARS + 1)),
+        "{reply}"
+    );
+    let model_requests = rig.opencode.model_list_requests();
+    assert_eq!(model_requests.len(), 1);
+    let params = query_params(&model_requests[0].target);
+    assert_eq!(
+        params.get("location[directory]").map(String::as_str),
+        Some(PROJECT_DIR)
+    );
+    assert_eq!(params.get("types").map(String::as_str), Some("chat"));
+    assert_eq!(rig.opencode.session_get_requests().len(), 1);
+    assert!(rig.opencode.session_model_requests().is_empty());
+    assert_eq!(rig.opencode.session_create_requests().len(), 1);
+
+    // Read-only listing still works during an active run.
+    let run = rig.prepare_active_run(CHAT_ID, &session_id, "msg_models_active");
+    rig.handle(3, Some("/models")).await;
+    assert_eq!(rig.telegram.sent_texts()[2], expected);
+    assert_eq!(rig.opencode.model_list_requests().len(), 2);
+    assert!(rig.opencode.session_model_requests().is_empty());
+    assert_eq!(rig.active_run(&session_id).map(|run| run.id), Some(run.id));
+
+    // A failed current-model lookup still lists the catalog without a marker.
+    rig.opencode.fail_session_get(500);
+    rig.handle(4, Some("/models")).await;
+    let reply = &rig.telegram.sent_texts()[3];
+    assert!(reply.starts_with(&format!("{MODELS_HEADER_PREFIX}{PROJECT_NAME}:\n")));
+    assert!(reply.contains("- mockmock/mock-model — Mock Model\n"));
+    assert!(!reply.contains("(current)"), "{reply}");
+    assert_eq!(rig.opencode.model_list_requests().len(), 3);
+    rig.opencode.allow_session_get();
+
+    lock_store(&rig.store)
+        .transition_run(run.id, RunStatus::Done, MESSAGE_DATE + 1)
+        .expect("finish active run");
+    rig.handle(5, Some("/project second")).await;
+    rig.handle(6, Some("/models")).await;
+    let reply = &rig.telegram.sent_texts()[5];
+    assert!(reply.starts_with(&format!("{MODELS_HEADER_PREFIX}{SECOND_PROJECT_NAME}:\n")));
+    assert!(reply.contains("- mockmock/mock-model — Mock Model\n"));
+    assert!(!reply.contains("(current)"), "{reply}");
+    assert!(!reply.contains(PROJECT_DIR), "{reply}");
+    assert!(!reply.contains(SECOND_PROJECT_DIR), "{reply}");
+    let params = query_params(&rig.opencode.model_list_requests()[3].target);
+    assert_eq!(
+        params.get("location[directory]").map(String::as_str),
+        Some(SECOND_PROJECT_DIR)
+    );
+    assert_eq!(params.get("types").map(String::as_str), Some("chat"));
+}
+
+#[tokio::test]
+async fn models_handles_empty_disabled_error_and_caps_large_catalogs() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("/new")).await;
+    let session_id = rig.session().expect("session created");
+    rig.opencode.put_session(json!({
+        "id": session_id,
+        "location": { "directory": PROJECT_DIR }
+    }));
+
+    rig.opencode.set_models(&[]);
+    rig.handle(2, Some("/models")).await;
+    assert_eq!(
+        rig.telegram.sent_texts()[1],
+        format!("{NO_MODELS_PREFIX}{PROJECT_NAME}.")
+    );
+    assert_eq!(
+        rig.opencode.session_get_requests().len(),
+        0,
+        "empty catalog does not need a marker lookup"
+    );
+
+    rig.opencode.set_models(&[
+        mock_model("p", "m1", "p/m1", Some("One"), Some(false)),
+        mock_model("p", "m2", "p/m2", Some("Two"), Some(false)),
+    ]);
+    rig.handle(3, Some("/models")).await;
+    assert_eq!(
+        rig.telegram.sent_texts()[2],
+        format!("{NO_MODELS_PREFIX}{PROJECT_NAME}.")
+    );
+    assert_eq!(rig.opencode.session_get_requests().len(), 0);
+
+    rig.opencode.fail_model_list(503);
+    rig.handle(4, Some("/models")).await;
+    assert_eq!(rig.telegram.sent_texts()[3], MODELS_ERROR_REPLY);
+    rig.opencode.allow_model_list();
+    assert_eq!(rig.opencode.model_list_requests().len(), 3);
+
+    let models: Vec<Value> = (0..45)
+        .map(|index| {
+            let id = format!("model-{index:02}");
+            mock_model(
+                "provider",
+                &id,
+                &format!("provider/{id}"),
+                Some(&format!("Model {index:02}")),
+                Some(true),
+            )
+        })
+        .collect();
+    rig.opencode.set_models(&models);
+    rig.handle(5, Some("/models")).await;
+    let reply = &rig.telegram.sent_texts()[4];
+    let lines: Vec<&str> = reply.lines().collect();
+    assert_eq!(lines.len(), 1 + MODEL_LIST_LIMIT + 1, "{reply}");
+    assert_eq!(lines[0], format!("{MODELS_HEADER_PREFIX}{PROJECT_NAME}:"));
+    assert_eq!(lines[1], "- provider/model-00 — Model 00");
+    assert_eq!(
+        lines[MODEL_LIST_LIMIT],
+        format!(
+            "- provider/model-{} — Model {}",
+            MODEL_LIST_LIMIT - 1,
+            MODEL_LIST_LIMIT - 1
+        )
+    );
+    let footer = lines[MODEL_LIST_LIMIT + 1];
+    assert!(
+        footer.contains(&format!("{} more models", 45 - MODEL_LIST_LIMIT)),
+        "{footer}"
+    );
+    assert!(
+        footer.contains(&format!("showing first {MODEL_LIST_LIMIT} of 45")),
+        "{footer}"
+    );
+    assert!(footer.contains("/model <provider/model>"), "{footer}");
+    assert!(!reply.contains("model-30"), "{reply}");
+    assert!(!reply.contains("model-44"), "{reply}");
+}
+
+#[tokio::test]
+async fn model_selects_exact_enabled_catalog_model_for_current_session() {
+    let rig = DialogueRig::with_projects(two_projects(), 300).await;
+    rig.handle(1, Some("/new")).await;
+    let session_id = rig.session().expect("session created");
+    rig.opencode.set_models(&[
+        mock_model(
+            "mockmock",
+            "mock-model",
+            "mockmock/mock-model",
+            Some("Mock Model"),
+            Some(true),
+        ),
+        mock_model(
+            "openrouter",
+            "anthropic/claude-3.5",
+            "openrouter/anthropic/claude-3.5",
+            Some("Claude"),
+            Some(true),
+        ),
+        mock_model(
+            "mockmock",
+            "disabled",
+            "mockmock/disabled",
+            Some("Disabled"),
+            Some(false),
+        ),
+    ]);
+
+    rig.handle(2, Some("/model mockmock/mock-model")).await;
+    assert_eq!(
+        rig.telegram.sent_texts()[1],
+        format!("{MODEL_SELECTED_PREFIX}mockmock/mock-model.")
+    );
+    let model_requests = rig.opencode.session_model_requests();
+    assert_eq!(model_requests.len(), 1);
+    assert_eq!(
+        model_requests[0].path(),
+        format!("/api/session/{session_id}/model")
+    );
+    assert_eq!(
+        model_requests[0].json(),
+        json!({ "model": { "id": "mock-model", "providerID": "mockmock" } })
+    );
+    let params = query_params(&rig.opencode.model_list_requests()[0].target);
+    assert_eq!(
+        params.get("location[directory]").map(String::as_str),
+        Some(PROJECT_DIR)
+    );
+    assert_eq!(params.get("types").map(String::as_str), Some("chat"));
+    assert_eq!(rig.opencode.session_get_requests().len(), 1);
+    assert_eq!(rig.opencode.session_create_requests().len(), 1);
+    assert!(rig.opencode.prompt_requests().is_empty());
+    assert_eq!(rig.session().as_deref(), Some(session_id.as_str()));
+
+    rig.handle(3, Some("/model openrouter/anthropic/claude-3.5"))
+        .await;
+    assert_eq!(
+        rig.telegram.sent_texts()[2],
+        format!("{MODEL_SELECTED_PREFIX}openrouter/anthropic/claude-3.5.")
+    );
+    assert_eq!(
+        rig.opencode.session_model_requests()[1].json(),
+        json!({ "model": { "id": "anthropic/claude-3.5", "providerID": "openrouter" } })
+    );
+    assert_eq!(rig.opencode.session_get_requests().len(), 2);
+    assert_eq!(rig.opencode.model_list_requests().len(), 2);
+
+    let posts_before = rig.opencode.session_model_requests().len();
+    for command in [
+        "/model mockmock/disabled",
+        "/model mockmock/missing",
+        "/model MOCKMOCK/mock-model",
+        "/model mockmock/mock-model/extra",
+    ] {
+        rig.handle(4, Some(command)).await;
+        assert_eq!(
+            rig.telegram.sent_texts().last().expect("reply"),
+            MODEL_UNKNOWN_REPLY,
+            "unexpected reply for {command}"
+        );
+    }
+    assert_eq!(rig.opencode.session_model_requests().len(), posts_before);
+    assert_eq!(rig.session().as_deref(), Some(session_id.as_str()));
+
+    rig.handle(5, Some("/status")).await;
+    let sent = rig.telegram.sent_texts();
+    let status = sent.last().expect("status reply");
+    assert!(
+        status.contains("Model: openrouter/anthropic/claude-3.5\n"),
+        "{status}"
+    );
+    assert!(!status.contains(PROJECT_DIR), "{status}");
+
+    // /models marks the model selected in OpenCode as current.
+    rig.handle(6, Some("/models")).await;
+    let sent = rig.telegram.sent_texts();
+    let listed = sent.last().expect("models reply");
+    assert!(
+        listed.contains("- openrouter/anthropic/claude-3.5 — Claude (current)"),
+        "{listed}"
+    );
+}
+
+#[tokio::test]
+async fn model_blocks_and_fails_closed_without_backend_mutation() {
+    let rig = DialogueRig::with_projects(two_projects(), 300).await;
+    rig.opencode.set_models(&[mock_model(
+        "mockmock",
+        "mock-model",
+        "mockmock/mock-model",
+        Some("Mock Model"),
+        Some(true),
+    )]);
+
+    // No current session: no implicit creation and no backend calls.
+    rig.handle(1, Some("/model mockmock/mock-model")).await;
+    assert_eq!(rig.telegram.sent_texts()[0], MODEL_NO_SESSION_REPLY);
+    assert!(rig.opencode.requests().is_empty());
+    assert_eq!(rig.session(), None);
+
+    rig.handle(2, Some("/model /etc/passwd")).await;
+    rig.handle(3, Some("/model")).await;
+    rig.handle(4, Some("/model a b")).await;
+    rig.handle(5, Some("/model http://example.com/model")).await;
+    rig.handle(6, Some("/model provider/../secret")).await;
+    let sent = rig.telegram.sent_texts();
+    assert_eq!(sent[1], MODEL_INVALID_ARGUMENT_REPLY);
+    assert_eq!(sent[2], MODEL_USAGE_REPLY);
+    assert_eq!(sent[3], MODEL_USAGE_REPLY);
+    assert_eq!(sent[4], MODEL_INVALID_ARGUMENT_REPLY);
+    assert_eq!(sent[5], MODEL_INVALID_ARGUMENT_REPLY);
+    assert!(rig.opencode.requests().is_empty());
+    for reply in &sent {
+        assert!(!reply.contains("/etc/passwd"), "{reply}");
+        assert!(!reply.contains("http://"), "{reply}");
+        assert!(!reply.contains("../secret"), "{reply}");
+    }
+
+    rig.handle(7, Some("/new")).await;
+    let session_id = rig.session().expect("session created");
+    assert_eq!(rig.opencode.session_create_requests().len(), 1);
+
+    // Session in another project: fail closed before listing or posting.
+    rig.opencode.put_session(json!({
+        "id": session_id,
+        "location": { "directory": "/tmp/other-project" }
+    }));
+    rig.handle(8, Some("/model mockmock/mock-model")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().expect("reply"),
+        MODEL_WRONG_PROJECT_REPLY
+    );
+    // Missing location also fails closed.
+    rig.opencode.put_session(json!({ "id": session_id }));
+    rig.handle(9, Some("/model mockmock/mock-model")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().expect("reply"),
+        MODEL_WRONG_PROJECT_REPLY
+    );
+    assert!(rig.opencode.model_list_requests().is_empty());
+    assert!(rig.opencode.session_model_requests().is_empty());
+    assert_eq!(rig.session().as_deref(), Some(session_id.as_str()));
+
+    // Session not found in OpenCode.
+    rig.opencode.set_sessions(&[]);
+    rig.handle(10, Some("/model mockmock/mock-model")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().expect("reply"),
+        MODEL_SESSION_NOT_FOUND_REPLY
+    );
+    assert!(rig.opencode.model_list_requests().is_empty());
+    assert!(rig.opencode.session_model_requests().is_empty());
+
+    // Session lookup API error.
+    rig.opencode.put_session(json!({
+        "id": session_id,
+        "location": { "directory": PROJECT_DIR }
+    }));
+    rig.opencode.fail_session_get(500);
+    rig.handle(11, Some("/model mockmock/mock-model")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().expect("reply"),
+        MODEL_SESSION_FAILED_REPLY
+    );
+    rig.opencode.allow_session_get();
+    assert!(rig.opencode.model_list_requests().is_empty());
+    assert!(rig.opencode.session_model_requests().is_empty());
+
+    // Catalog lookup API error.
+    rig.opencode.fail_model_list(503);
+    rig.handle(12, Some("/model mockmock/mock-model")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().expect("reply"),
+        MODELS_ERROR_REPLY
+    );
+    assert_eq!(rig.opencode.model_list_requests().len(), 1);
+    assert!(rig.opencode.session_model_requests().is_empty());
+    rig.opencode.allow_model_list();
+
+    // Model update API error: single POST, no retry, mapping unchanged.
+    rig.opencode.fail_session_model(500);
+    rig.handle(13, Some("/model mockmock/mock-model")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().expect("reply"),
+        MODEL_SET_FAILED_REPLY
+    );
+    assert_eq!(rig.opencode.session_model_requests().len(), 1);
+    assert_eq!(rig.opencode.model_list_requests().len(), 2);
+    assert_eq!(rig.session().as_deref(), Some(session_id.as_str()));
+    rig.opencode.allow_session_model();
+
+    // Active run blocks before any backend call.
+    rig.opencode.put_session(json!({
+        "id": session_id,
+        "location": { "directory": PROJECT_DIR }
+    }));
+    let gets_before = rig.opencode.session_get_requests().len();
+    let lists_before = rig.opencode.model_list_requests().len();
+    let posts_before = rig.opencode.session_model_requests().len();
+    rig.prepare_active_run(CHAT_ID, &session_id, "msg_model_active");
+    rig.handle(14, Some("/model mockmock/mock-model")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().expect("reply"),
+        MODEL_BLOCKED_ACTIVE_RUN_REPLY
+    );
+    assert_eq!(rig.opencode.session_get_requests().len(), gets_before);
+    assert_eq!(rig.opencode.model_list_requests().len(), lists_before);
+    assert_eq!(rig.opencode.session_model_requests().len(), posts_before);
+    assert_eq!(rig.session().as_deref(), Some(session_id.as_str()));
+}
+
+#[tokio::test]
+async fn status_includes_model_ref_variant_none_unavailable_and_offline() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("/new")).await;
+    let session_id = rig.session().expect("session created");
+    rig.opencode.put_session(json!({
+        "id": session_id,
+        "location": { "directory": PROJECT_DIR },
+        "model": { "id": "mock-model", "providerID": "mockmock", "variant": "high" }
+    }));
+
+    rig.handle(2, Some("/status")).await;
+    let reply = &rig.telegram.sent_texts()[1];
+    assert!(
+        reply.contains("OpenCode: connected (version 2.7.0)\n"),
+        "{reply}"
+    );
+    assert!(
+        reply.contains(&format!(
+            "Session: {session_id}\nModel: mockmock/mock-model#high\nActive run: none\nPending confirmations: 0\nPending forms: 0"
+        )),
+        "{reply}"
+    );
+    assert!(!reply.contains(PROJECT_DIR), "{reply}");
+
+    rig.opencode.put_session(json!({
+        "id": session_id,
+        "location": { "directory": PROJECT_DIR },
+        "model": { "id": "mock-model", "providerID": "mockmock" }
+    }));
+    rig.handle(3, Some("/status")).await;
+    assert!(
+        rig.telegram.sent_texts()[2].contains("Model: mockmock/mock-model\n"),
+        "{}",
+        rig.telegram.sent_texts()[2]
+    );
+
+    rig.opencode.put_session(json!({
+        "id": session_id,
+        "location": { "directory": PROJECT_DIR }
+    }));
+    rig.handle(4, Some("/status")).await;
+    assert!(rig.telegram.sent_texts()[3].contains("Model: none\n"));
+
+    rig.opencode.put_session(json!({
+        "id": session_id,
+        "location": { "directory": PROJECT_DIR },
+        "model": { "id": "bad model\npath", "providerID": "mockmock" }
+    }));
+    rig.handle(5, Some("/status")).await;
+    let reply = &rig.telegram.sent_texts()[4];
+    assert!(reply.contains("Model: unavailable\n"), "{reply}");
+    assert!(!reply.contains("bad model"), "{reply}");
+    assert!(
+        reply.contains(&format!("Session: {session_id}\n")),
+        "{reply}"
+    );
+
+    rig.opencode.put_session(json!({
+        "id": session_id,
+        "location": { "directory": PROJECT_DIR },
+        "model": { "id": "mock-model", "providerID": "mockmock" }
+    }));
+    rig.opencode.fail_session_get(500);
+    rig.handle(6, Some("/status")).await;
+    let reply = &rig.telegram.sent_texts()[5];
+    assert!(
+        reply.contains(&format!(
+            "Session: {session_id}\nModel: unavailable\nActive run: none"
+        )),
+        "{reply}"
+    );
+    assert!(reply.contains("Pending confirmations: 0"), "{reply}");
+    assert!(reply.contains("Pending forms: 0"), "{reply}");
+    rig.opencode.allow_session_get();
+
+    let gets_before = rig.opencode.session_get_requests().len();
+    rig.opencode.set_health_error(503);
+    rig.handle(7, Some("/status")).await;
+    let reply = &rig.telegram.sent_texts()[6];
+    assert!(
+        reply.starts_with("GhostLink is running.\nOpenCode: unavailable\n"),
+        "{reply}"
+    );
+    assert!(
+        reply.contains(&format!(
+            "Session: {session_id}\nModel: unavailable\nActive run: none"
+        )),
+        "{reply}"
+    );
+    assert_eq!(
+        rig.opencode.session_get_requests().len(),
+        gets_before,
+        "offline status must not call get_session for the model line"
+    );
+
+    rig.opencode.set_health_ok();
+    rig.opencode.put_session(json!({
+        "id": session_id,
+        "location": { "directory": PROJECT_DIR },
+        "model": { "id": "mock-model", "providerID": "mockmock", "variant": "high\nbad" }
+    }));
+    rig.handle(8, Some("/status")).await;
+    let reply = &rig.telegram.sent_texts()[7];
+    assert!(reply.contains("Model: mockmock/mock-model\n"), "{reply}");
+    assert!(!reply.contains("high"), "{reply}");
 }

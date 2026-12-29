@@ -55,6 +55,19 @@ pub struct CreateSessionRequest {
     pub title: Option<String>,
 }
 
+/// Reference to an OpenCode model on a session or request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelRef {
+    /// Model identifier within the provider (for example `gpt-5`).
+    pub id: String,
+    /// Provider identifier (for example `openai`).
+    #[serde(rename = "providerID")]
+    pub provider_id: String,
+    /// Optional model variant (for example `high`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+}
+
 /// OpenCode session summary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Session {
@@ -66,6 +79,9 @@ pub struct Session {
     /// Session title, when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Selected model for the session, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelRef>,
     /// Session location, when reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<SessionLocation>,
@@ -76,6 +92,32 @@ pub struct Session {
 
 /// OpenCode `Session.Info` wire type used by create/list/get session calls.
 pub type SessionInfo = Session;
+
+/// Minimal OpenCode `Model.Info` entry returned by `GET /api/model`.
+///
+/// Only the fields needed for listing and selection are decoded; unknown
+/// metadata fields (capabilities, variants, time, cost, limit, and future
+/// additions) are ignored for forward compatibility.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelInfo {
+    /// Catalog model ID.
+    pub id: String,
+    /// Model identifier within the provider.
+    #[serde(rename = "modelID")]
+    pub model_id: String,
+    /// Provider identifier.
+    #[serde(rename = "providerID")]
+    pub provider_id: String,
+    /// Display name, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Whether the model is enabled, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Lifecycle status (for example `active` or `deprecated`), when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
 
 /// Millisecond timestamps reported on OpenCode records.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
