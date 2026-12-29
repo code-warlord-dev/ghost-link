@@ -64,6 +64,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (bubblewrap smoke test 9/9 and live OpenCode 2.7.0 baseline 15/15, including `execute` deny
   end-to-end and `opencode_api` deny). Gate G1 remains open pending target-host OS-user/ACL/systemd
   verification and credentials.
+- Phase 2.1a Telegram Bot API adapter and ingress filter: pure `ghost-link-core` ingress module
+  (`ChatKind`, `MessageUpdate`, `RejectReason`, `AcceptedUpdate`, `Admission`, `admit_update`, and
+  strict `parse_command` for `/start`, `/help`, `/new`, `/status` with optional `@botname` suffix);
+  allowlist by numeric `from.id` first, then private-chat check, before any command parsing, with
+  no message text in rejection reasons and redacted message text in `Debug`. Thin `ghost-link-tg`
+  Bot API client (`TelegramClient`) for `deleteWebhook`, `setMyCommands`, `getUpdates` (typed
+  message and unsupported updates, optional `offset`, `timeout + 10s` HTTP timeout), and
+  `sendMessage`, using latest compatible `reqwest` 0.13.5 (rustls, no OpenSSL), `serde`,
+  `serde_json`, `thiserror`, and `url`; HTTPS or loopback-HTTP base URL validation with redirects
+  disabled, token-redacted `Debug`, and sanitized errors that never include the bot token or
+  request URL while preserving Telegram API `error_code`, `description`, and `retry_after`.
+  14 new core ingress unit tests and 12 local mock-server integration tests in `ghost-link-tg`
+  (no real Telegram calls); `deny.toml` license allowlist adds `CDLA-Permissive-2.0` for
+  `webpki-root-certs` certificate data. The daemon polling loop, SQLite inbox, and single-instance
+  lock remain Phase 2.1b.
 
 ### Changed
 
@@ -94,3 +109,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/README.md`, `CONTRIBUTING.md`, `scripts/check-repo.sh`, `STATE.md`, `NEXT.md` for Phase 1.2;
   Phase 1.2 dev sandbox is complete, while target-host OS-user/ACL/systemd verification and Gate G1
   remain pending, and Phase 2.1 is the next code step.
+- Updated roadmap, README, STATE, NEXT, and CHANGELOG for Phase 2.1a: Telegram Bot API adapter and
+  ingress filter are done, Phase 2.1b (SQLite inbox, single-instance lock, polling loop, dispatch)
+  is next, and Gate G1 / Phase 1.3 still await target-host access.

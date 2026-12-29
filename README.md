@@ -114,7 +114,7 @@ vulnerability is covered by [SECURITY.md](SECURITY.md).
 | **Bootstrap** | Repository, governance, CI baseline, security hygiene, agent workspace. | Done |
 | **0. Research & decisions** | Decisions D1–D4 accepted (ADR-0002–0005); OpenCode 2.7.0 API spike and sanitized fixtures. | Done — D1–D4 accepted; OpenCode 2.7.0 API spike and fixtures published (Gate G0 closed) |
 | **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | In progress — dev sandbox (bwrap) + templates done; target-host OS-user verification and secrets pending |
-| **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | Planned |
+| **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | In progress — Telegram adapter + ingress filter done; inbox/poller next |
 | **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | Planned |
 | **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Planned |
 | **5. Heartbeat (optional)** | External offline alert via Cloudflare Worker, Cron, D1. | Optional |
