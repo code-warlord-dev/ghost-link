@@ -40,16 +40,32 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ghost_link_core::{Admission, CallbackAdmission, admit_callback, admit_update};
-use ghost_link_store::NewInboxEntry;
+use ghost_link_store::{NewInboxEntry, NewOutboxMessage, RUNTIME_STATE_LAST_POLL_AT};
 use ghost_link_tg::{TelegramClient, TelegramError, Update};
 use thiserror::Error;
 
 use crate::dialogue::{Dialogue, RuntimeError, lock_store};
+use crate::outbox::unix_ms_now;
 
 /// Update types requested from Telegram long polling.
 pub const ALLOWED_UPDATES: &[&str] = &["message", "callback_query", "stopped_message_generation"];
 /// Long-polling timeout passed to `getUpdates`, in seconds.
 pub const DEFAULT_POLL_TIMEOUT_SECS: u64 = 25;
+/// Offline gap threshold after which the owner is warned once, in seconds (24 hours).
+pub const OFFLINE_GAP_REPORT_SECS: i64 = 24 * 60 * 60;
+/// Outbox notice text for an offline gap longer than 24 hours.
+pub const OFFLINE_GAP_NOTICE: &str = "GhostLink was offline for more than 24 hours. Telegram may have dropped updates sent during that time. Older messages that still arrive will be confirmed before running.";
+
+/// Returns whether a polling contact gap is strictly longer than `threshold_secs`.
+///
+/// Future timestamps (clock skew) are never treated as a gap. Arithmetic is
+/// done in `i128`, so extreme timestamps cannot overflow.
+pub fn offline_gap_exceeded(last_poll_at: i64, now: i64, threshold_secs: i64) -> bool {
+    if last_poll_at >= now || threshold_secs < 0 {
+        return false;
+    }
+    i128::from(now) - i128::from(last_poll_at) > i128::from(threshold_secs)
+}
 
 /// Summary of one `poll_once` iteration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -84,6 +100,7 @@ pub struct Poller {
     allowed_user_ids: Vec<u64>,
     next_offset: Option<i64>,
     poll_timeout_secs: u64,
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
 impl Poller {
@@ -99,7 +116,66 @@ impl Poller {
             allowed_user_ids,
             next_offset: None,
             poll_timeout_secs: DEFAULT_POLL_TIMEOUT_SECS,
+            clock: Arc::new(system_unix_now),
         }
+    }
+
+    /// Overrides the poller clock (used by deterministic gap tests).
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    fn now(&self) -> i64 {
+        (self.clock)()
+    }
+
+    fn record_poll_contact(&self, now: i64) -> Result<(), PollError> {
+        let store = self.dialogue.store();
+        let previous = { lock_store(store).get_runtime_state(RUNTIME_STATE_LAST_POLL_AT)? };
+        if let Some(previous) = previous
+            && offline_gap_exceeded(previous, now, OFFLINE_GAP_REPORT_SECS)
+        {
+            let recipients = self.gap_recipient_chat_ids();
+            if !recipients.is_empty() {
+                let now_ms = unix_ms_now();
+                let messages: Vec<NewOutboxMessage> = recipients
+                    .iter()
+                    .map(|chat_id| {
+                        NewOutboxMessage::text(*chat_id, OFFLINE_GAP_NOTICE, now_ms)
+                            .with_dedupe_key(format!("offline-gap:{previous}:{chat_id}"))
+                    })
+                    .collect();
+                let results = { lock_store(store).enqueue_outbox_batch(&messages)? };
+                self.dialogue.outbox_wake().notify();
+                let inserted = results.iter().filter(|result| result.inserted).count();
+                tracing::info!(
+                    gap_secs = now.saturating_sub(previous),
+                    recipients = recipients.len(),
+                    inserted,
+                    "offline gap over 24 hours detected; notice enqueued"
+                );
+            }
+        }
+        let next_last_poll_at = match previous {
+            Some(previous) if previous > now => previous,
+            _ => now,
+        };
+        lock_store(store).set_runtime_state(RUNTIME_STATE_LAST_POLL_AT, next_last_poll_at)?;
+        Ok(())
+    }
+
+    fn gap_recipient_chat_ids(&self) -> Vec<i64> {
+        let mut ids: Vec<i64> = self
+            .allowed_user_ids
+            .iter()
+            .filter_map(|id| i64::try_from(*id).ok())
+            .filter(|id| *id > 0)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 
     /// Runs one long-polling iteration: fetch, admit, persist, then dispatch.
@@ -123,6 +199,8 @@ impl Poller {
             .client
             .get_updates(self.next_offset, self.poll_timeout_secs, ALLOWED_UPDATES)
             .await?;
+        let contact_now = self.now();
+        self.record_poll_contact(contact_now)?;
 
         let mut report = PollReport {
             fetched: updates.len(),
@@ -146,7 +224,7 @@ impl Poller {
                             report.rejected += 1;
                         }
                         Admission::Accepted(accepted) => {
-                            let entry = NewInboxEntry::from_accepted(&accepted, unix_now());
+                            let entry = NewInboxEntry::from_accepted(&accepted, contact_now);
                             let inserted =
                                 lock_store(self.dialogue.store()).insert_received(&entry)?;
                             self.acknowledge(update_id);
@@ -231,7 +309,7 @@ impl Poller {
     }
 }
 
-fn unix_now() -> i64 {
+fn system_unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| {
@@ -248,8 +326,9 @@ mod tests {
     use ghost_link_core::RunStatus;
     use ghost_link_opencode::ServerEvent;
     use ghost_link_store::{
-        InboxEntry, InboxStatus, NewInboxEntry, NewPendingAction, PENDING_ACTION_KIND_BUSY_CHOICE,
-        RunRecord, Store,
+        InboxEntry, InboxStatus, NewInboxEntry, NewOutboxMessage, NewPendingAction,
+        PENDING_ACTION_KIND_BUSY_CHOICE, PENDING_ACTION_KIND_STALE_MESSAGE,
+        RUNTIME_STATE_LAST_POLL_AT, RunRecord, Store,
     };
     use serde_json::{Value, json};
 
@@ -257,11 +336,14 @@ mod tests {
     use crate::dialogue::{
         BUSY_SESSION_REPLY, CALLBACK_FORM_SUBMITTED_REPLY, CALLBACK_INTERRUPT_FAILED_REPLY,
         CALLBACK_INTERRUPTING_REPLY, CALLBACK_PERMISSION_ONCE_ALLOWED_REPLY, CALLBACK_QUEUED_REPLY,
-        CALLBACK_UNAVAILABLE_REPLY, CANCEL_FAILED_REPLY, CANCEL_NO_ACTIVE_REPLY,
-        CANCEL_REQUESTED_REPLY, Dialogue, PROMPT_FAILED_REPLY, RUN_ABORTED_NOTICE, START_REPLY,
+        CALLBACK_STALE_CONFIRMED_REPLY, CALLBACK_STALE_DISCARDED_REPLY, CALLBACK_UNAVAILABLE_REPLY,
+        CANCEL_FAILED_REPLY, CANCEL_NO_ACTIVE_REPLY, CANCEL_REQUESTED_REPLY, Dialogue,
+        PROMPT_FAILED_REPLY, RUN_ABORTED_NOTICE, STALE_MESSAGE_DELIVERY_FAILED_DISCARDED_NOTICE,
+        STALE_MESSAGE_DISCARD_BUTTON_TEXT, STALE_MESSAGE_SEND_BUTTON_TEXT, START_REPLY,
     };
     use crate::test_support::{
-        MockOpencode, MockTelegram, TEST_TELEGRAM_TOKEN, drain_outbox, success_messages_for_prompt,
+        LogCapture, MockOpencode, MockTelegram, TEST_TELEGRAM_TOKEN, TestClock, drain_outbox,
+        success_messages_for_prompt, unix_now_secs,
     };
 
     const OWNER_ID: u64 = 123_456_789;
@@ -284,19 +366,28 @@ mod tests {
 
     impl TestRig {
         async fn new(allowed: Vec<u64>) -> Self {
+            let clock = TestClock::new(unix_now_secs());
+            Self::with_clock(allowed, clock).await
+        }
+
+        async fn with_clock(allowed: Vec<u64>, clock: TestClock) -> Self {
             let telegram = MockTelegram::start().await;
             let opencode = MockOpencode::start().await;
             let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
             let telegram_client = Arc::new(telegram.client());
             let opencode_client = Arc::new(opencode.client());
-            let dialogue = Arc::new(Dialogue::new(
-                Arc::clone(&telegram_client),
-                opencode_client,
-                Arc::clone(&store),
-                BTreeMap::from([("ghostlink".to_owned(), PathBuf::from(PROJECT_DIR))]),
-                300,
-            ));
-            let poller = Poller::new(telegram_client, Arc::clone(&dialogue), allowed);
+            let dialogue = Arc::new(
+                Dialogue::new(
+                    Arc::clone(&telegram_client),
+                    opencode_client,
+                    Arc::clone(&store),
+                    BTreeMap::from([("ghostlink".to_owned(), PathBuf::from(PROJECT_DIR))]),
+                    300,
+                )
+                .with_clock(clock.reader()),
+            );
+            let poller = Poller::new(telegram_client, Arc::clone(&dialogue), allowed)
+                .with_clock(clock.reader());
             Self {
                 telegram,
                 opencode,
@@ -434,11 +525,29 @@ mod tests {
         chat_type: &str,
         text: Option<&str>,
     ) -> Value {
+        message_update_dated(
+            update_id,
+            from_id,
+            chat_id,
+            chat_type,
+            text,
+            unix_now_secs(),
+        )
+    }
+
+    fn message_update_dated(
+        update_id: i64,
+        from_id: u64,
+        chat_id: i64,
+        chat_type: &str,
+        text: Option<&str>,
+        message_date: i64,
+    ) -> Value {
         let mut message = json!({
             "message_id": 1,
             "from": { "id": from_id, "is_bot": false, "first_name": "Test" },
             "chat": { "id": chat_id, "type": chat_type },
-            "date": MESSAGE_DATE,
+            "date": message_date,
         });
         if let Some(text) = text {
             message["text"] = json!(text);
@@ -456,7 +565,9 @@ mod tests {
     #[tokio::test]
     async fn allowed_private_start_inserts_inbox_dispatches_and_confirms_offset_next_poll() {
         let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let before = unix_now_secs();
         let update = message_update(101, OWNER_ID, CHAT_ID, "private", Some("/start"));
+        let after = unix_now_secs();
         rig.telegram.push_updates(json!([update]));
 
         let first = rig.poll_once().await.expect("first poll");
@@ -511,7 +622,11 @@ mod tests {
         assert_eq!(row.from_id, OWNER_ID);
         assert_eq!(row.chat_id, CHAT_ID);
         assert_eq!(row.text.as_deref(), Some("/start"));
-        assert_eq!(row.message_date, MESSAGE_DATE);
+        assert!(
+            row.message_date >= before && row.message_date <= after,
+            "expected fresh message date, got {}",
+            row.message_date
+        );
         assert_eq!(row.status, InboxStatus::Done);
         assert_eq!(rig.rows().len(), 1);
     }
@@ -2212,5 +2327,771 @@ mod tests {
                 .json()["offset"],
             json!(503)
         );
+    }
+
+    fn keyboard_button_data(keyboard: &Value, label: &str) -> String {
+        keyboard["inline_keyboard"]
+            .as_array()
+            .expect("inline keyboard rows")
+            .iter()
+            .flat_map(|row| row.as_array().expect("row"))
+            .find(|button| button["text"] == json!(label))
+            .unwrap_or_else(|| panic!("button {label:?} not found in {keyboard}"))["callback_data"]
+            .as_str()
+            .expect("callback data")
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn stale_message_via_poller_confirms_and_discards_once_without_duplicates() {
+        let base = unix_now_secs();
+        let clock = TestClock::new(base);
+        let mut rig = TestRig::with_clock(vec![OWNER_ID], clock.clone()).await;
+        let stale_date = unix_now_secs() - 1_000;
+        let stale_update = message_update_dated(
+            600,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("stale prompt via poller"),
+            stale_date,
+        );
+        rig.telegram.push_updates(json!([stale_update.clone()]));
+        rig.telegram.push_updates(json!([stale_update]));
+
+        let first = rig.poll_once().await.expect("stale poll");
+        assert_eq!(
+            first,
+            PollReport {
+                fetched: 1,
+                inserted: 1,
+                dispatched: 1,
+                rejected: 0,
+                unsupported: 0,
+            }
+        );
+        assert!(rig.opencode.requests().is_empty());
+        assert!(
+            lock_store(&rig.store)
+                .get_session(CHAT_ID)
+                .expect("session lookup")
+                .is_none()
+        );
+        assert_eq!(rig.row(600).status, InboxStatus::Done);
+        let keyboards = rig.telegram.keyboard_messages();
+        assert_eq!(keyboards.len(), 1);
+        assert_eq!(keyboards[0]["chat_id"], json!(CHAT_ID));
+        let confirm_data = keyboard_button_data(
+            &keyboards[0]["reply_markup"],
+            STALE_MESSAGE_SEND_BUTTON_TEXT,
+        );
+        let discard_data = keyboard_button_data(
+            &keyboards[0]["reply_markup"],
+            STALE_MESSAGE_DISCARD_BUTTON_TEXT,
+        );
+        assert!(confirm_data.starts_with("sa:"));
+        assert!(discard_data.starts_with("sd:"));
+        let key = confirm_data.strip_prefix("sa:").expect("sa key").to_owned();
+        assert_eq!(discard_data.strip_prefix("sd:"), Some(key.as_str()));
+        let pending = lock_store(&rig.store)
+            .get_pending_action(&key)
+            .expect("pending")
+            .expect("stale action stored");
+        assert_eq!(pending.kind, PENDING_ACTION_KIND_STALE_MESSAGE);
+        assert_eq!(pending.prompt_text, "stale prompt via poller");
+        assert_eq!(pending.chat_id, CHAT_ID);
+        assert_eq!(pending.from_id, OWNER_ID);
+        assert_eq!(pending.session_id, None);
+        assert_eq!(pending.expires_at - pending.created_at, 300);
+
+        // Duplicate update redelivery is ignored by unique update_id.
+        let second = rig.poll_once().await.expect("duplicate stale poll");
+        assert_eq!(second.fetched, 1);
+        assert_eq!(second.inserted, 0);
+        assert_eq!(second.dispatched, 0);
+        assert_eq!(rig.telegram.keyboard_messages().len(), 1);
+        assert_eq!(
+            lock_store(&rig.store)
+                .list_unconsumed_stale_message_actions()
+                .expect("stale actions")
+                .len(),
+            1
+        );
+
+        // Owner confirms via poller: original prompt executes exactly once.
+        let confirm = callback_update(
+            601,
+            "cb-stale-confirm",
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some(&confirm_data),
+        );
+        rig.telegram.push_updates(json!([confirm]));
+        let report = rig.poll_once().await.expect("confirm callback poll");
+        assert_eq!(report.fetched, 1);
+        assert_eq!(report.inserted, 0);
+        assert_eq!(
+            rig.telegram
+                .answer_callback_requests()
+                .last()
+                .expect("answer")["text"],
+            json!(CALLBACK_STALE_CONFIRMED_REPLY)
+        );
+        assert_eq!(rig.opencode.prompt_requests().len(), 1);
+        assert_eq!(
+            rig.opencode.prompt_requests()[0].json()["text"],
+            json!("stale prompt via poller")
+        );
+        assert_eq!(rig.opencode.session_create_requests().len(), 1);
+        assert_eq!(
+            lock_store(&rig.store)
+                .get_pending_action(&key)
+                .expect("pending")
+                .expect("row")
+                .consumed_at,
+            Some(base)
+        );
+        assert_eq!(rig.rows().len(), 1, "callbacks never enter inbox");
+
+        // Replayed callback cannot execute the stored prompt twice.
+        let replay = callback_update(
+            602,
+            "cb-stale-confirm-replay",
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some(&confirm_data),
+        );
+        rig.telegram.push_updates(json!([replay]));
+        rig.poll_once().await.expect("replay callback poll");
+        assert_eq!(rig.opencode.prompt_requests().len(), 1);
+        assert_eq!(rig.opencode.session_create_requests().len(), 1);
+        assert_eq!(
+            rig.telegram
+                .answer_callback_requests()
+                .last()
+                .expect("answer")["text"],
+            json!(CALLBACK_UNAVAILABLE_REPLY)
+        );
+
+        // A separate stale message can be discarded without execution.
+        let discard_update = message_update_dated(
+            603,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("discard me"),
+            unix_now_secs() - 1_000,
+        );
+        rig.telegram.push_updates(json!([discard_update]));
+        rig.poll_once().await.expect("second stale poll");
+        let second_keyboard = rig
+            .telegram
+            .keyboard_messages()
+            .into_iter()
+            .last()
+            .expect("second keyboard");
+        let second_key = keyboard_button_data(
+            &second_keyboard["reply_markup"],
+            STALE_MESSAGE_SEND_BUTTON_TEXT,
+        )
+        .strip_prefix("sa:")
+        .expect("sa key")
+        .to_owned();
+        let discard_data = keyboard_button_data(
+            &second_keyboard["reply_markup"],
+            STALE_MESSAGE_DISCARD_BUTTON_TEXT,
+        );
+        let discard = callback_update(
+            604,
+            "cb-stale-discard",
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some(&discard_data),
+        );
+        rig.telegram.push_updates(json!([discard]));
+        rig.poll_once().await.expect("discard callback poll");
+        assert_eq!(
+            rig.telegram
+                .answer_callback_requests()
+                .last()
+                .expect("answer")["text"],
+            json!(CALLBACK_STALE_DISCARDED_REPLY)
+        );
+        assert_eq!(rig.opencode.prompt_requests().len(), 1);
+        assert!(
+            lock_store(&rig.store)
+                .get_pending_action(&second_key)
+                .expect("pending")
+                .expect("row")
+                .consumed_at
+                .is_some()
+        );
+        assert_eq!(
+            lock_store(&rig.store)
+                .list_unconsumed_stale_message_actions()
+                .expect("stale actions")
+                .len(),
+            0
+        );
+        assert_eq!(rig.rows().len(), 2);
+        assert!(rig.rows().iter().all(|row| row.status == InboxStatus::Done));
+    }
+
+    #[tokio::test]
+    async fn stale_callbacks_via_poller_reject_stranger_group_wrong_user_kind_and_expiry() {
+        let base = unix_now_secs();
+        let clock = TestClock::new(base);
+        let mut rig = TestRig::with_clock(vec![OWNER_ID, OTHER_ALLOWED_ID], clock.clone()).await;
+        let stale_update = message_update_dated(
+            610,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("/new"),
+            unix_now_secs() - 1_000,
+        );
+        rig.telegram.push_updates(json!([stale_update]));
+        rig.poll_once().await.expect("stale command poll");
+        let keyboard = rig.telegram.last_reply_markup().expect("stale keyboard");
+        let confirm_data = keyboard_button_data(&keyboard, STALE_MESSAGE_SEND_BUTTON_TEXT);
+        let key = confirm_data.strip_prefix("sa:").expect("sa key").to_owned();
+        assert!(rig.opencode.requests().is_empty());
+
+        // Stranger and group callbacks are rejected silently without consuming.
+        rig.telegram.push_updates(json!([callback_update(
+            611,
+            "cb-stale-stranger",
+            STRANGER_ID,
+            STRANGER_CHAT_ID,
+            "private",
+            Some(&confirm_data),
+        )]));
+        assert_eq!(rig.poll_once().await.expect("stranger poll").rejected, 1);
+        rig.telegram.push_updates(json!([callback_update(
+            612,
+            "cb-stale-group",
+            OWNER_ID,
+            GROUP_CHAT_ID,
+            "group",
+            Some(&confirm_data),
+        )]));
+        assert_eq!(rig.poll_once().await.expect("group poll").rejected, 1);
+        assert!(rig.telegram.answer_callback_requests().is_empty());
+
+        // Wrong allowlisted user gets unavailable without consuming.
+        rig.telegram.push_updates(json!([callback_update(
+            613,
+            "cb-stale-wrong-user",
+            OTHER_ALLOWED_ID,
+            OTHER_CHAT_ID,
+            "private",
+            Some(&confirm_data),
+        )]));
+        rig.poll_once().await.expect("wrong user poll");
+        assert_eq!(
+            rig.telegram
+                .answer_callback_requests()
+                .last()
+                .expect("answer")["text"],
+            json!(CALLBACK_UNAVAILABLE_REPLY)
+        );
+
+        // Wrong prefix (busy action) cannot consume the stale action.
+        let wrong_kind_data = format!("q:{key}");
+        rig.telegram.push_updates(json!([callback_update(
+            614,
+            "cb-stale-wrong-kind",
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some(&wrong_kind_data),
+        )]));
+        rig.poll_once().await.expect("wrong kind poll");
+        assert_eq!(
+            rig.telegram
+                .answer_callback_requests()
+                .last()
+                .expect("answer")["text"],
+            json!(CALLBACK_UNAVAILABLE_REPLY)
+        );
+        assert_eq!(
+            lock_store(&rig.store)
+                .get_pending_action(&key)
+                .expect("pending")
+                .expect("row")
+                .consumed_at,
+            None
+        );
+
+        // Expired stale action is rejected and never executes or consumes lazily.
+        let expired_key = "dddddddddddddddddddddddddddddddd";
+        lock_store(&rig.store)
+            .create_pending_action(&NewPendingAction {
+                key: expired_key.to_owned(),
+                kind: PENDING_ACTION_KIND_STALE_MESSAGE.to_owned(),
+                chat_id: CHAT_ID,
+                from_id: OWNER_ID,
+                session_id: None,
+                prompt_text: "expired stale prompt".to_owned(),
+                message_id: Some(999),
+                permission: None,
+                form_id: None,
+                created_at: 1,
+                expires_at: 1,
+            })
+            .expect("expired stale action");
+        let expired_data = format!("sa:{expired_key}");
+        rig.telegram.push_updates(json!([callback_update(
+            615,
+            "cb-stale-expired",
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some(&expired_data),
+        )]));
+        rig.poll_once().await.expect("expired poll");
+        assert_eq!(
+            rig.telegram
+                .answer_callback_requests()
+                .last()
+                .expect("answer")["text"],
+            json!(CALLBACK_UNAVAILABLE_REPLY)
+        );
+        assert_eq!(
+            lock_store(&rig.store)
+                .get_pending_action(expired_key)
+                .expect("pending")
+                .expect("row")
+                .consumed_at,
+            None
+        );
+        assert!(rig.opencode.requests().is_empty());
+
+        // Owner confirm executes /new once; replay is unavailable.
+        rig.telegram.push_updates(json!([callback_update(
+            616,
+            "cb-stale-owner",
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some(&confirm_data),
+        )]));
+        rig.poll_once().await.expect("owner confirm poll");
+        assert_eq!(
+            rig.telegram
+                .answer_callback_requests()
+                .last()
+                .expect("answer")["text"],
+            json!(CALLBACK_STALE_CONFIRMED_REPLY)
+        );
+        assert_eq!(rig.opencode.session_create_requests().len(), 1);
+        assert_eq!(
+            lock_store(&rig.store)
+                .get_pending_action(&key)
+                .expect("pending")
+                .expect("row")
+                .consumed_at,
+            Some(base)
+        );
+        rig.telegram.push_updates(json!([callback_update(
+            617,
+            "cb-stale-owner-replay",
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some(&confirm_data),
+        )]));
+        rig.poll_once().await.expect("owner replay poll");
+        assert_eq!(rig.opencode.session_create_requests().len(), 1);
+        assert_eq!(
+            rig.telegram
+                .answer_callback_requests()
+                .last()
+                .expect("answer")["text"],
+            json!(CALLBACK_UNAVAILABLE_REPLY)
+        );
+        assert_eq!(rig.rows().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_confirmation_keyboard_send_failure_via_poller_is_fail_closed() {
+        let base = unix_now_secs();
+        let clock = TestClock::new(base);
+        let mut rig = TestRig::with_clock(vec![OWNER_ID], clock).await;
+        let stale_update = message_update_dated(
+            620,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("stale with failing keyboard"),
+            unix_now_secs() - 1_000,
+        );
+        rig.telegram.push_updates(json!([stale_update]));
+        rig.telegram
+            .fail_next_send(400, "Bad Request: chat not found");
+        let report = rig.poll_once().await.expect("fail-closed stale poll");
+        assert_eq!(report.inserted, 1);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(rig.row(620).status, InboxStatus::Done);
+        assert!(rig.opencode.requests().is_empty());
+        assert_eq!(
+            lock_store(&rig.store)
+                .list_unconsumed_stale_message_actions()
+                .expect("stale actions")
+                .len(),
+            0
+        );
+        let successful = rig.telegram.successful_sent_messages();
+        assert!(
+            successful
+                .iter()
+                .all(|message| message.get("reply_markup").is_none())
+        );
+        assert!(successful.iter().any(|message| {
+            message["text"].as_str() == Some(STALE_MESSAGE_DELIVERY_FAILED_DISCARDED_NOTICE)
+        }));
+    }
+
+    #[tokio::test]
+    async fn poll_contact_tracks_first_start_short_gap_failed_poll_and_updates_after_success() {
+        let base = unix_now_secs();
+        let clock = TestClock::new(base);
+        let mut rig = TestRig::with_clock(vec![OWNER_ID], clock.clone()).await;
+        assert_eq!(
+            lock_store(&rig.store)
+                .get_runtime_state(RUNTIME_STATE_LAST_POLL_AT)
+                .expect("initial runtime state"),
+            None
+        );
+        rig.poll_once().await.expect("first poll");
+        assert_eq!(
+            lock_store(&rig.store)
+                .get_runtime_state(RUNTIME_STATE_LAST_POLL_AT)
+                .expect("state"),
+            Some(base)
+        );
+        assert!(rig.telegram.sent_texts().is_empty());
+
+        // Exactly 24 hours is not a gap (strictly greater is required).
+        clock.advance(OFFLINE_GAP_REPORT_SECS);
+        rig.poll_once().await.expect("boundary poll");
+        assert_eq!(
+            lock_store(&rig.store)
+                .get_runtime_state(RUNTIME_STATE_LAST_POLL_AT)
+                .expect("state"),
+            Some(base + OFFLINE_GAP_REPORT_SECS)
+        );
+        assert!(rig.telegram.sent_texts().is_empty());
+
+        // A failed getUpdates poll does not update last_poll_at or report.
+        clock.advance(10);
+        rig.telegram
+            .fail_next_get_updates(500, "temporary Telegram failure");
+        let error = rig.poller.poll_once().await.expect_err("failed poll");
+        assert!(matches!(error, PollError::Telegram(_)));
+        assert!(!format!("{error}").contains(TEST_TELEGRAM_TOKEN));
+        assert_eq!(
+            lock_store(&rig.store)
+                .get_runtime_state(RUNTIME_STATE_LAST_POLL_AT)
+                .expect("state"),
+            Some(base + OFFLINE_GAP_REPORT_SECS)
+        );
+        rig.drain_outbox().await;
+        assert!(rig.telegram.sent_texts().is_empty());
+
+        // The next successful poll records contact.
+        rig.poll_once().await.expect("success after failure");
+        assert_eq!(
+            lock_store(&rig.store)
+                .get_runtime_state(RUNTIME_STATE_LAST_POLL_AT)
+                .expect("state"),
+            Some(base + OFFLINE_GAP_REPORT_SECS + 10)
+        );
+        assert!(rig.telegram.sent_texts().is_empty());
+
+        // A failed poll after a >24h silence neither updates nor reports.
+        clock.advance(OFFLINE_GAP_REPORT_SECS + 5);
+        rig.telegram.fail_next_get_updates(502, "bad gateway");
+        rig.poller
+            .poll_once()
+            .await
+            .expect_err("failed poll after silence");
+        assert_eq!(
+            lock_store(&rig.store)
+                .get_runtime_state(RUNTIME_STATE_LAST_POLL_AT)
+                .expect("state"),
+            Some(base + OFFLINE_GAP_REPORT_SECS + 10)
+        );
+        rig.drain_outbox().await;
+        assert!(rig.telegram.sent_texts().is_empty());
+    }
+
+    #[tokio::test]
+    async fn offline_gap_over_24h_reports_once_to_allowed_private_chats_via_outbox() {
+        let base = unix_now_secs();
+        let clock = TestClock::new(base);
+        let mut rig = TestRig::with_clock(vec![OWNER_ID, OTHER_ALLOWED_ID], clock.clone()).await;
+        rig.poll_once().await.expect("first poll");
+        assert!(rig.telegram.sent_texts().is_empty());
+
+        clock.advance(OFFLINE_GAP_REPORT_SECS + 1);
+        rig.poll_once().await.expect("gap poll");
+        let texts = rig.telegram.sent_texts();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(texts.iter().all(|text| text == OFFLINE_GAP_NOTICE));
+        assert!(!OFFLINE_GAP_NOTICE.contains(&OWNER_ID.to_string()));
+        assert!(!OFFLINE_GAP_NOTICE.contains(&OTHER_ALLOWED_ID.to_string()));
+        assert!(!OFFLINE_GAP_NOTICE.contains("private message"));
+        assert!(OFFLINE_GAP_NOTICE.contains("24 hours"));
+        assert!(OFFLINE_GAP_NOTICE.contains("dropped"));
+        let mut chats: Vec<i64> = rig
+            .telegram
+            .sent_messages()
+            .iter()
+            .filter_map(|message| message["chat_id"].as_i64())
+            .collect();
+        chats.sort_unstable();
+        assert_eq!(chats, vec![CHAT_ID, OTHER_CHAT_ID]);
+        assert!(!chats.contains(&STRANGER_CHAT_ID));
+        assert_eq!(
+            lock_store(&rig.store)
+                .get_runtime_state(RUNTIME_STATE_LAST_POLL_AT)
+                .expect("state"),
+            Some(base + OFFLINE_GAP_REPORT_SECS + 1)
+        );
+
+        // Subsequent polls and a poller restart do not repeat the notice.
+        rig.poll_once().await.expect("next poll");
+        clock.advance(100);
+        rig.poll_once().await.expect("another poll");
+        assert_eq!(rig.telegram.sent_texts().len(), 2);
+        let mut restarted = Poller::new(
+            Arc::new(rig.telegram.client()),
+            Arc::clone(&rig.dialogue),
+            vec![OWNER_ID, OTHER_ALLOWED_ID],
+        )
+        .with_clock(clock.reader());
+        restarted.poll_once().await.expect("restarted poll");
+        rig.drain_outbox().await;
+        assert_eq!(rig.telegram.sent_texts().len(), 2);
+
+        // A new gap incident reports once again with distinct dedupe keys.
+        clock.advance(OFFLINE_GAP_REPORT_SECS + 1);
+        restarted.poll_once().await.expect("second gap poll");
+        rig.drain_outbox().await;
+        let texts = rig.telegram.sent_texts();
+        assert_eq!(texts.len(), 4, "{texts:?}");
+        assert!(texts.iter().all(|text| text == OFFLINE_GAP_NOTICE));
+        let outbox = lock_store(&rig.store).list_outbox().expect("outbox");
+        assert_eq!(outbox.len(), 4);
+        assert!(outbox.iter().all(|item| {
+            item.status == ghost_link_store::OutboxStatus::Done && item.payload.is_none()
+        }));
+    }
+
+    #[tokio::test]
+    async fn offline_gap_report_dedupes_when_last_poll_update_was_missed() {
+        let base = unix_now_secs();
+        let clock = TestClock::new(base);
+        let mut rig = TestRig::with_clock(vec![OWNER_ID], clock).await;
+        let previous = base - OFFLINE_GAP_REPORT_SECS - 100;
+        lock_store(&rig.store)
+            .set_runtime_state(RUNTIME_STATE_LAST_POLL_AT, previous)
+            .expect("seed last poll");
+        // Simulate a crash after the notice was enqueued but before
+        // last_poll_at was updated: the retry uses the same dedupe key.
+        let pre_enqueued =
+            NewOutboxMessage::text(CHAT_ID, OFFLINE_GAP_NOTICE, crate::outbox::unix_ms_now())
+                .with_dedupe_key(format!("offline-gap:{previous}:{CHAT_ID}"));
+        assert!(
+            lock_store(&rig.store)
+                .enqueue_outbox(&pre_enqueued)
+                .expect("pre enqueue")
+                .inserted
+        );
+
+        rig.poll_once().await.expect("gap retry poll");
+        assert_eq!(
+            lock_store(&rig.store).list_outbox().expect("outbox").len(),
+            1
+        );
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![OFFLINE_GAP_NOTICE.to_owned()]
+        );
+        assert_eq!(
+            lock_store(&rig.store)
+                .get_runtime_state(RUNTIME_STATE_LAST_POLL_AT)
+                .expect("state"),
+            Some(base)
+        );
+        rig.poll_once().await.expect("next poll");
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![OFFLINE_GAP_NOTICE.to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_gap_handles_clock_skew_future_timestamps_and_extreme_gaps() {
+        let base = unix_now_secs();
+        let clock = TestClock::new(base);
+        let mut rig = TestRig::with_clock(vec![OWNER_ID], clock.clone()).await;
+        let future = base + 100_000;
+        lock_store(&rig.store)
+            .set_runtime_state(RUNTIME_STATE_LAST_POLL_AT, future)
+            .expect("seed future poll");
+        rig.poll_once().await.expect("future clock poll");
+        assert!(rig.telegram.sent_texts().is_empty());
+        assert_eq!(
+            lock_store(&rig.store)
+                .get_runtime_state(RUNTIME_STATE_LAST_POLL_AT)
+                .expect("state"),
+            Some(future),
+            "future timestamp is not regressed"
+        );
+
+        clock.set(base - 1_000);
+        rig.poll_once().await.expect("backwards clock poll");
+        assert!(rig.telegram.sent_texts().is_empty());
+        assert_eq!(
+            lock_store(&rig.store)
+                .get_runtime_state(RUNTIME_STATE_LAST_POLL_AT)
+                .expect("state"),
+            Some(future)
+        );
+
+        clock.set(base);
+        lock_store(&rig.store)
+            .set_runtime_state(RUNTIME_STATE_LAST_POLL_AT, i64::MIN)
+            .expect("seed extreme old poll");
+        rig.poll_once().await.expect("extreme gap poll");
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![OFFLINE_GAP_NOTICE.to_owned()]
+        );
+        assert_eq!(
+            lock_store(&rig.store)
+                .get_runtime_state(RUNTIME_STATE_LAST_POLL_AT)
+                .expect("state"),
+            Some(base)
+        );
+
+        assert_eq!(OFFLINE_GAP_REPORT_SECS, 86_400);
+        assert!(!offline_gap_exceeded(
+            base,
+            base + OFFLINE_GAP_REPORT_SECS,
+            OFFLINE_GAP_REPORT_SECS
+        ));
+        assert!(offline_gap_exceeded(
+            base,
+            base + OFFLINE_GAP_REPORT_SECS + 1,
+            OFFLINE_GAP_REPORT_SECS
+        ));
+        assert!(!offline_gap_exceeded(
+            base + 10,
+            base,
+            OFFLINE_GAP_REPORT_SECS
+        ));
+        assert!(!offline_gap_exceeded(base, base, -1));
+        assert!(offline_gap_exceeded(
+            i64::MIN,
+            i64::MAX,
+            OFFLINE_GAP_REPORT_SECS
+        ));
+    }
+
+    #[tokio::test]
+    async fn stale_message_after_long_gap_is_confirmed_while_gap_notice_goes_through_outbox() {
+        let base = unix_now_secs();
+        let clock = TestClock::new(base);
+        let mut rig = TestRig::with_clock(vec![OWNER_ID], clock.clone()).await;
+        rig.poll_once().await.expect("initial poll");
+        clock.advance(OFFLINE_GAP_REPORT_SECS + 1);
+        let stale = message_update_dated(
+            700,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("/new"),
+            unix_now_secs() - 1_000,
+        );
+        rig.telegram.push_updates(json!([stale]));
+        let report = rig.poll_once().await.expect("poll after gap");
+        assert_eq!(report.inserted, 1);
+        assert_eq!(report.dispatched, 1);
+        assert!(rig.opencode.requests().is_empty());
+        assert!(
+            lock_store(&rig.store)
+                .get_session(CHAT_ID)
+                .expect("session lookup")
+                .is_none()
+        );
+        assert_eq!(rig.row(700).status, InboxStatus::Done);
+        assert!(
+            rig.telegram
+                .sent_texts()
+                .iter()
+                .any(|text| text == OFFLINE_GAP_NOTICE)
+        );
+        let keyboard = rig
+            .telegram
+            .last_reply_markup()
+            .expect("stale confirmation keyboard");
+        assert_eq!(rig.telegram.keyboard_messages().len(), 1);
+        let confirm_data = keyboard_button_data(&keyboard, STALE_MESSAGE_SEND_BUTTON_TEXT);
+        let key = confirm_data.strip_prefix("sa:").expect("sa key");
+        assert_eq!(
+            lock_store(&rig.store)
+                .get_pending_action(key)
+                .expect("pending")
+                .expect("stale action")
+                .kind,
+            PENDING_ACTION_KIND_STALE_MESSAGE
+        );
+
+        let confirm = callback_update(
+            701,
+            "cb-post-gap-stale",
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some(&confirm_data),
+        );
+        rig.telegram.push_updates(json!([confirm]));
+        rig.poll_once().await.expect("post-gap confirm poll");
+        assert_eq!(rig.opencode.session_create_requests().len(), 1);
+        assert!(
+            lock_store(&rig.store)
+                .get_session(CHAT_ID)
+                .expect("session lookup")
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_gap_report_logs_counts_without_recipient_ids_or_notice_content() {
+        let capture = LogCapture::start();
+        let base = unix_now_secs();
+        let clock = TestClock::new(base);
+        let mut rig = TestRig::with_clock(vec![OWNER_ID, OTHER_ALLOWED_ID], clock.clone()).await;
+        rig.poll_once().await.expect("first poll");
+        clock.advance(OFFLINE_GAP_REPORT_SECS + 1);
+        rig.poll_once().await.expect("gap poll");
+        let logs = capture.contents();
+        let gap_lines: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("offline gap over 24 hours"))
+            .collect();
+        assert!(!gap_lines.is_empty(), "{logs}");
+        for line in gap_lines {
+            assert!(line.contains("recipients=2"), "{line}");
+            assert!(!line.contains(&OWNER_ID.to_string()), "{line}");
+            assert!(!line.contains(&OTHER_ALLOWED_ID.to_string()), "{line}");
+        }
+        assert!(!logs.contains(OFFLINE_GAP_NOTICE), "{logs}");
     }
 }

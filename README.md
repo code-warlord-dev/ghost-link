@@ -23,9 +23,10 @@
 > [!NOTE]
 > **Pre-alpha.** Repository governance, security baseline, documentation, CI, fail-fast
 > configuration, redacted logging, sandbox templates with bubblewrap dev-sandbox checks, a
-> long-polling Telegram runtime with SQLite schema v7 persistence (inbox, chat state including the
-> selected trusted project, runs, pending actions, pending forms, queued prompts, durable outbox)
-> and a single-instance lock, a pure run state machine, and a thin OpenCode HTTP/SSE adapter are in
+> long-polling Telegram runtime with SQLite schema v8 persistence (inbox, chat state including the
+> selected trusted project, runs, pending actions, pending forms, queued prompts, durable outbox,
+> runtime state) and a single-instance lock, a pure run state machine, and a thin OpenCode
+> HTTP/SSE adapter are in
 > place. The daemon connects to OpenCode for `/projects`, `/project <name>`, `/new`, `/sessions`,
 > `/resume <session-id>`, `/models`, `/model <provider/model>`, plain-text prompts, `/status`, and
 > `/cancel` (`/stop`), with busy-session Queue / Interrupt-and-send inline buttons, one-time TTL
@@ -44,11 +45,17 @@
 > optional variant), **ephemeral streaming drafts** (throttled `sendMessageDraft` previews of
 > active-run assistant text with a short sanitized tool status line, private chats only, capped at
 > Telegram's UTF-16 limit and aborted before the final answer; native draft Stop remains pending),
-> and the **durable Telegram outbox** (schema v7; replies, notices, and final answers retried after
+> the **durable Telegram outbox** (schema v7; replies, notices, and final answers retried after
 > network loss/timeouts/5xx with bounded backoff and Telegram HTTP 429 `retry_after` honored,
 > startup recovery of interrupted sends, HTML plain fallback, document-to-chunk fallback,
 > deterministic final-answer dedupe, terminal payload scrubbing; action keyboards, callback
-> answers, and drafts remain direct/ephemeral) — all mock-tested. Gate G1
+> answers, and drafts remain direct/ephemeral), and **recovery part 1** (schema v8 `runtime_state`:
+> admitted messages whose `message.date` is older than `timeouts.stale_message_secs` are not
+> executed silently — the full original message is shown (a document before the buttons when long)
+> with one-time TTL **Send anyway** / **Discard** buttons, and confirmed messages dispatch once
+> through the normal path; after an offline gap over 24 hours the next successful poll reports once
+> to allowlisted private chats through the outbox that Telegram may have dropped updates) — all
+> mock-tested. Gate G1
 > isolation is closed on the target host and Phase 1
 > is complete (a real Telegram dialogue with the test bot and mock OpenCode backend was verified
 > on 2026-12-29). On the target host, `ghost-linkd` and the systemd units were updated to main
@@ -61,13 +68,14 @@
 > credentials/rotation and unit enablement. On a cold OpenCode with no session activity `/models`
 > can be empty until the first session triggers provider catalog warm-up. Phase 3.4 (work context
 > and models) is complete, Phase 4.1 (throttled ephemeral streaming drafts with short tool lines)
-> is complete and mock-tested, and Phase 4.2 (durable delivery/outbox with `retry_after`, network
-> retries, startup recovery, and payload scrubbing; schema v7) is complete and mock-tested.
-> Phase 4.3 recovery (stale updates, >24h gap) and Phase 4.4 laptop/systemd operations are next;
-> Phase 3.3 native draft Stop support remains pending. The target host has not yet been
-> redeployed with Phase 4.1/4.2 and still runs the previous `33445d4` build with schema v6
-> (temporary stack stopped, units disabled). See [the roadmap](docs/roadmap.md) for what comes
-> next.
+> is complete and mock-tested, Phase 4.2 (durable delivery/outbox with `retry_after`, network
+> retries, startup recovery, and payload scrubbing; schema v7) is complete and mock-tested, and
+> Phase 4.3a (stale-update confirmation and >24-hour offline gap reporting; schema v8) is complete
+> and mock-tested. Remaining Phase 4.3.1 reconciliation of open confirmations with OpenCode, Phase
+> 4.4 laptop/systemd operations, and native draft Stop support remain pending. The target host
+> has not yet been redeployed with Phase 4.1/4.2/4.3a and still runs the previous `33445d4` build
+> with schema v6 (temporary stack stopped, units disabled). See
+> [the roadmap](docs/roadmap.md) for what comes next.
 
 **GhostLink** puts a local [OpenCode](https://opencode.ai/) coding agent behind a private Telegram bot.
 The daemon runs on your laptop, talks to Telegram using **outbound-only long polling**, and exposes no
@@ -114,7 +122,7 @@ Cloudflare Worker + Cron + D1 ──▶ alert if the laptop goes silent
 | **Telegram adapter** | Long polling, allowlist filter, commands, inline confirmations, message rendering. |
 | **OpenCode adapter** | Typed HTTP client, SSE event subscription, permission and question responses. |
 | **Core** | Run state machine and ports; independent of Telegram, OpenCode, and SQLite. |
-| **SQLite store** | `chat_state` (session and selected trusted project), `inbox`, `runs`, `pending_actions`, `pending_forms`, `queued_prompts`, `outbox`. |
+| **SQLite store** | `chat_state` (session and selected trusted project), `inbox`, `runs`, `pending_actions`, `pending_forms`, `queued_prompts`, `outbox`, `runtime_state`. |
 | **Optional heartbeat** | Cloudflare Worker, Cron, and D1 for "laptop is offline" alerts without inbound ports. |
 
 More detail: [Architecture](docs/architecture.md) and [Security model](docs/security.md).
@@ -140,17 +148,27 @@ vulnerability is covered by [SECURITY.md](SECURITY.md).
 
 ## Commands
 
-Implemented in Phase 2.1–4.2: `/start`, `/help`, `/projects`, `/project <name>`, `/new`,
+Implemented in Phase 2.1–4.3a: `/start`, `/help`, `/projects`, `/project <name>`, `/new`,
 `/sessions`, `/resume <session-id>`, `/models`, `/model <provider/model>`, `/status`, `/cancel`
 (`/stop` alias), any text prompt, busy-session Queue / Interrupt and send inline buttons, permission
 confirmations (Once / Always / Deny with Always-rule preview), form questions (option buttons,
-free-text answers, multi-field forms, Cancel), and trusted project/session/model context. Commands
-accept only trusted `[projects]` names (never raw paths), session list/resume operate only on the
-current trusted project, and model listing/selection operate only on enabled chat models for that
-project; the selected model lives in OpenCode session state (schema v7 adds only the outbox, no
-model fields). Active runs also emit throttled ephemeral `sendMessageDraft` previews in private
-chats with a short tool status line; final answers are delivered as normal
-`sendMessage`/document messages through the durable outbox.
+free-text answers, multi-field forms, Cancel), trusted project/session/model context, and stale
+message confirmation. Commands accept only trusted `[projects]` names (never raw paths), session
+list/resume operate only on the current trusted project, and model listing/selection operate only on
+enabled chat models for that project; the selected model lives in OpenCode session state (schema v7
+added only the outbox and schema v8 adds only the numeric `runtime_state` table, no model fields).
+Active runs also emit throttled ephemeral `sendMessageDraft` previews in private chats with a short
+tool status line; final answers are delivered as normal `sendMessage`/document messages through the
+durable outbox.
+
+A pre-alpha recovery note: admitted messages older than `timeouts.stale_message_secs` (default 300)
+are never executed silently. The bot shows the full original message (HTML-escaped, or as a
+`stale-message-<short>.txt` document before the buttons when long) with one-time TTL **Send anyway**
+/ **Discard** buttons; confirmed commands/plain text run once through the normal current-state path,
+and failed confirmations are discarded. If polling was unavailable for more than 24 hours, the next
+successful poll sends one notice per allowlisted private chat through the durable outbox that
+Telegram may have dropped updates; stale messages that still arrive are confirmed normally. This is
+mock-tested only; the target host has not been redeployed with these Phase 4.1–4.3a changes.
 
 | Command | Purpose |
 | --- | --- |
@@ -164,8 +182,8 @@ chats with a short tool status line; final answers are delivered as normal
 | `/model <provider/model>` | Set the model for the verified current session from the current project's enabled catalog; blocked during an active run; unknown/disabled models are refused. |
 | `/status` | Show backend health, current project name, current session, session model (`provider/model[#variant]`, `none`, or `unavailable`), active run, and pending confirmation/form counts. |
 | `/cancel` (`/stop`) | Interrupt the active run and clear queued prompts for the session. |
-| Any text | Send a prompt to the agent (busy sessions offer Queue or Interrupt and send) or answer a free-text form question while one awaits text. |
-| Inline buttons | Queue / Interrupt and send for busy sessions; permission Once / Always / Deny with Always-rule preview; form option buttons and Cancel. |
+| Any text | Send a prompt to the agent (busy sessions offer Queue or Interrupt and send) or answer a free-text form question while one awaits text. Stale messages (older than `timeouts.stale_message_secs`) require Send anyway / Discard first. |
+| Inline buttons | Queue / Interrupt and send for busy sessions; permission Once / Always / Deny with Always-rule preview; form option buttons and Cancel; Send anyway / Discard for stale messages. |
 
 ## Roadmap
 
@@ -176,7 +194,7 @@ chats with a short tool status line; final answers are delivered as normal
 | **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | Done — Gate G1 closed; Phase 1.3 live bot run passed (test token + mock OpenCode provider); replace mock provider before production |
 | **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | Done — Phase 2.1–2.4 complete (dialogue, busy controls, formatted output/documents; mock-tested) |
 | **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | In progress — Phase 3.1 permissions, Phase 3.2 forms/questions, and Phase 3.4 trusted project/session/model context done; target-host redeploy to `33445d4` and v6 startup smoke passed with mock provider (temporary stack stopped; interactive smoke pending); native Stop (3.3) pending; Phase 4.1/4.2 done |
-| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | In progress — Phase 4.1 throttled ephemeral streaming drafts and Phase 4.2 durable outbox done (mock-tested; schema v7; native draft Stop pending); Phase 4.3–4.4 recovery/ops pending; Gate G4 pending |
+| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | In progress — Phase 4.1 streaming drafts, Phase 4.2 durable outbox, and Phase 4.3a stale-message confirmation + >24h offline gap reporting done (mock-tested; schema v8; native draft Stop pending); Phase 4.3.1 confirmation reconciliation and Phase 4.4 laptop/systemd ops pending; Gate G4 pending |
 | **5. Heartbeat (optional)** | External offline alert via Cloudflare Worker, Cron, D1. | Optional |
 | **6. Verification & release** | Tests, attack scenarios, security checklist, runbook, release. | Planned |
 

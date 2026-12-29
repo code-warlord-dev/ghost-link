@@ -1,13 +1,19 @@
 # STATE — GhostLink
 
 Обновлено: 2026-12-30
-Текущий этап: Phase 4.2 завершён (2026-12-30): durable Telegram outbox в SQLite schema v7 —
-`retry_after` на HTTP 429 (нормализация/границы), повторы после network loss/timeouts/5xx с
-bounded exponential backoff+jitter, восстановление pending/sending после рестарта, HTML→plain и
-document→chunks fallback, детерминированный dedupe финальных ответов; интерактивные клавиатуры/
-документы, cleanup-edit, callback answers и drafts остаются прямыми/эфемерными и не ретраятся.
-Native Stop (Phase 3.3) остаётся pending; следующий — Phase 4.3 recovery (stale updates/подтверждения,
->24 ч gap), затем Phase 4.4 laptop/systemd ops; Gate G4 pending.
+Текущий этап: Phase 4.3a завершён (2026-12-30): recovery part 1 — подтверждение stale Telegram
+update и отчёт о >24 ч offline gap, SQLite schema v8 (`runtime_state` с `last_poll_at`). Stale
+сообщения старше `timeouts.stale_message_secs` не исполняются молча: durable one-time TTL
+подтверждение Send anyway / Discard с полным исходным текстом (HTML-escaped; длинный контент —
+документ до кнопок), подтверждение исполняет исходное сообщение ровно один раз через обычный
+fresh path (команды/plain text/busy/queue/форма), discard ничего не меняет; expired/wrong-user/
+group/replayed callbacks не исполняются. Первый успешный poll после gap >24 ч (строго)
+отправляет одно outbox-уведомление на каждый allowlisted numeric ID (private chat) с
+per-incident dedupe; first start, gap ≤24 ч и failed polls не отчитываются и не обновляют
+`last_poll_at`. Phase 4.2 (durable outbox, schema v7) и Phase 4.1 (streaming drafts) остаются
+завершёнными; Phase 4.3.1 (reconcile открытых подтверждений с OpenCode: pending permissions/
+forms, invalidation/UI) — pending; Phase 4.4 (laptop/systemd ops) и native Stop (Phase 3.3) —
+pending; Gate G4 pending.
 Phase 4.1 (streaming drafts) завершён ранее 2026-12-30. Phase 3.4 (work context/models) и live
 redeploy на целевой хост выполнены 2026-12-29 (main `33445d4`, schema v6, startup smoke с mock
 provider; временный стек остановлен, units disabled; хост ещё не обновлён до Phase 4.1/4.2 и
@@ -16,21 +22,97 @@ provider; временный стек остановлен, units disabled; хо
 логирование, deploy-шаблоны sandbox/OpenCode/systemd, проверка baseline permissions в bubblewrap,
 pure ingress/парсинг команд включая `/cancel` (`/stop`), команды work context и models
 (`/models`, `/model`), token-safe Telegram Bot API клиент (включая `sendMessageDraft` и
-`retry_after` metadata), SQLite schema v7 (`inbox`, `chat_state` с выбранным проектом, `runs`,
-`pending_actions`, `pending_forms`, `queued_prompts`, `outbox`) с пошаговыми миграциями v1→v7,
-single-instance lock, long-polling runtime, OpenCode HTTP/SSE адаптер (включая list/get sessions,
-model catalog, выбор модели и streaming-декодеры text/tool событий), busy-кнопки/очередь,
-formatted output/документы через outbox, permission confirmations (Phase 3.1), form/questions
-(Phase 3.2), trusted project/session context (Phase 3.4a), models + status model line (Phase
-3.4b), streaming drafts (Phase 4.1) и durable outbox worker (Phase 4.2) готовы (mock-tested).
+`retry_after` metadata), SQLite schema v8 (`inbox`, `chat_state` с выбранным проектом, `runs`,
+`pending_actions`, `pending_forms`, `queued_prompts`, `outbox`, `runtime_state`) с пошаговыми
+миграциями v1→v8, single-instance lock, long-polling runtime, OpenCode HTTP/SSE адаптер
+(включая list/get sessions, model catalog, выбор модели и streaming-декодеры text/tool событий),
+busy-кнопки/очередь, formatted output/документы через outbox, permission confirmations (Phase
+3.1), form/questions (Phase 3.2), trusted project/session context (Phase 3.4a), models + status
+model line (Phase 3.4b), streaming drafts (Phase 4.1), durable outbox worker (Phase 4.2) и
+recovery part 1 (Phase 4.3a: stale confirmation + >24 ч gap) готовы (mock-tested).
 Live redeploy Phase 3.4 на целевой хост выполнен 2026-12-29 (main `33445d4`, schema v6, startup
 smoke с mock provider; временный стек остановлен, units disabled; см.
-`docs/isolation/2026-12-29-live-redeploy-3.4.md`). Phase 4.2 не выкатывался на целевой хост;
-recovery (4.3), laptop ops (4.4) и native Stop ещё не выполнены; interactive owner-driven live
-smoke и production decisions остаются. Gate G1 закрыт, Phase 1 завершён (включая live-run Phase
-1.3 с тестовым токеном и mock OpenCode); production caveats сохраняются.
+`docs/isolation/2026-12-29-live-redeploy-3.4.md`). Phase 4.1/4.2/4.3a на целевой хост не
+выкатывались (там `33445d4`, schema v6, units disabled); Phase 4.3.1, laptop ops (4.4) и
+native Stop ещё не выполнены; interactive owner-driven live smoke и production decisions
+остаются. Gate G1 закрыт, Phase 1 завершён (включая live-run Phase 1.3 с тестовым токеном и
+mock OpenCode); production caveats сохраняются.
 
 ## Сейчас
+
+- Phase 4.3a завершён (2026-12-30, Issue #52): recovery part 1 (stale-update confirmation и
+  >24 ч offline-gap reporting) реализован и покрыт loopback mock-тестами; schema v8 добавляет
+  `runtime_state`, не ослабляя I1/I2/I5/I6/I7/I11/I12.
+  - `ghost-link-core::ingress`: добавлены `CallbackAction::StaleMessageConfirm` (`sa:<key>`) и
+    `CallbackAction::StaleMessageDiscard` (`sd:<key>`) с `is_stale_message()`, строгим парсером/
+    лимитом 64 байта/ключом 16–32 lowercase hex, redacted `Debug`; существующие busy/permission/
+    form действия и префиксы не изменены. Экспортирована чистая `is_message_stale(message_date,
+    now, stale_after_secs)`: stale только при строгом `now - message_date > stale_after_secs`,
+    future/clock-skew и граница `==` свежие, арифметика в `i128` (без overflow).
+  - `ghost-link-store` schema v8 (`SCHEMA_VERSION = 8`): пошаговая миграция v7→v8 сохраняет все
+    строки/таблицы и создаёт `runtime_state(key TEXT PRIMARY KEY, value INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL)` для небольших числовых маркеров без контента; валидируемые
+    ключи 1–64 lowercase ASCII/цифры/`_`, `get_runtime_state`/`set_runtime_state`. Добавлены
+    `PENDING_ACTION_KIND_STALE_MESSAGE = "stale_message"` (использует существующие
+    `pending_actions`/`prompt_text`, redacted `Debug`, kind/user/chat/TTL-bind),
+    `list_unconsumed_stale_message_actions` и атомарный `claim_expired_stale_message_action`
+    (только `stale_message`, `expires_at <= now`, не трогает busy/permission/form).
+  - `ghost-linkd::dialogue`: `Dialogue` получил настраиваемый `stale_message_secs` (production
+    из `timeouts.stale_message_secs`, default 300) и инъектируемый clock (тесты); stale-проверка
+    выполняется до парсинга команд/form/busy/prompt. Stale команды и plain text не исполняются
+    молча: создаётся durable `stale_message` pending action (origin text в `prompt_text`,
+    TTL `confirmation_ttl_secs`, bind from/chat, session None, key 32 hex) и отправляется
+    прямое интерактивное подтверждение (не outbox): HTML-escaped полный исходный текст +
+    кнопки **Send anyway** / **Discard**; при >3500 UTF-16 сначала шлётся документ
+    `stale-message-<short>.txt`, кнопки — только после успешной загрузки; ошибка документа —
+    без кнопок/без action, fail-closed notice; ошибка клавиатуры — consume action + notice,
+    inbox row завершается `done` (offset двигается, без redelivery). Stale сообщения без
+    текста получают статический `ONLY_TEXT_SUPPORTED_REPLY` без action. Confirm callback
+    атомарно consume-ит action, best-effort снимает клавиатуру, отвечает callback и один раз
+    запускает сохранённый оригинал через обычный fresh path (тот же strict command parser;
+    plain text — обычная логика prompt/busy/queue/текущей свободной формы; до подтверждения в
+    форму/busy не попадает); ошибка prompt/OpenCode сохраняет существующую семантику без
+    авто-повтора. Discard consume-ит/снимает клавиатуру/кратко отвечает без backend/session
+    изменений. Expired/wrong-user/group/malformed/wrong-kind/replayed callbacks отвечают
+    unavailable и не исполняют; TTL проверяется лениво (`expires_at <= now` expired),
+    `reconcile` атомарно забирает истёкшие stale actions, best-effort снимает клавиатуры и
+    шлёт notice; неистёкшие сохраняются и подтверждаемы после рестарта; фонового expiry-таска
+    для stale нет. Логи содержат только chat_id/threshold/document/statuses, без текста/
+    prompt_text/key.
+  - `ghost-linkd::poller`: после каждого успешного `getUpdates` (включая пустой/timeout poll)
+    читается/обновляется `runtime_state.last_poll_at` (Unix seconds; max с предыдущим значением,
+    future/clock-skew не регрессируется). First start (нет значения) — без отчёта. При строгом
+    gap > 86 400 с (24 ч) в durable outbox (`NewOutboxMessage::text`, purpose notification)
+    ставится по одному уведомлению на каждый allowlisted numeric ID как positive private chat
+    (без групп/посторонних) с per-incident dedupe `offline-gap:<previous>:<chat_id>`; затем
+    `last_poll_at` обновляется; повторные poll/restart не дублируют, crash между enqueue и
+    обновлением маркера подавляется dedupe; новый отдельный gap-инцидент отчитывается снова.
+    Failed `getUpdates` не обновляет `last_poll_at` и не отчитывается (поведение retry/backoff
+    не изменено); stale-сообщения после gap всё равно идут через подтверждение. Логи только
+    `gap_secs/recipients/inserted`, без user IDs/контента; текст notice без count/контента/IDs.
+  - Тесты: 441 тест + 1 doctest (core 43, opencode 74, store 48, tg 32, ghost-linkd 235 unit +
+    9 CLI); новые +25: core +2 (stale callbacks parser/admission/redaction, freshness boundary/
+    clock skew), store +4 (v7→v8 migration preserving all rows/outbox/forms/stale action, runtime
+    state CRUD/validation/persistence, stale action kind/user/chat/TTL/one-time, expiry claim
+    isolating kinds), ghost-linkd +19 (stale boundary/fresh/stale command confirm-once/double
+    click, escaped plain text/prompt-once, confirmed prompt failure no-retry, discard, long
+    document-before-buttons/doc+keyboard fail-closed, wrong-user/TTL boundary/expiry reconcile,
+    restart/reconcile keep unexpired, stale form not routed before confirm then current-state
+    form answer, confirmed busy-session choice, stale logs redaction; poller stale confirm/discard/
+    duplicate update, stranger/group/wrong-user/wrong-kind/expired/replay callbacks, keyboard
+    failure fail-closed, first-start/short-gap/failed-poll contact tracking, >24h outbox report
+    recipients/dedupe/restart/new incident, crash-window dedupe, clock skew/extreme gap, stale
+    after gap interaction, gap log no-ID/no-content). Повторные прогоны новых тестов и всего
+    suite стабильны; реальная сеть/секреты не использовались; новых крейтов нет (`deny.toml` не
+    менялся).
+  - Ограничения Phase 4.3a: gap-отчёт выполняется на первом успешном poll после рестарта/
+    reconnect (если первый poll падает, отчёта до успеха нет); stale expiry UI-очистка ленивая
+    (по клику или на reconcile), без фонового таймера; узкие crash-окна вокруг создания
+    stale action→отправки клавиатуры (action может истечь без показанного prompt) и consume→
+    dispatch (одноразово, без дублей); stale сообщения без текста получают статический ответ
+    без action; `last_poll_at` хранит только числовой timestamp (без контента); target host
+    остаётся на `33445d4`/schema v6, Phase 4.1/4.2/4.3a не выкатывались; Phase 4.3.1
+    (reconcile открытых подтверждений с OpenCode), Phase 4.4 и native Stop pending.
 
 - Phase 4.2 завершён (2026-12-30, Issue #50): durable Telegram delivery outbox реализован и
   покрыт loopback mock-тестами; финальные ответы, ответы и уведомления доставляются через SQLite
@@ -404,6 +486,11 @@ smoke и production decisions остаются. Gate G1 закрыт, Phase 1 з
 
 ## Последний значимый шаг
 
+- 2026-12-30 — Phase 4.3a: stale-update confirmation (`sa`/`sd`, durable one-time TTL
+  `stale_message` action, escaped full content/document before buttons, fail-closed delivery,
+  confirmed dispatch once through fresh path, lazy TTL + reconcile expiry) и >24h offline gap
+  reporting (`runtime_state.last_poll_at`, strict 24h threshold, deduplicated outbox notice to
+  allowlisted private chats), schema v8, тесты 441 + 1 doctest (Issue #52).
 - 2026-12-30 — Phase 4.2: durable Telegram delivery outbox (schema v7), `retry_after` на 429,
   bounded exponential backoff+jitter для network loss/timeouts/5xx, startup recovery
   interrupted `sending`, HTML→plain и document→chunks fallback, детерминированный dedupe
@@ -434,19 +521,21 @@ smoke и production decisions остаются. Gate G1 закрыт, Phase 1 з
 - Production readiness (caveats, не блокеры):
   - Live redeploy Phase 3.4 выполнен (main `33445d4`, schema v6, startup smoke с mock provider);
     временный mock-стек остановлен, постоянный daemon не запущен, `ghost-linkd.service` и
-    `opencode.service` остаются disabled at boot. Phase 4.1 (streaming drafts) и Phase 4.2
-    (outbox, schema v7) на целевой хост ещё не выкатывались: там остаётся сборка `33445d4`,
-    schema v6. Запланированный live redeploy должен выполнить проверенную миграцию v6→v7
-    (loopback-тест есть) и smoke нового outbox worker; без согласованного redeploy хост не
+    `opencode.service` остаются disabled at boot. Phase 4.1 (streaming drafts), Phase 4.2
+    (outbox, schema v7) и Phase 4.3a (stale/gap, schema v8) на целевой хост ещё не
+    выкатывались: там остаётся сборка `33445d4`, schema v6. Запланированный live redeploy
+    должен выполнить проверенную пошаговую миграцию v6→v8 (v6→v7 и v7→v8 loopback-тесты
+    есть) и smoke outbox worker + stale/gap путей; без согласованного redeploy хост не
     трогался.
   - Interactive owner-driven live Telegram smoke permissions/forms/context/models/streaming/outbox
-    (permission confirmations Once/Always/Deny/TTL/sibling clearing, forms/questions option/
-    free-text/Cancel/TTL, `/projects`/`/project`/`/sessions`/`/resume`, `/models`/`/model`,
+    /stale/gap (permission confirmations Once/Always/Deny/TTL/sibling clearing, forms/questions
+    option/free-text/Cancel/TTL, `/projects`/`/project`/`/sessions`/`/resume`, `/models`/`/model`,
     `/status` model line, ephemeral streaming drafts с короткой tool-строкой, финальный ответ
-    через outbox и поведение при сетевом сбое/429) ещё не выполнен — нужно согласованное окно
-    Telegram или отдельный test token; учитывать cold-start warm-up `/models`, 30-секундную
-    эфемерность drafts и ограничения outbox (global FIFO, возможный дубль информационного
-    сообщения при неопределённом таймауте).
+    через outbox и поведение при сетевом сбое/429, stale Send anyway/Discard + long document,
+    >24h gap notice) ещё не выполнен — нужно согласованное окно Telegram или отдельный test
+    token; учитывать cold-start warm-up `/models`, 30-секундную эфемерность drafts и
+    ограничения outbox (global FIFO, возможный дубль информационного сообщения при
+    неопределённом таймауте).
   - Заменить mock provider в `/etc/opencode/opencode.json` на реального доверенного провайдера
     с неизменным 10-rule baseline; решить судьбу/ротацию тестового бот-токена и credentials
     (секреты не печатать/не коммитить); решить, включать ли units при загрузке.

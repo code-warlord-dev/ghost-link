@@ -1,8 +1,9 @@
 # Architecture
 
 > **Status:** target design, pre-alpha. The daemon runtime now has configuration, redacted logging,
-> the Telegram Bot API adapter, SQLite schema v7 persistence (`inbox`, `chat_state` with selected
-> trusted project, `runs`, `pending_actions`, `pending_forms`, `queued_prompts`, `outbox`), a single-instance
+> the Telegram Bot API adapter, SQLite schema v8 persistence (`inbox`, `chat_state` with selected
+> trusted project, `runs`, `pending_actions`, `pending_forms`, `queued_prompts`, `outbox`,
+> `runtime_state`), a single-instance
 > lock, and concurrent Telegram long polling plus OpenCode SSE subscription with
 > reconnect/reconciliation for `/new`, `/projects`, `/project <name>`, `/sessions`,
 > `/resume <session-id>`, `/models`, `/model <provider/model>`, plain-text prompts, `/status`,
@@ -19,7 +20,10 @@
 > (`sendMessageDraft` private chats only) with short sanitized tool-call status lines, and Phase
 > 4.2 durable Telegram outbox delivery for replies, notices, and final answers with `retry_after`
 > handling on HTTP 429, bounded retry backoff for network/5xx failures, startup recovery, and
-> payload scrubbing (mock-tested). Native draft Stop remains pending. `ghost-link-core`
+> payload scrubbing, and Phase 4.3a stale-message confirmation (`Send anyway` / `Discard`, full
+> content before buttons, one-time TTL pending actions, long-content documents) plus >24-hour
+> offline gap reporting through the outbox with durable `runtime_state` polling markers
+> (mock-tested). Native draft Stop remains pending. `ghost-link-core`
 > has the pure run state machine and callback/command ingress rules, and the
 > `ghost-link-opencode` HTTP/SSE adapter with session/model read and model-selection methods is
 > fixture/mock-tested. Phase 0 is
@@ -121,7 +125,10 @@ The crates are in place as skeletons since Phase 1.1 (root `Cargo.toml`, edition
 1. `ghost-linkd` calls `getUpdates` over outbound HTTPS; webhooks are disabled at startup because
    long polling and webhooks are mutually exclusive.
 2. Every update is checked against the allowlist by numeric `from.id` and must come from a personal
-   chat. Anything else is dropped before command parsing; logs never contain message text.
+   chat. Anything else is dropped before command parsing; logs never contain message text. An
+   admitted message whose `message.date` is older than `timeouts.stale_message_secs` is not parsed
+   or executed: it goes to the stale-message confirmation flow (§5.9) before any command, form,
+   busy, or prompt handling.
 3. The update is written to `inbox` with its unique `update_id`. Only then is the Telegram offset
    confirmed, and only then is it dispatched. Duplicate `update_id` values are ignored.
 4. `core` resolves the chat's selected trusted project name (or the first sorted default) and
@@ -341,10 +348,15 @@ and again on terminal finalization.
   live-verified.
 - A prompt whose delivery status is uncertain (for example, the daemon died while dispatching) is
   **not** sent again automatically. The bot asks the user whether to retry.
-- Messages older than a configured threshold (based on Telegram `message.date`) are not executed
-  silently after wake-up; the user is asked to confirm.
-- If the daemon was offline for more than 24 hours, Telegram may have dropped updates; the bot
-  reports that gap after reconnecting.
+- Messages older than `timeouts.stale_message_secs` (based on Telegram `message.date`) are not
+  executed silently after wake-up; the full message is shown and the user must choose Send anyway
+  or Discard through a durable one-time TTL `stale_message` action (§5.9).
+- The last successful Telegram polling contact is persisted as `runtime_state.last_poll_at`
+  (Unix seconds). Every successful `getUpdates` response (including an empty/long-poll timeout)
+  records contact; failed polls never update it. If the gap is strictly greater than 24 hours
+  (86,400 s), the bot enqueues one deduplicated durable outbox notice per allowlisted private chat
+  reporting that Telegram may have dropped older updates and then records the new contact; first
+  start and gaps <=24 hours report nothing. See §5.9.
 - On startup the outbox worker recovers `sending` rows left by an interrupted process to
   `pending` due immediately; pending rows remain due at their scheduled time. Outbox entries retry
   with bounded backoff and respect normalized Telegram `retry_after` on HTTP 429.
@@ -409,6 +421,66 @@ and again on terminal finalization.
    a send but before the local `done` update may duplicate an informational message on retry; this
    is allowed and documented, while actions/approvals are never outboxed.
 
+### 5.9 Recovery part 1: stale updates and offline gaps (Phase 4.3a)
+
+1. **Stale detection.** For every admitted message update, the dialogue compares
+   `message.date` with the current clock and `timeouts.stale_message_secs`: a message is stale
+   only when `now - message_date > stale_message_secs` (strictly; messages exactly at the threshold
+   and future timestamps due to clock skew are fresh). The check runs before command parsing,
+   form-answer routing, busy-session handling, or any OpenCode call, so stale commands and plain
+   text never execute silently.
+2. **Confirmation prompt.** A stale message with text creates a durable
+   `pending_actions` row of kind `stale_message` with a random 32-hex key, original message text
+   stored locally in `prompt_text`, no session binding, `from_id`/`chat_id` binding, and TTL
+   `timeouts.confirmation_ttl_secs`. The HTML confirmation shows what will be sent (the full
+   original message, HTML-escaped) with two buttons `sa:<key>` (**Send anyway**) and `sd:<key>`
+   (**Discard**), both within Telegram's 64-byte callback-data limit. Messages whose escaped HTML
+   exceeds 3500 UTF-16 units are first sent as a plain `stale-message-<short>.txt` document and the
+   short button message follows only after the document upload succeeds. Both interactive sends
+   are direct (never outboxed/retried); document upload failure shows no buttons, creates no
+   pending action, and posts a fail-closed notice via the outbox; keyboard send failure consumes
+   the action and posts a fail-closed notice. The inbox row is marked `dispatching` before
+   handling and `done` after the fail-closed confirmation path, so the offset advances and the
+   message is never redelivered or executed automatically. Stale messages without usable text get
+   the static `Only text prompts are supported.` reply and no action.
+3. **Callbacks.** `sa:`/`sd:` pass normal callback ingress admission (allowlist, private chat,
+   strict `sa|sd:<16-32 lowercase hex>` parser) and then the atomic
+   `take_pending_action_for_kind("stale_message")` guard bound to `from.id`/chat and TTL
+   (`expires_at > now`). Wrong user, wrong chat, group, malformed, wrong-prefix, expired,
+   double-clicked, or replayed callbacks answer `This action is no longer available.` and never
+   execute or mutate the backend. Confirm removes the keyboard best-effort with
+   `editMessageReplyMarkup`, answers the callback, and dispatches the stored original text once
+   through the normal fresh-update path: commands go through the same strict parser and handlers;
+   plain text follows current prompt/busy/queue/free-text form-answer logic. The stale message is
+   never routed into a form or busy UI before confirmation. Discard consumes the action, removes
+   the keyboard, answers briefly, and makes no prompt/session/backend change. Prompt/OpenCode
+   failures after confirmation keep existing no-automatic-retry semantics; the action is consumed
+   before dispatch so a crash in that narrow window cannot duplicate execution. A stale action
+   created but not delivered (crash before keyboard send) expires naturally; keys are never
+   logged or exposed in `Debug`.
+4. **Expiry, restart, and reconcile.** Expired stale actions are rejected lazily by the atomic take
+   (`Expired`, without consuming or executing) and are never taken as valid. Pending actions
+   persist in SQLite across restarts, so an unexpired confirmation remains usable after restart.
+   Reconciliation lists unconsumed stale actions, claims those with `expires_at <= now` atomically,
+   removes their keyboards best-effort, and enqueues one expired notice; unexpired actions are left
+   untouched and confirmable. There is no background expiry timer for stale confirmations; stale
+   keyboards remain until clicked or reconciled.
+5. **Offline gap reporting.** The poller stores `last_poll_at` (Unix seconds) in
+   `runtime_state` after every successful `getUpdates` call, before dispatching the batch. If a
+   previous value exists and the new contact time is strictly more than 86,400 seconds later,
+   the poller enqueues (via the durable outbox, never a direct send) one
+   `Offline gap` notice for each configured allowlisted numeric user ID treated as a positive
+   private chat ID, using a per-incident dedupe key `offline-gap:<previous_poll_at>:<chat_id>`.
+   It then advances `last_poll_at` to the max of the previous and current values. First start
+   (no stored value), gaps <=24 hours, and future/skewed timestamps report nothing and never
+   regress `last_poll_at`. Failed `getUpdates` calls leave `last_poll_at` unchanged and never
+   report; the notice is therefore delivered on the first successful poll after startup/reconnect.
+   Deduplication plus the runtime marker makes repeated polls/restarts silent once an incident is
+   handled and still suppresses duplicates if a crash happened after enqueueing the notice but
+   before updating `last_poll_at`. Stale messages that still arrive after a gap are confirmed via
+   §5.9 steps 1–4. The notice states only that the bot was offline for more than 24 hours and that
+   Telegram may have dropped updates (no exact count, message content, or IDs).
+
 ## 6. State and persistence
 
 Run state machine:
@@ -420,23 +492,24 @@ Idle ──▶ Running ⇄ AwaitingInput ──▶ Done
              └──▶ Aborted
 ```
 
-SQLite schema v7 is implemented in `ghost-link-store` with stepwise `PRAGMA user_version`
+SQLite schema v8 is implemented in `ghost-link-store` with stepwise `PRAGMA user_version`
 migrations: `inbox` landed in Phase 2.1b, `chat_state` and `runs` in Phase 2.3a,
 `pending_actions` plus `queued_prompts` in Phase 2.3c, Phase 3.1 adds Telegram message IDs and
 permission request context to `pending_actions`, Phase 3.2 adds `pending_forms` plus
 `pending_actions.form_id`/indexes, Phase 3.4a adds `chat_state.project_name` (selected trusted
-project name; schema v6), and Phase 4.2 adds `outbox` (schema v7) (v1–v6 databases migrate in
-place without losing existing rows):
+project name; schema v6), Phase 4.2 adds `outbox` (schema v7), and Phase 4.3a adds
+`runtime_state` (schema v8) (v1–v7 databases migrate in place without losing existing rows):
 
 | Table | Purpose |
 | --- | --- |
-| `chat_state` | Implemented: `chat_id`, active `session_id` (nullable), selected trusted `project_name` (nullable, schema v6), `updated_at`; project selection and `/resume` update one column without clobbering the other, and project switch clears `session_id` atomically. Model selection lives in OpenCode session state and is not persisted in SQLite (no model fields in schema v7). |
-| `inbox` | Implemented: unique `update_id`, payload reference, status (`received`, `dispatching`, `done`), timestamps. Messages only; callbacks use their one-time pending action as the guard. |
+| `chat_state` | Implemented: `chat_id`, active `session_id` (nullable), selected trusted `project_name` (nullable, schema v6), `updated_at`; project selection and `/resume` update one column without clobbering the other, and project switch clears `session_id` atomically. Model selection lives in OpenCode session state and is not persisted in SQLite (no model fields in schema v8). |
+| `inbox` | Implemented: unique `update_id`, payload reference, status (`received`, `dispatching`, `done`), timestamps. Messages only; callbacks use their one-time pending action as the guard. Stale messages are marked `done` after the confirmation prompt/fail-closed path; the pending stale action holds the original text for confirmation. |
 | `runs` | Implemented: `chat_id`, `session_id`, optional client `prompt_message_id`, `status` (`running`, `awaiting_input`, `done`, `failed`, `aborted`), timestamps; a partial unique index enforces one active run per session. Telegram status message ID and failure reason land later. |
-| `pending_actions` | Implemented: short random key, `kind` (`busy_choice`, `permission_choice`, `permission_always_confirm`, `form_choice`), `chat_id`, bound `from_id`, nullable `session_id`, locally stored `prompt_text` (empty for permission/form actions), Telegram `message_id`, permission `request_id`/`action`/`resources` (JSON)/`save` (JSON), nullable `form_id`, timestamps, nullable `consumed_at`; `Debug` redacts key, prompt text, and permission resources/save. One-time atomic take checks user/chat/TTL/expected kind; partial unique indexes allow one active permission action per request ID and one active form action per form ID; expiry claims and form invalidation consume actions atomically without touching busy-choice or permission rows unless explicitly targeted. |
+| `pending_actions` | Implemented: short random key, `kind` (`busy_choice`, `permission_choice`, `permission_always_confirm`, `form_choice`, `stale_message`), `chat_id`, bound `from_id`, nullable `session_id`, locally stored `prompt_text` (empty for permission/form actions; original message text for `stale_message`), Telegram `message_id`, permission `request_id`/`action`/`resources` (JSON)/`save` (JSON), nullable `form_id`, timestamps, nullable `consumed_at`; `Debug` redacts key, prompt text, and permission resources/save. One-time atomic take checks user/chat/TTL/expected kind; partial unique indexes allow one active permission action per request ID and one active form action per form ID; expiry claims and form invalidation consume actions atomically without touching busy-choice, permission, or stale rows unless explicitly targeted. Stale actions are listed/claimed on reconcile for expiry cleanup. |
 | `pending_forms` | Implemented: durable form context keyed by `form_id`, bound to `session_id`/`chat_id`/`from_id`, storing title, fields JSON, current field index, accumulated answers JSON, status (`active`/`submitting`/`settled`/`cancelled`), timestamps, and latest prompt `message_id`; `Debug` redacts title, fields/descriptions/options, and answers. Terminal/submitting transitions clear content; atomic option/text answer methods validate bindings and option indices, consume the current action, insert the next action, and claim a single submission; Cancel/expiry/event/session invalidation methods return consumed actions/forms for keyboard cleanup. |
 | `queued_prompts` | Implemented: local per-session queue with `chat_id`, `session_id`, `prompt_text`, reserved client `prompt_message_id`, integer `priority` (higher first), `created_at`; index `(session_id, priority DESC, id ASC)`; atomic dequeue deletes the claimed row. `Debug` redacts prompt text. |
-| `outbox` | Implemented schema v7: durable outbound informational Telegram messages (`kind` text/HTML/document, payload/fallback BLOBs, parse mode, optional filename/caption, `purpose` notification/final_answer/run_notice, optional `run_id`, unique optional `dedupe_key`), delivery state (`pending`/`sending`/`done`/`failed`/`superseded`), attempts, `next_attempt_at`/timestamps in Unix ms, optional `sent_message_id`, and static `last_error_kind`. Payload/fallback/filename/caption are cleared on terminal statuses; `Debug` redacts content. Atomic enqueue/dedupe/batch, strict-FIFO claim, retry reschedule, done/failed scrub, startup recovery, HTML plain fallback conversion, document supersede+chunk insertion, and run-state/count queries are implemented. |
+| `outbox` | Implemented schema v7: durable outbound informational Telegram messages (`kind` text/HTML/document, payload/fallback BLOBs, parse mode, optional filename/caption, `purpose` notification/final_answer/run_notice, optional `run_id`, unique optional `dedupe_key`), delivery state (`pending`/`sending`/`done`/`failed`/`superseded`), attempts, `next_attempt_at`/timestamps in Unix ms, optional `sent_message_id`, and static `last_error_kind`. Payload/fallback/filename/caption are cleared on terminal statuses; `Debug` redacts content. Atomic enqueue/dedupe/batch, strict-FIFO claim, retry reschedule, done/failed scrub, startup recovery, HTML plain fallback conversion, document supersede+chunk insertion, and run-state/count queries are implemented. Offline-gap notices use this outbox with per-incident dedupe keys. |
+| `runtime_state` | Implemented schema v8: `key` (validated 1–64 lowercase ASCII letters/digits/underscores), numeric `value`, `updated_at`; stores small non-content runtime markers such as `last_poll_at` (Unix seconds). Migration v7→v8 preserves all existing tables/rows. |
 
 Run transitions are defined by the pure state machine in `ghost-link-core::run` and enforced by the
 store on update. The daemon wires commands, prompts, busy callbacks, `/cancel`, SSE
@@ -541,8 +614,9 @@ auto-resume after a crash; `--service` auto-resume remains unverified. See
 | Outbox permanent failure | Non-retryable 4xx marks the row `failed` and scrubs payload; a final-answer failure marks the run `Failed` and enqueues one terminal notice without replaying the prompt; standalone notifications are logged with static error metadata only. |
 | Outbox restart recovery | Startup worker resets interrupted `sending` rows to `pending` due immediately and resumes pending rows; final answer rows use deterministic dedupe keys and reconciliation skips already-queued final answers. |
 | HTML parse rejection / document upload rejection | 400 HTML parse/entity/tag rejection converts current and remaining final-answer chunks to plain text immediately; permanent document rejection atomically supersedes the document with chunked fallback rows; transient failures retry instead of falling back. |
-| Interactive keyboard/document/callback/draft send failure | Busy/permission/form UI, cleanup edits, callback answers, and drafts stay direct with no automatic outbox retry; fail-closed approval/form semantics and one-time TTL actions remain unchanged. |
-| Laptop sleep or long offline gap | Stale prompts are confirmed with the user; >24h gap is reported. |
+| Interactive keyboard/document/callback/draft send failure | Busy/permission/form UI, cleanup edits, callback answers, and drafts stay direct with no automatic outbox retry; fail-closed approval/form semantics and one-time TTL actions remain unchanged. Stale-message confirmation document/button send failures discard fail-closed (consume/avoid the action) and enqueue a notice; the inbox row completes and no stale message executes. |
+| Stale Telegram message update (`message.date` older than `stale_message_secs`) | Not parsed or executed; creates a durable one-time TTL `stale_message` action, shows the full escaped content (document before buttons when long) with `sa:` Send anyway / `sd:` Discard, and marks the inbox row done. Confirm dispatches the stored original once via the normal fresh path (commands, busy/queue, or current free-text form); discard has no backend effect; expired/wrong-user/group/replayed callbacks answer unavailable and never execute; expiry is rejected lazily and cleared on reconcile without automatic execution. |
+| Laptop sleep or long offline gap | The first successful poll records `last_poll_at` in `runtime_state`; a strict >24-hour gap enqueues one deduplicated outbox notice per allowlisted private chat that Telegram may have dropped updates, then advances contact. First start, <=24-hour gaps, and failed polls do not report; stale messages that still arrive require confirmation. |
 | Unauthorized user or group chat | Silent drop before parsing; no agent action. |
 
 ## 9. Decisions

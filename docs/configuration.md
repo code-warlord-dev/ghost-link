@@ -120,8 +120,13 @@ instead of being silently ignored.
 - The section is optional; defaults are `http_request_secs = 15`, `confirmation_ttl_secs = 300`, and
   `stale_message_secs = 300`.
 - Every value must be greater than `0`.
-- `timeouts.confirmation_ttl_secs` is currently used as the lifetime of busy-session
-  Queue / Interrupt-and-send pending actions and will also bound future confirmation buttons.
+- `timeouts.confirmation_ttl_secs` is the lifetime of busy-session Queue / Interrupt-and-send
+  actions, permission and form buttons, and stale-message Send anyway / Discard confirmations.
+- `timeouts.stale_message_secs` is the age threshold for inbound `message.date` values: messages
+  older than this (strictly `now - message.date > stale_message_secs`; future timestamps are not
+  stale) are not executed silently and require Send anyway / Discard confirmation.
+- The offline gap report threshold is fixed at 24 hours (86,400 seconds) and is reported once on
+  the first successful poll after a longer gap.
 
 ## Logging policy
 
