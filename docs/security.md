@@ -111,6 +111,14 @@ is. Effective behavior must be verified with real tool calls on a test repositor
 ]
 ```
 
+> **Warning — OpenCode 2.7.0+:** this baseline is **not deployable** on OpenCode 2.7.0 or newer until
+> the Phase 0.2 spike verifies it. OpenCode 2.7.0 adds Code Mode `execute` and the `opencode_api`
+> permission, letting an agent call `fetch("opencode:///api/...")`; the default base policy allows
+> `*` and `external_directory` defaults to allow in V2. The spike must test whether the agent can
+> self-approve permissions through `execute` or `opencode_api`, and confirm explicit `deny`/`ask`
+> rules including `external_directory`. Update this section only after verification; do not deploy
+> against 2.7.0+ before then.
+
 Command templates are convenience, not a boundary. Do not use `--auto`. Confirm that no
 auto-approval mode or environment variable silently bypasses the rules.
 

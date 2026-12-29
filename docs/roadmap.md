@@ -1,6 +1,9 @@
 # Roadmap
 
-> **Current stage:** repository bootstrap is complete; **Phase 0 — Research and decisions** is next.
+> **Current stage:** **Phase 0 — Research and decisions** is in progress. D1–D4 are accepted
+> ([ADR-0002](adr/0002-toolchain-and-dependency-policy.md) to
+> [ADR-0005](adr/0005-telegram-long-polling-transport.md)); next is the Phase 0.2 API spike on
+> OpenCode 2.7.0.
 >
 > This roadmap follows the Russian development plan and turns it into phase outcomes, gates, and
 > exit criteria. Phase sizes are relative (`S`, `M`, `L`), not calendar promises.
@@ -21,7 +24,7 @@
 | Phase | Size | Outcome | Status |
 | --- | --- | --- | --- |
 | Bootstrap | S | Public repository, governance, CI baseline, security hygiene, agent workspace. | Done |
-| 0. Research and decisions | S | Open decisions recorded as ADRs; OpenCode API fixtures captured. | Next |
+| 0. Research and decisions | S | Planning decisions D1–D4 accepted as ADRs; OpenCode 2.7.0 API fixtures captured. | In progress — API spike next |
 | 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | Planned |
 | 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | Planned |
 | 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | Planned |
@@ -33,24 +36,40 @@
 
 **Goal:** reduce uncertainty before writing production code.
 
-- **0.1 Evaluate existing bots.** Run `opencode serve` on a test repository and evaluate candidate
-  Telegram bots (`grinev/opencode-telegram-bot`, `jaygupta17/opencode2-telegram`, and others) against
-  the scenarios. Read the code first: allowlist, token storage, what runs with the bot's privileges.
-  Never point a candidate at real projects or production tokens.
-- **0.2 OpenCode API spike.** Exercise `GET /api/info`, session creation, prompt submission, the SSE
-  event stream, permission and form responses, and interrupt. Save sanitized fixtures. Verify that
-  health checks parse JSON because old paths can return HTML with HTTP 200. Test SSE disconnect and
-  server restart, reconciling state via API. Confirm Telegram library support for
-  `sendMessageDraft`, `can_stop`, and `stopped_message_generation` if streaming is planned.
-- **0.3 Open WebUI only if needed.** Verify whether `opencode/...` with `terminal_id` can be
-  controlled without a browser WebSocket. If not, Open WebUI stays a chat UI only.
-- **0.4 Record decisions.** Accept ADRs for D1–D4: adopt/fork/build, backend, transport, language.
+- **0.1 Evaluate existing bots — done (2026-12-29).** Desk review with source inspection of
+  `grinev/opencode-telegram-bot`, `jaygupta17/opencode2-telegram`,
+  `bani2016up/opencode-telegram-bot`, and `artickc/opencode-telegram-bot`, plus excluded candidates,
+  against the invariants. No live pilot was run because the gaps are structural and no test bot was
+  provisioned. Decision D1: build our own Rust daemon and borrow UX ideas only — see
+  [ADR-0003](adr/0003-build-custom-rust-daemon.md).
+- **0.2 OpenCode API spike — next.** Target OpenCode **2.7.0** (latest release on 2026-12-29); the
+  local CLI is 2.6.7 and must be upgraded before the spike. Exercise `GET /api/info` (validate the
+  JSON body, not just HTTP 200, because old paths can return HTML with status 200), session creation,
+  prompt submission with client ids and `delivery`/`resume`, the SSE event stream and experimental
+  durable log, permission and form responses, and interrupt. Save sanitized fixtures. Test SSE
+  disconnect and server restart, reconciling state via API. Test whether
+  `execute` (Code Mode) or `opencode_api` lets the agent self-approve permissions, and confirm
+  explicit `external_directory` deny/ask rules before any deployment; see
+  [ADR-0004](adr/0004-direct-opencode-api-backend.md) and
+  [Security model](security.md#6-opencode-permission-baseline). Confirm Telegram library support for
+  `sendMessageDraft`, `can_stop`, and `stopped_message_generation` (`frankenstein` 0.54.0 is a
+  candidate).
+- **0.3 Open WebUI only if needed — closed by D2.** Open WebUI is excluded from the architecture;
+  revisit only with a new ADR if browser chat or history becomes a requirement.
+- **0.4 Record decisions — done (2026-12-29).** Accepted
+  [ADR-0002](adr/0002-toolchain-and-dependency-policy.md) (D4),
+  [ADR-0003](adr/0003-build-custom-rust-daemon.md) (D1),
+  [ADR-0004](adr/0004-direct-opencode-api-backend.md) (D2), and
+  [ADR-0005](adr/0005-telegram-long-polling-transport.md) (D3).
 
-**Gate G0:** accepted ADRs exist, a real permission request has been observed, and sanitized API
-fixtures are committed (or linked) with a pinned OpenCode version. If an existing bot is adopted, its
-gaps are listed and Phases 2–3 are reframed as modifications.
+**Gate G0:** accepted ADRs exist (done — ADR-0002 to ADR-0005), a real permission request has been
+observed, and sanitized API fixtures are committed (or linked) with OpenCode 2.7.0 pinned. Because D1
+chose a custom build, no candidate gaps need reframing; the remaining Gate G0 evidence comes from
+0.2, including verification of the 2.7.0 permission behavior for `execute`, `opencode_api`, and
+`external_directory`.
 
-**Exit criteria:** decisions recorded; API spec and SSE samples stored; adopt/build decision made.
+**Exit criteria:** decisions recorded (done); API spec and SSE samples stored; 2.7.0 permission
+findings verified and documented; build decision made (D1).
 
 ## Phase 1 — Foundation and isolation
 
@@ -65,8 +84,9 @@ gaps are listed and Phases 2–3 are reframed as modifications.
 - **1.2 Agent sandbox.** Separate OS user for `opencode serve`; access only to allowed projects via
   ACL or container bind mounts. Daemon runs as another user and cannot be read by the agent. Apply
   OpenCode permission rules with `ask` on edit/shell, `deny` on `*.env`, `git push`, and
-  `external_directory`. Verify effective rules in practice. Rollback path: dedicated git worktree or
-  filesystem snapshot.
+  `external_directory`, including the mitigations for `execute` and `opencode_api` verified in Phase
+  0.2. Verify effective rules in practice. Rollback path: dedicated git worktree or filesystem
+  snapshot.
 - **1.3 Bot and secrets.** Create the bot with @BotFather and disallow adding it to groups. Deliver
   token and OpenCode password via systemd `LoadCredential=` (see [Secrets](secrets.md)). Put the
   owner's numeric Telegram user ID in the allowlist config.

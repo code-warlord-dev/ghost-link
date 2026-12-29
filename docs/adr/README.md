@@ -10,22 +10,24 @@ dependencies, or the development process. ADRs describe **why**, not how to use 
 | --- | --- | --- | --- |
 | [0001](0001-repository-workflow.md) | Repository workflow and protected `main` | Accepted | 2026-12-29 |
 | [0002](0002-toolchain-and-dependency-policy.md) | Toolchain and dependency freshness policy (D4: Rust) | Accepted | 2026-12-29 |
+| [0003](0003-build-custom-rust-daemon.md) | Build a custom Rust daemon (D1) | Accepted | 2026-12-29 |
+| [0004](0004-direct-opencode-api-backend.md) | Direct OpenCode V2 HTTP API backend (D2) | Accepted | 2026-12-29 |
+| [0005](0005-telegram-long-polling-transport.md) | Outbound-only Telegram long polling (D3) | Accepted | 2026-12-29 |
 
-## Open decisions from planning
+## Planning decisions
 
-The development plan tracks four decisions. D4 is accepted and recorded as
-[ADR-0002](0002-toolchain-and-dependency-policy.md). The three decisions below are **not yet
-accepted** and therefore have no ADR number yet. Each becomes the next numbered record (`0003`
-onward) once decided:
+All four planning decisions are resolved and recorded as accepted ADRs. No planning decision is
+open.
 
-| ID | Question | Recommendation in the plan | Status |
+| ID | Question | Decision | Status |
 | --- | --- | --- | --- |
-| D1 | Adopt/fork an existing Telegram bot or build from scratch? | Evaluate existing bots first on a test repository. | Open |
-| D2 | Agent backend: direct OpenCode server API or Open WebUI? | OpenCode server API directly. | Open |
-| D3 | Transport: long polling or a Cloudflare Worker webhook relay? | Long polling, outbound only. | Open |
-| D4 | Implementation language: Rust, TypeScript, or C#? | Rust. | Accepted — [ADR-0002](0002-toolchain-and-dependency-policy.md) (Rust, latest stable, edition 2024) |
+| D1 | Adopt/fork an existing Telegram bot or build from scratch? | Build our own Rust daemon; borrow UX ideas only, not code. | Accepted — [ADR-0003](0003-build-custom-rust-daemon.md) |
+| D2 | Agent backend: direct OpenCode server API or Open WebUI? | Direct OpenCode V2 HTTP API (pinned 2.7.0) through a thin Rust adapter; Open WebUI excluded; ACP is a documented fallback only. | Accepted — [ADR-0004](0004-direct-opencode-api-backend.md) |
+| D3 | Transport: long polling or a Cloudflare Worker webhook relay? | Outbound-only long polling; no Cloudflare Tunnel/Worker in the message path. | Accepted — [ADR-0005](0005-telegram-long-polling-transport.md) |
+| D4 | Implementation language: Rust, TypeScript, or C#? | Rust, latest stable (1.101.0), edition 2024, freshness policy. | Accepted — [ADR-0002](0002-toolchain-and-dependency-policy.md) |
 
-Do not implement code that depends on an open decision until the corresponding ADR is accepted.
+The next ADR number is **0006**. Do not implement code that contradicts an accepted decision; a
+changed decision requires a new ADR that supersedes the old one.
 
 ## Creating an ADR
 

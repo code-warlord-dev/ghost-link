@@ -1,9 +1,13 @@
 # Architecture
 
-> **Status:** target design, pre-alpha. No daemon code exists yet. Decisions still marked *open* in
-> [the ADR index](adr/README.md) will be recorded before the affected components are implemented.
-> The Russian [source planning notes](README.md#source-planning-notes-russian) remain available for
-> context; this document and the ADRs prevail.
+> **Status:** target design, pre-alpha. No daemon code exists yet. All Phase 0 planning decisions
+> D1–D4 are accepted and recorded in [the ADR index](adr/README.md):
+> [ADR-0002](adr/0002-toolchain-and-dependency-policy.md) (D4),
+> [ADR-0003](adr/0003-build-custom-rust-daemon.md) (D1),
+> [ADR-0004](adr/0004-direct-opencode-api-backend.md) (D2), and
+> [ADR-0005](adr/0005-telegram-long-polling-transport.md) (D3). The Russian
+> [source planning notes](README.md#source-planning-notes-russian) remain available for context; this
+> document and the ADRs prevail.
 
 ## 1. Goals
 
@@ -116,6 +120,13 @@ Working crate names; the exact split is finalized in Phase 1.1.
 5. The decision is sent to OpenCode exactly once. After expiry the action is denied and the buttons
    are removed or marked expired.
 
+OpenCode 2.7.0+ follow-up: the permission baseline must be verified in the Phase 0.2 spike before
+deployment, including explicit `deny`/`ask` rules for `execute` (Code Mode), `opencode_api`, and
+`external_directory`; see [Security model](security.md#6-opencode-permission-baseline) and
+[ADR-0004](adr/0004-direct-opencode-api-backend.md). Because `reject` rejects all pending permissions
+of the session and `always` saves durable project-scoped rules, the confirmation UI must reflect
+those effects.
+
 ### 5.3 Cancellation
 
 `/cancel` (with `/stop` as an alias) requests interruption of the active run through OpenCode's
@@ -159,22 +170,28 @@ The database lives in a service-user-only directory (`0700` directory, `0600` da
 message text is written to logs; storage of conversation content is limited to what is required to
 reconcile active work and deliver outbound messages.
 
-## 7. Transport and backend assumptions
+## 7. Transport and backend decisions
 
-These are the recommendations from the planning notes; D1–D3 are open ADRs until accepted, while the
-language decision (D4) is accepted in [ADR-0002](adr/0002-toolchain-and-dependency-policy.md).
+All four Phase 0 planning decisions are accepted:
 
-- **Backend:** talk directly to the local OpenCode server API rather than routing through Open WebUI.
-  Open WebUI remains an option only if browser chat/history is required.
-- **Transport:** long polling from the daemon. A webhook relay behind Cloudflare Tunnel is the
-  documented alternative if instant "machine offline" replies at the edge become necessary.
-- **Language:** Rust for the daemon, with `core` free of I/O — accepted in
-  [ADR-0002](adr/0002-toolchain-and-dependency-policy.md) (latest stable Rust, edition 2024).
-- **Adopt vs build:** evaluate existing Telegram–OpenCode bots first on a test repository before
-  committing to a custom implementation.
+- **D1 — Build our own Rust daemon** ([ADR-0003](adr/0003-build-custom-rust-daemon.md)). We build
+  `ghost-linkd` in this repository, with no adopt/fork of existing bots; evaluated bots are UX and
+  design references only, not code sources.
+- **D2 — Direct OpenCode V2 HTTP API** ([ADR-0004](adr/0004-direct-opencode-api-backend.md)). The
+  daemon talks directly to the local OpenCode server HTTP API, pinned to OpenCode **2.7.0** for
+  Phase 0.2–1.x through a thin own Rust adapter (HTTP + SSE). Open WebUI is excluded, and ACP
+  (`opencode acp`) is a documented fallback only.
+- **D3 — Outbound-only long polling** ([ADR-0005](adr/0005-telegram-long-polling-transport.md)). The
+  Telegram transport is long polling with no Cloudflare Tunnel/Worker in the message path; the
+  optional external heartbeat Worker remains Phase 5 for offline alerts.
+- **D4 — Rust** ([ADR-0002](adr/0002-toolchain-and-dependency-policy.md)). Rust for the daemon, with
+  `core` free of I/O, on the latest stable toolchain (currently 1.101.0) and edition 2024.
 
-If an existing bot satisfies the security invariants and scenarios, Phases 2–3 become modifications
-or a fork. That decision is recorded before code is written.
+OpenCode 2.7.0 security follow-up: before deployment, the Phase 0.2 spike must verify `execute` (Code
+Mode), `opencode_api`, and explicit `external_directory` deny/ask rules; see
+[ADR-0004](adr/0004-direct-opencode-api-backend.md) and
+[Security model](security.md#6-opencode-permission-baseline). OpenCode auto-resumes sessions with an
+unclosed write-ahead claim on restart, so the daemon must reconcile and report the real state.
 
 ## 8. Failure semantics summary
 
@@ -189,13 +206,16 @@ or a fork. That decision is recorded before code is written.
 | Laptop sleep or long offline gap | Stale prompts are confirmed with the user; >24h gap is reported. |
 | Unauthorized user or group chat | Silent drop before parsing; no agent action. |
 
-## 9. Open decisions
+## 9. Decisions
 
-| ID | Decision | Recommendation in the plan | Status |
+All Phase 0 planning decisions are accepted. No planning decision remains open.
+
+| ID | Decision | Choice | Status |
 | --- | --- | --- | --- |
-| D1 | Adopt/fork an existing bot or build from scratch | Evaluate existing bots first on a test repository | Open |
-| D2 | Agent backend | OpenCode server API directly | Open |
-| D3 | Telegram transport | Long polling, outbound only | Open |
-| D4 | Implementation language | Rust | Accepted — [ADR-0002](adr/0002-toolchain-and-dependency-policy.md) (Rust, latest stable, edition 2024) |
+| D1 | Adopt/fork an existing bot or build from scratch | Build our own Rust daemon; borrow UX ideas only | Accepted — [ADR-0003](adr/0003-build-custom-rust-daemon.md) |
+| D2 | Agent backend | Direct OpenCode V2 HTTP API (pinned 2.7.0), thin Rust adapter; Open WebUI excluded | Accepted — [ADR-0004](adr/0004-direct-opencode-api-backend.md) |
+| D3 | Telegram transport | Outbound-only long polling | Accepted — [ADR-0005](adr/0005-telegram-long-polling-transport.md) |
+| D4 | Implementation language | Rust, latest stable (1.101.0), edition 2024 | Accepted — [ADR-0002](adr/0002-toolchain-and-dependency-policy.md) |
 
-Each accepted decision becomes the next numbered ADR. See [`docs/adr/README.md`](adr/README.md).
+Each accepted decision is recorded as an ADR. The next ADR number is 0006. See
+[`docs/adr/README.md`](adr/README.md) for the index, statuses, and template.

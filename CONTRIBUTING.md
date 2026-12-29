@@ -10,8 +10,10 @@ be reported privately as described in [SECURITY.md](SECURITY.md), not in public 
 
 1. Read [Architecture](docs/architecture.md), [Security model](docs/security.md), and the relevant
    parts of the [Roadmap](docs/roadmap.md).
-2. Check open issues and the [ADR index](docs/adr/README.md). Decisions marked **Open** (D1–D3) must
-   be accepted before code depending on them is written.
+2. Check open issues and the [ADR index](docs/adr/README.md). All planning decisions D1–D4 are
+   accepted ([ADR-0002](docs/adr/0002-toolchain-and-dependency-policy.md) to
+   [ADR-0005](docs/adr/0005-telegram-long-polling-transport.md)). New decisions are recorded as ADRs;
+   changing an accepted decision requires a new superseding ADR.
 3. For anything larger than a typo fix, open an issue using the appropriate template and wait for
    triage/decision. Atomic tasks may use the Task template.
 4. Never paste tokens, passwords, real Telegram user IDs, private message contents, or production
