@@ -27,11 +27,14 @@
 //! dispatching. Logs carry identifiers, statuses, and counts only; message
 //! text and callback keys are never logged.
 //!
-//! If `sendMessage` fails, the row stays `dispatching` (and later rows in the
-//! same batch stay `received`) and `poll_once` returns an error; the outer loop
-//! backs off. A prompt API failure is handled inside the dialogue handler: the
-//! run is marked `failed`, the user receives an honest reply, and the prompt is
-//! never retried automatically.
+//! Informational replies are enqueued in the durable SQLite outbox, so a
+//! Telegram outage does not fail polling; the outbox worker retries them later.
+//! Direct action-bearing Telegram sends (busy/permission/form keyboards and
+//! documents) still fail closed: on such a failure the row stays `dispatching`
+//! (and later rows in the same batch stay `received`), `poll_once` returns an
+//! error, and the outer loop backs off. A prompt API failure is handled inside
+//! the dialogue handler: the run is marked `failed`, the user receives an
+//! honest reply, and the prompt is never retried automatically.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -106,13 +109,15 @@ impl Poller {
     ///
     /// # Errors
     ///
-    /// Returns [`PollError::Telegram`] when `getUpdates` or `sendMessage`
-    /// fails, and [`PollError::Store`] when an inbox or dialogue store
-    /// operation fails. A store insert failure (or a callback handling store
-    /// failure) does not advance the offset for that update, so Telegram can
-    /// redeliver it; a pending action consumed before a later store error
-    /// cannot be executed twice on redelivery. A send failure leaves the
-    /// message row in `dispatching`.
+    /// Returns [`PollError::Telegram`] when `getUpdates` or a direct
+    /// interactive Telegram send fails, and [`PollError::Store`] when an inbox
+    /// or dialogue store operation fails. A store insert failure (or a
+    /// callback handling store failure) does not advance the offset for that
+    /// update, so Telegram can redeliver it; a pending action consumed before a
+    /// later store error cannot be executed twice on redelivery. Informational
+    /// replies are enqueued in the outbox and delivered/retried by its worker;
+    /// a direct interactive send failure leaves the message row in
+    /// `dispatching`.
     pub async fn poll_once(&mut self) -> Result<PollReport, PollError> {
         let updates = self
             .client
@@ -246,7 +251,6 @@ mod tests {
         InboxEntry, InboxStatus, NewInboxEntry, NewPendingAction, PENDING_ACTION_KIND_BUSY_CHOICE,
         RunRecord, Store,
     };
-    use ghost_link_tg::TelegramError;
     use serde_json::{Value, json};
 
     use super::*;
@@ -257,7 +261,7 @@ mod tests {
         CANCEL_REQUESTED_REPLY, Dialogue, PROMPT_FAILED_REPLY, RUN_ABORTED_NOTICE, START_REPLY,
     };
     use crate::test_support::{
-        MockOpencode, MockTelegram, TEST_TELEGRAM_TOKEN, success_messages_for_prompt,
+        MockOpencode, MockTelegram, TEST_TELEGRAM_TOKEN, drain_outbox, success_messages_for_prompt,
     };
 
     const OWNER_ID: u64 = 123_456_789;
@@ -317,6 +321,16 @@ mod tests {
             lock_store(&self.store)
                 .active_runs()
                 .expect("list active runs")
+        }
+
+        async fn drain_outbox(&self) {
+            drain_outbox(&self.dialogue).await;
+        }
+
+        async fn poll_once(&mut self) -> Result<PollReport, PollError> {
+            let result = self.poller.poll_once().await;
+            self.drain_outbox().await;
+            result
         }
 
         fn get_updates_requests(&self) -> Vec<crate::test_support::MockRequest> {
@@ -445,7 +459,7 @@ mod tests {
         let update = message_update(101, OWNER_ID, CHAT_ID, "private", Some("/start"));
         rig.telegram.push_updates(json!([update]));
 
-        let first = rig.poller.poll_once().await.expect("first poll");
+        let first = rig.poll_once().await.expect("first poll");
         assert_eq!(
             first,
             PollReport {
@@ -456,7 +470,7 @@ mod tests {
                 unsupported: 0,
             }
         );
-        let second = rig.poller.poll_once().await.expect("second poll");
+        let second = rig.poll_once().await.expect("second poll");
         assert_eq!(
             second,
             PollReport {
@@ -514,7 +528,7 @@ mod tests {
         );
         rig.telegram.push_updates(json!([update]));
 
-        let first = rig.poller.poll_once().await.expect("first poll");
+        let first = rig.poll_once().await.expect("first poll");
         assert_eq!(
             first,
             PollReport {
@@ -525,7 +539,7 @@ mod tests {
                 unsupported: 0,
             }
         );
-        let second = rig.poller.poll_once().await.expect("second poll");
+        let second = rig.poll_once().await.expect("second poll");
         assert_eq!(second.fetched, 0);
 
         assert!(rig.telegram.sent_texts().is_empty());
@@ -542,7 +556,7 @@ mod tests {
         let update = message_update(121, OWNER_ID, GROUP_CHAT_ID, "group", Some("/start"));
         rig.telegram.push_updates(json!([update]));
 
-        let first = rig.poller.poll_once().await.expect("first poll");
+        let first = rig.poll_once().await.expect("first poll");
         assert_eq!(
             first,
             PollReport {
@@ -553,7 +567,7 @@ mod tests {
                 unsupported: 0,
             }
         );
-        let second = rig.poller.poll_once().await.expect("second poll");
+        let second = rig.poll_once().await.expect("second poll");
         assert_eq!(second.fetched, 0);
 
         assert!(rig.telegram.sent_texts().is_empty());
@@ -570,7 +584,7 @@ mod tests {
         rig.telegram.push_updates(json!([update.clone()]));
         rig.telegram.push_updates(json!([update]));
 
-        let first = rig.poller.poll_once().await.expect("first poll");
+        let first = rig.poll_once().await.expect("first poll");
         assert_eq!(
             first,
             PollReport {
@@ -581,7 +595,7 @@ mod tests {
                 unsupported: 0,
             }
         );
-        let second = rig.poller.poll_once().await.expect("second poll");
+        let second = rig.poll_once().await.expect("second poll");
         assert_eq!(
             second,
             PollReport {
@@ -592,7 +606,7 @@ mod tests {
                 unsupported: 0,
             }
         );
-        let third = rig.poller.poll_once().await.expect("third poll");
+        let third = rig.poll_once().await.expect("third poll");
         assert_eq!(third.fetched, 0);
 
         assert_eq!(rig.telegram.sent_texts().len(), 1);
@@ -628,7 +642,7 @@ mod tests {
         let update = message_update(141, OWNER_ID, CHAT_ID, "private", Some("/start"));
         rig.telegram.push_updates(json!([update]));
 
-        let first = rig.poller.poll_once().await.expect("first poll");
+        let first = rig.poll_once().await.expect("first poll");
         assert_eq!(
             first,
             PollReport {
@@ -639,7 +653,7 @@ mod tests {
                 unsupported: 0,
             }
         );
-        let second = rig.poller.poll_once().await.expect("second poll");
+        let second = rig.poll_once().await.expect("second poll");
         assert_eq!(second.fetched, 0);
 
         assert!(rig.telegram.sent_texts().is_empty());
@@ -666,7 +680,7 @@ mod tests {
             }
         ]));
 
-        let first = rig.poller.poll_once().await.expect("first poll");
+        let first = rig.poll_once().await.expect("first poll");
         assert_eq!(
             first,
             PollReport {
@@ -677,7 +691,7 @@ mod tests {
                 unsupported: 0,
             }
         );
-        let second = rig.poller.poll_once().await.expect("second poll");
+        let second = rig.poll_once().await.expect("second poll");
         assert_eq!(second.fetched, 0);
         assert!(rig.telegram.sent_texts().is_empty());
         assert!(rig.telegram.answer_callback_requests().is_empty());
@@ -693,7 +707,7 @@ mod tests {
             { "update_id": 153, "edited_message": { "message_id": 1 } }
         ]));
 
-        let first = rig.poller.poll_once().await.expect("first poll");
+        let first = rig.poll_once().await.expect("first poll");
         assert_eq!(
             first,
             PollReport {
@@ -708,7 +722,7 @@ mod tests {
         assert!(rig.telegram.answer_callback_requests().is_empty());
         assert!(rig.opencode.requests().is_empty());
         assert!(rig.rows().is_empty());
-        let second = rig.poller.poll_once().await.expect("second poll");
+        let second = rig.poll_once().await.expect("second poll");
         assert_eq!(second.fetched, 0);
         assert_eq!(rig.get_updates_requests()[1].json()["offset"], json!(154));
     }
@@ -720,7 +734,7 @@ mod tests {
         let update = message_update(161, OWNER_ID, CHAT_ID, "private", Some(PROMPT));
         rig.telegram.push_updates(json!([update]));
 
-        let report = rig.poller.poll_once().await.expect("poll");
+        let report = rig.poll_once().await.expect("poll");
         assert_eq!(
             report,
             PollReport {
@@ -799,14 +813,14 @@ mod tests {
         rig.telegram.push_updates(json!([update.clone()]));
         rig.telegram.push_updates(json!([update]));
 
-        let first = rig.poller.poll_once().await.expect("first poll");
+        let first = rig.poll_once().await.expect("first poll");
         assert_eq!(first.inserted, 1);
         assert_eq!(first.dispatched, 1);
-        let second = rig.poller.poll_once().await.expect("second poll");
+        let second = rig.poll_once().await.expect("second poll");
         assert_eq!(second.fetched, 1);
         assert_eq!(second.inserted, 0);
         assert_eq!(second.dispatched, 0);
-        let _ = rig.poller.poll_once().await.expect("third poll");
+        let _ = rig.poll_once().await.expect("third poll");
 
         assert_eq!(rig.opencode.session_create_requests().len(), 1);
         assert_eq!(rig.opencode.prompt_requests().len(), 1);
@@ -824,7 +838,7 @@ mod tests {
         rig.telegram
             .push_updates(json!([first_update, second_update]));
 
-        let report = rig.poller.poll_once().await.expect("poll");
+        let report = rig.poll_once().await.expect("poll");
         assert_eq!(
             report,
             PollReport {
@@ -848,35 +862,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_failure_leaves_row_dispatching_and_propagates_error() {
+    async fn reply_send_failure_is_handled_by_outbox_without_failing_poll() {
         let mut rig = TestRig::new(vec![OWNER_ID]).await;
         let update = message_update(191, OWNER_ID, CHAT_ID, "private", Some("/start"));
         rig.telegram.push_updates(json!([update]));
         rig.telegram
             .fail_next_send(400, "Bad Request: chat not found");
 
-        let error = match rig.poller.poll_once().await {
-            Ok(report) => panic!("expected send error, got {report:?}"),
-            Err(error) => error,
-        };
-        let rendered = format!("{error}");
-        assert!(
-            rendered.contains("Bad Request: chat not found"),
-            "{rendered}"
-        );
-        assert!(!rendered.contains(TEST_TELEGRAM_TOKEN), "{rendered}");
-        assert!(matches!(
-            error,
-            PollError::Telegram(TelegramError::Api {
-                error_code: 400,
-                ..
-            })
-        ));
-        assert_eq!(rig.row(191).status, InboxStatus::Dispatching);
+        let report = rig
+            .poll_once()
+            .await
+            .expect("outbox enqueue keeps poll green");
+        assert_eq!(report.inserted, 1);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(rig.row(191).status, InboxStatus::Done);
+        let items = lock_store(&rig.store).list_outbox().expect("outbox");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].status, ghost_link_store::OutboxStatus::Failed);
+        assert_eq!(items[0].payload, None);
+        assert_eq!(items[0].fallback_payload, None);
+        assert_eq!(items[0].last_error_kind.as_deref(), Some("api_bad_request"));
+        assert!(!format!("{:?}", items[0]).contains(START_REPLY));
+        assert!(!format!("{:?}", items[0]).contains(TEST_TELEGRAM_TOKEN));
 
-        let second = rig.poller.poll_once().await.expect("second poll");
+        let second = rig.poll_once().await.expect("second poll");
         assert_eq!(second.fetched, 0);
-        assert_eq!(rig.row(191).status, InboxStatus::Dispatching);
         assert!(rig.opencode.requests().is_empty());
         assert_eq!(rig.get_updates_requests()[1].json()["offset"], json!(192));
     }
@@ -890,7 +900,7 @@ mod tests {
         rig.telegram.push_updates(json!([update.clone()]));
         rig.telegram.push_updates(json!([update]));
 
-        let first = rig.poller.poll_once().await.expect("first poll");
+        let first = rig.poll_once().await.expect("first poll");
         assert_eq!(
             first,
             PollReport {
@@ -914,7 +924,7 @@ mod tests {
             .expect("run exists");
         assert_eq!(failed_run.status, RunStatus::Failed);
 
-        let second = rig.poller.poll_once().await.expect("second poll");
+        let second = rig.poll_once().await.expect("second poll");
         assert_eq!(second.fetched, 1);
         assert_eq!(second.inserted, 0);
         assert_eq!(second.dispatched, 0);
@@ -933,7 +943,7 @@ mod tests {
         let second = message_update(212, OWNER_ID, CHAT_ID, "private", Some("second prompt"));
         rig.telegram.push_updates(json!([first, second]));
 
-        let report = rig.poller.poll_once().await.expect("poll");
+        let report = rig.poll_once().await.expect("poll");
         assert_eq!(
             report,
             PollReport {
@@ -1015,7 +1025,7 @@ mod tests {
             Some(&queue_data),
         );
         rig.telegram.push_updates(json!([callback]));
-        let report = rig.poller.poll_once().await.expect("callback poll");
+        let report = rig.poll_once().await.expect("callback poll");
         assert_eq!(
             report,
             PollReport {
@@ -1058,7 +1068,7 @@ mod tests {
             Some(&queue_data),
         );
         rig.telegram.push_updates(json!([duplicate]));
-        let duplicate_report = rig.poller.poll_once().await.expect("duplicate poll");
+        let duplicate_report = rig.poll_once().await.expect("duplicate poll");
         assert_eq!(duplicate_report.fetched, 1);
         assert_eq!(duplicate_report.inserted, 0);
         assert_eq!(
@@ -1080,6 +1090,7 @@ mod tests {
             .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
             .await
             .expect("success event");
+        rig.drain_outbox().await;
         assert_eq!(
             lock_store(&rig.store)
                 .get_run(1)
@@ -1125,6 +1136,7 @@ mod tests {
             .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
             .await
             .expect("second success");
+        rig.drain_outbox().await;
         assert_eq!(
             lock_store(&rig.store)
                 .get_run(2)
@@ -1137,7 +1149,7 @@ mod tests {
         assert_eq!(rig.opencode.prompt_requests().len(), 2);
 
         // Next poll sends the offset advanced through all three callback updates.
-        let next = rig.poller.poll_once().await.expect("next poll");
+        let next = rig.poll_once().await.expect("next poll");
         assert_eq!(next.fetched, 0);
         assert_eq!(
             rig.get_updates_requests().last().expect("poll").json()["offset"],
@@ -1159,12 +1171,9 @@ mod tests {
             Some(&queue_data),
         );
         rig.telegram.push_updates(json!([callback.clone()]));
-        rig.poller
-            .poll_once()
-            .await
-            .expect("first callback delivery");
+        rig.poll_once().await.expect("first callback delivery");
         rig.telegram.push_updates(json!([callback]));
-        rig.poller.poll_once().await.expect("redelivered callback");
+        rig.poll_once().await.expect("redelivered callback");
         let answers = rig.telegram.answer_callback_requests();
         assert_eq!(answers.len(), 2);
         assert_eq!(answers[0]["text"], json!(CALLBACK_QUEUED_REPLY));
@@ -1244,10 +1253,7 @@ mod tests {
             Some(&interrupt_data),
         );
         rig.telegram.push_updates(json!([duplicate]));
-        rig.poller
-            .poll_once()
-            .await
-            .expect("duplicate interrupt poll");
+        rig.poll_once().await.expect("duplicate interrupt poll");
         assert_eq!(rig.opencode.interrupt_requests().len(), 1);
         assert_eq!(
             lock_store(&rig.store)
@@ -1267,6 +1273,7 @@ mod tests {
             ))
             .await
             .expect("interrupted event");
+        rig.drain_outbox().await;
         assert_eq!(
             lock_store(&rig.store)
                 .get_run(1)
@@ -1304,6 +1311,7 @@ mod tests {
             .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
             .await
             .expect("second success");
+        rig.drain_outbox().await;
         assert_eq!(
             lock_store(&rig.store)
                 .get_run(2)
@@ -1315,6 +1323,7 @@ mod tests {
         assert!(rig.active_runs().is_empty());
         assert_eq!(rig.opencode.prompt_requests().len(), 2);
         rig.dialogue.reconcile().await.expect("idle reconcile");
+        rig.drain_outbox().await;
         assert_eq!(rig.opencode.prompt_requests().len(), 2);
     }
 
@@ -1334,10 +1343,7 @@ mod tests {
             Some(&interrupt_data),
         );
         rig.telegram.push_updates(json!([callback]));
-        rig.poller
-            .poll_once()
-            .await
-            .expect("interrupt failure callback");
+        rig.poll_once().await.expect("interrupt failure callback");
         assert_eq!(
             rig.telegram.answer_callback_requests()[0]["text"],
             json!(CALLBACK_INTERRUPT_FAILED_REPLY)
@@ -1358,6 +1364,7 @@ mod tests {
             .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
             .await
             .expect("old run success");
+        rig.drain_outbox().await;
         assert_eq!(
             lock_store(&rig.store)
                 .get_run(1)
@@ -1397,7 +1404,7 @@ mod tests {
             Some(&interrupt_data),
         );
         rig.telegram.push_updates(json!([callback]));
-        rig.poller.poll_once().await.expect("race callback poll");
+        rig.poll_once().await.expect("race callback poll");
         assert!(rig.opencode.interrupt_requests().is_empty());
         assert_eq!(
             rig.telegram.answer_callback_requests()[0]["text"],
@@ -1504,7 +1511,7 @@ mod tests {
             None,
             "rejected callbacks must not consume the pending action"
         );
-        let offset_probe = rig.poller.poll_once().await.expect("offset probe");
+        let offset_probe = rig.poll_once().await.expect("offset probe");
         assert_eq!(offset_probe.fetched, 0);
         assert_eq!(
             rig.get_updates_requests().last().expect("probe").json()["offset"],
@@ -1521,7 +1528,7 @@ mod tests {
             Some(&queue_data),
         );
         rig.telegram.push_updates(json!([valid]));
-        rig.poller.poll_once().await.expect("valid callback");
+        rig.poll_once().await.expect("valid callback");
         assert_eq!(
             rig.telegram.answer_callback_requests()[0]["text"],
             json!(CALLBACK_QUEUED_REPLY)
@@ -1550,7 +1557,7 @@ mod tests {
             Some(&queue_data),
         );
         rig.telegram.push_updates(json!([wrong_user]));
-        let report = rig.poller.poll_once().await.expect("wrong user poll");
+        let report = rig.poll_once().await.expect("wrong user poll");
         assert_eq!(report.rejected, 0);
         assert_eq!(
             rig.telegram.answer_callback_requests(),
@@ -1583,7 +1590,7 @@ mod tests {
             Some(&queue_data),
         );
         rig.telegram.push_updates(json!([owner]));
-        rig.poller.poll_once().await.expect("owner callback");
+        rig.poll_once().await.expect("owner callback");
         assert_eq!(
             rig.telegram.answer_callback_requests()[1]["text"],
             json!(CALLBACK_QUEUED_REPLY)
@@ -1664,7 +1671,7 @@ mod tests {
                 .consumed_at,
             None
         );
-        let offset_probe = rig.poller.poll_once().await.expect("offset probe");
+        let offset_probe = rig.poll_once().await.expect("offset probe");
         assert_eq!(offset_probe.fetched, 0);
         assert_eq!(
             rig.get_updates_requests().last().expect("probe").json()["offset"],
@@ -1704,7 +1711,7 @@ mod tests {
             1
         );
         assert_eq!(rig.telegram.answer_callback_requests().len(), 1);
-        let next = rig.poller.poll_once().await.expect("next poll");
+        let next = rig.poll_once().await.expect("next poll");
         assert_eq!(next.fetched, 0);
         assert_eq!(
             rig.get_updates_requests().last().expect("poll").json()["offset"],
@@ -1726,7 +1733,7 @@ mod tests {
             Some(&queue_data),
         );
         rig.telegram.push_updates(json!([queue_callback]));
-        rig.poller.poll_once().await.expect("queue callback");
+        rig.poll_once().await.expect("queue callback");
         assert_eq!(
             lock_store(&rig.store)
                 .queued_prompt_count(&session_id)
@@ -1736,7 +1743,7 @@ mod tests {
 
         let cancel = message_update(383, OWNER_ID, CHAT_ID, "private", Some("/cancel"));
         rig.telegram.push_updates(json!([cancel]));
-        rig.poller.poll_once().await.expect("cancel poll");
+        rig.poll_once().await.expect("cancel poll");
         let interrupts = rig.opencode.interrupt_requests();
         assert_eq!(interrupts.len(), 1);
         assert_eq!(
@@ -1772,6 +1779,7 @@ mod tests {
             ))
             .await
             .expect("interrupted event");
+        rig.drain_outbox().await;
         assert_eq!(
             lock_store(&rig.store)
                 .get_run(1)
@@ -1798,7 +1806,7 @@ mod tests {
             message_update(390, OWNER_ID, CHAT_ID, "private", Some("/cancel")),
             message_update(391, OWNER_ID, CHAT_ID, "private", Some("/stop")),
         ]));
-        let report = rig.poller.poll_once().await.expect("cancel no-op poll");
+        let report = rig.poll_once().await.expect("cancel no-op poll");
         assert_eq!(report.inserted, 2);
         assert_eq!(report.dispatched, 2);
         assert_eq!(
@@ -1826,12 +1834,12 @@ mod tests {
             Some(&queue_data),
         );
         rig.telegram.push_updates(json!([queue_callback]));
-        rig.poller.poll_once().await.expect("queue callback");
+        rig.poll_once().await.expect("queue callback");
         rig.opencode.fail_interrupt(503);
 
         let stop = message_update(403, OWNER_ID, CHAT_ID, "private", Some("/stop"));
         rig.telegram.push_updates(json!([stop]));
-        rig.poller.poll_once().await.expect("stop poll");
+        rig.poll_once().await.expect("stop poll");
         assert_eq!(rig.opencode.interrupt_requests().len(), 1);
         assert!(
             rig.telegram
@@ -1896,7 +1904,7 @@ mod tests {
             Some(&queue_data),
         );
         rig.telegram.push_updates(json!([callback]));
-        rig.poller.poll_once().await.expect("queue callback");
+        rig.poll_once().await.expect("queue callback");
         let queued = lock_store(&rig.store)
             .list_queued_prompts(&session_id)
             .expect("queue list");
@@ -1909,6 +1917,7 @@ mod tests {
             .reconcile()
             .await
             .expect("reconcile finalizes old run");
+        rig.drain_outbox().await;
         assert_eq!(
             lock_store(&rig.store)
                 .get_run(1)
@@ -1933,6 +1942,7 @@ mod tests {
         // A second reconcile while the new run is active in the backend changes nothing.
         rig.opencode.set_active_sessions(&[session_id.as_str()]);
         rig.dialogue.reconcile().await.expect("second reconcile");
+        rig.drain_outbox().await;
         assert_eq!(rig.opencode.prompt_requests().len(), 2);
         assert_eq!(rig.active_runs().len(), 1);
     }
@@ -1952,7 +1962,7 @@ mod tests {
         rig.telegram
             .push_updates(json!([stranger, group, unsupported]));
 
-        let report = rig.poller.poll_once().await.expect("poll");
+        let report = rig.poll_once().await.expect("poll");
         assert_eq!(
             report,
             PollReport {
@@ -1965,7 +1975,7 @@ mod tests {
         );
         assert!(rig.telegram.sent_texts().is_empty());
         assert!(rig.opencode.requests().is_empty());
-        let second = rig.poller.poll_once().await.expect("second poll");
+        let second = rig.poll_once().await.expect("second poll");
         assert_eq!(second.fetched, 0);
         assert_eq!(rig.get_updates_requests()[1].json()["offset"], json!(224));
     }
@@ -2014,7 +2024,7 @@ mod tests {
             "private",
             Some(&once_data),
         )]));
-        let rejected_stranger = rig.poller.poll_once().await.expect("stranger poll");
+        let rejected_stranger = rig.poll_once().await.expect("stranger poll");
         assert_eq!(rejected_stranger.rejected, 1);
         rig.telegram.push_updates(json!([callback_update(
             401,
@@ -2024,7 +2034,7 @@ mod tests {
             "group",
             Some(&once_data),
         )]));
-        let rejected_group = rig.poller.poll_once().await.expect("group poll");
+        let rejected_group = rig.poll_once().await.expect("group poll");
         assert_eq!(rejected_group.rejected, 1);
         assert!(rig.telegram.answer_callback_requests().is_empty());
         assert!(rig.opencode.permission_reply_requests().is_empty());
@@ -2046,7 +2056,7 @@ mod tests {
             "private",
             Some(&once_data),
         )]));
-        let accepted = rig.poller.poll_once().await.expect("owner poll");
+        let accepted = rig.poll_once().await.expect("owner poll");
         assert_eq!(accepted.rejected, 0);
         let replies = rig.opencode.permission_reply_requests();
         assert_eq!(replies.len(), 1);
@@ -2068,7 +2078,7 @@ mod tests {
                 .consumed_at
                 .is_some()
         );
-        rig.poller.poll_once().await.expect("offset poll");
+        rig.poll_once().await.expect("offset poll");
         assert_eq!(
             rig.get_updates_requests()
                 .last()
@@ -2142,7 +2152,7 @@ mod tests {
             "private",
             Some(&option_data),
         )]));
-        let rejected_stranger = rig.poller.poll_once().await.expect("stranger poll");
+        let rejected_stranger = rig.poll_once().await.expect("stranger poll");
         assert_eq!(rejected_stranger.rejected, 1);
         rig.telegram.push_updates(json!([callback_update(
             501,
@@ -2152,7 +2162,7 @@ mod tests {
             "group",
             Some(&option_data),
         )]));
-        let rejected_group = rig.poller.poll_once().await.expect("group poll");
+        let rejected_group = rig.poll_once().await.expect("group poll");
         assert_eq!(rejected_group.rejected, 1);
         assert!(rig.telegram.answer_callback_requests().is_empty());
         assert!(rig.opencode.form_reply_requests().is_empty());
@@ -2173,7 +2183,7 @@ mod tests {
             "private",
             Some(&option_data),
         )]));
-        let accepted = rig.poller.poll_once().await.expect("owner poll");
+        let accepted = rig.poll_once().await.expect("owner poll");
         assert_eq!(accepted.rejected, 0);
         let replies = rig.opencode.form_reply_requests();
         assert_eq!(replies.len(), 1);
@@ -2194,7 +2204,7 @@ mod tests {
                 .consumed_at
                 .is_some()
         );
-        rig.poller.poll_once().await.expect("offset poll");
+        rig.poll_once().await.expect("offset poll");
         assert_eq!(
             rig.get_updates_requests()
                 .last()

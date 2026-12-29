@@ -1,8 +1,8 @@
 # Architecture
 
 > **Status:** target design, pre-alpha. The daemon runtime now has configuration, redacted logging,
-> the Telegram Bot API adapter, SQLite schema v6 persistence (`inbox`, `chat_state` with selected
-> trusted project, `runs`, `pending_actions`, `pending_forms`, `queued_prompts`), a single-instance
+> the Telegram Bot API adapter, SQLite schema v7 persistence (`inbox`, `chat_state` with selected
+> trusted project, `runs`, `pending_actions`, `pending_forms`, `queued_prompts`, `outbox`), a single-instance
 > lock, and concurrent Telegram long polling plus OpenCode SSE subscription with
 > reconnect/reconciliation for `/new`, `/projects`, `/project <name>`, `/sessions`,
 > `/resume <session-id>`, `/models`, `/model <provider/model>`, plain-text prompts, `/status`,
@@ -16,9 +16,10 @@
 > cleanup, and trusted project/session/model context with config-only project selection,
 > project-scoped session listing/resume and model catalog/selection, and richer `/status` context
 > with project/session/model/pending counts, and Phase 4.1 throttled ephemeral streaming drafts
-> (`sendMessageDraft` private chats only) with short sanitized tool-call status lines; final
-> answers remain normal `sendMessage`/document deliveries (mock-tested). Native draft Stop remains
-> pending. `ghost-link-core`
+> (`sendMessageDraft` private chats only) with short sanitized tool-call status lines, and Phase
+> 4.2 durable Telegram outbox delivery for replies, notices, and final answers with `retry_after`
+> handling on HTTP 429, bounded retry backoff for network/5xx failures, startup recovery, and
+> payload scrubbing (mock-tested). Native draft Stop remains pending. `ghost-link-core`
 > has the pure run state machine and callback/command ingress rules, and the
 > `ghost-link-opencode` HTTP/SSE adapter with session/model read and model-selection methods is
 > fixture/mock-tested. Phase 0 is
@@ -132,9 +133,13 @@ The crates are in place as skeletons since Phase 1.1 (root `Cargo.toml`, edition
 7. While the run is active, OpenCode streaming text/tool events update a throttled ephemeral
    Telegram draft preview (Phase 4.1, §5.5). Large diffs, logs, and final answers above the
    document threshold are sent as documents.
-8. On completion the run moves to `Done`, `Failed`, or `Aborted`; pending draft updates are aborted
-   and discarded before the final answer is delivered with safe HTML formatting in budgeted chunks,
-   or as a Markdown document for very long answers, and the chat returns to idle.
+8. On successful completion the final answer is enqueued in the durable outbox as deduplicated
+   rows (safe HTML chunks with plain fallbacks, or a Markdown document for very long answers).
+   Pending draft updates are aborted first. The run moves to `Done` only after every final-answer
+   row is accepted by Telegram (or its fallback chunks are accepted), then permission/form UI is
+   cleared and the next queued prompt may start. Failed/aborted runs enqueue a terminal notice and
+   move to `Failed`/`Aborted`; any next queued prompt starts after that notice reaches a terminal
+   state.
 
 Phase 2.3c implements steps 1–8 for text commands and prompts, including busy-session inline
 buttons (Queue / Interrupt and send) backed by one-time TTL `pending_actions`, separate callback
@@ -147,10 +152,12 @@ units (preferring paragraph, line, and space boundaries, and closing/reopening f
 across chunks), converted chunk by chunk into Telegram's supported HTML subset, and sent with
 `parse_mode=HTML`. If Telegram rejects a formatted chunk with a 400 parse/entity/tag error, that
 chunk and the remaining chunks are sent once as plain text without retrying HTML. Answers over
-12,000 UTF-16 units are sent as `ghostlink-response.md` with a short caption; if the upload fails,
-delivery falls back to chunked formatting. Phase 3.1 implements the permission confirmation flow
-in §5.2, form handling in §5.3, Phase 3.4a–3.4b implement trusted project/session/model context in
-§5.4, and Phase 4.1 implements streaming drafts in §5.5; the outbox remains Phase 4.2 work.
+12,000 UTF-16 units are sent as `ghostlink-response.md` with a short caption; transient upload
+failures retry through the outbox, while a permanent upload rejection falls back to chunked
+formatting. Phase
+3.1 implements the permission confirmation flow in §5.2, form handling in §5.3, Phase 3.4a–3.4b
+implement trusted project/session/model context in §5.4, Phase 4.1 implements streaming drafts in
+§5.5, and Phase 4.2 implements durable outbox delivery in §5.8.
 
 ### 5.2 Agent permission request
 
@@ -309,9 +316,9 @@ The confirmation UI and state must reflect those effects. See
    successful interrupt requests, before the next queued run starts, and stale streaming state is
    dropped during reconciliation. The final answer invariant is unchanged: `sendMessageDraft` is
    never a final answer; every completed run still delivers through normal `sendMessage` (safe
-   HTML/plain fallback, chunks) or `sendDocument` via `send_assistant_answer`. Permission and form
-   UI messages remain separate normal messages. Native draft Stop (`can_stop` /
-   `stopped_message_generation`) remains Phase 3.3 pending.
+   HTML/plain fallback, chunks) or `sendDocument` via the durable outbox final-answer rows from
+   `send_assistant_answer` (§5.8). Permission and form UI messages remain separate direct messages.
+   Native draft Stop (`can_stop` / `stopped_message_generation`) remains Phase 3.3 pending.
 
 ### 5.6 Cancellation
 
@@ -338,7 +345,69 @@ and again on terminal finalization.
   silently after wake-up; the user is asked to confirm.
 - If the daemon was offline for more than 24 hours, Telegram may have dropped updates; the bot
   reports that gap after reconnecting.
-- Outbox entries retry with backoff and respect Telegram `retry_after` on HTTP 429.
+- On startup the outbox worker recovers `sending` rows left by an interrupted process to
+  `pending` due immediately; pending rows remain due at their scheduled time. Outbox entries retry
+  with bounded backoff and respect normalized Telegram `retry_after` on HTTP 429.
+
+### 5.8 Durable Telegram outbox (Phase 4.2)
+
+1. **What is outboxed.** Plain replies/notices (4096-character chunks) and final agent answers
+   (Markdown→Telegram HTML chunks with plain fallbacks, or `ghostlink-response.md` above 12,000
+   UTF-16 units) are persisted in the SQLite `outbox` table and delivered by one background worker
+   started with the daemon. The worker wakes on enqueue notifications and the next due time, never
+   holds the store mutex across a network await, and claims at most one `sending` row.
+2. **What stays direct.** Interactive/security-critical UI remains synchronous direct Telegram
+   calls with no automatic retry: busy Queue/Interrupt keyboards, permission and form
+   documents/buttons, form field keyboards, `editMessageReplyMarkup` cleanup, and ephemeral
+   `answerCallbackQuery` / `sendMessageDraft`. Action-bearing UI and approval decisions are never
+   outboxed or retried, so a Telegram outage cannot duplicate a decision; informational failure
+   notices after a fail-closed deny may enter the outbox. Callback query answers and drafts are
+   never written to SQLite.
+3. **Schema and ordering.** Schema v7 adds `outbox` (`id`, `chat_id`, `kind` =
+   `text`/`html`/`document`, `payload` BLOB, `fallback_payload` BLOB, `parse_mode`, `filename`,
+   `caption`, `purpose` = `notification`/`final_answer`/`run_notice`, `run_id`, unique
+   `dedupe_key`, `status` = `pending`/`sending`/`done`/`failed`/`superseded`, `attempts`,
+   `next_attempt_at`, timestamps in Unix milliseconds, `sent_message_id`, static `last_error_kind`).
+   Claiming is strict global FIFO by ascending `id`: later items never overtake an earlier pending
+   or retrying item. One slow or rate-limited item therefore delays later items (documented
+   head-of-line trade-off for the single-owner personal bot); document fallback chunks are newly
+   inserted rows at rejection time. Multi-chat ordering and deterministic retry timing are covered
+   by loopback store/worker tests.
+4. **Retry and fallback policy.** The Telegram client keeps single-attempt calls and parses
+   `parameters.retry_after` only for HTTP 429/error_code 429, accepting positive JSON integers and
+   clamping them to 86,400 seconds; missing, malformed, zero, negative, fractional, or non-integer
+   values become `None` so the worker falls back to exponential backoff. For HTTP 429 the worker
+   schedules `attempt_time + retry_after` seconds and never retries earlier. Transport drops,
+   timeouts, and 5xx API errors use bounded exponential backoff with jitter: base 1 second, cap 5
+   minutes, jitter in `[base/2, base]`; retries continue across multi-minute/10-minute outages.
+   HTML 400 parse/entity/tag rejections convert the current row and subsequent pending HTML chunks
+   of that final answer to plain text immediately (no infinite HTML loop). A permanently rejected
+   final-answer document (for example 400/413) is atomically superseded by chunked HTML/plain
+   fallback rows; transient document failures retry first. Other non-retryable 4xx responses mark
+   the row `failed`; a final answer marks the run `Failed` and enqueues a terminal notice, while a
+   standalone notification is logged with static error metadata only. Prompts/OpenCode actions are
+   never auto-retried.
+5. **Run and queue semantics.** Final-answer rows use deterministic dedupe keys
+   `final:<run_id>:document` or `final:<run_id>:chunk:<index>` and `purpose=final_answer`.
+   Reconciliation skips active runs that already have pending/sending final-answer rows, so it
+   neither queries/re-sends prompts nor creates duplicate answer rows; if final-answer rows are
+   already terminal after a crash before run finalization, reconciliation finalizes the run from
+   the outbox state. `Done` is set only when all final-answer rows are `done`/`superseded` with no
+   failures; queued next prompts start only after terminal delivery/cleanup. A permanent final
+   delivery failure marks the run `Failed` and enqueues a deduplicated run notice; the next queued
+   prompt starts after that run notice reaches a terminal state. A crash after delivery but before
+   transitioning the run is recovered by reconciliation; a crash between run transition/cleanup
+   and starting the next queued prompt remains a narrow recovery gap (no automatic prompt replay).
+6. **Privacy and scrubbing.** Outbox payloads, fallbacks, captions, and filenames exist at rest
+   only while a row is `pending`/`sending`; `done`, `failed`, and `superseded` transitions clear
+   them in SQLite and the connection enables `PRAGMA secure_delete=ON` to overwrite freed cells.
+   Minimal metadata (IDs, kind, purpose, attempts, timestamps, `sent_message_id`, static error
+   marker, dedupe key) is retained for idempotency/diagnostics. `Debug` for outbox rows/inputs
+   redacts payload, fallback, filename, and caption. Logs carry IDs, kinds, statuses, attempts,
+   numeric API codes, and static error kinds only—never message/document content, token values, or
+   Telegram error descriptions. Ambiguous `sendMessage` timeouts or crashes after Telegram accepts
+   a send but before the local `done` update may duplicate an informational message on retry; this
+   is allowed and documented, while actions/approvals are never outboxed.
 
 ## 6. State and persistence
 
@@ -351,23 +420,23 @@ Idle ──▶ Running ⇄ AwaitingInput ──▶ Done
              └──▶ Aborted
 ```
 
-SQLite schema v6 is implemented in `ghost-link-store` with stepwise `PRAGMA user_version`
+SQLite schema v7 is implemented in `ghost-link-store` with stepwise `PRAGMA user_version`
 migrations: `inbox` landed in Phase 2.1b, `chat_state` and `runs` in Phase 2.3a,
 `pending_actions` plus `queued_prompts` in Phase 2.3c, Phase 3.1 adds Telegram message IDs and
 permission request context to `pending_actions`, Phase 3.2 adds `pending_forms` plus
-`pending_actions.form_id`/indexes, and Phase 3.4a adds `chat_state.project_name` (selected trusted
-project name; schema v6) (v1–v5 databases migrate in place without losing existing rows). `outbox`
-lands in a later phase:
+`pending_actions.form_id`/indexes, Phase 3.4a adds `chat_state.project_name` (selected trusted
+project name; schema v6), and Phase 4.2 adds `outbox` (schema v7) (v1–v6 databases migrate in
+place without losing existing rows):
 
 | Table | Purpose |
 | --- | --- |
-| `chat_state` | Implemented: `chat_id`, active `session_id` (nullable), selected trusted `project_name` (nullable, schema v6), `updated_at`; project selection and `/resume` update one column without clobbering the other, and project switch clears `session_id` atomically. Model selection lives in OpenCode session state and is not persisted in SQLite (schema remains v6). |
+| `chat_state` | Implemented: `chat_id`, active `session_id` (nullable), selected trusted `project_name` (nullable, schema v6), `updated_at`; project selection and `/resume` update one column without clobbering the other, and project switch clears `session_id` atomically. Model selection lives in OpenCode session state and is not persisted in SQLite (no model fields in schema v7). |
 | `inbox` | Implemented: unique `update_id`, payload reference, status (`received`, `dispatching`, `done`), timestamps. Messages only; callbacks use their one-time pending action as the guard. |
 | `runs` | Implemented: `chat_id`, `session_id`, optional client `prompt_message_id`, `status` (`running`, `awaiting_input`, `done`, `failed`, `aborted`), timestamps; a partial unique index enforces one active run per session. Telegram status message ID and failure reason land later. |
 | `pending_actions` | Implemented: short random key, `kind` (`busy_choice`, `permission_choice`, `permission_always_confirm`, `form_choice`), `chat_id`, bound `from_id`, nullable `session_id`, locally stored `prompt_text` (empty for permission/form actions), Telegram `message_id`, permission `request_id`/`action`/`resources` (JSON)/`save` (JSON), nullable `form_id`, timestamps, nullable `consumed_at`; `Debug` redacts key, prompt text, and permission resources/save. One-time atomic take checks user/chat/TTL/expected kind; partial unique indexes allow one active permission action per request ID and one active form action per form ID; expiry claims and form invalidation consume actions atomically without touching busy-choice or permission rows unless explicitly targeted. |
 | `pending_forms` | Implemented: durable form context keyed by `form_id`, bound to `session_id`/`chat_id`/`from_id`, storing title, fields JSON, current field index, accumulated answers JSON, status (`active`/`submitting`/`settled`/`cancelled`), timestamps, and latest prompt `message_id`; `Debug` redacts title, fields/descriptions/options, and answers. Terminal/submitting transitions clear content; atomic option/text answer methods validate bindings and option indices, consume the current action, insert the next action, and claim a single submission; Cancel/expiry/event/session invalidation methods return consumed actions/forms for keyboard cleanup. |
 | `queued_prompts` | Implemented: local per-session queue with `chat_id`, `session_id`, `prompt_text`, reserved client `prompt_message_id`, integer `priority` (higher first), `created_at`; index `(session_id, priority DESC, id ASC)`; atomic dequeue deletes the claimed row. `Debug` redacts prompt text. |
-| `outbox` | Outbound Telegram messages, retry state, next attempt time, idempotency metadata. |
+| `outbox` | Implemented schema v7: durable outbound informational Telegram messages (`kind` text/HTML/document, payload/fallback BLOBs, parse mode, optional filename/caption, `purpose` notification/final_answer/run_notice, optional `run_id`, unique optional `dedupe_key`), delivery state (`pending`/`sending`/`done`/`failed`/`superseded`), attempts, `next_attempt_at`/timestamps in Unix ms, optional `sent_message_id`, and static `last_error_kind`. Payload/fallback/filename/caption are cleared on terminal statuses; `Debug` redacts content. Atomic enqueue/dedupe/batch, strict-FIFO claim, retry reschedule, done/failed scrub, startup recovery, HTML plain fallback conversion, document supersede+chunk insertion, and run-state/count queries are implemented. |
 
 Run transitions are defined by the pure state machine in `ghost-link-core::run` and enforced by the
 store on update. The daemon wires commands, prompts, busy callbacks, `/cancel`, SSE
@@ -379,18 +448,18 @@ queued prompt API call fails, the new run is marked `failed`, the user is notifi
 never retried automatically, and remaining queued prompts are left queued without starting a
 runaway chain. `/cancel` clears queued prompts after a successful interrupt request. Callback
 updates advance the offset only after handling; rejected callbacks are silent and acknowledged
-immediately. Startup inbox replay and the outbox are later-phase work: on a `sendMessage` failure
-the inbox row stays `dispatching` until recovery support lands. If Telegram delivery of a final
-answer fails, the run stays active and delivery is retried by the next reconciliation; a crash
-after a final answer is sent but before the run is marked `done` can resend that informational answer
-on reconciliation (outbox/idempotency lands in Phase 4.2). Streaming draft previews are ephemeral
-in-memory state only: they are never stored in SQLite, never logged, and are dropped on terminal
-finalization, cancellation, or restart reconciliation. Final-answer delivery marks the run `done`
-only after every chunk or the document has been accepted by Telegram: an HTML parse/entity rejection
-falls back to plain text for that and subsequent chunks without retrying HTML, and a failed document
-upload falls back to chunked text. Message and document content is sent only to Telegram and is never
-logged or written to SQLite by the output pipeline. Permission request resources/save rules are
-stored in `pending_actions` for the bounded TTL so the confirmation UI and expiry task can act; they
+immediately. Startup inbox replay remains future recovery work; a direct interactive send failure
+leaves the inbox row `dispatching`, while informational replies are durably enqueued in the outbox
+and retried without failing polling. Streaming draft previews are ephemeral in-memory state only:
+they are never stored in SQLite, never logged, and are dropped on terminal finalization,
+cancellation, or restart reconciliation. Final-answer delivery marks the run `done` only after
+every outbox chunk or document row has been accepted by Telegram (outbox retries transient failures
+and respects `retry_after`): an HTML parse/entity rejection converts that and subsequent chunks to
+plain text without retrying HTML, and a permanently rejected document upload is atomically
+superseded by chunked text. Outbox payloads and final-answer content are stored in SQLite only
+while pending/in-flight and are scrubbed on terminal statuses; they are never logged. Permission
+request resources/save rules are stored in `pending_actions` for the bounded TTL so the
+confirmation UI and expiry task can act; they
 are redacted in `Debug`, never logged, and cleared with the action lifecycle. Form title, fields,
 options, and accumulated answers/free text are stored in `pending_forms` for the bounded TTL,
 redacted in `Debug`, never logged, and cleared when the form is submitted, cancelled, expired, or
@@ -468,7 +537,11 @@ auto-resume after a crash; `--service` auto-resume remains unverified. See
 | Crash or timeout during prompt dispatch | Run is not retried automatically; user is asked. |
 | SSE stream disconnect | Reconnect with backoff and jitter; reconcile run state through the API. |
 | OpenCode server restart | Reconnect and reconcile; show real status, never invent completion. |
-| Telegram 429 or network loss | Outbox retries with `retry_after`; responses may duplicate after an ambiguous timeout, actions never do. |
+| Telegram 429 or network loss | Durable outbox respects normalized `retry_after` without early retry; network loss/timeouts/5xx retry with bounded exponential backoff+jitter; rows persist in SQLite while pending. Informational responses may duplicate after an ambiguous timeout or crash after send; actions/approvals are never outboxed or retried. |
+| Outbox permanent failure | Non-retryable 4xx marks the row `failed` and scrubs payload; a final-answer failure marks the run `Failed` and enqueues one terminal notice without replaying the prompt; standalone notifications are logged with static error metadata only. |
+| Outbox restart recovery | Startup worker resets interrupted `sending` rows to `pending` due immediately and resumes pending rows; final answer rows use deterministic dedupe keys and reconciliation skips already-queued final answers. |
+| HTML parse rejection / document upload rejection | 400 HTML parse/entity/tag rejection converts current and remaining final-answer chunks to plain text immediately; permanent document rejection atomically supersedes the document with chunked fallback rows; transient failures retry instead of falling back. |
+| Interactive keyboard/document/callback/draft send failure | Busy/permission/form UI, cleanup edits, callback answers, and drafts stay direct with no automatic outbox retry; fail-closed approval/form semantics and one-time TTL actions remain unchanged. |
 | Laptop sleep or long offline gap | Stale prompts are confirmed with the user; >24h gap is reported. |
 | Unauthorized user or group chat | Silent drop before parsing; no agent action. |
 

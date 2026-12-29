@@ -9,6 +9,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Phase 4.2 durable Telegram delivery outbox (2026-12-30):
+  `ghost-link-tg` exposes `MAX_RETRY_AFTER_SECS = 86_400` and `TelegramError::retry_after()` and
+  parses `parameters.retry_after` only for HTTP/error code 429 as a positive JSON integer clamped
+  to 86,400 seconds; missing, malformed, zero, negative, fractional, non-integer, or non-429
+  values yield `None`. Low-level client methods remain single-attempt, token-safe, and without
+  automatic retry.
+  `ghost-link-store` adds schema v7 via stepwise v6→v7 migration preserving all existing rows and
+  tables: `outbox` stores `id`, positive `chat_id`, `kind` (`text`/`html`/`document`), BLOB
+  `payload`, optional `fallback_payload`, `parse_mode`, `filename`, `caption`, `purpose`
+  (`notification`/`final_answer`/`run_notice`), optional `run_id`, unique optional `dedupe_key`,
+  `status` (`pending`/`sending`/`done`/`failed`/`superseded`), `attempts`, millisecond
+  `next_attempt_at`/timestamps, optional `sent_message_id`, and static `last_error_kind`.
+  Atomic batch enqueue with dedupe, strict global-FIFO single claim, retry reschedule, done/failed
+  transitions, interrupted-`sending` recovery, HTML-to-plain fallback conversion for current and
+  later final-answer chunks, atomic document supersede+chunk insertion, run-state/active-count
+  queries, bounded validation, and redacted manual `Debug` (payload/fallback/filename/caption
+  hidden) are implemented. Terminal rows scrub content columns and `PRAGMA secure_delete=ON`
+  overwrites freed cells; minimal metadata/dedupe keys remain for idempotency. Outbox timestamps
+  use Unix milliseconds and claims are strict global FIFO by ID (one slow chat/item can delay
+  later items; document fallback chunks are newly appended rows).
+  `ghost-linkd` starts one background outbox worker at daemon startup; it wakes on enqueue and the
+  next due time, never holds the store mutex across network awaits, recovers interrupted `sending`
+  rows to due-now pending, and processes rows in order. Replies, notices, and final answers
+  (HTML/plain chunks or Markdown document) are enqueued with survival across restarts; HTTP 429
+  schedules exactly at `retry_after` (never earlier; missing/zero/malformed falls back to bounded
+  exponential backoff+jitter), while transport drops/timeouts/5xx retry with base 1 s, 5 min cap,
+  and jitter in `[base/2, base]`, continuing across a simulated 10-minute outage. Non-retryable
+  4xx mark rows failed with static logging; HTML 400 parse/entity/tag rejection converts current
+  and subsequent final-answer chunks to plain text immediately; transient document failures retry
+  while permanent rejection atomically falls back to chunked delivery. Final-answer rows use
+  deterministic `final:<run_id>:document`/`final:<run_id>:chunk:<index>` dedupe keys and a run
+  becomes `Done` only after every row is delivered; reconciliation skips already-queued final
+  answers and finalizes runs whose rows were delivered before a crash. Queued next prompts start
+  only after terminal final-answer/run-notice delivery and cleanup; permanent final-answer failure
+  marks the run `Failed` and enqueues one deduplicated notice without replaying the prompt.
+  Interactive busy/permission/form keyboards and documents, cleanup edits,
+  `answerCallbackQuery`, and `sendMessageDraft` remain direct and ephemeral (never outboxed or
+  retried; fail-closed and one-time TTL action semantics preserved); informational notices after
+  fail-closed denials may use the outbox. Logs contain IDs/kinds/statuses/attempts/numeric API
+  codes/static error kinds only—never content, tokens, or Telegram error descriptions. Ambiguous
+  timeout/crash after Telegram accepted an informational send may duplicate that message; actions
+  never duplicate, and narrow crash windows remain between terminal transition/cleanup and
+  starting the next queued prompt. Workspace total 416 tests plus 1 doctest (new +23: Telegram
+  client +1, store +6 including v6→v7 migration and outbox unit integration, daemon +16 including
+  worker/dialogue retry, 429 timing, 10-minute backoff, final-answer gating/reconcile/restart,
+  HTML/document fallback, interactive exclusion, redaction/no-content logs). No new crates
+  (`tokio` `sync` feature enabled for the worker wake/shutdown primitives; `deny.toml` unchanged),
+  no real network/secrets/host changes; target host remains `33445d4`/schema v6/units disabled.
 - Phase 4.1 throttled Telegram streaming drafts (2026-12-30): `ghost-link-tg` adds
   `send_message_draft` for Bot API `sendMessageDraft` with validation before network (positive
   private `chat_id`, positive `draft_id`, text <= 4096 UTF-16 code units, empty text allowed),

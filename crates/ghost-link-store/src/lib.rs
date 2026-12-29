@@ -6,8 +6,11 @@
 //! with Telegram message IDs and permission request context (schema v4), and
 //! Phase 3.2 adds durable form state (`pending_forms`) plus form pending
 //! actions (schema v5), Phase 3.4a adds the per-chat selected trusted project
-//! name to `chat_state` (schema v6), all with stepwise in-place migrations that preserve
-//! existing rows. Later phases add the outbox. The store is synchronous and opens database files with
+//! name to `chat_state` (schema v6), and Phase 4.2 adds the durable outbound
+//! Telegram `outbox` (schema v7), all with stepwise in-place migrations that
+//! preserve existing rows. Content in the outbox is stored at rest only while
+//! pending/in-flight and is scrubbed when an item reaches a terminal state.
+//! The store is synchronous and opens database files with
 //! restrictive `0600` permissions on Unix; the daemon creates the parent state
 //! directory with mode `0700`.
 
@@ -24,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// Kind value for pending actions that offer Queue / Interrupt-and-send choice.
 pub const PENDING_ACTION_KIND_BUSY_CHOICE: &str = "busy_choice";
@@ -153,6 +156,46 @@ CREATE INDEX pending_forms_expires_at
 
 const SCHEMA_V6: &str = r"
 ALTER TABLE chat_state ADD COLUMN project_name TEXT NULL;
+";
+
+const SCHEMA_V7: &str = r"
+CREATE TABLE outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('text','html','document')),
+    payload BLOB NULL,
+    fallback_payload BLOB NULL,
+    parse_mode TEXT NULL,
+    filename TEXT NULL,
+    caption TEXT NULL,
+    purpose TEXT NOT NULL CHECK(purpose IN ('notification','final_answer','run_notice')),
+    run_id INTEGER NULL,
+    dedupe_key TEXT NULL UNIQUE,
+    status TEXT NOT NULL CHECK(status IN ('pending','sending','done','failed','superseded')),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+    next_attempt_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    sent_message_id INTEGER NULL,
+    last_error_kind TEXT NULL,
+    CHECK (
+        (status IN ('pending','sending') AND payload IS NOT NULL AND length(payload) > 0)
+        OR (
+            status IN ('done','failed','superseded')
+            AND payload IS NULL
+            AND fallback_payload IS NULL
+            AND parse_mode IS NULL
+            AND filename IS NULL
+            AND caption IS NULL
+        )
+    )
+);
+
+CREATE INDEX outbox_pending_fifo
+    ON outbox(status, id);
+
+CREATE INDEX outbox_run
+    ON outbox(run_id, purpose, status);
 ";
 
 /// Durable SQLite store for GhostLink.
@@ -876,6 +919,392 @@ impl fmt::Debug for QueuedPrompt {
     }
 }
 
+/// Maximum payload size accepted for one outbox item (50 MiB).
+pub const MAX_OUTBOX_PAYLOAD_BYTES: usize = 50 * 1024 * 1024;
+
+/// Delivery format of an outbox item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxKind {
+    /// Plain text sent with `sendMessage` (no `parse_mode`).
+    Text,
+    /// Telegram HTML sent with `sendMessage` and `parse_mode=HTML`.
+    Html,
+    /// Binary/document upload sent with `sendDocument`.
+    Document,
+}
+
+impl OutboxKind {
+    /// SQLite/wire string value for this kind.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Html => "html",
+            Self::Document => "document",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "text" => Ok(Self::Text),
+            "html" => Ok(Self::Html),
+            "document" => Ok(Self::Document),
+            _ => Err(StoreError::InvalidData("unknown outbox kind")),
+        }
+    }
+}
+
+/// Why an outbox item exists; controls run finalization semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxPurpose {
+    /// Standalone informational text/notice (control replies, warnings).
+    Notification,
+    /// Final agent answer for a run; its terminal state finalizes the run.
+    FinalAnswer,
+    /// Terminal run notice (failure/abort) whose delivery gates starting the
+    /// next queued prompt.
+    RunNotice,
+}
+
+impl OutboxPurpose {
+    /// SQLite/wire string value for this purpose.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Notification => "notification",
+            Self::FinalAnswer => "final_answer",
+            Self::RunNotice => "run_notice",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "notification" => Ok(Self::Notification),
+            "final_answer" => Ok(Self::FinalAnswer),
+            "run_notice" => Ok(Self::RunNotice),
+            _ => Err(StoreError::InvalidData("unknown outbox purpose")),
+        }
+    }
+}
+
+/// Lifecycle status of an outbox row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxStatus {
+    /// Waiting to be claimed for delivery at or after `next_attempt_at`.
+    Pending,
+    /// Claimed by the single worker and currently being sent.
+    Sending,
+    /// Accepted by Telegram; payload/fallback content has been scrubbed.
+    Done,
+    /// Permanently failed (non-retryable error or exhausted fallback path).
+    Failed,
+    /// A long document was replaced atomically by chunked fallback rows.
+    Superseded,
+}
+
+impl OutboxStatus {
+    /// SQLite/wire string value for this status.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Sending => "sending",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Superseded => "superseded",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "pending" => Ok(Self::Pending),
+            "sending" => Ok(Self::Sending),
+            "done" => Ok(Self::Done),
+            "failed" => Ok(Self::Failed),
+            "superseded" => Ok(Self::Superseded),
+            _ => Err(StoreError::InvalidData("unknown outbox status")),
+        }
+    }
+
+    /// Returns true for terminal statuses whose payload is scrubbed.
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Failed | Self::Superseded)
+    }
+}
+
+/// A new outbound Telegram message to persist in the durable outbox.
+///
+/// Content bytes, fallback text, captions, and filenames are redacted by the
+/// manual [`fmt::Debug`] implementation. Timestamps are Unix milliseconds.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewOutboxMessage {
+    /// Positive numeric Telegram private-chat identifier.
+    pub chat_id: i64,
+    /// Delivery format.
+    pub kind: OutboxKind,
+    /// Current payload bytes: UTF-8 text/HTML for text kinds, raw bytes for a
+    /// document.
+    pub payload: Vec<u8>,
+    /// Plain-text fallback for an HTML chunk or Markdown fallback for a long
+    /// document.
+    pub fallback_payload: Option<Vec<u8>>,
+    /// Parse mode for HTML (or an explicit document caption mode).
+    pub parse_mode: Option<String>,
+    /// Simple filename required for document items.
+    pub filename: Option<String>,
+    /// Optional document caption.
+    pub caption: Option<String>,
+    /// Outbox purpose.
+    pub purpose: OutboxPurpose,
+    /// Run identifier for `final_answer` and `run_notice` items.
+    pub run_id: Option<i64>,
+    /// Optional unique idempotency key.
+    pub dedupe_key: Option<String>,
+    /// Creation time and initial `next_attempt_at`, Unix milliseconds.
+    pub created_at: i64,
+}
+
+impl NewOutboxMessage {
+    /// Builds a plain text notification item.
+    pub fn text(chat_id: i64, text: impl Into<String>, created_at: i64) -> Self {
+        Self {
+            chat_id,
+            kind: OutboxKind::Text,
+            payload: text.into().into_bytes(),
+            fallback_payload: None,
+            parse_mode: None,
+            filename: None,
+            caption: None,
+            purpose: OutboxPurpose::Notification,
+            run_id: None,
+            dedupe_key: None,
+            created_at,
+        }
+    }
+
+    /// Builds an HTML final-answer chunk with its plain-text fallback.
+    pub fn html(
+        chat_id: i64,
+        html: impl Into<String>,
+        fallback_plain: impl Into<String>,
+        created_at: i64,
+    ) -> Self {
+        Self {
+            chat_id,
+            kind: OutboxKind::Html,
+            payload: html.into().into_bytes(),
+            fallback_payload: Some(fallback_plain.into().into_bytes()),
+            parse_mode: Some("HTML".to_owned()),
+            filename: None,
+            caption: None,
+            purpose: OutboxPurpose::Notification,
+            run_id: None,
+            dedupe_key: None,
+            created_at,
+        }
+    }
+
+    /// Builds a document item, optionally with a plain-text fallback.
+    pub fn document(
+        chat_id: i64,
+        filename: impl Into<String>,
+        bytes: Vec<u8>,
+        caption: Option<&str>,
+        fallback_plain: Option<&str>,
+        created_at: i64,
+    ) -> Self {
+        Self {
+            chat_id,
+            kind: OutboxKind::Document,
+            payload: bytes,
+            fallback_payload: fallback_plain.map(|text| text.as_bytes().to_vec()),
+            parse_mode: None,
+            filename: Some(filename.into()),
+            caption: caption.map(str::to_owned),
+            purpose: OutboxPurpose::Notification,
+            run_id: None,
+            dedupe_key: None,
+            created_at,
+        }
+    }
+
+    /// Sets a unique idempotency key.
+    pub fn with_dedupe_key(mut self, key: impl Into<String>) -> Self {
+        self.dedupe_key = Some(key.into());
+        self
+    }
+
+    /// Marks this item as a run's final answer with a run ID and dedupe key.
+    pub fn as_final_answer(mut self, run_id: i64, dedupe_key: impl Into<String>) -> Self {
+        self.purpose = OutboxPurpose::FinalAnswer;
+        self.run_id = Some(run_id);
+        self.dedupe_key = Some(dedupe_key.into());
+        self
+    }
+
+    /// Marks this item as a terminal run notice with a run ID and dedupe key.
+    pub fn as_run_notice(mut self, run_id: i64, dedupe_key: impl Into<String>) -> Self {
+        self.purpose = OutboxPurpose::RunNotice;
+        self.run_id = Some(run_id);
+        self.dedupe_key = Some(dedupe_key.into());
+        self
+    }
+}
+
+impl fmt::Debug for NewOutboxMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewOutboxMessage")
+            .field("chat_id", &self.chat_id)
+            .field("kind", &self.kind)
+            .field("payload", &"[REDACTED]")
+            .field(
+                "fallback_payload",
+                &self.fallback_payload.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("parse_mode", &self.parse_mode)
+            .field("filename", &self.filename.as_ref().map(|_| "[REDACTED]"))
+            .field("caption", &self.caption.as_ref().map(|_| "[REDACTED]"))
+            .field("purpose", &self.purpose)
+            .field("run_id", &self.run_id)
+            .field("dedupe_key", &self.dedupe_key)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
+/// A durable outbox row as stored in SQLite.
+///
+/// Payload/fallback/caption/filename fields are redacted by the manual
+/// [`fmt::Debug`] implementation. Terminal rows have their payloads cleared in
+/// SQLite and expose `None` while retaining minimal metadata for dedupe and
+/// diagnostics.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OutboxItem {
+    /// Auto-incrementing outbox row identifier; also defines global FIFO order.
+    pub id: i64,
+    /// Numeric Telegram private-chat identifier.
+    pub chat_id: i64,
+    /// Delivery format.
+    pub kind: OutboxKind,
+    /// Current payload bytes (present only while pending/sending).
+    pub payload: Option<Vec<u8>>,
+    /// Fallback payload bytes (present only while pending/sending).
+    pub fallback_payload: Option<Vec<u8>>,
+    /// Parse mode for HTML/documents.
+    pub parse_mode: Option<String>,
+    /// Document filename.
+    pub filename: Option<String>,
+    /// Document caption.
+    pub caption: Option<String>,
+    /// Outbox purpose.
+    pub purpose: OutboxPurpose,
+    /// Run identifier for final answers/run notices.
+    pub run_id: Option<i64>,
+    /// Unique idempotency key, retained after terminal states.
+    pub dedupe_key: Option<String>,
+    /// Current lifecycle status.
+    pub status: OutboxStatus,
+    /// Number of delivery attempts claimed so far.
+    pub attempts: u32,
+    /// Earliest next attempt time, Unix milliseconds.
+    pub next_attempt_at: i64,
+    /// Creation time, Unix milliseconds.
+    pub created_at: i64,
+    /// Last update time, Unix milliseconds.
+    pub updated_at: i64,
+    /// Telegram message ID when known (optional).
+    pub sent_message_id: Option<i64>,
+    /// Static error/fallback marker from the last failed or retried attempt.
+    pub last_error_kind: Option<String>,
+}
+
+impl fmt::Debug for OutboxItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OutboxItem")
+            .field("id", &self.id)
+            .field("chat_id", &self.chat_id)
+            .field("kind", &self.kind)
+            .field("payload", &self.payload.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "fallback_payload",
+                &self.fallback_payload.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("parse_mode", &self.parse_mode)
+            .field("filename", &self.filename.as_ref().map(|_| "[REDACTED]"))
+            .field("caption", &self.caption.as_ref().map(|_| "[REDACTED]"))
+            .field("purpose", &self.purpose)
+            .field("run_id", &self.run_id)
+            .field("dedupe_key", &self.dedupe_key)
+            .field("status", &self.status)
+            .field("attempts", &self.attempts)
+            .field("next_attempt_at", &self.next_attempt_at)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .field("sent_message_id", &self.sent_message_id)
+            .field("last_error_kind", &self.last_error_kind)
+            .finish()
+    }
+}
+
+/// Result of enqueueing one outbox item with optional dedupe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxEnqueue {
+    /// Stored item (the existing item when deduplicated).
+    pub item: OutboxItem,
+    /// Whether a new row was inserted.
+    pub inserted: bool,
+}
+
+/// Per-status outbox row counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OutboxCounts {
+    /// Pending rows.
+    pub pending: usize,
+    /// In-flight sending rows.
+    pub sending: usize,
+    /// Delivered rows.
+    pub done: usize,
+    /// Permanently failed rows.
+    pub failed: usize,
+    /// Rows superseded by chunked fallback.
+    pub superseded: usize,
+}
+
+impl OutboxCounts {
+    /// Total number of outbox rows across all statuses.
+    pub const fn total(self) -> usize {
+        self.pending + self.sending + self.done + self.failed + self.superseded
+    }
+}
+
+/// Aggregate state of a run's `final_answer` outbox rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OutboxRunState {
+    /// Pending final-answer rows.
+    pub pending: usize,
+    /// Sending final-answer rows.
+    pub sending: usize,
+    /// Delivered final-answer rows.
+    pub done: usize,
+    /// Permanently failed final-answer rows.
+    pub failed: usize,
+    /// Superseded final-answer rows (replaced by fallback chunks).
+    pub superseded: usize,
+}
+
+impl OutboxRunState {
+    /// Returns true when no final-answer rows exist for the run.
+    pub const fn is_empty(self) -> bool {
+        self.pending == 0
+            && self.sending == 0
+            && self.done == 0
+            && self.failed == 0
+            && self.superseded == 0
+    }
+
+    /// Returns true while any final-answer row is pending or in flight.
+    pub const fn has_active(self) -> bool {
+        self.pending > 0 || self.sending > 0
+    }
+}
+
 impl Store {
     /// Opens or creates a file-backed SQLite database.
     ///
@@ -919,6 +1348,11 @@ impl Store {
         self.conn
             .pragma_update(None, "foreign_keys", "ON")
             .map_err(StoreError::Initialize)?;
+        // Overwrite freed payload cells when outbox rows are scrubbed so
+        // terminal content is not left behind in free SQLite pages.
+        self.conn
+            .pragma_update(None, "secure_delete", "ON")
+            .map_err(StoreError::Initialize)?;
 
         let version: i64 = self
             .conn
@@ -961,6 +1395,11 @@ impl Store {
             if version < 6 {
                 transaction
                     .execute_batch(SCHEMA_V6)
+                    .map_err(StoreError::Initialize)?;
+            }
+            if version < 7 {
+                transaction
+                    .execute_batch(SCHEMA_V7)
                     .map_err(StoreError::Initialize)?;
             }
             transaction
@@ -3189,6 +3628,518 @@ impl Store {
         }
         Ok(prompts)
     }
+
+    /// Persists one outbound message, returning the existing row when its
+    /// `dedupe_key` already exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for invalid message fields or
+    /// [`StoreError::Write`]/[`StoreError::Read`] on database failure.
+    pub fn enqueue_outbox(&self, message: &NewOutboxMessage) -> Result<OutboxEnqueue, StoreError> {
+        validate_outbox_message(message)?;
+        insert_outbox_in_conn(&self.conn, message)
+    }
+
+    /// Atomically enqueues multiple outbound messages in order, deduplicating
+    /// any existing `dedupe_key` values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] when any message is invalid, or a
+    /// database error if the transaction fails (no rows are inserted).
+    pub fn enqueue_outbox_batch(
+        &self,
+        messages: &[NewOutboxMessage],
+    ) -> Result<Vec<OutboxEnqueue>, StoreError> {
+        for message in messages {
+            validate_outbox_message(message)?;
+        }
+        if messages.is_empty() {
+            return Ok(Vec::new());
+        }
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let mut results = Vec::with_capacity(messages.len());
+        for message in messages {
+            results.push(insert_outbox_in_conn(&transaction, message)?);
+        }
+        transaction.commit().map_err(StoreError::Write)?;
+        Ok(results)
+    }
+
+    /// Atomically claims the earliest pending outbox item if it is due.
+    ///
+    /// Ordering is strict global FIFO by ascending `id`: a later item is never
+    /// claimed while an earlier pending item exists, even if that earlier item
+    /// is waiting for a retry time. While any row is already `sending`, this
+    /// returns `None` so a single worker cannot overlap sends.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error if the transaction or row conversion fails.
+    pub fn claim_next_outbox_due(&self, now_ms: i64) -> Result<Option<OutboxItem>, StoreError> {
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let sending: Option<i64> = transaction
+            .query_row(
+                "SELECT id FROM outbox WHERE status = 'sending' LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::Read)?;
+        if sending.is_some() {
+            return Ok(None);
+        }
+        let raw = transaction
+            .query_row(
+                "SELECT id, chat_id, kind, payload, fallback_payload, parse_mode,
+                        filename, caption, purpose, run_id, dedupe_key, status,
+                        attempts, next_attempt_at, created_at, updated_at,
+                        sent_message_id, last_error_kind
+                 FROM outbox
+                 WHERE status = 'pending'
+                 ORDER BY id ASC
+                 LIMIT 1",
+                [],
+                RawOutboxRow::from_row,
+            )
+            .optional()
+            .map_err(StoreError::Read)?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let item = raw.into_item()?;
+        if item.next_attempt_at > now_ms {
+            return Ok(None);
+        }
+        let changed = transaction
+            .execute(
+                "UPDATE outbox
+                 SET status = 'sending', attempts = attempts + 1, updated_at = ?2
+                 WHERE id = ?1 AND status = 'pending'",
+                params![item.id, now_ms],
+            )
+            .map_err(StoreError::Write)?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        let claimed = load_outbox_item(&transaction, item.id)?
+            .ok_or(StoreError::InvalidData("claimed outbox item disappeared"))?;
+        transaction.commit().map_err(StoreError::Write)?;
+        Ok(Some(claimed))
+    }
+
+    /// Returns the earliest pending item's `next_attempt_at` when no item is
+    /// currently sending.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Read`] if the query fails.
+    pub fn next_pending_outbox_due_at(&self) -> Result<Option<i64>, StoreError> {
+        let sending: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM outbox WHERE status = 'sending' LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::Read)?;
+        if sending.is_some() {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT next_attempt_at
+                 FROM outbox
+                 WHERE status = 'pending'
+                 ORDER BY id ASC
+                 LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::Read)
+    }
+
+    /// Recovers interrupted sends at startup by returning `sending` rows to
+    /// `pending`, due immediately (`next_attempt_at = now_ms`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Write`] if the update fails.
+    pub fn reset_sending_outbox(&self, now_ms: i64) -> Result<usize, StoreError> {
+        self.conn
+            .execute(
+                "UPDATE outbox
+                 SET status = 'pending',
+                     next_attempt_at = ?1,
+                     updated_at = ?1,
+                     last_error_kind = 'interrupted'
+                 WHERE status = 'sending'",
+                [now_ms],
+            )
+            .map_err(StoreError::Write)
+    }
+
+    /// Reschedules a `sending` row for a later retry without clearing content.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for an invalid static error kind or
+    /// [`StoreError::Write`] on database failure.
+    pub fn reschedule_outbox_retry(
+        &self,
+        id: i64,
+        next_attempt_at: i64,
+        now_ms: i64,
+        error_kind: &str,
+    ) -> Result<bool, StoreError> {
+        validate_error_kind(error_kind)?;
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE outbox
+                 SET status = 'pending',
+                     next_attempt_at = ?2,
+                     updated_at = ?3,
+                     last_error_kind = ?4
+                 WHERE id = ?1 AND status = 'sending'",
+                params![id, next_attempt_at, now_ms, error_kind],
+            )
+            .map_err(StoreError::Write)?;
+        Ok(changed == 1)
+    }
+
+    /// Marks a `sending` row delivered and scrubs its payload/fallback/caption
+    /// while retaining minimal metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a non-positive message ID or
+    /// [`StoreError::Write`] on database failure.
+    pub fn mark_outbox_done(
+        &self,
+        id: i64,
+        sent_message_id: Option<i64>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        if sent_message_id.is_some_and(|message_id| message_id <= 0) {
+            return Err(StoreError::InvalidInput("sent message ID must be positive"));
+        }
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE outbox
+                 SET status = 'done',
+                     sent_message_id = ?2,
+                     updated_at = ?3,
+                     payload = NULL,
+                     fallback_payload = NULL,
+                     parse_mode = NULL,
+                     filename = NULL,
+                     caption = NULL
+                 WHERE id = ?1 AND status = 'sending'",
+                params![id, sent_message_id, now_ms],
+            )
+            .map_err(StoreError::Write)?;
+        Ok(changed == 1)
+    }
+
+    /// Marks a `sending` row permanently failed and scrubs content.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for an invalid static error kind or
+    /// [`StoreError::Write`] on database failure.
+    pub fn mark_outbox_failed(
+        &self,
+        id: i64,
+        error_kind: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        validate_error_kind(error_kind)?;
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE outbox
+                 SET status = 'failed',
+                     updated_at = ?2,
+                     last_error_kind = ?3,
+                     payload = NULL,
+                     fallback_payload = NULL,
+                     parse_mode = NULL,
+                     filename = NULL,
+                     caption = NULL
+                 WHERE id = ?1 AND status = 'sending'",
+                params![id, now_ms, error_kind],
+            )
+            .map_err(StoreError::Write)?;
+        Ok(changed == 1)
+    }
+
+    /// Replaces a `sending` HTML row with its plain fallback and converts any
+    /// later pending HTML rows for the same final-answer run to plain text.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error if the transaction fails.
+    pub fn fallback_outbox_html_to_plain(&self, id: i64, now_ms: i64) -> Result<bool, StoreError> {
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let raw = transaction
+            .query_row(
+                "SELECT id, chat_id, kind, payload, fallback_payload, parse_mode,
+                        filename, caption, purpose, run_id, dedupe_key, status,
+                        attempts, next_attempt_at, created_at, updated_at,
+                        sent_message_id, last_error_kind
+                 FROM outbox
+                 WHERE id = ?1 AND status = 'sending' AND kind = 'html'",
+                [id],
+                RawOutboxRow::from_row,
+            )
+            .optional()
+            .map_err(StoreError::Read)?;
+        let Some(raw) = raw else {
+            return Ok(false);
+        };
+        let item = raw.into_item()?;
+        if item.fallback_payload.is_none() {
+            return Ok(false);
+        }
+        let changed = transaction
+            .execute(
+                "UPDATE outbox
+                 SET kind = 'text',
+                     payload = fallback_payload,
+                     fallback_payload = NULL,
+                     parse_mode = NULL,
+                     status = 'pending',
+                     next_attempt_at = ?2,
+                     updated_at = ?2,
+                     last_error_kind = 'html_parse_rejected'
+                 WHERE id = ?1 AND status = 'sending' AND kind = 'html'",
+                params![id, now_ms],
+            )
+            .map_err(StoreError::Write)?;
+        if changed != 1 {
+            return Ok(false);
+        }
+        if item.purpose == OutboxPurpose::FinalAnswer
+            && let Some(run_id) = item.run_id
+        {
+            transaction
+                .execute(
+                    "UPDATE outbox
+                     SET kind = 'text',
+                         payload = fallback_payload,
+                         fallback_payload = NULL,
+                         parse_mode = NULL,
+                         updated_at = ?2,
+                         last_error_kind = 'html_plain_fallback'
+                     WHERE run_id = ?1
+                       AND purpose = 'final_answer'
+                       AND id > ?3
+                       AND status = 'pending'
+                       AND kind = 'html'
+                       AND fallback_payload IS NOT NULL",
+                    params![run_id, now_ms, item.id],
+                )
+                .map_err(StoreError::Write)?;
+        }
+        transaction.commit().map_err(StoreError::Write)?;
+        Ok(true)
+    }
+
+    /// Atomically marks a `sending` document row superseded and inserts its
+    /// chunked fallback rows.
+    ///
+    /// Returns `Ok(None)` when the row is not a `sending` document.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] when fallback rows are invalid or
+    /// [`StoreError`] if the transaction fails.
+    pub fn supersede_outbox_document(
+        &self,
+        id: i64,
+        chunks: &[NewOutboxMessage],
+        now_ms: i64,
+    ) -> Result<Option<Vec<OutboxEnqueue>>, StoreError> {
+        if chunks.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "document fallback requires at least one chunk",
+            ));
+        }
+        for chunk in chunks {
+            validate_outbox_message(chunk)?;
+        }
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let changed = transaction
+            .execute(
+                "UPDATE outbox
+                 SET status = 'superseded',
+                     updated_at = ?2,
+                     last_error_kind = 'document_fallback',
+                     payload = NULL,
+                     fallback_payload = NULL,
+                     parse_mode = NULL,
+                     filename = NULL,
+                     caption = NULL
+                 WHERE id = ?1 AND status = 'sending' AND kind = 'document'",
+                params![id, now_ms],
+            )
+            .map_err(StoreError::Write)?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        let mut results = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            results.push(insert_outbox_in_conn(&transaction, chunk)?);
+        }
+        transaction.commit().map_err(StoreError::Write)?;
+        Ok(Some(results))
+    }
+
+    /// Returns one outbox row by ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the query or row conversion fails.
+    pub fn get_outbox_item(&self, id: i64) -> Result<Option<OutboxItem>, StoreError> {
+        load_outbox_item(&self.conn, id)
+    }
+
+    /// Lists all outbox rows in ascending ID order.
+    ///
+    /// Intended for tests and diagnostics; payloads are present only for
+    /// pending/sending rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the query or row conversion fails.
+    pub fn list_outbox(&self) -> Result<Vec<OutboxItem>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT id, chat_id, kind, payload, fallback_payload, parse_mode,
+                        filename, caption, purpose, run_id, dedupe_key, status,
+                        attempts, next_attempt_at, created_at, updated_at,
+                        sent_message_id, last_error_kind
+                 FROM outbox
+                 ORDER BY id ASC",
+            )
+            .map_err(StoreError::Read)?;
+        let mut rows = statement.query([]).map_err(StoreError::Read)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next().map_err(StoreError::Read)? {
+            items.push(
+                RawOutboxRow::from_row(row)
+                    .map_err(StoreError::Read)?
+                    .into_item()?,
+            );
+        }
+        Ok(items)
+    }
+
+    /// Returns per-status counts across the whole outbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the aggregate query fails.
+    pub fn outbox_counts(&self) -> Result<OutboxCounts, StoreError> {
+        let mut counts = OutboxCounts::default();
+        let mut statement = self
+            .conn
+            .prepare("SELECT status, COUNT(*) FROM outbox GROUP BY status")
+            .map_err(StoreError::Read)?;
+        let mut rows = statement.query([]).map_err(StoreError::Read)?;
+        while let Some(row) = rows.next().map_err(StoreError::Read)? {
+            let status: String = row.get(0).map_err(StoreError::Read)?;
+            let count: i64 = row.get(1).map_err(StoreError::Read)?;
+            let count = usize::try_from(count)
+                .map_err(|_| StoreError::InvalidData("negative outbox count"))?;
+            match OutboxStatus::parse(&status)? {
+                OutboxStatus::Pending => counts.pending = count,
+                OutboxStatus::Sending => counts.sending = count,
+                OutboxStatus::Done => counts.done = count,
+                OutboxStatus::Failed => counts.failed = count,
+                OutboxStatus::Superseded => counts.superseded = count,
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Aggregates final-answer outbox rows for a run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the query or count conversion fails.
+    pub fn outbox_run_state(&self, run_id: i64) -> Result<OutboxRunState, StoreError> {
+        let (pending, sending, done, failed, superseded): (i64, i64, i64, i64, i64) = self
+            .conn
+            .query_row(
+                "SELECT
+                     COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN status = 'sending' THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN status = 'superseded' THEN 1 ELSE 0 END), 0)
+                 FROM outbox
+                 WHERE run_id = ?1 AND purpose = 'final_answer'",
+                [run_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .map_err(StoreError::Read)?;
+        let convert = |value: i64| {
+            usize::try_from(value).map_err(|_| StoreError::InvalidData("negative outbox count"))
+        };
+        Ok(OutboxRunState {
+            pending: convert(pending)?,
+            sending: convert(sending)?,
+            done: convert(done)?,
+            failed: convert(failed)?,
+            superseded: convert(superseded)?,
+        })
+    }
+
+    /// Counts all pending/sending outbox rows associated with a run (final
+    /// answers and terminal run notices).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the query or count conversion fails.
+    pub fn active_outbox_count_for_run(&self, run_id: i64) -> Result<usize, StoreError> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM outbox
+                 WHERE run_id = ?1 AND status IN ('pending', 'sending')",
+                [run_id],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::Read)?;
+        usize::try_from(count).map_err(|_| StoreError::InvalidData("negative outbox count"))
+    }
 }
 
 struct RawInboxRow {
@@ -3741,6 +4692,371 @@ impl RawQueuedPromptRow {
             created_at: self.created_at,
         })
     }
+}
+
+const SELECT_OUTBOX_COLUMNS: &str =
+    "SELECT id, chat_id, kind, payload, fallback_payload, parse_mode,
+            filename, caption, purpose, run_id, dedupe_key, status,
+            attempts, next_attempt_at, created_at, updated_at,
+            sent_message_id, last_error_kind
+     FROM outbox";
+
+fn load_outbox_item(
+    conn: &rusqlite::Connection,
+    id: i64,
+) -> Result<Option<OutboxItem>, StoreError> {
+    let sql = format!("{SELECT_OUTBOX_COLUMNS} WHERE id = ?1");
+    let raw = conn
+        .query_row(&sql, [id], RawOutboxRow::from_row)
+        .optional()
+        .map_err(StoreError::Read)?;
+    raw.map(RawOutboxRow::into_item).transpose()
+}
+
+fn load_outbox_by_dedupe(
+    conn: &rusqlite::Connection,
+    dedupe_key: &str,
+) -> Result<Option<OutboxItem>, StoreError> {
+    let sql = format!("{SELECT_OUTBOX_COLUMNS} WHERE dedupe_key = ?1");
+    let raw = conn
+        .query_row(&sql, [dedupe_key], RawOutboxRow::from_row)
+        .optional()
+        .map_err(StoreError::Read)?;
+    raw.map(RawOutboxRow::into_item).transpose()
+}
+
+fn insert_outbox_in_conn(
+    conn: &rusqlite::Connection,
+    message: &NewOutboxMessage,
+) -> Result<OutboxEnqueue, StoreError> {
+    let fallback_payload = message.fallback_payload.as_deref();
+    let inserted = if message.dedupe_key.is_some() {
+        conn.execute(
+            "INSERT OR IGNORE INTO outbox (
+                 chat_id, kind, payload, fallback_payload, parse_mode, filename,
+                 caption, purpose, run_id, dedupe_key, status, attempts,
+                 next_attempt_at, created_at, updated_at, sent_message_id,
+                 last_error_kind
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                       'pending', 0, ?11, ?11, ?11, NULL, NULL)",
+            params![
+                message.chat_id,
+                message.kind.as_str(),
+                message.payload.as_slice(),
+                fallback_payload,
+                message.parse_mode.as_deref(),
+                message.filename.as_deref(),
+                message.caption.as_deref(),
+                message.purpose.as_str(),
+                message.run_id,
+                message.dedupe_key.as_deref(),
+                message.created_at,
+            ],
+        )
+        .map_err(StoreError::Write)?
+    } else {
+        conn.execute(
+            "INSERT INTO outbox (
+                 chat_id, kind, payload, fallback_payload, parse_mode, filename,
+                 caption, purpose, run_id, dedupe_key, status, attempts,
+                 next_attempt_at, created_at, updated_at, sent_message_id,
+                 last_error_kind
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL,
+                       'pending', 0, ?10, ?10, ?10, NULL, NULL)",
+            params![
+                message.chat_id,
+                message.kind.as_str(),
+                message.payload.as_slice(),
+                fallback_payload,
+                message.parse_mode.as_deref(),
+                message.filename.as_deref(),
+                message.caption.as_deref(),
+                message.purpose.as_str(),
+                message.run_id,
+                message.created_at,
+            ],
+        )
+        .map_err(StoreError::Write)?
+    };
+
+    if inserted == 1 {
+        let item = load_outbox_item(conn, conn.last_insert_rowid())?
+            .ok_or(StoreError::InvalidData("inserted outbox item disappeared"))?;
+        return Ok(OutboxEnqueue {
+            item,
+            inserted: true,
+        });
+    }
+
+    if let Some(dedupe_key) = message.dedupe_key.as_deref()
+        && let Some(item) = load_outbox_by_dedupe(conn, dedupe_key)?
+    {
+        return Ok(OutboxEnqueue {
+            item,
+            inserted: false,
+        });
+    }
+    Err(StoreError::Write(rusqlite::Error::QueryReturnedNoRows))
+}
+
+struct RawOutboxRow {
+    id: i64,
+    chat_id: i64,
+    kind: String,
+    payload: Option<Vec<u8>>,
+    fallback_payload: Option<Vec<u8>>,
+    parse_mode: Option<String>,
+    filename: Option<String>,
+    caption: Option<String>,
+    purpose: String,
+    run_id: Option<i64>,
+    dedupe_key: Option<String>,
+    status: String,
+    attempts: i64,
+    next_attempt_at: i64,
+    created_at: i64,
+    updated_at: i64,
+    sent_message_id: Option<i64>,
+    last_error_kind: Option<String>,
+}
+
+impl RawOutboxRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            chat_id: row.get(1)?,
+            kind: row.get(2)?,
+            payload: row.get(3)?,
+            fallback_payload: row.get(4)?,
+            parse_mode: row.get(5)?,
+            filename: row.get(6)?,
+            caption: row.get(7)?,
+            purpose: row.get(8)?,
+            run_id: row.get(9)?,
+            dedupe_key: row.get(10)?,
+            status: row.get(11)?,
+            attempts: row.get(12)?,
+            next_attempt_at: row.get(13)?,
+            created_at: row.get(14)?,
+            updated_at: row.get(15)?,
+            sent_message_id: row.get(16)?,
+            last_error_kind: row.get(17)?,
+        })
+    }
+
+    fn into_item(self) -> Result<OutboxItem, StoreError> {
+        let kind = OutboxKind::parse(&self.kind)?;
+        let purpose = OutboxPurpose::parse(&self.purpose)?;
+        let status = OutboxStatus::parse(&self.status)?;
+        let attempts = u32::try_from(self.attempts)
+            .map_err(|_| StoreError::InvalidData("invalid outbox attempts"))?;
+        if self.chat_id <= 0 {
+            return Err(StoreError::InvalidData("non-positive outbox chat ID"));
+        }
+        if status.is_terminal() {
+            if self.payload.is_some() || self.fallback_payload.is_some() {
+                return Err(StoreError::InvalidData(
+                    "terminal outbox item still has content",
+                ));
+            }
+        } else if self.payload.as_ref().is_none_or(Vec::is_empty) {
+            return Err(StoreError::InvalidData(
+                "pending outbox item has no payload",
+            ));
+        }
+        Ok(OutboxItem {
+            id: self.id,
+            chat_id: self.chat_id,
+            kind,
+            payload: self.payload,
+            fallback_payload: self.fallback_payload,
+            parse_mode: self.parse_mode,
+            filename: self.filename,
+            caption: self.caption,
+            purpose,
+            run_id: self.run_id,
+            dedupe_key: self.dedupe_key,
+            status,
+            attempts,
+            next_attempt_at: self.next_attempt_at,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            sent_message_id: self.sent_message_id,
+            last_error_kind: self.last_error_kind,
+        })
+    }
+}
+
+fn validate_outbox_message(message: &NewOutboxMessage) -> Result<(), StoreError> {
+    if message.chat_id <= 0 {
+        return Err(StoreError::InvalidInput("outbox chat ID must be positive"));
+    }
+    if message.created_at < 0 {
+        return Err(StoreError::InvalidInput(
+            "outbox timestamp must not be negative",
+        ));
+    }
+    if message.payload.is_empty() {
+        return Err(StoreError::InvalidInput("outbox payload must not be empty"));
+    }
+    if message.payload.len() > MAX_OUTBOX_PAYLOAD_BYTES {
+        return Err(StoreError::InvalidInput("outbox payload is too large"));
+    }
+    if let Some(fallback) = &message.fallback_payload {
+        if fallback.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "outbox fallback payload must not be empty",
+            ));
+        }
+        if fallback.len() > MAX_OUTBOX_PAYLOAD_BYTES {
+            return Err(StoreError::InvalidInput(
+                "outbox fallback payload is too large",
+            ));
+        }
+    }
+
+    match message.kind {
+        OutboxKind::Text => {
+            if message.parse_mode.is_some()
+                || message.filename.is_some()
+                || message.caption.is_some()
+                || message.fallback_payload.is_some()
+            {
+                return Err(StoreError::InvalidInput(
+                    "text outbox item has incompatible metadata",
+                ));
+            }
+            std::str::from_utf8(&message.payload)
+                .map_err(|_| StoreError::InvalidInput("text outbox payload is not UTF-8"))?;
+        }
+        OutboxKind::Html => {
+            if message.filename.is_some() || message.caption.is_some() {
+                return Err(StoreError::InvalidInput(
+                    "HTML outbox item has incompatible metadata",
+                ));
+            }
+            validate_outbox_parse_mode(message.parse_mode.as_deref(), true)?;
+            std::str::from_utf8(&message.payload)
+                .map_err(|_| StoreError::InvalidInput("HTML outbox payload is not UTF-8"))?;
+            let fallback = message
+                .fallback_payload
+                .as_ref()
+                .ok_or(StoreError::InvalidInput(
+                    "HTML outbox item requires a plain fallback",
+                ))?;
+            std::str::from_utf8(fallback).map_err(|_| {
+                StoreError::InvalidInput("HTML outbox fallback payload is not UTF-8")
+            })?;
+        }
+        OutboxKind::Document => {
+            validate_outbox_parse_mode(message.parse_mode.as_deref(), false)?;
+            let filename = message.filename.as_deref().ok_or(StoreError::InvalidInput(
+                "document outbox item requires a filename",
+            ))?;
+            validate_outbox_filename(filename)?;
+            if message
+                .caption
+                .as_deref()
+                .is_some_and(|caption| caption.chars().count() > 1024)
+            {
+                return Err(StoreError::InvalidInput(
+                    "document outbox caption is too long",
+                ));
+            }
+            if let Some(fallback) = &message.fallback_payload {
+                std::str::from_utf8(fallback).map_err(|_| {
+                    StoreError::InvalidInput("document fallback payload is not UTF-8")
+                })?;
+            }
+        }
+    }
+
+    if let Some(dedupe_key) = message.dedupe_key.as_deref()
+        && (dedupe_key.is_empty()
+            || dedupe_key.len() > 256
+            || dedupe_key
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control()))
+    {
+        return Err(StoreError::InvalidInput(
+            "outbox dedupe key must be a bounded non-whitespace token",
+        ));
+    }
+
+    match message.purpose {
+        OutboxPurpose::Notification => {
+            if message.run_id.is_some() {
+                return Err(StoreError::InvalidInput(
+                    "notification outbox item must not reference a run",
+                ));
+            }
+        }
+        OutboxPurpose::FinalAnswer => {
+            if !message.run_id.is_some_and(|run_id| run_id > 0) {
+                return Err(StoreError::InvalidInput(
+                    "final answer outbox item requires a positive run ID",
+                ));
+            }
+            if message.dedupe_key.is_none() {
+                return Err(StoreError::InvalidInput(
+                    "final answer outbox item requires a dedupe key",
+                ));
+            }
+        }
+        OutboxPurpose::RunNotice => {
+            if !message.run_id.is_some_and(|run_id| run_id > 0) {
+                return Err(StoreError::InvalidInput(
+                    "run notice outbox item requires a positive run ID",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_outbox_parse_mode(parse_mode: Option<&str>, required: bool) -> Result<(), StoreError> {
+    let Some(parse_mode) = parse_mode else {
+        if required {
+            return Err(StoreError::InvalidInput(
+                "HTML outbox item requires parse_mode",
+            ));
+        }
+        return Ok(());
+    };
+    if parse_mode.trim().is_empty()
+        || parse_mode.len() > 32
+        || parse_mode.chars().any(char::is_control)
+    {
+        return Err(StoreError::InvalidInput("invalid outbox parse mode"));
+    }
+    Ok(())
+}
+
+fn validate_outbox_filename(filename: &str) -> Result<(), StoreError> {
+    if filename.trim().is_empty()
+        || filename.len() > 255
+        || filename.trim() != filename
+        || filename == "."
+        || filename == ".."
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.chars().any(char::is_control)
+    {
+        return Err(StoreError::InvalidInput("invalid outbox document filename"));
+    }
+    Ok(())
+}
+
+fn validate_error_kind(error_kind: &str) -> Result<(), StoreError> {
+    if error_kind.is_empty()
+        || error_kind.len() > 64
+        || !error_kind.chars().all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_'
+        })
+    {
+        return Err(StoreError::InvalidInput("invalid outbox error kind"));
+    }
+    Ok(())
 }
 
 fn validate_project_name(project_name: &str) -> Result<(), StoreError> {

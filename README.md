@@ -23,9 +23,9 @@
 > [!NOTE]
 > **Pre-alpha.** Repository governance, security baseline, documentation, CI, fail-fast
 > configuration, redacted logging, sandbox templates with bubblewrap dev-sandbox checks, a
-> long-polling Telegram runtime with SQLite schema v6 persistence (inbox, chat state including the
-> selected trusted project, runs, pending actions, pending forms, queued prompts) and a
-> single-instance lock, a pure run state machine, and a thin OpenCode HTTP/SSE adapter are in
+> long-polling Telegram runtime with SQLite schema v7 persistence (inbox, chat state including the
+> selected trusted project, runs, pending actions, pending forms, queued prompts, durable outbox)
+> and a single-instance lock, a pure run state machine, and a thin OpenCode HTTP/SSE adapter are in
 > place. The daemon connects to OpenCode for `/projects`, `/project <name>`, `/new`, `/sessions`,
 > `/resume <session-id>`, `/models`, `/model <provider/model>`, plain-text prompts, `/status`, and
 > `/cancel` (`/stop`), with busy-session Queue / Interrupt-and-send inline buttons, one-time TTL
@@ -41,10 +41,14 @@
 > and `/resume`, and richer `/status` with project/session/pending counts), and **model selection**
 > (`/models` lists enabled chat models for the current trusted project, `/model <provider/model>`
 > sets the model for the verified current session, and `/status` shows the session model with an
-> optional variant), and **ephemeral streaming drafts** (throttled `sendMessageDraft` previews of
+> optional variant), **ephemeral streaming drafts** (throttled `sendMessageDraft` previews of
 > active-run assistant text with a short sanitized tool status line, private chats only, capped at
-> Telegram's UTF-16 limit and aborted before the final answer; final answers remain normal
-> `sendMessage`/document deliveries; native draft Stop remains pending) — all mock-tested. Gate G1
+> Telegram's UTF-16 limit and aborted before the final answer; native draft Stop remains pending),
+> and the **durable Telegram outbox** (schema v7; replies, notices, and final answers retried after
+> network loss/timeouts/5xx with bounded backoff and Telegram HTTP 429 `retry_after` honored,
+> startup recovery of interrupted sends, HTML plain fallback, document-to-chunk fallback,
+> deterministic final-answer dedupe, terminal payload scrubbing; action keyboards, callback
+> answers, and drafts remain direct/ephemeral) — all mock-tested. Gate G1
 > isolation is closed on the target host and Phase 1
 > is complete (a real Telegram dialogue with the test bot and mock OpenCode backend was verified
 > on 2026-12-29). On the target host, `ghost-linkd` and the systemd units were updated to main
@@ -52,15 +56,18 @@
 > mock provider passed on 2026-12-29; see the
 > [live redeploy report](docs/isolation/2026-12-29-live-redeploy-3.4.md). The temporary stack was
 > stopped after the smoke and the units remain disabled at boot. An interactive owner-driven live
-> Telegram smoke of permissions/forms/context/models is still pending; replace the mock provider
-> with a real trusted provider before production, and decide test credentials/rotation and unit
-> enablement. On a cold OpenCode with no session activity `/models` can be empty until the first
-> session triggers provider catalog warm-up. Phase 3.4 (work context and models) is complete,
-> Phase 4.1 (throttled ephemeral streaming drafts with short tool lines) is complete and
-> mock-tested, and Phase 4.2 (delivery/outbox) is next. Phase 3.3 native draft Stop support
-> remains pending. The target host has not yet been redeployed with Phase 4.1 and still runs the
-> previous `33445d4` build (temporary stack stopped, units disabled). See
-> [the roadmap](docs/roadmap.md) for what comes next.
+> Telegram smoke of permissions/forms/context/models/streaming/outbox is still pending; replace
+> the mock provider with a real trusted provider before production, and decide test
+> credentials/rotation and unit enablement. On a cold OpenCode with no session activity `/models`
+> can be empty until the first session triggers provider catalog warm-up. Phase 3.4 (work context
+> and models) is complete, Phase 4.1 (throttled ephemeral streaming drafts with short tool lines)
+> is complete and mock-tested, and Phase 4.2 (durable delivery/outbox with `retry_after`, network
+> retries, startup recovery, and payload scrubbing; schema v7) is complete and mock-tested.
+> Phase 4.3 recovery (stale updates, >24h gap) and Phase 4.4 laptop/systemd operations are next;
+> Phase 3.3 native draft Stop support remains pending. The target host has not yet been
+> redeployed with Phase 4.1/4.2 and still runs the previous `33445d4` build with schema v6
+> (temporary stack stopped, units disabled). See [the roadmap](docs/roadmap.md) for what comes
+> next.
 
 **GhostLink** puts a local [OpenCode](https://opencode.ai/) coding agent behind a private Telegram bot.
 The daemon runs on your laptop, talks to Telegram using **outbound-only long polling**, and exposes no
@@ -92,7 +99,7 @@ Phone (Telegram)
 ┌─────┴──────────────────── laptop ─────────────────────┐
 │ ghost-linkd                         [service OS user] │
 │   transport ──▶ core ──▶ backend                      │
-│                  └──▶ SQLite (inbox, runs, queues)    │
+│                  └──▶ SQLite (inbox, runs, outbox)    │
 │         │ 127.0.0.1 + HTTP Basic auth                 │
 │ opencode serve                      [agent OS user]   │
 └─────┬─────────────────────────────────────────────────┘
@@ -133,16 +140,17 @@ vulnerability is covered by [SECURITY.md](SECURITY.md).
 
 ## Commands
 
-Implemented in Phase 2.1–4.1: `/start`, `/help`, `/projects`, `/project <name>`, `/new`,
+Implemented in Phase 2.1–4.2: `/start`, `/help`, `/projects`, `/project <name>`, `/new`,
 `/sessions`, `/resume <session-id>`, `/models`, `/model <provider/model>`, `/status`, `/cancel`
 (`/stop` alias), any text prompt, busy-session Queue / Interrupt and send inline buttons, permission
 confirmations (Once / Always / Deny with Always-rule preview), form questions (option buttons,
 free-text answers, multi-field forms, Cancel), and trusted project/session/model context. Commands
 accept only trusted `[projects]` names (never raw paths), session list/resume operate only on the
 current trusted project, and model listing/selection operate only on enabled chat models for that
-project; the selected model lives in OpenCode session state (schema remains v6). Active runs also
-emit throttled ephemeral `sendMessageDraft` previews in private chats with a short tool status
-line; final answers remain normal `sendMessage`/document messages.
+project; the selected model lives in OpenCode session state (schema v7 adds only the outbox, no
+model fields). Active runs also emit throttled ephemeral `sendMessageDraft` previews in private
+chats with a short tool status line; final answers are delivered as normal
+`sendMessage`/document messages through the durable outbox.
 
 | Command | Purpose |
 | --- | --- |
@@ -167,8 +175,8 @@ line; final answers remain normal `sendMessage`/document messages.
 | **0. Research & decisions** | Decisions D1–D4 accepted (ADR-0002–0005); OpenCode 2.7.0 API spike and sanitized fixtures. | Done — D1–D4 accepted; OpenCode 2.7.0 API spike and fixtures published (Gate G0 closed) |
 | **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | Done — Gate G1 closed; Phase 1.3 live bot run passed (test token + mock OpenCode provider); replace mock provider before production |
 | **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | Done — Phase 2.1–2.4 complete (dialogue, busy controls, formatted output/documents; mock-tested) |
-| **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | In progress — Phase 3.1 permissions, Phase 3.2 forms/questions, and Phase 3.4 trusted project/session/model context done (schema v6); target-host redeploy to `33445d4` and v6 startup smoke passed with mock provider (temporary stack stopped; interactive smoke pending); native Stop (3.3) pending; Phase 4.1 streaming drafts done |
-| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | In progress — Phase 4.1 throttled ephemeral streaming drafts done (mock-tested; native draft Stop pending); Phase 4.2 delivery/outbox and 4.3–4.4 recovery/ops pending; Gate G4 pending |
+| **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | In progress — Phase 3.1 permissions, Phase 3.2 forms/questions, and Phase 3.4 trusted project/session/model context done; target-host redeploy to `33445d4` and v6 startup smoke passed with mock provider (temporary stack stopped; interactive smoke pending); native Stop (3.3) pending; Phase 4.1/4.2 done |
+| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | In progress — Phase 4.1 throttled ephemeral streaming drafts and Phase 4.2 durable outbox done (mock-tested; schema v7; native draft Stop pending); Phase 4.3–4.4 recovery/ops pending; Gate G4 pending |
 | **5. Heartbeat (optional)** | External offline alert via Cloudflare Worker, Cron, D1. | Optional |
 | **6. Verification & release** | Tests, attack scenarios, security checklist, runbook, release. | Planned |
 

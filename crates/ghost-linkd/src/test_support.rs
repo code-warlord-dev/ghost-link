@@ -19,6 +19,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
+use crate::dialogue::Dialogue;
+use crate::outbox::{OutboxProcessReport, OutboxWorker, unix_ms_now};
+
 /// Fake Telegram token used by the mock Bot API.
 pub const TEST_TELEGRAM_TOKEN: &str = "test-token";
 /// Fake OpenCode password used by the mock server.
@@ -186,7 +189,8 @@ struct TelegramMockState {
     successful_messages: Vec<Value>,
     updates: VecDeque<Value>,
     next_message_id: i64,
-    send_errors: VecDeque<(u16, String)>,
+    send_errors: VecDeque<(u16, String, Option<u64>)>,
+    drop_sends: VecDeque<bool>,
     document_errors: VecDeque<(u16, String)>,
     draft_errors: VecDeque<(u16, String)>,
     answer_callback_errors: VecDeque<(u16, String)>,
@@ -216,6 +220,7 @@ impl MockTelegram {
             updates: VecDeque::new(),
             next_message_id: 100,
             send_errors: VecDeque::new(),
+            drop_sends: VecDeque::new(),
             document_errors: VecDeque::new(),
             draft_errors: VecDeque::new(),
             answer_callback_errors: VecDeque::new(),
@@ -257,7 +262,25 @@ impl MockTelegram {
     pub fn fail_next_send(&self, status: u16, description: &str) {
         lock(&self.state)
             .send_errors
-            .push_back((status, description.to_owned()));
+            .push_back((status, description.to_owned(), None));
+    }
+
+    /// Makes the next `sendMessage` call return a Telegram API error with an
+    /// optional `parameters.retry_after` value.
+    pub fn fail_next_send_with_retry_after(
+        &self,
+        status: u16,
+        description: &str,
+        retry_after: Option<u64>,
+    ) {
+        lock(&self.state)
+            .send_errors
+            .push_back((status, description.to_owned(), retry_after));
+    }
+
+    /// Drops the next `sendMessage` connection without an HTTP response.
+    pub fn drop_next_send(&self) {
+        lock(&self.state).drop_sends.push_back(true);
     }
 
     /// Makes the next `sendDocument` call return a Telegram API error.
@@ -372,23 +395,36 @@ async fn handle_telegram(mut stream: TcpStream, state: Arc<Mutex<TelegramMockSta
     let Some(request) = read_request(&mut stream).await else {
         return;
     };
-    let (status, body) = {
+    let path = request.path().to_owned();
+    {
         let mut state = lock(&state);
         state.requests.push(request.clone());
-        let path = request.path();
+        if request.method == "POST"
+            && path == "/bottest-token/sendMessage"
+            && state.drop_sends.pop_front().unwrap_or(false)
+        {
+            drop(state);
+            drop(stream);
+            return;
+        }
+    }
+    let (status, body) = {
+        let mut state = lock(&state);
+        let path = path.as_str();
         if request.method == "POST" && path == "/bottest-token/getUpdates" {
             let result = state.updates.pop_front().unwrap_or_else(|| json!([]));
             (200, json!({ "ok": true, "result": result }))
         } else if request.method == "POST" && path == "/bottest-token/sendMessage" {
-            if let Some((status, description)) = state.send_errors.pop_front() {
-                (
-                    status,
-                    json!({
-                        "ok": false,
-                        "error_code": status,
-                        "description": description
-                    }),
-                )
+            if let Some((status, description, retry_after)) = state.send_errors.pop_front() {
+                let mut body = json!({
+                    "ok": false,
+                    "error_code": status,
+                    "description": description
+                });
+                if let Some(retry_after) = retry_after {
+                    body["parameters"] = json!({ "retry_after": retry_after });
+                }
+                (status, body)
             } else {
                 state.next_message_id += 1;
                 state.successful_messages.push(request.json());
@@ -1324,6 +1360,20 @@ pub fn fixture_json(name: &str) -> Value {
     let text = fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("read fixture {}: {error}", path.display()));
     serde_json::from_str(&text).unwrap_or_else(|error| panic!("parse fixture {name}: {error}"))
+}
+
+/// Drain currently due outbox rows with deterministic jitter for tests.
+pub async fn drain_outbox_at(dialogue: &Arc<Dialogue>, now_ms: i64) -> OutboxProcessReport {
+    OutboxWorker::new(Arc::clone(dialogue))
+        .with_fixed_jitter(0.5)
+        .process_due_at(now_ms)
+        .await
+        .expect("process outbox")
+}
+
+/// Drain currently due outbox rows using the current wall clock.
+pub async fn drain_outbox(dialogue: &Arc<Dialogue>) -> OutboxProcessReport {
+    drain_outbox_at(dialogue, unix_ms_now()).await
 }
 
 /// Polls `predicate` until it returns `true` or the timeout elapses.
