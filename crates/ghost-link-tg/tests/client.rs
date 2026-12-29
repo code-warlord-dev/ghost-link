@@ -1,0 +1,733 @@
+use std::future::Future;
+use std::time::Duration;
+
+use ghost_link_core::{ChatKind, MessageUpdate, Redacted};
+use ghost_link_tg::{BotCommand, TelegramClient, TelegramError, Update, Url};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+
+const TEST_TOKEN: &str = "test-token";
+const OWNER_ID: u64 = 123_456_789;
+const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct MockResponse {
+    status: u16,
+    content_type: &'static str,
+    body: String,
+}
+
+impl MockResponse {
+    fn ok(result: Value) -> Self {
+        Self::json(200, json!({ "ok": true, "result": result }))
+    }
+
+    fn json(status: u16, body: Value) -> Self {
+        Self {
+            status,
+            content_type: "application/json",
+            body: body.to_string(),
+        }
+    }
+
+    fn raw(status: u16, content_type: &'static str, body: &str) -> Self {
+        Self {
+            status,
+            content_type,
+            body: body.to_owned(),
+        }
+    }
+}
+
+struct CapturedRequest {
+    method: String,
+    target: String,
+    content_type: Option<String>,
+    body: Value,
+}
+
+async fn start_mock(responses: Vec<MockResponse>) -> (Url, JoinHandle<Vec<CapturedRequest>>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock listener");
+    let addr = listener.local_addr().expect("mock listener address");
+    let handle = tokio::spawn(async move {
+        let mut captured = Vec::with_capacity(responses.len());
+        for response in responses {
+            let accept = tokio::time::timeout(CALL_TIMEOUT, listener.accept())
+                .await
+                .expect("mock accept timed out");
+            let (mut stream, _) = accept.expect("mock accept failed");
+            let request = tokio::time::timeout(CALL_TIMEOUT, read_request(&mut stream))
+                .await
+                .expect("mock request read timed out");
+            captured.push(request);
+
+            let head = format!(
+                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response.status,
+                reason_phrase(response.status),
+                response.content_type,
+                response.body.len()
+            );
+            stream
+                .write_all(head.as_bytes())
+                .await
+                .expect("write mock response head");
+            stream
+                .write_all(response.body.as_bytes())
+                .await
+                .expect("write mock response body");
+            stream.flush().await.expect("flush mock response");
+            let _ = stream.shutdown().await;
+        }
+        captured
+    });
+    let base_url = Url::parse(&format!("http://{addr}/")).expect("parse mock base URL");
+    (base_url, handle)
+}
+
+async fn read_request(stream: &mut TcpStream) -> CapturedRequest {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let read = stream.read(&mut chunk).await.expect("read request headers");
+        assert!(read > 0, "connection closed before request headers");
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(position) = find_bytes(&buffer, b"\r\n\r\n") {
+            break position + 4;
+        }
+        assert!(buffer.len() < 64 * 1024, "request headers too large");
+    };
+
+    let header_text = std::str::from_utf8(&buffer[..header_end - 4]).expect("UTF-8 headers");
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().expect("request line");
+    let mut request_parts = request_line.split_whitespace();
+    let method = request_parts.next().expect("request method").to_owned();
+    let target = request_parts.next().expect("request target").to_owned();
+
+    let mut content_length = 0usize;
+    let mut content_type = None;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.parse().expect("valid Content-Length");
+            } else if name.eq_ignore_ascii_case("content-type") {
+                content_type = Some(value.to_owned());
+            }
+        }
+    }
+
+    let total = header_end + content_length;
+    while buffer.len() < total {
+        let read = stream.read(&mut chunk).await.expect("read request body");
+        assert!(read > 0, "connection closed before request body");
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+    let body = if content_length == 0 {
+        Value::Null
+    } else {
+        serde_json::from_slice(&buffer[header_end..total]).expect("JSON request body")
+    };
+
+    CapturedRequest {
+        method,
+        target,
+        content_type,
+        body,
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        409 => "Conflict",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        _ => "Error",
+    }
+}
+
+fn test_client(base_url: Url) -> TelegramClient {
+    TelegramClient::with_base_url(Redacted::new(TEST_TOKEN.to_owned()), base_url)
+        .expect("build test client")
+}
+
+fn test_token() -> Redacted<String> {
+    Redacted::new(TEST_TOKEN.to_owned())
+}
+
+async fn await_call<F: Future>(future: F) -> F::Output {
+    tokio::time::timeout(CALL_TIMEOUT, future)
+        .await
+        .expect("client call timed out")
+}
+
+async fn finish_mock(server: JoinHandle<Vec<CapturedRequest>>) -> Vec<CapturedRequest> {
+    tokio::time::timeout(CALL_TIMEOUT, server)
+        .await
+        .expect("mock server timed out")
+        .expect("mock server task panicked")
+}
+
+fn assert_json_post(request: &CapturedRequest, method: &str) {
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.target, format!("/bottest-token/{method}"));
+    let content_type = request.content_type.as_deref().unwrap_or_default();
+    assert!(
+        content_type.starts_with("application/json"),
+        "unexpected Content-Type: {content_type}"
+    );
+}
+
+fn assert_error_is_sanitized(error: &TelegramError, extra_secrets: &[&str]) {
+    let display = format!("{error}");
+    let debug = format!("{error:?}");
+    for rendered in [&display, &debug] {
+        assert!(!rendered.contains(TEST_TOKEN), "token leaked: {rendered}");
+        for secret in extra_secrets {
+            assert!(!rendered.contains(secret), "secret leaked: {rendered}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn delete_webhook_posts_empty_json_object_and_parses_result() {
+    let (base_url, server) = start_mock(vec![MockResponse::ok(Value::Bool(true))]).await;
+    let client = test_client(base_url);
+
+    let result = await_call(client.delete_webhook())
+        .await
+        .expect("deleteWebhook should succeed");
+    assert!(result);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_json_post(&requests[0], "deleteWebhook");
+    assert_eq!(requests[0].body, json!({}));
+}
+
+#[tokio::test]
+async fn set_my_commands_serializes_commands() {
+    let commands = BotCommand::default_commands();
+    let names: Vec<&str> = commands
+        .iter()
+        .map(|command| command.command.as_str())
+        .collect();
+    assert_eq!(names, ["start", "help", "new", "status"]);
+    assert!(
+        commands
+            .iter()
+            .all(|command| !command.description.is_empty())
+    );
+
+    let (base_url, server) = start_mock(vec![MockResponse::ok(Value::Bool(true))]).await;
+    let client = test_client(base_url);
+
+    let result = await_call(client.set_my_commands(&commands))
+        .await
+        .expect("setMyCommands should succeed");
+    assert!(result);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_json_post(&requests[0], "setMyCommands");
+    assert_eq!(requests[0].body, json!({ "commands": commands }));
+}
+
+#[tokio::test]
+async fn get_updates_without_offset_parses_messages_and_unsupported_updates() {
+    let allowed_updates = ["message", "callback_query", "stopped_message_generation"];
+    let wire_result = json!([
+        {
+            "update_id": 101,
+            "message": {
+                "message_id": 1,
+                "from": { "id": OWNER_ID, "is_bot": false, "first_name": "Owner" },
+                "chat": { "id": 123_456_789, "first_name": "Owner", "type": "private" },
+                "date": 1_767_000_000,
+                "text": "/start"
+            }
+        },
+        {
+            "update_id": 102,
+            "message": {
+                "message_id": 2,
+                "from": { "id": OWNER_ID, "is_bot": false, "first_name": "Owner" },
+                "chat": { "id": -123_456, "title": "Group", "type": "group" },
+                "date": 1_767_000_001,
+                "text": "hello group"
+            }
+        },
+        {
+            "update_id": 103,
+            "message": {
+                "message_id": 3,
+                "from": { "id": OWNER_ID, "is_bot": false, "first_name": "Owner" },
+                "chat": { "id": -1_001_234_567_890_i64, "title": "Supergroup", "type": "supergroup" },
+                "date": 1_767_000_002,
+                "text": "hello supergroup"
+            }
+        },
+        {
+            "update_id": 104,
+            "message": {
+                "message_id": 4,
+                "chat": { "id": -1_009_999_999_i64, "title": "Channel", "type": "channel" },
+                "date": 1_767_000_003,
+                "text": "channel post"
+            }
+        },
+        {
+            "update_id": 105,
+            "message": {
+                "message_id": 5,
+                "chat": { "id": 123_456_789, "type": "private" },
+                "date": 1_767_000_004,
+                "text": "/start"
+            }
+        },
+        {
+            "update_id": 106,
+            "message": {
+                "message_id": 6,
+                "from": { "id": OWNER_ID, "is_bot": false, "first_name": "Owner" },
+                "chat": { "id": 42, "type": "mystery" },
+                "date": 1_767_000_005,
+                "text": "unknown chat kind"
+            }
+        },
+        {
+            "update_id": 107,
+            "message": {
+                "message_id": 7,
+                "from": { "id": OWNER_ID, "is_bot": false, "first_name": "Owner" },
+                "chat": { "id": 123_456_789, "type": "private" },
+                "date": 1_767_000_006,
+                "photo": [{ "file_id": "fake-photo" }]
+            }
+        },
+        {
+            "update_id": 108,
+            "callback_query": {
+                "id": "callback-1",
+                "from": { "id": OWNER_ID, "is_bot": false, "first_name": "Owner" },
+                "chat_instance": "instance",
+                "data": "confirm"
+            }
+        },
+        {
+            "update_id": 109,
+            "stopped_message_generation": {
+                "chat": { "id": 123_456_789, "type": "private" },
+                "draft_id": 7
+            }
+        },
+        {
+            "update_id": 110,
+            "edited_message": {
+                "message_id": 1,
+                "chat": { "id": 123_456_789, "type": "private" },
+                "date": 1_767_000_007,
+                "text": "edited"
+            }
+        },
+        {
+            "update_id": 111,
+            "some_future_update": { "value": 1 }
+        }
+    ]);
+    let (base_url, server) = start_mock(vec![MockResponse::ok(wire_result)]).await;
+    let client = test_client(base_url);
+
+    let updates = await_call(client.get_updates(None, 30, &allowed_updates))
+        .await
+        .expect("getUpdates should succeed");
+
+    assert_eq!(
+        updates,
+        vec![
+            Update::Message(MessageUpdate {
+                update_id: 101,
+                from_id: Some(OWNER_ID),
+                chat_id: 123_456_789,
+                chat_kind: ChatKind::Private,
+                text: Some("/start".to_owned()),
+                message_date: 1_767_000_000,
+            }),
+            Update::Message(MessageUpdate {
+                update_id: 102,
+                from_id: Some(OWNER_ID),
+                chat_id: -123_456,
+                chat_kind: ChatKind::Group,
+                text: Some("hello group".to_owned()),
+                message_date: 1_767_000_001,
+            }),
+            Update::Message(MessageUpdate {
+                update_id: 103,
+                from_id: Some(OWNER_ID),
+                chat_id: -1_001_234_567_890,
+                chat_kind: ChatKind::Supergroup,
+                text: Some("hello supergroup".to_owned()),
+                message_date: 1_767_000_002,
+            }),
+            Update::Message(MessageUpdate {
+                update_id: 104,
+                from_id: None,
+                chat_id: -1_009_999_999,
+                chat_kind: ChatKind::Channel,
+                text: Some("channel post".to_owned()),
+                message_date: 1_767_000_003,
+            }),
+            Update::Message(MessageUpdate {
+                update_id: 105,
+                from_id: None,
+                chat_id: 123_456_789,
+                chat_kind: ChatKind::Private,
+                text: Some("/start".to_owned()),
+                message_date: 1_767_000_004,
+            }),
+            Update::Message(MessageUpdate {
+                update_id: 106,
+                from_id: Some(OWNER_ID),
+                chat_id: 42,
+                chat_kind: ChatKind::Unknown,
+                text: Some("unknown chat kind".to_owned()),
+                message_date: 1_767_000_005,
+            }),
+            Update::Message(MessageUpdate {
+                update_id: 107,
+                from_id: Some(OWNER_ID),
+                chat_id: 123_456_789,
+                chat_kind: ChatKind::Private,
+                text: None,
+                message_date: 1_767_000_006,
+            }),
+            Update::Unsupported { update_id: 108 },
+            Update::Unsupported { update_id: 109 },
+            Update::Unsupported { update_id: 110 },
+            Update::Unsupported { update_id: 111 },
+        ]
+    );
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_json_post(&requests[0], "getUpdates");
+    assert_eq!(requests[0].body["timeout"], json!(30));
+    assert_eq!(
+        requests[0].body["allowed_updates"],
+        json!(["message", "callback_query", "stopped_message_generation"])
+    );
+    let body = requests[0].body.as_object().expect("JSON object body");
+    assert!(!body.contains_key("offset"));
+    assert_eq!(body.len(), 2);
+}
+
+#[tokio::test]
+async fn get_updates_includes_offset_and_handles_empty_result() {
+    let (base_url, server) = start_mock(vec![MockResponse::ok(json!([]))]).await;
+    let client = test_client(base_url);
+
+    let updates = await_call(client.get_updates(Some(1_767_000_111), 5, &["message"]))
+        .await
+        .expect("getUpdates should succeed");
+    assert!(updates.is_empty());
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_json_post(&requests[0], "getUpdates");
+    assert_eq!(
+        requests[0].body,
+        json!({
+            "offset": 1_767_000_111_i64,
+            "timeout": 5,
+            "allowed_updates": ["message"]
+        })
+    );
+}
+
+#[tokio::test]
+async fn get_updates_with_saturating_timeout_does_not_panic() {
+    let (base_url, server) = start_mock(vec![MockResponse::ok(json!([]))]).await;
+    let client = test_client(base_url);
+
+    let updates = await_call(client.get_updates(None, u64::MAX, &["message"]))
+        .await
+        .expect("saturating poll timeout should still complete");
+    assert!(updates.is_empty());
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["timeout"], json!(u64::MAX));
+}
+
+#[tokio::test]
+async fn send_message_posts_chat_id_and_text_and_accepts_extra_fields() {
+    let (base_url, server) = start_mock(vec![MockResponse::ok(json!({
+        "message_id": 42,
+        "from": { "id": 1, "is_bot": true, "first_name": "GhostLink" },
+        "chat": { "id": 123_456_789, "type": "private" },
+        "date": 1_767_000_000,
+        "text": "pong"
+    }))])
+    .await;
+    let client = test_client(base_url);
+
+    await_call(client.send_message(123_456_789, "pong"))
+        .await
+        .expect("sendMessage should succeed");
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_json_post(&requests[0], "sendMessage");
+    assert_eq!(
+        requests[0].body,
+        json!({ "chat_id": 123_456_789, "text": "pong" })
+    );
+}
+
+#[tokio::test]
+async fn api_errors_preserve_code_description_and_retry_after() {
+    let (base_url, server) = start_mock(vec![
+        MockResponse::json(
+            429,
+            json!({
+                "ok": false,
+                "error_code": 429,
+                "description": "Too Many Requests: retry after 7",
+                "parameters": { "retry_after": 7 }
+            }),
+        ),
+        MockResponse::json(
+            200,
+            json!({
+                "ok": false,
+                "error_code": 409,
+                "description": "Conflict: terminated by other getUpdates request"
+            }),
+        ),
+        MockResponse::json(
+            400,
+            json!({
+                "ok": false,
+                "error_code": 400,
+                "description": "Bad Request: chat not found"
+            }),
+        ),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    let rate_limit = await_call(client.delete_webhook())
+        .await
+        .expect_err("429 should be an error");
+    assert_error_is_sanitized(&rate_limit, &[]);
+    match rate_limit {
+        TelegramError::Api {
+            error_code,
+            description,
+            retry_after,
+        } => {
+            assert_eq!(error_code, 429);
+            assert_eq!(description, "Too Many Requests: retry after 7");
+            assert_eq!(retry_after, Some(7));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let conflict_error = await_call(client.get_updates(None, 0, &["message"]))
+        .await
+        .expect_err("ok:false with HTTP 200 should be an error");
+    assert_error_is_sanitized(&conflict_error, &[]);
+    match conflict_error {
+        TelegramError::Api {
+            error_code,
+            description,
+            retry_after,
+        } => {
+            assert_eq!(error_code, 409);
+            assert_eq!(
+                description,
+                "Conflict: terminated by other getUpdates request"
+            );
+            assert_eq!(retry_after, None);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let bad_request = await_call(client.send_message(123_456_789, "hello"))
+        .await
+        .expect_err("HTTP 400 should be an error");
+    assert_error_is_sanitized(&bad_request, &[]);
+    match bad_request {
+        TelegramError::Api {
+            error_code,
+            description,
+            retry_after,
+        } => {
+            assert_eq!(error_code, 400);
+            assert_eq!(description, "Bad Request: chat not found");
+            assert_eq!(retry_after, None);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 3);
+}
+
+#[tokio::test]
+async fn non_json_response_is_an_invalid_response_without_token_or_body() {
+    let (base_url, server) = start_mock(vec![MockResponse::raw(
+        200,
+        "text/html",
+        "<html>not json and not for errors</html>",
+    )])
+    .await;
+    let base_url_text = base_url.as_str().to_owned();
+    let client = test_client(base_url);
+
+    let error = await_call(client.delete_webhook())
+        .await
+        .expect_err("non-JSON response should be an error");
+
+    assert!(matches!(error, TelegramError::InvalidResponse(_)));
+    assert_error_is_sanitized(&error, &[&base_url_text, "<html>", "not json"]);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_json_post(&requests[0], "deleteWebhook");
+}
+
+#[tokio::test]
+async fn connection_drop_error_is_sanitized() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind closing listener");
+    let addr = listener.local_addr().expect("closing listener address");
+    let reader = tokio::spawn(async move {
+        let accept = tokio::time::timeout(CALL_TIMEOUT, listener.accept())
+            .await
+            .expect("accept timed out");
+        if let Ok((mut stream, _)) = accept {
+            let mut buffer = [0u8; 2048];
+            let _ = stream.read(&mut buffer).await;
+            drop(stream);
+        }
+    });
+    let base_url = Url::parse(&format!("http://{addr}/")).expect("parse loopback URL");
+    let base_url_text = base_url.as_str().to_owned();
+    let addr_text = addr.to_string();
+    let client = test_client(base_url);
+
+    let error = await_call(client.delete_webhook())
+        .await
+        .expect_err("connection drop should be a transport error");
+
+    assert!(
+        matches!(error, TelegramError::Request(_)),
+        "unexpected error: {error:?}"
+    );
+    assert_error_is_sanitized(&error, &[&base_url_text, &addr_text, "/bottest-token/"]);
+    reader.await.expect("reader task panicked");
+}
+
+#[tokio::test]
+async fn malformed_message_update_does_not_echo_payload_or_token() {
+    let (base_url, server) = start_mock(vec![MockResponse::ok(json!([
+        {
+            "update_id": 500,
+            "message": {
+                "message_id": 1,
+                "from": { "id": OWNER_ID, "is_bot": false, "first_name": "Owner" },
+                "chat": { "type": "private" },
+                "date": 1_767_000_000,
+                "text": "sensitive payload text /start"
+            }
+        }
+    ]))])
+    .await;
+    let base_url_text = base_url.as_str().to_owned();
+    let client = test_client(base_url);
+
+    let error = await_call(client.get_updates(None, 0, &["message"]))
+        .await
+        .expect_err("message without chat id should fail");
+
+    assert!(matches!(error, TelegramError::InvalidResponse(_)));
+    assert_error_is_sanitized(&error, &[&base_url_text, "sensitive payload text"]);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_json_post(&requests[0], "getUpdates");
+}
+
+#[test]
+fn base_url_validation_allows_https_and_loopback_http_only() {
+    for raw_url in [
+        "https://api.telegram.org/",
+        "http://127.0.0.1:8080/",
+        "http://127.0.0.1:8080",
+        "http://[::1]:8080/",
+        "http://localhost:8080/",
+    ] {
+        let base_url = Url::parse(raw_url).expect("parse candidate base URL");
+        let client = TelegramClient::with_base_url(test_token(), base_url)
+            .unwrap_or_else(|error| panic!("{raw_url} should be accepted: {error}"));
+        let debug = format!("{client:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains(TEST_TOKEN));
+    }
+
+    for raw_url in [
+        "http://api.telegram.org/",
+        "http://example.com/",
+        "http://127.0.0.1.evil.example/",
+        "http://0.0.0.0:8080/",
+        "ftp://127.0.0.1/",
+        "file:///tmp/telegram.sock",
+        "https://user:fake-password@api.telegram.org/",
+        "https://api.telegram.org/?query=1",
+        "https://api.telegram.org/#fragment",
+        "https://api.telegram.org/bot123:fake",
+        "http://localhost:8080/bot123:fake",
+    ] {
+        let base_url = Url::parse(raw_url).expect("parse rejected base URL");
+        let error = TelegramClient::with_base_url(test_token(), base_url)
+            .expect_err("base URL should be rejected");
+        assert!(
+            matches!(error, TelegramError::InvalidBaseUrl),
+            "unexpected error for {raw_url}: {error:?}"
+        );
+        assert_error_is_sanitized(
+            &error,
+            &[
+                "fake-password",
+                "api.telegram.org",
+                "telegram.sock",
+                "123:fake",
+            ],
+        );
+    }
+}
+
+#[test]
+fn telegram_client_debug_redacts_token() {
+    let client = TelegramClient::new(test_token()).expect("default client");
+    let debug = format!("{client:?}");
+    assert!(debug.contains("TelegramClient"));
+    assert!(debug.contains("[REDACTED]"));
+    assert!(!debug.contains(TEST_TOKEN));
+}
