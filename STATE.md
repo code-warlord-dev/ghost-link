@@ -56,8 +56,9 @@ single-instance lock, long-polling runtime со stub-ответами и тон�
 
 - 2026-12-29 — Phase 2.2: добавлен OpenCode 2.7.0 HTTP/SSE адаптер и contract+mock тесты; обновлены
   roadmap, README, architecture, STATE, NEXT и CHANGELOG
-  ([Issue #19](https://github.com/code-warlord-dev/ghost-link/issues/19)); демон ещё не подключён
-  к OpenCode; Gate G1 остаётся открыт до проверки на целевом хосте.
+  ([Issue #19](https://github.com/code-warlord-dev/ghost-link/issues/19),
+  [PR #20](https://github.com/code-warlord-dev/ghost-link/pull/20)); демон ещё не подключён к
+  OpenCode; Gate G1 остаётся открыт до проверки на целевом хосте.
 
 ## Блокеры
 
