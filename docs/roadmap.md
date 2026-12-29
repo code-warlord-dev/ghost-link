@@ -1,10 +1,14 @@
 # Roadmap
 
-> **Current stage:** **Phase 1 — Foundation and isolation**, Phase 1.1 complete (2026-12-29): the
-> Cargo workspace, Rust CI, fail-fast TOML configuration, and redacted logging are done; the agent
-> sandbox and isolation checks (Phase 1.2) are next. Phase 0 is complete (2026-12-29): D1–D4 are
-> accepted, the [OpenCode 2.7.0 API spike](spikes/2026-12-29-opencode-v2.7.0-api/README.md) and
-> fixtures are published, and **Gate G0 is closed**.
+> **Current stage:** **Phase 1 — Foundation and isolation**, in progress. Phase 1.2 dev sandbox and
+> templates are complete (2026-12-29): bubblewrap isolation checks, the OpenCode 2.7.0 permission
+> baseline, deploy templates, and the sanitized
+> [bubblewrap sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md) are published. Target-host
+> OS-user/ACL/systemd verification (Gate G1) and Phase 1.3 secrets/bot provisioning remain pending
+> because they need root access and a test bot on the target host; the next code step is Phase 2.1
+> Telegram adapter. Phase 0 is complete (2026-12-29): D1–D4 are accepted, the
+> [OpenCode 2.7.0 API spike](spikes/2026-12-29-opencode-v2.7.0-api/README.md) and fixtures are
+> published, and **Gate G0 is closed**.
 >
 > This roadmap follows the Russian development plan and turns it into phase outcomes, gates, and
 > exit criteria. Phase sizes are relative (`S`, `M`, `L`), not calendar promises.
@@ -26,7 +30,7 @@
 | --- | --- | --- | --- |
 | Bootstrap | S | Public repository, governance, CI baseline, security hygiene, agent workspace. | Done |
 | 0. Research and decisions | S | Planning decisions D1–D4 accepted as ADRs; OpenCode 2.7.0 API fixtures captured. | Done — Gate G0 closed |
-| 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | In progress — workspace, config, logging done; sandbox next |
+| 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | In progress — dev sandbox (bwrap) + templates done; target-host OS-user verification and secrets pending |
 | 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | Planned |
 | 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | Planned |
 | 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Planned |
@@ -94,19 +98,31 @@ findings verified and documented; build decision made (D1).
   ([Configuration](configuration.md)); `Redacted<T>` and structured `tracing` logs record
   identifiers, statuses, counts, and timeouts only — never message text, project paths, allowlist
   IDs, or tokens — with tests covering validation and redaction.
-- **1.2 Agent sandbox — next.** Separate OS user for `opencode serve`; access only to allowed
-  projects via ACL or container bind mounts. Daemon runs as another user and cannot be read by the
-  agent. Apply
-  OpenCode permission rules with `ask` on edit/shell, `deny` on `*.env`, `git push`, and
-  `external_directory`, including the mitigations for `execute` and `opencode_api` from Phase 0.2
-  (verify `execute` deny end-to-end in this phase). Verify effective rules in practice. Rollback
-  path: dedicated git worktree or filesystem snapshot.
-- **1.3 Bot and secrets.** Create the bot with @BotFather and disallow adding it to groups. Deliver
-  token and OpenCode password via systemd `LoadCredential=` (see [Secrets](secrets.md)). Put the
-  owner's numeric Telegram user ID in the allowlist config.
+- **1.2 Agent sandbox — in progress; bubblewrap dev sandbox verified (2026-12-29).** Added the
+  production OpenCode 2.7.0 permission baseline in `deploy/opencode/opencode.json` (`ask` on
+  edit/shell, `allow` on `git status`, `deny` on `*.env`, `*.env.*`, `git push`,
+  `external_directory`, `opencode_api`, and `execute`), systemd unit templates for separate
+  `ghostlink`/`agent` OS users with `LoadCredential=` wiring and hardening, the root-free
+  `scripts/isolation-check.sh` bubblewrap smoke test (9/9 checks), and a live OpenCode 2.7.0 +
+  mock-provider verification inside bubblewrap (15/15 checks, including `execute` deny end-to-end
+  and `opencode_api` deny). Production model, provisioning, and target-host verification procedure
+  are in [Isolation](isolation.md); evidence is in the
+  [bubblewrap report](isolation/2026-12-29-bubblewrap-sandbox.md). **Pending on the target host:**
+  real OS users/ACLs, systemd unit execution, `LoadCredential=` copies, target-host read tests, and
+  worktree/snapshot rollback; Gate G1 is not closed.
+- **1.3 Bot and secrets — next (requires a target host with root and a test bot).** Create the bot
+  with @BotFather and disallow adding it to groups. Deliver token and OpenCode password via systemd
+  `LoadCredential=` (see [Secrets](secrets.md)). Put the owner's numeric Telegram user ID in the
+  allowlist config and verify credential delivery and non-readability by `agent` on the target host.
+  Phase 2.1 code work can proceed while target-host provisioning is pending.
 
-**Gate G1 (isolation):** demonstrated with commands, not assumed — the agent OS user cannot read the
-bot token, the daemon's database, `~/.ssh`, or files outside allowed projects.
+**Gate G1 (isolation) — open; not closed (2026-12-29).** Demonstrated with commands, not assumed —
+the agent OS user cannot read the bot token, the daemon's database, `~/.ssh`, or files outside
+allowed projects. Dev-sandbox evidence (bubblewrap smoke test 9/9 and live OpenCode baseline 15/15)
+is recorded in the [sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md); target-host
+OS-user/ACL/systemd/credential verification remains pending because the development host has no
+root/passwordless sudo. Criteria and target-host commands are in
+[Isolation](isolation.md#gate-g1-status).
 
 ## Phase 2 — MVP dialogue
 

@@ -13,6 +13,8 @@ language of the maintainer and the orchestrator.
 | [Roadmap](roadmap.md) | Phases, gates, and exit criteria from research to release. |
 | [Security model](security.md) | Assets, trust boundaries, threat controls, invariants, review triggers. |
 | [Configuration](configuration.md) | TOML schema, validation rules, CLI usage, logging policy, secret separation. |
+| [Isolation](isolation.md) | OS users, filesystem layout, systemd units, ACLs, target-host verification, Gate G1 status. |
+| [Bubblewrap sandbox verification](isolation/2026-12-29-bubblewrap-sandbox.md) | Phase 1.2 dev-sandbox isolation and OpenCode 2.7.0 baseline evidence. |
 | [Secrets](secrets.md) | Credential inventory, local and production storage, rotation, leak response. |
 | [Repository settings](repository-settings.md) | Rulesets, required checks, merge policy, labels, security features. |
 | [ADRs](adr/README.md) | Accepted architecture decisions and the record template. |

@@ -1,0 +1,63 @@
+# GhostLink daemon (ghost-linkd) systemd unit template.
+#
+# Deployment-specific placeholders (see docs/isolation.md):
+#   - OS user/group: ghostlink:ghostlink
+#   - Binary:        /usr/local/bin/ghost-linkd
+#   - Configuration: /etc/ghostlink/ghost-link.toml (non-secret TOML,
+#                    root:ghostlink, mode 0640; /etc/ghostlink is 0750
+#                    root:ghostlink)
+#   - Credentials:   /etc/ghostlink/credentials/telegram_bot_token
+#                    /etc/ghostlink/credentials/opencode_password
+#                    (root:root, mode 0600; credentials directory 0700
+#                    root:root; systemd reads them as root)
+#
+# Copy this file to /etc/systemd/system/ghost-linkd.service after provisioning
+# the user, binary, configuration, and credential files. The credential files
+# must exist before the unit is started, otherwise systemd refuses to start it.
+
+[Unit]
+Description=GhostLink Telegram control daemon
+Documentation=https://github.com/code-warlord-dev/ghost-link/blob/main/docs/isolation.md
+After=network-online.target opencode.service
+Wants=network-online.target opencode.service
+
+[Service]
+Type=simple
+User=ghostlink
+Group=ghostlink
+ExecStart=/usr/local/bin/ghost-linkd --config /etc/ghostlink/ghost-link.toml
+Restart=on-failure
+RestartSec=5
+
+# Runtime state (SQLite database and related files) lives in /var/lib/ghostlink,
+# created by systemd and owned by ghostlink:ghostlink with mode 0700.
+StateDirectory=ghostlink
+StateDirectoryMode=0700
+UMask=0077
+
+# Daemon credentials are read by systemd as root and exposed read-only to the
+# unit under $CREDENTIALS_DIRECTORY (never in the repository or environment
+# files). The Rust runtime does not read $CREDENTIALS_DIRECTORY yet; credential
+# loading is implemented in Phase 1.3. Keep these lines in the deployment unit
+# so the credential contract is in place, and create the files beforehand.
+LoadCredential=telegram_bot_token:/etc/ghostlink/credentials/telegram_bot_token
+LoadCredential=opencode_password:/etc/ghostlink/credentials/opencode_password
+
+# Hardening: the daemon needs only outbound network (Telegram + loopback
+# OpenCode), its config (read-only), its state directory, and its credentials.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
