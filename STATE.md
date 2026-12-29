@@ -105,8 +105,9 @@ single-instance lock, загрузка Telegram-токена и long-polling run
 - 2026-12-29 — Phase 2.1b: добавлены SQLite inbox (`ghost-link-store`), single-instance lock,
   state-dir resolution, загрузка Telegram-токена, long-polling loop с offset-after-inbox,
   duplicate suppression и stub-командами; обновлены docs/state/roadmap/README/CHANGELOG
-  ([Issue #17](https://github.com/code-warlord-dev/ghost-link/issues/17)); PR открыт из ветки
-  `feat/17-inbox-poller`; Gate G1 остаётся открыт до проверки на целевом хосте.
+  ([Issue #17](https://github.com/code-warlord-dev/ghost-link/issues/17),
+  [PR #18](https://github.com/code-warlord-dev/ghost-link/pull/18)); Gate G1 остаётся открыт до
+  проверки на целевом хосте.
 
 ## Блокеры
 
