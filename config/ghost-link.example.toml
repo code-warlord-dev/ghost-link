@@ -1,0 +1,33 @@
+# GhostLink example configuration.
+#
+# Copy this file to config/ghost-link.local.toml and replace the placeholders:
+#   cp config/ghost-link.example.toml config/ghost-link.local.toml
+#
+# config/*.local.toml is git-ignored. This file holds non-secret settings only.
+# Never put the Telegram bot token or OpenCode password here: credentials are
+# delivered through the environment or systemd LoadCredential= (see
+# docs/secrets.md). Unknown keys are rejected at startup.
+
+[telegram]
+# Numeric Telegram user IDs allowed to control the bot.
+# Required: non-empty, unique, each ID greater than 0.
+allowed_user_ids = [123456789]
+
+[opencode]
+# Local OpenCode server base URL.
+# Required: http or https on a loopback host (localhost, 127.0.0.0/8, or ::1)
+# with no embedded credentials, query string, fragment, or path.
+url = "http://127.0.0.1:4096"
+
+[projects]
+# Trusted project allowlist: project name = absolute existing directory.
+# Names are 1-64 characters without whitespace or control characters.
+# Paths must exist, be directories, and must not be the filesystem root (/).
+ghostlink = "/home/owner/projects/GhostLink"
+
+[timeouts]
+# Optional section. All values are in seconds and must be greater than 0.
+# Defaults shown below apply when the section or a field is omitted.
+http_request_secs = 15
+confirmation_ttl_secs = 300
+stale_message_secs = 300

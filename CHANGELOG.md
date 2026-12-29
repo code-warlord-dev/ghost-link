@@ -40,6 +40,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   job running `cargo fmt`, `cargo clippy -D warnings`, `cargo test`, and `cargo deny check` with
   cargo-deny 0.22.3 pinned in CI; weekly grouped Cargo Dependabot updates; the live `Protect main`
   ruleset now enforces `Rust checks` (five required status checks).
+- Phase 1.1 fail-fast TOML configuration and redacted logging: strict configuration schema with
+  unknown-field rejection and validation of the non-empty unique numeric Telegram allowlist,
+  loopback-only HTTP(S) OpenCode URL (no credentials, query, fragment, or path), trusted absolute
+  existing project directories, and positive timeouts with defaults (`15`/`300`/`300` seconds);
+  `ghost-linkd` CLI with `--config` (`GHOSTLINK_CONFIG` fallback) and `--check-config`; structured
+  `tracing` logs to stderr without ANSI, `RUST_LOG` filter with `info` fallback, and a safe
+  loaded-config summary that omits IDs, project paths, raw URLs, and secrets; `Redacted<T>` helper
+  whose `Debug`/`Display` always render `[REDACTED]`; unit and CLI tests covering validation,
+  redaction, and fail-fast behavior; latest compatible `clap`, `serde`, `toml`, `thiserror`, `url`,
+  `tracing`, and `tracing-subscriber` dependencies with `tempfile` as a dev-dependency; example
+  `config/ghost-link.example.toml` and `docs/configuration.md`.
 
 ### Changed
 
@@ -61,3 +72,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Updated repository settings, contributing guide, roadmap, architecture, README, agent PR skill,
   ruleset payload and live `Protect main` ruleset, and project state for the Cargo workspace and the
   fifth required check (`Rust checks`).
+- Updated `README.md`, `docs/README.md`, `docs/secrets.md`, `docs/roadmap.md`, `.env.example`,
+  `scripts/check-repo.sh`, `STATE.md`, and `NEXT.md` for the Phase 1.1 configuration and logging
+  completion; Phase 1.2 (agent sandbox and isolation checks) is next.

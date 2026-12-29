@@ -9,3 +9,16 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive", "env"] }
+ghost-link-core = { version = "0.1.0-alpha.0", path = "../ghost-link-core" }
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.27"
+toml = "1.2.3"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+url = { version = "2.5.9", features = ["serde"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

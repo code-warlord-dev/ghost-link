@@ -25,8 +25,10 @@ This document defines how secrets are handled in development, CI, and production
 | Heartbeat shared secret (Phase 5, optional) | Random 32+ bytes | `ghost-linkd` and Cloudflare Worker | systemd credential `heartbeat_secret`; Worker secret binding | Only authenticates heartbeat writes; never on the message path. |
 | Release/signing credentials (future) | GitHub/environment-specific | Release workflow | GitHub Environment secret with required reviewers, if releases need one | Not set at bootstrap. Prefer short-lived OIDC tokens over long-lived PATs. |
 
-The variable names in `.env.example` are provisional until the configuration loader lands in Phase
-1.1. The handling rules above do not depend on the names.
+Non-secret runtime settings live in the TOML configuration described in
+[Configuration](configuration.md) and [`config/ghost-link.example.toml`](../config/ghost-link.example.toml).
+The variable names in `.env.example` remain provisional for local development: credential loading
+is not implemented yet (Phase 1.3), and the handling rules above do not depend on the names.
 
 ## Local development
 
@@ -91,8 +93,11 @@ The OpenCode service runs as a **different** OS user and must not be able to rea
 OpenCode password file owned by the agent user (or OpenCode's own credential mechanism) to start
 `opencode serve`.
 
-Non-secret configuration (allowlist, project list, backend URL, timeouts) belongs in a config file
-described in Phase 1.1. It must not contain credentials.
+Non-secret configuration (allowlist, project list, backend URL, timeouts) lives in the TOML file
+documented in [Configuration](configuration.md) and
+[`config/ghost-link.example.toml`](../config/ghost-link.example.toml). It must not contain
+credentials; credentials still come from the environment or systemd `LoadCredential=` files and are
+not loaded by the configuration loader yet.
 
 ## GitHub repository settings
 
@@ -121,8 +126,9 @@ No repository secrets need to be configured for the bootstrap CI. If a future wo
   cookies, or credential file contents.
 - Error messages from HTTP clients must not include headers or full request bodies.
 - Outbound error reports to Telegram must be generic; details stay in local logs with secrets redacted.
-- Redact tokens in `Debug`/`Display` implementations from day one. Avoid deriving `Debug` on structs
-  that hold secrets.
+- Use `ghost_link_core::Redacted<T>` for secret values: its `Debug` and `Display` always render
+  `[REDACTED]`, and the inner value requires an explicit `expose_secret()`. Avoid deriving `Debug`
+  on structs that hold secrets.
 
 ## Rotation
 

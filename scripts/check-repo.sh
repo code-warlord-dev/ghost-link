@@ -26,6 +26,7 @@ required_files=(
   Cargo.lock
   Cargo.toml
   LICENSE
+  config/ghost-link.example.toml
   NEXT.md
   README.md
   SECURITY.md
@@ -46,6 +47,7 @@ required_files=(
   .github/rulesets/main.json
   .github/rulesets/release-tags.json
   docs/architecture.md
+  docs/configuration.md
   docs/roadmap.md
   docs/security.md
   docs/secrets.md
