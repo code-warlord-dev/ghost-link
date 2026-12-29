@@ -78,8 +78,9 @@ runtime-цикл демона ещё не реализован; решения D
 - 2026-12-29 — Phase 1.2 (dev-часть): добавлены deploy-шаблоны OpenCode baseline и systemd units,
   `scripts/isolation-check.sh`, `docs/isolation.md`, отчёт о bubblewrap-проверке, обновлены
   security/secrets/roadmap/README/state
-  ([Issue #13](https://github.com/code-warlord-dev/ghost-link/issues/13)); Gate G1 остаётся открыт
-  до проверки на целевом хосте.
+  ([Issue #13](https://github.com/code-warlord-dev/ghost-link/issues/13),
+  [PR #14](https://github.com/code-warlord-dev/ghost-link/pull/14)); Gate G1 остаётся открыт до
+  проверки на целевом хосте.
 
 ## Блокеры
 
