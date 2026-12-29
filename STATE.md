@@ -129,7 +129,8 @@ caveats сохраняются.
 
 - 2026-12-29 — Phase 2.4: безопасное Markdown→HTML форматирование, UTF-16-aware splitting с
   сохранением code fences, `sendDocument` для длинных ответов с plain/chunked fallback, тесты и
-  документация ([Issue #36](https://github.com/code-warlord-dev/ghost-link/issues/36)).
+  документация ([Issue #36](https://github.com/code-warlord-dev/ghost-link/issues/36),
+  [PR #37](https://github.com/code-warlord-dev/ghost-link/pull/37)).
 
 ## Блокеры
 
