@@ -124,16 +124,27 @@ impl DialogueRig {
     }
 
     async fn with_projects(projects: BTreeMap<String, PathBuf>, ttl_secs: u64) -> Self {
+        Self::with_projects_and_throttle(projects, ttl_secs, Duration::from_millis(5)).await
+    }
+
+    async fn with_projects_and_throttle(
+        projects: BTreeMap<String, PathBuf>,
+        ttl_secs: u64,
+        draft_throttle: Duration,
+    ) -> Self {
         let telegram = MockTelegram::start().await;
         let opencode = MockOpencode::start().await;
         let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
-        let dialogue = Arc::new(Dialogue::new(
-            Arc::new(telegram.client()),
-            Arc::new(opencode.client()),
-            Arc::clone(&store),
-            projects,
-            ttl_secs,
-        ));
+        let dialogue = Arc::new(
+            Dialogue::new(
+                Arc::new(telegram.client()),
+                Arc::new(opencode.client()),
+                Arc::clone(&store),
+                projects,
+                ttl_secs,
+            )
+            .with_streaming_throttle(draft_throttle),
+        );
         Self {
             telegram,
             opencode,
@@ -6457,4 +6468,886 @@ async fn status_includes_model_ref_variant_none_unavailable_and_offline() {
     let reply = &rig.telegram.sent_texts()[7];
     assert!(reply.contains("Model: mockmock/mock-model\n"), "{reply}");
     assert!(!reply.contains("high"), "{reply}");
+}
+
+fn streaming_event(event_id: &str, kind: &str, data: Value) -> ServerEvent {
+    serde_json::from_value(json!({
+        "id": event_id,
+        "type": kind,
+        "data": data
+    }))
+    .expect("parse streaming ServerEvent")
+}
+
+fn text_delta_event(
+    event_id: &str,
+    session_id: &str,
+    assistant_message_id: &str,
+    ordinal: u64,
+    delta: &str,
+) -> ServerEvent {
+    streaming_event(
+        event_id,
+        "session.text.delta",
+        json!({
+            "sessionID": session_id,
+            "assistantMessageID": assistant_message_id,
+            "ordinal": ordinal,
+            "delta": delta
+        }),
+    )
+}
+
+fn tool_stream_event(
+    event_id: &str,
+    session_id: &str,
+    call_id: &str,
+    name: Option<&str>,
+    kind: &str,
+) -> ServerEvent {
+    let mut data = json!({
+        "sessionID": session_id,
+        "assistantMessageID": "msg_gen_stream",
+        "id": call_id,
+    });
+    if let Some(name) = name {
+        data["name"] = json!(name);
+    }
+    streaming_event(event_id, kind, data)
+}
+
+fn draft_texts(rig: &DialogueRig) -> Vec<String> {
+    rig.telegram
+        .sent_drafts()
+        .into_iter()
+        .filter_map(|draft| draft.get("text").and_then(Value::as_str).map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test]
+async fn streaming_text_and_tool_events_send_drafts_then_normal_final_answer() {
+    let rig =
+        DialogueRig::with_projects_and_throttle(default_projects(), 300, Duration::from_millis(5))
+            .await;
+    rig.handle(100, Some("stream me")).await;
+    let session_id = rig.session().expect("session");
+    let prompt_id = rig.run(1).prompt_message_id.expect("prompt id");
+    assert_eq!(rig.run(1).id, 1);
+
+    rig.dialogue
+        .handle_server_event(&streaming_event(
+            "evt_text_start_1",
+            "session.text.started",
+            json!({
+                "sessionID": session_id,
+                "assistantMessageID": "msg_gen_stream",
+                "ordinal": 0
+            }),
+        ))
+        .await
+        .expect("text started");
+    assert!(rig.telegram.sent_drafts().is_empty());
+
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_text_delta_1",
+            &session_id,
+            "msg_gen_stream",
+            0,
+            "Hello",
+        ))
+        .await
+        .expect("text delta");
+    wait_for(Duration::from_secs(2), || {
+        draft_texts(&rig).last().is_some_and(|text| text == "Hello")
+    })
+    .await;
+    let first = rig
+        .telegram
+        .sent_drafts()
+        .into_iter()
+        .next()
+        .expect("first draft request");
+    assert_eq!(
+        first,
+        json!({ "chat_id": CHAT_ID, "draft_id": 1, "text": "Hello" })
+    );
+
+    let called = streaming_event(
+        "evt_tool_called_1",
+        "session.tool.called",
+        json!({
+            "sessionID": session_id,
+            "assistantMessageID": "msg_gen_stream",
+            "id": "call_stream_1",
+            "name": "shell",
+            "input": { "command": "SECRET_TOOL_COMMAND" },
+            "error": { "message": "SECRET_TOOL_ERROR" }
+        }),
+    );
+    rig.dialogue
+        .handle_server_event(&called)
+        .await
+        .expect("tool called");
+    wait_for(Duration::from_secs(2), || {
+        draft_texts(&rig)
+            .last()
+            .is_some_and(|text| text.contains("Tool: shell — running\n\nHello"))
+    })
+    .await;
+
+    rig.dialogue
+        .handle_server_event(&tool_stream_event(
+            "evt_tool_success_1",
+            &session_id,
+            "call_stream_1",
+            None,
+            "session.tool.success",
+        ))
+        .await
+        .expect("tool success");
+    wait_for(Duration::from_secs(2), || {
+        draft_texts(&rig)
+            .last()
+            .is_some_and(|text| text.contains("Tool: shell — completed\n\nHello"))
+    })
+    .await;
+
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_text_delta_2",
+            &session_id,
+            "msg_gen_stream",
+            0,
+            " world",
+        ))
+        .await
+        .expect("second text delta");
+    wait_for(Duration::from_secs(2), || {
+        draft_texts(&rig)
+            .last()
+            .is_some_and(|text| text.contains("completed\n\nHello world"))
+    })
+    .await;
+
+    rig.dialogue
+        .handle_server_event(&tool_stream_event(
+            "evt_tool_failed_1",
+            &session_id,
+            "call_stream_1",
+            None,
+            "session.tool.failed",
+        ))
+        .await
+        .expect("tool failed");
+    wait_for(Duration::from_secs(2), || {
+        draft_texts(&rig)
+            .last()
+            .is_some_and(|text| text.contains("Tool: shell — failed\n\nHello world"))
+    })
+    .await;
+
+    for draft in rig.telegram.sent_drafts() {
+        assert_eq!(draft["chat_id"], json!(CHAT_ID));
+        assert_eq!(draft["draft_id"], json!(1));
+        let rendered = draft.to_string();
+        assert!(!rendered.contains("SECRET_TOOL_COMMAND"), "{rendered}");
+        assert!(!rendered.contains("SECRET_TOOL_ERROR"), "{rendered}");
+        assert!(!rendered.contains("input"), "{rendered}");
+    }
+    assert!(rig.telegram.sent_messages().is_empty());
+    assert_eq!(rig.run(1).status, RunStatus::Running);
+    assert_eq!(rig.active_runs().len(), 1);
+
+    rig.opencode
+        .set_messages(&session_id, success_messages_for_prompt(&prompt_id));
+    let drafts_before_final = rig.telegram.sent_drafts().len();
+    rig.dialogue
+        .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
+        .await
+        .expect("success event");
+
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    assert_eq!(rig.telegram.sent_texts(), vec![FINAL_ANSWER.to_owned()]);
+    let sent_messages = rig.telegram.sent_messages();
+    assert_eq!(sent_messages.len(), 1);
+    assert_eq!(sent_messages[0]["chat_id"], json!(CHAT_ID));
+    assert_eq!(sent_messages[0]["text"], json!(FINAL_ANSWER));
+    assert_eq!(sent_messages[0]["parse_mode"], json!(FORMATTED_PARSE_MODE));
+    assert!(rig.telegram.sent_drafts().len() <= drafts_before_final);
+
+    let requests = rig.telegram.requests();
+    let last_draft_index = requests
+        .iter()
+        .rposition(|request| request.path() == "/bottest-token/sendMessageDraft");
+    let final_message_index = requests
+        .iter()
+        .rposition(|request| request.path() == "/bottest-token/sendMessage");
+    assert!(
+        last_draft_index
+            .is_none_or(|draft| { final_message_index.is_some_and(|message| draft < message) }),
+        "no draft may be sent after the final normal message"
+    );
+
+    // Late streaming events after the terminal transition are ignored.
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_text_delta_late",
+            &session_id,
+            "msg_gen_stream",
+            0,
+            " LATE",
+        ))
+        .await
+        .expect("late delta ignored");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(rig.telegram.sent_drafts().len(), drafts_before_final);
+    assert_eq!(rig.telegram.sent_texts(), vec![FINAL_ANSWER.to_owned()]);
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn streaming_draft_failure_is_non_fatal_and_final_answer_is_still_delivered() {
+    let rig =
+        DialogueRig::with_projects_and_throttle(default_projects(), 300, Duration::from_millis(5))
+            .await;
+    rig.handle(101, Some("draft failure")).await;
+    let session_id = rig.session().expect("session");
+    let prompt_id = rig.run(1).prompt_message_id.expect("prompt id");
+    rig.telegram.fail_next_draft(500, "Internal Server Error");
+
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_fail_delta",
+            &session_id,
+            "msg_gen_stream",
+            0,
+            "first preview",
+        ))
+        .await
+        .expect("delta handled despite draft failure");
+    wait_for(Duration::from_secs(2), || {
+        rig.telegram.sent_drafts().len() == 1
+    })
+    .await;
+
+    // The failed preview is not retried on its own and the run remains active.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(rig.telegram.sent_drafts().len(), 1);
+    assert_eq!(rig.run(1).status, RunStatus::Running);
+    assert!(rig.telegram.sent_messages().is_empty());
+
+    rig.opencode
+        .set_messages(&session_id, success_messages_for_prompt(&prompt_id));
+    rig.dialogue
+        .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
+        .await
+        .expect("success event");
+
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    assert_eq!(rig.telegram.sent_texts(), vec![FINAL_ANSWER.to_owned()]);
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn streaming_ignores_malformed_duplicate_other_session_and_non_private_drafts() {
+    let rig =
+        DialogueRig::with_projects_and_throttle(default_projects(), 300, Duration::from_millis(5))
+            .await;
+    rig.handle(102, Some("ignore checks")).await;
+    let session_id = rig.session().expect("session");
+    let prompt_id = rig.run(1).prompt_message_id.expect("prompt id");
+
+    // Unknown session with no active run.
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_other_session",
+            "ses_other",
+            "msg_other",
+            0,
+            "other session text",
+        ))
+        .await
+        .expect("other session ignored");
+    // Active run for a non-positive/group chat id must never receive drafts.
+    rig.prepare_active_run(-100_123_456, "ses_group_like", "msg_group");
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_group_delta",
+            "ses_group_like",
+            "msg_group_assistant",
+            0,
+            "group text",
+        ))
+        .await
+        .expect("non-private chat ignored");
+    // Malformed payloads with secret-looking text never draft or panic.
+    let malformed: ServerEvent = serde_json::from_value(json!({
+        "id": "evt_malformed",
+        "type": "session.text.delta",
+        "data": {
+            "sessionID": session_id,
+            "delta": 42,
+            "secret": "MALFORMED_SECRET_TEXT"
+        }
+    }))
+    .expect("parse malformed event");
+    rig.dialogue
+        .handle_server_event(&malformed)
+        .await
+        .expect("malformed streaming event ignored");
+    let unknown_payload: ServerEvent = serde_json::from_value(json!({
+        "id": "evt_malformed_no_session",
+        "type": "session.text.ended",
+        "data": { "text": "SECRET_WITHOUT_SESSION" }
+    }))
+    .expect("parse missing session event");
+    rig.dialogue
+        .handle_server_event(&unknown_payload)
+        .await
+        .expect("missing session ignored");
+    // Unknown event kind remains ignored at debug level.
+    rig.dialogue
+        .handle_server_event(&streaming_event(
+            "evt_unknown",
+            "session.text.future",
+            json!({ "sessionID": session_id, "secret": "FUTURE_SECRET" }),
+        ))
+        .await
+        .expect("unknown kind ignored");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        rig.telegram.sent_drafts().is_empty(),
+        "no drafts for other/inactive sessions or malformed events"
+    );
+
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_dedup",
+            &session_id,
+            "msg_gen_stream",
+            0,
+            "Dup",
+        ))
+        .await
+        .expect("valid delta");
+    wait_for(Duration::from_secs(2), || {
+        draft_texts(&rig).last().is_some_and(|text| text == "Dup")
+    })
+    .await;
+    let drafts_after_first = rig.telegram.sent_drafts().len();
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_dedup",
+            &session_id,
+            "msg_gen_stream",
+            0,
+            "Dup",
+        ))
+        .await
+        .expect("duplicate delta ignored");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(rig.telegram.sent_drafts().len(), drafts_after_first);
+    assert!(
+        draft_texts(&rig).iter().all(|text| text == "Dup"),
+        "duplicate event must not double-append text"
+    );
+    assert!(rig.telegram.sent_messages().is_empty());
+    assert_eq!(rig.run(1).status, RunStatus::Running);
+
+    rig.opencode
+        .set_messages(&session_id, success_messages_for_prompt(&prompt_id));
+    rig.dialogue
+        .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
+        .await
+        .expect("success event");
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    assert_eq!(rig.telegram.sent_texts(), vec![FINAL_ANSWER.to_owned()]);
+}
+
+#[tokio::test]
+async fn pending_streaming_draft_is_aborted_before_final_answer() {
+    let rig =
+        DialogueRig::with_projects_and_throttle(default_projects(), 300, Duration::from_secs(60))
+            .await;
+    rig.handle(103, Some("slow draft")).await;
+    let session_id = rig.session().expect("session");
+    let prompt_id = rig.run(1).prompt_message_id.expect("prompt id");
+
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_first",
+            &session_id,
+            "msg_gen_stream",
+            0,
+            "First",
+        ))
+        .await
+        .expect("first delta");
+    wait_for(Duration::from_secs(2), || {
+        draft_texts(&rig).last().map(String::as_str) == Some("First")
+    })
+    .await;
+    assert_eq!(rig.telegram.sent_drafts().len(), 1);
+
+    // This update is pending behind the 60s throttle.
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_second",
+            &session_id,
+            "msg_gen_stream",
+            0,
+            " Second",
+        ))
+        .await
+        .expect("second delta");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(rig.telegram.sent_drafts().len(), 1);
+
+    rig.opencode
+        .set_messages(&session_id, success_messages_for_prompt(&prompt_id));
+    rig.dialogue
+        .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
+        .await
+        .expect("success event");
+
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    assert_eq!(rig.telegram.sent_drafts().len(), 1);
+    assert_eq!(draft_texts(&rig), vec!["First".to_owned()]);
+    assert_eq!(rig.telegram.sent_texts(), vec![FINAL_ANSWER.to_owned()]);
+    let requests = rig.telegram.requests();
+    let last_draft_index = requests
+        .iter()
+        .rposition(|request| request.path() == "/bottest-token/sendMessageDraft")
+        .expect("first draft request");
+    let final_message_index = requests
+        .iter()
+        .rposition(|request| request.path() == "/bottest-token/sendMessage")
+        .expect("final message request");
+    assert!(last_draft_index < final_message_index);
+}
+
+#[tokio::test]
+async fn cancel_aborts_pending_draft_and_queued_next_run_uses_distinct_draft_id() {
+    let rig =
+        DialogueRig::with_projects_and_throttle(default_projects(), 300, Duration::from_secs(60))
+            .await;
+    rig.handle(104, Some("first run")).await;
+    let session_id = rig.session().expect("session");
+    assert_eq!(rig.run(1).id, 1);
+
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_run1_first",
+            &session_id,
+            "msg_gen_run1",
+            0,
+            "Run one",
+        ))
+        .await
+        .expect("run 1 delta");
+    wait_for(Duration::from_secs(2), || {
+        rig.telegram.sent_drafts().len() == 1
+    })
+    .await;
+    assert_eq!(
+        rig.telegram.sent_drafts()[0],
+        json!({ "chat_id": CHAT_ID, "draft_id": 1, "text": "Run one" })
+    );
+
+    // Pending behind the long throttle; /cancel must discard it.
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_run1_second",
+            &session_id,
+            "msg_gen_run1",
+            0,
+            " pending",
+        ))
+        .await
+        .expect("run 1 pending delta");
+
+    rig.handle(105, Some("/cancel")).await;
+    assert_eq!(rig.opencode.interrupt_requests().len(), 1);
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![CANCEL_REQUESTED_REPLY.to_owned()]
+    );
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(rig.telegram.sent_drafts().len(), 1);
+    assert_eq!(draft_texts(&rig), vec!["Run one".to_owned()]);
+
+    rig.dialogue
+        .handle_server_event(&execution_event(
+            "session.execution.interrupted",
+            &session_id,
+        ))
+        .await
+        .expect("interrupted event");
+    assert_eq!(rig.run(1).status, RunStatus::Aborted);
+    assert!(rig.active_runs().is_empty());
+
+    rig.handle(106, Some("after cancel")).await;
+    assert_eq!(rig.opencode.prompt_requests().len(), 2);
+    assert_eq!(rig.active_runs().len(), 1);
+    assert_eq!(rig.active_runs()[0].id, 2);
+
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_run2_first",
+            &session_id,
+            "msg_gen_run2",
+            0,
+            "Run two",
+        ))
+        .await
+        .expect("run 2 delta");
+    wait_for(Duration::from_secs(2), || {
+        rig.telegram.sent_drafts().len() == 2
+    })
+    .await;
+    let drafts = rig.telegram.sent_drafts();
+    assert_eq!(
+        drafts[1],
+        json!({ "chat_id": CHAT_ID, "draft_id": 2, "text": "Run two" })
+    );
+    assert!(drafts[0]["draft_id"] != drafts[1]["draft_id"]);
+    assert_eq!(rig.run(1).status, RunStatus::Aborted);
+    assert_eq!(rig.run(2).status, RunStatus::Running);
+}
+
+#[tokio::test]
+async fn queued_next_run_uses_distinct_draft_id_and_discards_previous_pending_draft() {
+    let rig =
+        DialogueRig::with_projects_and_throttle(default_projects(), 300, Duration::from_secs(60))
+            .await;
+    rig.handle(107, Some("first queued")).await;
+    let session_id = rig.session().expect("session");
+    let prompt_id = rig.run(1).prompt_message_id.expect("prompt id");
+    assert_eq!(rig.run(1).id, 1);
+
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_q_run1",
+            &session_id,
+            "msg_gen_run1",
+            0,
+            "First",
+        ))
+        .await
+        .expect("run 1 delta");
+    wait_for(Duration::from_secs(2), || {
+        rig.telegram.sent_drafts().len() == 1
+    })
+    .await;
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_q_run1_pending",
+            &session_id,
+            "msg_gen_run1",
+            0,
+            " pending",
+        ))
+        .await
+        .expect("run 1 pending delta");
+    lock_store(&rig.store)
+        .enqueue_prompt(&NewQueuedPrompt {
+            chat_id: CHAT_ID,
+            session_id: session_id.clone(),
+            prompt_text: "queued prompt".to_owned(),
+            prompt_message_id: "msg_queued_stream".to_owned(),
+            priority: 0,
+            created_at: MESSAGE_DATE,
+        })
+        .expect("enqueue next prompt");
+
+    rig.opencode
+        .set_messages(&session_id, success_messages_for_prompt(&prompt_id));
+    rig.dialogue
+        .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
+        .await
+        .expect("success event");
+
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    assert_eq!(rig.telegram.sent_texts(), vec![FINAL_ANSWER.to_owned()]);
+    let active = rig.active_runs();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, 2);
+    assert_eq!(active[0].status, RunStatus::Running);
+    assert_eq!(rig.opencode.prompt_requests().len(), 2);
+    assert_eq!(
+        rig.opencode.prompt_requests()[1].json()["id"],
+        json!("msg_queued_stream")
+    );
+    assert_eq!(rig.telegram.sent_drafts().len(), 1);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(rig.telegram.sent_drafts().len(), 1);
+
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_q_run2",
+            &session_id,
+            "msg_gen_run2",
+            0,
+            "Two",
+        ))
+        .await
+        .expect("run 2 delta");
+    wait_for(Duration::from_secs(2), || {
+        rig.telegram.sent_drafts().len() == 2
+    })
+    .await;
+    let drafts = rig.telegram.sent_drafts();
+    assert_eq!(
+        drafts[0],
+        json!({ "chat_id": CHAT_ID, "draft_id": 1, "text": "First" })
+    );
+    assert_eq!(
+        drafts[1],
+        json!({ "chat_id": CHAT_ID, "draft_id": 2, "text": "Two" })
+    );
+    assert!(drafts[0]["draft_id"] != drafts[1]["draft_id"]);
+    assert!(
+        draft_texts(&rig)
+            .iter()
+            .all(|text| !text.contains("pending")),
+        "pending draft from the previous run must be discarded"
+    );
+}
+
+#[tokio::test]
+async fn reconcile_aborts_pending_draft_before_delivering_final_answer() {
+    let rig =
+        DialogueRig::with_projects_and_throttle(default_projects(), 300, Duration::from_secs(60))
+            .await;
+    rig.handle(106, Some("reconcile draft")).await;
+    let session_id = rig.session().expect("session");
+    let prompt_id = rig.run(1).prompt_message_id.expect("prompt id");
+
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_rec_first",
+            &session_id,
+            "msg_gen_stream",
+            0,
+            "Partial",
+        ))
+        .await
+        .expect("first delta");
+    wait_for(Duration::from_secs(2), || {
+        rig.telegram.sent_drafts().len() == 1
+    })
+    .await;
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_rec_second",
+            &session_id,
+            "msg_gen_stream",
+            0,
+            " pending",
+        ))
+        .await
+        .expect("pending delta");
+
+    rig.opencode.set_active_sessions(&[]);
+    rig.opencode
+        .set_messages(&session_id, success_messages_for_prompt(&prompt_id));
+    rig.dialogue.reconcile().await.expect("reconcile");
+
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    assert_eq!(rig.telegram.sent_drafts().len(), 1);
+    assert_eq!(rig.telegram.sent_texts(), vec![FINAL_ANSWER.to_owned()]);
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert!(rig.active_runs().is_empty());
+}
+
+#[test]
+fn streaming_events_and_draft_errors_do_not_log_content() {
+    struct LogBuffer(std::sync::Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer_buffer = Arc::clone(&buffer);
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || LogBuffer(Arc::clone(&writer_buffer)))
+        .finish();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current-thread runtime");
+
+    tracing::subscriber::with_default(subscriber, || {
+        runtime.block_on(async {
+            let rig = DialogueRig::with_projects_and_throttle(
+                default_projects(),
+                300,
+                Duration::from_millis(5),
+            )
+            .await;
+            rig.handle(110, Some("SECRET_PROMPT_TEXT")).await;
+            let session_id = rig.session().expect("session");
+            rig.telegram.fail_next_draft(400, "Bad Request: invalid draft");
+
+            let malformed: ServerEvent = serde_json::from_value(json!({
+                "id": "evt_log_malformed",
+                "type": "session.text.delta",
+                "data": { "sessionID": session_id, "delta": 0, "secret": "SECRET_MALFORMED_PAYLOAD" }
+            }))
+            .expect("parse malformed");
+            rig.dialogue
+                .handle_server_event(&malformed)
+                .await
+                .expect("malformed event ignored");
+
+            rig.dialogue
+                .handle_server_event(&text_delta_event(
+                    "evt_log_delta",
+                    &session_id,
+                    "msg_gen_log",
+                    0,
+                    "SECRET_ASSISTANT_TEXT",
+                ))
+                .await
+                .expect("delta handled");
+            wait_for(Duration::from_secs(2), || {
+                rig.telegram.sent_drafts().len() == 1
+            })
+            .await;
+
+            rig.dialogue
+                .handle_server_event(&streaming_event(
+                    "evt_log_tool",
+                    "session.tool.called",
+                    json!({
+                        "sessionID": session_id,
+                        "assistantMessageID": "msg_gen_log",
+                        "id": "call_log",
+                        "name": "SECRET TOOL NAME WITH SPACES",
+                        "input": { "command": "SECRET_TOOL_COMMAND" },
+                        "error": { "message": "SECRET_TOOL_ERROR" }
+                    }),
+                ))
+                .await
+                .expect("tool handled");
+            wait_for(Duration::from_secs(2), || {
+                rig.telegram.sent_drafts().len() == 2
+            })
+            .await;
+
+            let drafts = rig.telegram.sent_drafts();
+            assert_eq!(drafts.len(), 2);
+            assert_eq!(drafts[0]["text"], json!("SECRET_ASSISTANT_TEXT"));
+            assert!(
+                drafts[1]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Tool — running"))
+            );
+            for draft in &drafts {
+                let rendered = draft.to_string();
+                assert!(!rendered.contains("SECRET_TOOL_COMMAND"), "{rendered}");
+                assert!(!rendered.contains("SECRET_TOOL_NAME"), "{rendered}");
+                assert!(!rendered.contains("SECRET_TOOL_ERROR"), "{rendered}");
+                assert!(!rendered.contains("SECRET_MALFORMED"), "{rendered}");
+                assert!(!rendered.contains("SECRET_PROMPT_TEXT"), "{rendered}");
+            }
+        });
+    });
+
+    let logs = String::from_utf8(
+        buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone(),
+    )
+    .expect("logs UTF-8");
+    for secret in [
+        "SECRET_PROMPT_TEXT",
+        "SECRET_ASSISTANT_TEXT",
+        "SECRET_MALFORMED_PAYLOAD",
+        "SECRET_TOOL_COMMAND",
+        "SECRET_TOOL_NAME",
+        "SECRET_TOOL_ERROR",
+        "Bad Request: invalid draft",
+    ] {
+        assert!(
+            !logs.contains(secret),
+            "secret leaked to logs: {secret}: {logs}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn streaming_drafts_are_isolated_per_chat_and_session() {
+    let rig =
+        DialogueRig::with_projects_and_throttle(default_projects(), 300, Duration::from_millis(5))
+            .await;
+    rig.handle(108, Some("chat one prompt")).await;
+    let first_session = rig.session().expect("first session");
+    rig.prepare_active_run(OTHER_CHAT_ID, "ses_other_chat", "msg_other_chat");
+    assert_eq!(rig.run(1).id, 1);
+    assert_eq!(rig.run(2).id, 2);
+
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_chat1",
+            &first_session,
+            "msg_gen_chat1",
+            0,
+            "Chat one preview",
+        ))
+        .await
+        .expect("chat one delta");
+    wait_for(Duration::from_secs(2), || {
+        rig.telegram.sent_drafts().len() == 1
+    })
+    .await;
+
+    rig.dialogue
+        .handle_server_event(&text_delta_event(
+            "evt_chat2",
+            "ses_other_chat",
+            "msg_gen_chat2",
+            0,
+            "Chat two preview",
+        ))
+        .await
+        .expect("chat two delta");
+    wait_for(Duration::from_secs(2), || {
+        rig.telegram.sent_drafts().len() == 2
+    })
+    .await;
+
+    let drafts = rig.telegram.sent_drafts();
+    assert_eq!(
+        drafts[0],
+        json!({
+            "chat_id": CHAT_ID,
+            "draft_id": 1,
+            "text": "Chat one preview"
+        })
+    );
+    assert_eq!(
+        drafts[1],
+        json!({
+            "chat_id": OTHER_CHAT_ID,
+            "draft_id": 2,
+            "text": "Chat two preview"
+        })
+    );
+    assert_ne!(drafts[0]["chat_id"], drafts[1]["chat_id"]);
+    assert_ne!(drafts[0]["draft_id"], drafts[1]["draft_id"]);
 }

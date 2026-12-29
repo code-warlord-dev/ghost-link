@@ -25,8 +25,10 @@ use ghost_link_core::{
 use ghost_link_opencode::{
     CreateSessionRequest, Delivery, FormInfo, ModelInfo, ModelRef, OpencodeClient, OpencodeError,
     PermissionDecision, PermissionRequest, PromptRequest, ServerEvent, Session, SessionLocation,
-    SessionMessage, assistant_text, decode_form_cancelled, decode_form_created,
-    decode_form_replied, decode_permission_asked, decode_permission_replied,
+    SessionMessage, SessionTextDelta, SessionTextEnded, SessionTextStarted, SessionToolEvent,
+    assistant_text, decode_form_cancelled, decode_form_created, decode_form_replied,
+    decode_permission_asked, decode_permission_replied, decode_session_text_delta,
+    decode_session_text_ended, decode_session_text_started, decode_session_tool_event,
 };
 use ghost_link_store::{
     ClaimedForm, FormCancelOutcome, FormInvalidation, FormOptionOutcome, FormTextOutcome,
@@ -46,6 +48,7 @@ use crate::format::{
     DOCUMENT_THRESHOLD_UTF16_UNITS, TELEGRAM_SAFE_MESSAGE_UTF16_UNITS, escape_html_text,
     markdown_to_telegram_html, split_for_telegram, utf16_len,
 };
+use crate::streaming::{DEFAULT_DRAFT_THROTTLE, DraftHandle};
 
 /// Maximum number of characters Telegram accepts in one text message.
 pub const TELEGRAM_MAX_MESSAGE_CHARS: usize = 4096;
@@ -385,6 +388,8 @@ pub struct Dialogue {
     canceling_sessions: Mutex<HashSet<String>>,
     finalizing_runs: Mutex<HashSet<i64>>,
     expiry_tasks: Mutex<HashMap<String, AbortHandle>>,
+    draft_throttle: Duration,
+    draft_streams: Mutex<HashMap<i64, DraftHandle>>,
 }
 
 impl Dialogue {
@@ -412,7 +417,19 @@ impl Dialogue {
             canceling_sessions: Mutex::new(HashSet::new()),
             finalizing_runs: Mutex::new(HashSet::new()),
             expiry_tasks: Mutex::new(HashMap::new()),
+            draft_throttle: DEFAULT_DRAFT_THROTTLE,
+            draft_streams: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Overrides the minimum interval between streaming draft updates.
+    ///
+    /// Production uses [`DEFAULT_DRAFT_THROTTLE`] (one second); tests use short
+    /// or long intervals to keep timing deterministic and fast.
+    #[cfg(test)]
+    pub fn with_streaming_throttle(mut self, throttle: Duration) -> Self {
+        self.draft_throttle = throttle;
+        self
     }
 
     pub(crate) fn opencode(&self) -> &Arc<OpencodeClient> {
@@ -1217,6 +1234,7 @@ impl Dialogue {
                     error = %error,
                     "OpenCode prompt failed; run will not be retried automatically"
                 );
+                self.stop_streaming(run.id).await;
                 let transition = self.transition_run(run.id, RunStatus::Failed);
                 self.clear_in_flight(&session);
                 transition?;
@@ -1450,10 +1468,15 @@ impl Dialogue {
                 self.start_next_queued_if_idle(&session_id).await
             }
             CallbackAction::InterruptAndSend => {
-                let active = { lock_store(&self.store).active_run(&session_id)?.is_some() };
-                let reply = if active {
+                let active_run_id = {
+                    lock_store(&self.store)
+                        .active_run(&session_id)?
+                        .map(|run| run.id)
+                };
+                let reply = if let Some(active_run_id) = active_run_id {
                     match self.opencode.interrupt(&session_id, false).await {
                         Ok(_) => {
+                            self.stop_streaming(active_run_id).await;
                             tracing::info!(
                                 chat_id,
                                 session_id = %session_id,
@@ -3634,6 +3657,7 @@ impl Dialogue {
                     error = %error,
                     "queued OpenCode prompt failed; run will not be retried automatically"
                 );
+                self.stop_streaming(run.id).await;
                 let transition = self.transition_run(run.id, RunStatus::Failed);
                 self.clear_in_flight(session_id);
                 transition?;
@@ -3656,10 +3680,14 @@ impl Dialogue {
         let Some(session_id) = session_id else {
             return self.reply(chat_id, CANCEL_NO_ACTIVE_REPLY).await;
         };
-        let active = { lock_store(&self.store).active_run(&session_id)?.is_some() };
-        if !active {
+        let active_run_id = {
+            lock_store(&self.store)
+                .active_run(&session_id)?
+                .map(|run| run.id)
+        };
+        let Some(active_run_id) = active_run_id else {
             return self.reply(chat_id, CANCEL_NO_ACTIVE_REPLY).await;
-        }
+        };
 
         self.mark_canceling(&session_id);
         let interrupt_result = self.opencode.interrupt(&session_id, false).await;
@@ -3670,6 +3698,7 @@ impl Dialogue {
                     session_id = %session_id,
                     "OpenCode interrupt requested by /cancel"
                 );
+                self.stop_streaming(active_run_id).await;
                 let cleared = {
                     let store = lock_store(&self.store);
                     store.clear_queued_prompts(&session_id)
@@ -3716,15 +3745,163 @@ impl Dialogue {
         }
     }
 
+    /// Handles one streaming text/tool event for an active run.
+    ///
+    /// Events for unknown or inactive sessions, malformed payloads, duplicates,
+    /// and stale events are ignored at debug level without logging content.
+    async fn handle_streaming_event(&self, event: &ServerEvent) -> Result<(), RuntimeError> {
+        enum Decoded {
+            Started(SessionTextStarted),
+            Delta(SessionTextDelta),
+            Ended(SessionTextEnded),
+            Tool(SessionToolEvent),
+        }
+
+        impl Decoded {
+            fn session_id(&self) -> &str {
+                match self {
+                    Self::Started(event) => &event.session_id,
+                    Self::Delta(event) => &event.session_id,
+                    Self::Ended(event) => &event.session_id,
+                    Self::Tool(event) => &event.session_id,
+                }
+            }
+        }
+
+        let decoded = match event.kind.as_str() {
+            "session.text.started" => decode_session_text_started(event).map(Decoded::Started),
+            "session.text.delta" => decode_session_text_delta(event).map(Decoded::Delta),
+            "session.text.ended" => decode_session_text_ended(event).map(Decoded::Ended),
+            _ => decode_session_tool_event(event).map(Decoded::Tool),
+        };
+        let decoded = match decoded {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                tracing::debug!(
+                    kind = %event.kind,
+                    error = %error,
+                    "ignored malformed OpenCode streaming event"
+                );
+                return Ok(());
+            }
+        };
+        let session_id = decoded.session_id().to_owned();
+        let active_run = { lock_store(&self.store).active_run(&session_id)? };
+        let Some(run) = active_run else {
+            tracing::debug!(
+                kind = %event.kind,
+                session_id,
+                "streaming event for session without an active run ignored"
+            );
+            return Ok(());
+        };
+        if run.chat_id <= 0 || run.id <= 0 {
+            tracing::debug!(
+                kind = %event.kind,
+                run_id = run.id,
+                chat_id = run.chat_id,
+                "streaming event for non-private chat or invalid run id ignored"
+            );
+            return Ok(());
+        }
+
+        let stale_handle = {
+            let mut streams = lock_draft_streams(&self.draft_streams);
+            if streams
+                .get(&run.id)
+                .is_some_and(|handle| handle.session_id() != run.session_id)
+            {
+                streams.remove(&run.id)
+            } else {
+                None
+            }
+        };
+        if let Some(handle) = stale_handle {
+            handle.stop().await;
+        }
+
+        // Re-check after any await so a run finalized in between cannot receive
+        // a freshly spawned draft worker.
+        let still_active = { lock_store(&self.store).active_run(&session_id)? };
+        if !still_active.is_some_and(|current| current.id == run.id) {
+            tracing::debug!(
+                kind = %event.kind,
+                run_id = run.id,
+                "streaming event arrived after run finalization; ignored"
+            );
+            return Ok(());
+        }
+
+        let event_id = event.id.as_deref();
+        let changed = {
+            let mut streams = lock_draft_streams(&self.draft_streams);
+            let handle = streams.entry(run.id).or_insert_with(|| {
+                DraftHandle::spawn(
+                    Arc::clone(&self.telegram),
+                    run.session_id.clone(),
+                    run.chat_id,
+                    run.id,
+                    self.draft_throttle,
+                )
+            });
+            match &decoded {
+                Decoded::Started(event) => handle.apply_text_started(event_id, event),
+                Decoded::Delta(event) => handle.apply_text_delta(event_id, event),
+                Decoded::Ended(event) => handle.apply_text_ended(event_id, event),
+                Decoded::Tool(event) => handle.apply_tool_event(event_id, event),
+            }
+        };
+        if !changed {
+            tracing::debug!(
+                kind = %event.kind,
+                run_id = run.id,
+                "streaming event produced no preview change"
+            );
+        }
+        Ok(())
+    }
+
+    async fn stop_streaming(&self, run_id: i64) {
+        let handle = { lock_draft_streams(&self.draft_streams).remove(&run_id) };
+        if let Some(handle) = handle {
+            handle.stop().await;
+            tracing::debug!(run_id, "streaming draft stopped for run");
+        }
+    }
+
+    async fn stop_stale_streams(&self, active_run_ids: &HashSet<i64>) {
+        let stale = {
+            let mut streams = lock_draft_streams(&self.draft_streams);
+            let stale_ids: Vec<i64> = streams
+                .keys()
+                .filter(|run_id| !active_run_ids.contains(run_id))
+                .copied()
+                .collect();
+            stale_ids
+                .into_iter()
+                .filter_map(|run_id| streams.remove(&run_id))
+                .collect::<Vec<_>>()
+        };
+        for handle in stale {
+            handle.stop().await;
+            tracing::debug!("stopped stale streaming draft after reconciliation");
+        }
+    }
+
     /// Handles one OpenCode SSE event.
     ///
-    /// Permission events drive the one-time confirmation UI; terminal
+    /// Permission events drive the one-time confirmation UI; streaming
+    /// text/tool events update ephemeral drafts for active runs; terminal
     /// execution events finalize active runs; unknown, form (Phase 3.2), and
     /// unrelated events are ignored at debug level without logging payloads.
     pub async fn handle_server_event(
         self: &Arc<Self>,
         event: &ServerEvent,
     ) -> Result<(), RuntimeError> {
+        if is_streaming_event_kind(&event.kind) {
+            self.handle_streaming_event(event).await?;
+            return Ok(());
+        }
         match event.kind.as_str() {
             "permission.asked" => return self.handle_permission_asked_event(event).await,
             "permission.replied" => return self.handle_permission_replied_event(event).await,
@@ -3822,8 +3999,10 @@ impl Dialogue {
     pub async fn reconcile(self: &Arc<Self>) -> Result<(), RuntimeError> {
         self.reconcile_form_actions().await?;
         self.reconcile_permission_actions().await?;
-        let runs: Vec<RunRecord> = lock_store(&self.store)
-            .active_runs()?
+        let active_runs = lock_store(&self.store).active_runs()?;
+        let active_run_ids: HashSet<i64> = active_runs.iter().map(|run| run.id).collect();
+        self.stop_stale_streams(&active_run_ids).await;
+        let runs: Vec<RunRecord> = active_runs
             .into_iter()
             .filter(|run| !self.is_in_flight(&run.session_id))
             .collect();
@@ -3879,6 +4058,7 @@ impl Dialogue {
     ) -> Result<(), RuntimeError> {
         match outcome {
             RunOutcome::Succeeded(Some(text)) => {
+                self.stop_streaming(run.id).await;
                 if !self.run_is_active(run.id)? {
                     tracing::debug!(
                         run_id = run.id,
@@ -3940,6 +4120,7 @@ impl Dialogue {
         target: RunStatus,
         notice: &str,
     ) -> Result<(), RuntimeError> {
+        self.stop_streaming(run.id).await;
         let changed = self.transition_run(run.id, target)?;
         if !changed {
             return Ok(());
@@ -4047,6 +4228,27 @@ fn lock_expiry_tasks(
     tasks: &Mutex<HashMap<String, AbortHandle>>,
 ) -> MutexGuard<'_, HashMap<String, AbortHandle>> {
     tasks.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock_draft_streams(
+    streams: &Mutex<HashMap<i64, DraftHandle>>,
+) -> MutexGuard<'_, HashMap<i64, DraftHandle>> {
+    streams.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn is_streaming_event_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "session.text.started"
+            | "session.text.delta"
+            | "session.text.ended"
+            | "session.tool.input.started"
+            | "session.tool.input.ended"
+            | "session.tool.called"
+            | "session.tool.progress"
+            | "session.tool.success"
+            | "session.tool.failed"
+    )
 }
 
 fn new_queued_prompt_from_record(queued: &QueuedPrompt) -> NewQueuedPrompt {

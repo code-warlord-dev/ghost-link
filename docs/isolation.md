@@ -289,7 +289,8 @@ commands, and runs Telegram long polling alongside an OpenCode SSE subscription 
 The current daemon supports `/projects`, `/project <name>`, `/new`, `/sessions`,
 `/resume <session-id>`, `/models`, `/model <provider/model>`, plain-text prompts, `/status`,
 `/cancel` (`/stop`), busy-session Queue / Interrupt buttons, permission confirmations, and
-forms/questions; streaming drafts and the outbox remain Phase 4 work. Gate G1 isolation is closed.
+forms/questions; ephemeral throttled streaming drafts are implemented (Phase 4.1, mock-tested),
+and the outbox remains Phase 4.2 work. Gate G1 isolation is closed.
 The Phase 1.3 live bot run (2026-12-29) used a real test bot token and a mock OpenCode provider, and
 the Phase 3.4 live redeploy (2026-12-29) updated the binary/units to main `33445d4`, migrated state
 to schema v6, and passed a startup smoke with the mock provider; the temporary stack was stopped

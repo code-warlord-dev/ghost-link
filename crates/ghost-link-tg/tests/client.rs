@@ -1504,3 +1504,125 @@ async fn edit_message_reply_markup_validation_and_errors_are_sanitized() {
     // Four requests were expected by the mock: API error + three invalid results.
     assert_eq!(requests.len(), 4);
 }
+
+#[tokio::test]
+async fn send_message_draft_posts_chat_draft_id_and_text_and_accepts_empty() {
+    let (base_url, server) = start_mock(vec![
+        MockResponse::ok(Value::Bool(true)),
+        MockResponse::ok(Value::Bool(true)),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    await_call(client.send_message_draft(123_456_789, 7, "Hello draft"))
+        .await
+        .expect("sendMessageDraft should accept true");
+    await_call(client.send_message_draft(123_456_789, 7, ""))
+        .await
+        .expect("empty draft text is allowed by the Bot API");
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 2);
+    assert_json_post(&requests[0], "sendMessageDraft");
+    assert_eq!(
+        requests[0].body,
+        json!({
+            "chat_id": 123_456_789,
+            "draft_id": 7,
+            "text": "Hello draft"
+        })
+    );
+    assert_json_post(&requests[1], "sendMessageDraft");
+    assert_eq!(
+        requests[1].body,
+        json!({
+            "chat_id": 123_456_789,
+            "draft_id": 7,
+            "text": ""
+        })
+    );
+}
+
+#[tokio::test]
+async fn send_message_draft_validates_before_network_and_counts_utf16_units() {
+    let (base_url, server) = start_mock(vec![MockResponse::ok(Value::Bool(true))]).await;
+    let client = test_client(base_url);
+
+    let too_long = "😀".repeat(2049);
+    for (chat_id, draft_id, text) in [
+        (0, 1, "text"),
+        (-5, 1, "text"),
+        (123, 0, "text"),
+        (123, -1, "text"),
+        (123, 1, too_long.as_str()),
+    ] {
+        let error = await_call(client.send_message_draft(chat_id, draft_id, text))
+            .await
+            .expect_err("invalid draft request must fail before network");
+        assert!(matches!(error, TelegramError::InvalidRequest(_)));
+        assert_error_is_sanitized(&error, &[text]);
+    }
+
+    let exact_limit = "😀".repeat(2048);
+    await_call(client.send_message_draft(123, 1, &exact_limit))
+        .await
+        .expect("exactly 4096 UTF-16 units is allowed");
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_json_post(&requests[0], "sendMessageDraft");
+    assert_eq!(requests[0].body["text"], json!(exact_limit));
+}
+
+#[tokio::test]
+async fn send_message_draft_rejects_false_and_sanitizes_errors_without_retry() {
+    let secret_text = "draft secret content 12345";
+    let (base_url, server) = start_mock(vec![
+        MockResponse::json(
+            400,
+            json!({
+                "ok": false,
+                "error_code": 400,
+                "description": "Bad Request: draft text is invalid"
+            }),
+        ),
+        MockResponse::ok(Value::Bool(false)),
+        MockResponse::raw(200, "application/json", "not-json"),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    let api_error = await_call(client.send_message_draft(123, 1, secret_text))
+        .await
+        .expect_err("API error must be preserved");
+    assert_error_is_sanitized(&api_error, &[secret_text]);
+    match api_error {
+        TelegramError::Api {
+            error_code,
+            description,
+            ..
+        } => {
+            assert_eq!(error_code, 400);
+            assert_eq!(description, "Bad Request: draft text is invalid");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let false_result = await_call(client.send_message_draft(123, 1, secret_text))
+        .await
+        .expect_err("false result must be rejected");
+    assert!(matches!(false_result, TelegramError::InvalidResponse(_)));
+    assert_error_is_sanitized(&false_result, &[secret_text]);
+
+    let non_json = await_call(client.send_message_draft(123, 1, secret_text))
+        .await
+        .expect_err("non-JSON response must be rejected");
+    assert!(matches!(non_json, TelegramError::InvalidResponse(_)));
+    assert_error_is_sanitized(&non_json, &[secret_text]);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        assert_json_post(request, "sendMessageDraft");
+    }
+}
