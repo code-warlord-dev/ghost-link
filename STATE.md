@@ -70,8 +70,9 @@ reconnect/backoff+jitter и reconcile, доставляет финальные �
   reconnect/backoff+jitter и reconcile, доставка финальных ответов, загрузка пароля OpenCode;
   обновлены roadmap, README, architecture, configuration, secrets, isolation (точечно), systemd
   unit comment, `.env.example`, STATE, NEXT и CHANGELOG
-  ([Issue #23](https://github.com/code-warlord-dev/ghost-link/issues/23)); Gate G1/Phase 1.3
-  остаются открыты до проверки на целевом хосте.
+  ([Issue #23](https://github.com/code-warlord-dev/ghost-link/issues/23),
+  [PR #24](https://github.com/code-warlord-dev/ghost-link/pull/24)); Gate G1/Phase 1.3 остаются
+  открыты до проверки на целевом хосте.
 
 ## Блокеры
 
