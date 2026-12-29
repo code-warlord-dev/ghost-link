@@ -88,7 +88,7 @@ findings verified and documented; build decision made (D1).
   `ghost-linkd`) on the latest stable Rust (1.101.0) and edition 2024, per
   [ADR-0002](adr/0002-toolchain-and-dependency-policy.md), with `Cargo.lock` and `deny.toml` for
   cargo-deny 0.22.3; CI runs `fmt`, `clippy -D warnings`, `test`, and `cargo deny`; Cargo Dependabot
-  enabled; `Rust checks` added to the `main` ruleset payload. Remaining: TOML configuration with
+  enabled; `Rust checks` enforced in the live `main` ruleset. Remaining: TOML configuration with
   fail-fast validation for allowlist, project list, and backend URL, plus `tracing` logs that record
   identifiers and statuses only — never message text or tokens.
 - **1.2 Agent sandbox.** Separate OS user for `opencode serve`; access only to allowed projects via

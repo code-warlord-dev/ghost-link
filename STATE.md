@@ -18,11 +18,10 @@
   через `taiki-e/install-action`, закреплённый по полному SHA.
 - Включён Cargo Dependabot: еженедельно (понедельник 06:00 UTC), сгруппированные обновления,
   метка `dependencies`, префикс коммита `build(deps)`.
-- В payload `.github/rulesets/main.json` добавлена обязательная проверка `Rust checks`; она станет
-  обязательной в live-ruleset после merge этого PR и применения ruleset (live-ruleset пока не
-  изменён).
-- Ветка `main` защищена ruleset без bypass; после merge и применения ruleset обязательные проверки:
-  `Repository hygiene`, `Markdown lint`, `Secret scan`, `PR title`, `Rust checks`.
+- `Rust checks` добавлена в `.github/rulesets/main.json` и применена в live-ruleset `Protect main`
+  (ID `30784027`): 5 обязательных контекстов, strict, без bypass.
+- Ветка `main` защищена ruleset без bypass; сейчас обязательны проверки: `Repository hygiene`,
+  `Markdown lint`, `Secret scan`, `PR title`, `Rust checks`.
 - Phase 0 закрыт (Gate G0): API spike OpenCode 2.7.0, 36 санитизированных фикстур и baseline
   permissions — `docs/spikes/2026-12-29-opencode-v2.7.0-api/`.
 
@@ -30,9 +29,9 @@
 
 - 2026-12-29 — Phase 1.1: Cargo workspace и Rust CI (Issue #9,
   [PR #10](https://github.com/code-warlord-dev/ghost-link/pull/10)); добавлены скелеты пяти крейтов,
-  `Cargo.lock`, `deny.toml`, job `Rust checks`, Cargo Dependabot, обязательная проверка в payload
-  ruleset; обновлены architecture, roadmap, repository settings, README, CONTRIBUTING, skills,
-  STATE, NEXT и CHANGELOG.
+  `Cargo.lock`, `deny.toml`, job `Rust checks`, Cargo Dependabot; live-ruleset `Protect main`
+  (ID `30784027`) обновлён и применён: 5 обязательных контекстов, strict, без bypass; обновлены
+  architecture, roadmap, repository settings, README, CONTRIBUTING, skills, STATE, NEXT и CHANGELOG.
 
 ## Блокеры
 
