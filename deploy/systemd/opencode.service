@@ -35,11 +35,14 @@ User=agent
 Group=agent
 WorkingDirectory=/var/lib/opencode
 
-# Isolated XDG/HOME layout. Configuration lives in /etc/opencode and is
-# read-only under ProtectSystem=full; data, state, and cache live in the
-# service-owned StateDirectory.
+# Isolated XDG/HOME layout. OpenCode resolves its config directory as
+# $XDG_CONFIG_HOME/opencode, so XDG_CONFIG_HOME=/etc makes it read
+# /etc/opencode/opencode.json while /etc stays read-only under
+# ProtectSystem=full. Setting XDG_CONFIG_HOME=/etc/opencode makes OpenCode try
+# to create /etc/opencode/opencode, which fails with EROFS. Data, state, and
+# cache live in the service-owned StateDirectory.
 Environment=HOME=/var/lib/opencode
-Environment=XDG_CONFIG_HOME=/etc/opencode
+Environment=XDG_CONFIG_HOME=/etc
 Environment=XDG_DATA_HOME=/var/lib/opencode/data
 Environment=XDG_STATE_HOME=/var/lib/opencode/state
 Environment=XDG_CACHE_HOME=/var/lib/opencode/cache
