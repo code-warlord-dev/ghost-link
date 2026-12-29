@@ -310,6 +310,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `scripts/check-config.py` now skips non-YAML/JSON tracked files before UTF-8 decoding, so
+  tracked binary assets such as the README cover and social preview no longer fail configuration
+  validation.
 - `deploy/systemd/opencode.service` now sets `XDG_CONFIG_HOME=/etc` instead of `/etc/opencode`:
   OpenCode 2.7.0 appends `/opencode` to `XDG_CONFIG_HOME`, so the old value made it attempt
   `mkdir /etc/opencode/opencode` and fail with `EROFS` under `ProtectSystem=full`. The new value
