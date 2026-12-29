@@ -1,37 +1,59 @@
 # STATE — GhostLink
 
 Обновлено: 2026-12-29
-Текущий этап: Phase 1.1 — Cargo workspace + Rust CI завершён; следующий — конфиг и логирование.
-Статус проекта: pre-alpha; скелет Cargo workspace существует, функциональности демона ещё нет; решения D1–D4 приняты.
+Текущий этап: Phase 1.1 завершён; следующий — Phase 1.2 (agent sandbox + isolation-check).
+Статус проекта: pre-alpha; Cargo workspace, fail-fast TOML-конфигурация и редактируемое логирование
+готовы; runtime-цикл демона ещё не реализован; решения D1–D4 приняты.
 
 ## Сейчас
 
-- Phase 1.1 (workspace + Rust CI): в корне создан Cargo workspace (`resolver = "3"`) с крейтами
-  `ghost-link-core`, `ghost-link-tg`, `ghost-link-opencode`, `ghost-link-store` и бинарём
-  `ghost-linkd`; edition 2024, последний стабильный Rust (1.101.0), `unsafe_code = "forbid"`,
-  внешних зависимостей пока нет.
-- `Cargo.lock` закоммичен; `deny.toml` настроен под cargo-deny 0.22.3 (advisories, bans, allowlist
-  лицензий, только crates.io); `rust-toolchain.toml` выбирает `stable` с `rustfmt` и `clippy`.
-- В CI добавлен job `rust` с именем проверки `Rust checks`: `cargo fmt --all -- --check`,
-  `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`,
-  `cargo test --workspace --all-features --locked`, `cargo deny check`; cargo-deny 0.22.3 ставится
-  через `taiki-e/install-action`, закреплённый по полному SHA.
-- Включён Cargo Dependabot: еженедельно (понедельник 06:00 UTC), сгруппированные обновления,
-  метка `dependencies`, префикс коммита `build(deps)`.
-- `Rust checks` добавлена в `.github/rulesets/main.json` и применена в live-ruleset `Protect main`
-  (ID `30784027`): 5 обязательных контекстов, strict, без bypass.
-- Ветка `main` защищена ruleset без bypass; сейчас обязательны проверки: `Repository hygiene`,
-  `Markdown lint`, `Secret scan`, `PR title`, `Rust checks`.
-- Phase 0 закрыт (Gate G0): API spike OpenCode 2.7.0, 36 санитизированных фикстур и baseline
-  permissions — `docs/spikes/2026-12-29-opencode-v2.7.0-api/`.
+- Phase 1.1 завершён: Cargo workspace (`resolver = "3"`) с крейтами `ghost-link-core`,
+  `ghost-link-tg`, `ghost-link-opencode`, `ghost-link-store` и бинарём `ghost-linkd`; edition 2024,
+  последний стабильный Rust (1.101.0), `unsafe_code = "forbid"`. В CI job `Rust checks`:
+  `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`,
+  `cargo test --workspace --all-features --locked`, `cargo deny check` (cargo-deny 0.22.3).
+- `Cargo.lock` закоммичен; `deny.toml` не менялся и проходит `cargo deny check`. В `ghost-linkd`
+  добавлены последние совместимые зависимости: `clap` 4.6.10 (`derive`, `env`), `serde` 1.0.230
+  (`derive`), `toml` 1.2.3, `thiserror` 2.0.27, `url` 2.5.9 (`serde`), `tracing` 0.1.45,
+  `tracing-subscriber` 0.3.24 (`env-filter`, `fmt`), path-зависимость `ghost-link-core`, dev-зависимость
+  `tempfile` 3.27.0. `ghost-link-core` остаётся без внешних зависимостей.
+- Конфигурация (`crates/ghost-linkd/src/config.rs`): строгая TOML-схема с `deny_unknown_fields`;
+  `telegram.allowed_user_ids` (непустой, уникальные, > 0), `opencode.url` (только `http`/`https`,
+  loopback `localhost`/`127.0.0.0/8`/`::1`, без credentials/query/fragment/пути, нормализуется с
+  путём `/`), `projects` (непустой map имён 1–64 символов без пробелов и control-символов на
+  абсолютные существующие каталоги, не файлы и не `/`), опциональные `timeouts` (по умолчанию
+  15/300/300 секунд, каждое значение > 0). `ConfigError` (thiserror) не раскрывает URL с
+  credentials, пути проектов, ID allowlist и содержимое конфига; `Config::load` добавляет путь
+  файла, `Config::from_toml_str` доступен для тестов.
+- CLI (`crates/ghost-linkd/src/main.rs`): `clap` с `--config <PATH>` (fallback `GHOSTLINK_CONFIG`) и
+  `--check-config`; при ошибке конфигурации логирует безопасное сообщение и завершается с ненулевым
+  кодом; при успехе логирует сводку и явно сообщает, что runtime-цикл не реализован (Phase 2+).
+- Логирование (`crates/ghost-linkd/src/logging.rs`): `tracing-subscriber` пишет в `stderr` с
+  отключёнными ANSI, фильтр из `RUST_LOG` при валидном значении иначе `info`; `log_loaded_config`
+  выводит только количества allowlist/проектов, host/port backend и таймауты — без ID, путей,
+  полного URL, секретов и текста сообщений.
+- `Redacted<T>` (`crates/ghost-link-core/src/redact.rs`, реэкспорт из `lib.rs`): `Debug`/`Display`
+  всегда печатают `[REDACTED]`, доступ к значению только через `expose_secret()`, без `Serialize`
+  и без внешних зависимостей `ghost-link-core`.
+- Тесты: 37 (29 unit в `ghost-linkd` для конфигурации и логирования, 4 CLI integration в
+  `crates/ghost-linkd/tests/cli.rs`, 3 unit + 1 doctest в `ghost-link-core`); покрывают defaults,
+  unknown/missing поля, allowlist, loopback/не-loopback URL, редактирование credentials, проекты,
+  таймауты, `Redacted<T>` и отсутствие утечек в логах.
+- Пример конфигурации `config/ghost-link.example.toml` (только плейсхолдеры) и документация
+  `docs/configuration.md`; обновлены `README.md`, `docs/README.md`, `docs/secrets.md`,
+  `docs/roadmap.md`, `.env.example`, `scripts/check-repo.sh`, `STATE.md`, `NEXT.md`, `CHANGELOG.md`.
+- Live-ruleset `Protect main` (ID `30784027`) без bypass, strict; 5 обязательных контекстов:
+  `Repository hygiene`, `Markdown lint`, `Secret scan`, `PR title`, `Rust checks`. Phase 0 закрыт
+  (Gate G0): API spike OpenCode 2.7.0 и 36 санитизированных фикстур в
+  `docs/spikes/2026-12-29-opencode-v2.7.0-api/`.
 
 ## Последний значимый шаг
 
-- 2026-12-29 — Phase 1.1: Cargo workspace и Rust CI (Issue #9,
-  [PR #10](https://github.com/code-warlord-dev/ghost-link/pull/10)); добавлены скелеты пяти крейтов,
-  `Cargo.lock`, `deny.toml`, job `Rust checks`, Cargo Dependabot; live-ruleset `Protect main`
-  (ID `30784027`) обновлён и применён: 5 обязательных контекстов, strict, без bypass; обновлены
-  architecture, roadmap, repository settings, README, CONTRIBUTING, skills, STATE, NEXT и CHANGELOG.
+- 2026-12-29 — Phase 1.1 завершён: fail-fast TOML-конфигурация, CLI `--check-config`, `Redacted<T>`,
+  редактируемое `tracing`-логирование, тесты и документация
+  ([Issue #11](https://github.com/code-warlord-dev/ghost-link/issues/11),
+  [PR #12](https://github.com/code-warlord-dev/ghost-link/pull/12)); обновлены roadmap, README,
+  docs/secrets, STATE, NEXT и CHANGELOG.
 
 ## Блокеры
 

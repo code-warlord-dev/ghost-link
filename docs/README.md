@@ -12,6 +12,7 @@ language of the maintainer and the orchestrator.
 | [Architecture](architecture.md) | Target components, data flows, persistence, failure semantics, accepted decisions. |
 | [Roadmap](roadmap.md) | Phases, gates, and exit criteria from research to release. |
 | [Security model](security.md) | Assets, trust boundaries, threat controls, invariants, review triggers. |
+| [Configuration](configuration.md) | TOML schema, validation rules, CLI usage, logging policy, secret separation. |
 | [Secrets](secrets.md) | Credential inventory, local and production storage, rotation, leak response. |
 | [Repository settings](repository-settings.md) | Rulesets, required checks, merge policy, labels, security features. |
 | [ADRs](adr/README.md) | Accepted architecture decisions and the record template. |

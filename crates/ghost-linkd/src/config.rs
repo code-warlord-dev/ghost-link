@@ -1,0 +1,903 @@
+//! Fail-fast TOML configuration for `ghost-linkd`.
+//!
+//! The configuration file holds non-secret runtime settings only: the Telegram
+//! numeric allowlist, the loopback OpenCode base URL, trusted project
+//! directories, and timeouts. Credentials are never stored here; see
+//! `docs/secrets.md`.
+//!
+//! Loading is strict: unknown fields are rejected, every value is validated,
+//! and validation errors never echo raw URLs, credentials, or project paths.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+use ghost_link_core::Redacted;
+use serde::Deserialize;
+use thiserror::Error;
+use url::{Host, Url};
+
+/// Default timeout for a single HTTP request to the OpenCode backend, in seconds.
+pub const DEFAULT_HTTP_REQUEST_SECS: u64 = 15;
+/// Default lifetime of a Telegram confirmation button, in seconds.
+pub const DEFAULT_CONFIRMATION_TTL_SECS: u64 = 300;
+/// Default age after which a Telegram message is considered stale, in seconds.
+pub const DEFAULT_STALE_MESSAGE_SECS: u64 = 300;
+/// Maximum length of a project name in characters.
+pub const MAX_PROJECT_NAME_CHARS: usize = 64;
+
+/// Validated runtime configuration.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Config {
+    /// Telegram access control settings.
+    pub telegram: TelegramConfig,
+    /// Local OpenCode backend connection settings.
+    pub opencode: OpencodeConfig,
+    /// Trusted projects keyed by short project name.
+    pub projects: BTreeMap<String, PathBuf>,
+    /// Timeout settings with defaults applied.
+    pub timeouts: TimeoutsConfig,
+}
+
+/// Validated Telegram settings.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TelegramConfig {
+    /// Non-empty, unique numeric Telegram user IDs allowed to control the bot.
+    pub allowed_user_ids: Vec<u64>,
+}
+
+/// Validated OpenCode backend settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpencodeConfig {
+    /// Normalized loopback-only HTTP(S) base URL without credentials.
+    pub url: Url,
+}
+
+/// Validated timeout settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeoutsConfig {
+    /// Timeout for a single HTTP request to the OpenCode backend, in seconds.
+    pub http_request_secs: u64,
+    /// Lifetime of a Telegram confirmation button, in seconds.
+    pub confirmation_ttl_secs: u64,
+    /// Age after which a Telegram message is considered stale, in seconds.
+    pub stale_message_secs: u64,
+}
+
+impl Default for TimeoutsConfig {
+    fn default() -> Self {
+        Self {
+            http_request_secs: DEFAULT_HTTP_REQUEST_SECS,
+            confirmation_ttl_secs: DEFAULT_CONFIRMATION_TTL_SECS,
+            stale_message_secs: DEFAULT_STALE_MESSAGE_SECS,
+        }
+    }
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Treat allowlist IDs and project names/paths as sensitive so even
+        // `{:?}` formatting cannot leak them.
+        f.debug_struct("Config")
+            .field(
+                "allowed_users",
+                &Redacted::new(&self.telegram.allowed_user_ids),
+            )
+            .field("projects", &Redacted::new(&self.projects))
+            .field("backend_host", &self.opencode.url.host_str())
+            .field("backend_port", &self.opencode.url.port_or_known_default())
+            .field("timeouts", &self.timeouts)
+            .finish()
+    }
+}
+
+/// Errors returned while reading, parsing, or validating configuration.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    /// The configuration file could not be read.
+    #[error("failed to read configuration file `{path}`: {source}")]
+    Read {
+        /// Path of the configuration file.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: io::Error,
+    },
+    /// The configuration file could not be loaded from disk.
+    #[error("failed to load configuration from `{path}`: {source}")]
+    Load {
+        /// Path of the configuration file.
+        path: PathBuf,
+        /// Parse or validation error without file-path context.
+        #[source]
+        source: Box<ConfigError>,
+    },
+    /// The input is not valid TOML or does not match the schema.
+    #[error("invalid TOML configuration: {message}")]
+    Parse {
+        /// Human-readable parse error without the offending input snippet.
+        message: String,
+    },
+    /// The parsed configuration violates a validation rule.
+    #[error("invalid configuration: {message}")]
+    Validation {
+        /// Validation rule failure without secrets or project paths.
+        message: String,
+    },
+}
+
+impl Config {
+    /// Loads and validates a configuration file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Read`] if the file cannot be read, or
+    /// [`ConfigError::Load`] with the file path if parsing or validation fails.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let contents = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_toml_str(&contents).map_err(|source| ConfigError::Load {
+            path: path.to_path_buf(),
+            source: Box::new(source),
+        })
+    }
+
+    /// Parses and validates configuration from a TOML string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Parse`] for TOML or schema errors and
+    /// [`ConfigError::Validation`] when a validation rule fails.
+    pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
+        let raw: RawConfig = toml::from_str(input).map_err(|error| ConfigError::Parse {
+            message: sanitize_toml_error(input, &error),
+        })?;
+        Self::from_raw(raw)
+    }
+
+    fn from_raw(raw: RawConfig) -> Result<Self, ConfigError> {
+        let allowed_user_ids = validate_allowed_user_ids(raw.telegram.allowed_user_ids)?;
+        let url = validate_url(&raw.opencode.url)?;
+        let projects = validate_projects(raw.projects)?;
+        let timeouts = validate_timeouts(raw.timeouts)?;
+
+        Ok(Self {
+            telegram: TelegramConfig { allowed_user_ids },
+            opencode: OpencodeConfig { url },
+            projects,
+            timeouts,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    telegram: RawTelegram,
+    opencode: RawOpencode,
+    projects: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    timeouts: RawTimeouts,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTelegram {
+    allowed_user_ids: Vec<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOpencode {
+    url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct RawTimeouts {
+    http_request_secs: u64,
+    confirmation_ttl_secs: u64,
+    stale_message_secs: u64,
+}
+
+impl Default for RawTimeouts {
+    fn default() -> Self {
+        let defaults = TimeoutsConfig::default();
+        Self {
+            http_request_secs: defaults.http_request_secs,
+            confirmation_ttl_secs: defaults.confirmation_ttl_secs,
+            stale_message_secs: defaults.stale_message_secs,
+        }
+    }
+}
+
+fn invalid(message: impl Into<String>) -> ConfigError {
+    ConfigError::Validation {
+        message: message.into(),
+    }
+}
+
+/// Formats a TOML error with line and column only.
+///
+/// `toml::de::Error`'s own `Display` includes the offending source line, which
+/// could echo accidental credentials or paths from the configuration file.
+/// Keeping only the parser message and position keeps logs free of config
+/// contents.
+fn sanitize_toml_error(input: &str, error: &toml::de::Error) -> String {
+    let Some(span) = error.span() else {
+        return error.message().to_owned();
+    };
+
+    let bytes = input.as_bytes();
+    let start = span.start.min(bytes.len());
+    let prefix = &bytes[..start];
+    let line = prefix.iter().filter(|&&byte| byte == b'\n').count() + 1;
+    let line_start = prefix
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |index| index + 1);
+    let column = input
+        .get(line_start..start)
+        .map_or(1, |text| text.chars().count() + 1);
+
+    format!("{} (line {line}, column {column})", error.message())
+}
+
+fn validate_allowed_user_ids(ids: Vec<u64>) -> Result<Vec<u64>, ConfigError> {
+    if ids.is_empty() {
+        return Err(invalid(
+            "`telegram.allowed_user_ids` must contain at least one numeric user ID",
+        ));
+    }
+    if ids.contains(&0) {
+        return Err(invalid(
+            "`telegram.allowed_user_ids` entries must be positive numeric user IDs",
+        ));
+    }
+
+    let mut seen = BTreeSet::new();
+    for id in &ids {
+        if !seen.insert(*id) {
+            return Err(invalid(
+                "`telegram.allowed_user_ids` must not contain duplicate user IDs",
+            ));
+        }
+    }
+
+    Ok(ids)
+}
+
+fn validate_url(raw: &str) -> Result<Url, ConfigError> {
+    let url = Url::parse(raw)
+        .map_err(|_| invalid("`opencode.url` must be a valid absolute http or https URL"))?;
+
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(invalid("`opencode.url` must use the http or https scheme"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid(
+            "`opencode.url` must not contain embedded credentials",
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(invalid(
+            "`opencode.url` must not contain a query string or fragment",
+        ));
+    }
+    if url.path() != "/" {
+        return Err(invalid(
+            "`opencode.url` must not contain a path; use scheme, host, and optional port only",
+        ));
+    }
+
+    let host = url
+        .host()
+        .ok_or_else(|| invalid("`opencode.url` must include a host"))?;
+    let is_loopback = match host {
+        Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+        Host::Ipv4(address) => address.is_loopback(),
+        Host::Ipv6(address) => address.is_loopback(),
+    };
+    if !is_loopback {
+        return Err(invalid(
+            "`opencode.url` must point to a loopback host (localhost, 127.0.0.0/8, or ::1)",
+        ));
+    }
+
+    Ok(url)
+}
+
+fn validate_projects(
+    projects: BTreeMap<String, PathBuf>,
+) -> Result<BTreeMap<String, PathBuf>, ConfigError> {
+    if projects.is_empty() {
+        return Err(invalid(
+            "`projects` must contain at least one trusted project directory",
+        ));
+    }
+
+    for (name, path) in &projects {
+        let valid_name = !name.is_empty()
+            && name.chars().count() <= MAX_PROJECT_NAME_CHARS
+            && !name
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control());
+        if !valid_name {
+            return Err(invalid(format!(
+                "`projects` keys must be 1-{MAX_PROJECT_NAME_CHARS} characters without whitespace or control characters"
+            )));
+        }
+
+        if !path.is_absolute() {
+            return Err(invalid(format!(
+                "project `{name}` path must be an absolute path"
+            )));
+        }
+        if is_filesystem_root(path) {
+            return Err(invalid(format!(
+                "project `{name}` path must not be the filesystem root"
+            )));
+        }
+
+        match fs::metadata(path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(invalid(format!(
+                    "project `{name}` path must be a directory, not a file"
+                )));
+            }
+            Err(_) => {
+                return Err(invalid(format!(
+                    "project `{name}` path must be an existing directory"
+                )));
+            }
+        }
+
+        match fs::canonicalize(path) {
+            Ok(canonical) if is_filesystem_root(&canonical) => {
+                return Err(invalid(format!(
+                    "project `{name}` path must not resolve to the filesystem root"
+                )));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return Err(invalid(format!(
+                    "project `{name}` path must be an existing directory"
+                )));
+            }
+        }
+    }
+
+    Ok(projects)
+}
+
+fn is_filesystem_root(path: &Path) -> bool {
+    let mut components = path.components();
+    matches!(components.next(), Some(Component::RootDir)) && components.next().is_none()
+}
+
+fn validate_timeouts(raw: RawTimeouts) -> Result<TimeoutsConfig, ConfigError> {
+    if raw.http_request_secs == 0 {
+        return Err(invalid(
+            "`timeouts.http_request_secs` must be greater than 0",
+        ));
+    }
+    if raw.confirmation_ttl_secs == 0 {
+        return Err(invalid(
+            "`timeouts.confirmation_ttl_secs` must be greater than 0",
+        ));
+    }
+    if raw.stale_message_secs == 0 {
+        return Err(invalid(
+            "`timeouts.stale_message_secs` must be greater than 0",
+        ));
+    }
+
+    Ok(TimeoutsConfig {
+        http_request_secs: raw.http_request_secs,
+        confirmation_ttl_secs: raw.confirmation_ttl_secs,
+        stale_message_secs: raw.stale_message_secs,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    const ALLOWED_ID: u64 = 123_456_789;
+    const FAKE_PASSWORD: &str = "not-a-real-password";
+
+    fn basic_config(project_dir: &Path, url: &str) -> String {
+        let project_path = project_dir
+            .to_str()
+            .expect("temporary directory path must be UTF-8");
+        format!(
+            r#"
+[telegram]
+allowed_user_ids = [{ALLOWED_ID}]
+
+[opencode]
+url = "{url}"
+
+[projects]
+ghostlink = "{project_path}"
+"#
+        )
+    }
+
+    fn config_with_project(key: &str, path: &str) -> String {
+        format!(
+            r#"
+[telegram]
+allowed_user_ids = [{ALLOWED_ID}]
+
+[opencode]
+url = "http://127.0.0.1:4096"
+
+[projects]
+{key} = "{path}"
+"#
+        )
+    }
+
+    fn parse_error(input: &str) -> String {
+        match Config::from_toml_str(input) {
+            Ok(_) => panic!("expected configuration to be rejected"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    fn load_error(path: &Path) -> String {
+        match Config::load(path) {
+            Ok(_) => panic!("expected configuration load to fail"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn minimal_config_uses_default_timeouts() {
+        let dir = tempdir().expect("create tempdir");
+        let config = Config::from_toml_str(&basic_config(dir.path(), "http://127.0.0.1:4096"))
+            .expect("valid minimal config");
+
+        assert_eq!(config.telegram.allowed_user_ids, vec![ALLOWED_ID]);
+        assert_eq!(config.opencode.url.as_str(), "http://127.0.0.1:4096/");
+        assert_eq!(config.opencode.url.path(), "/");
+        assert_eq!(
+            config.projects.get("ghostlink"),
+            Some(&dir.path().to_path_buf())
+        );
+        assert_eq!(config.timeouts, TimeoutsConfig::default());
+        assert_eq!(config.timeouts.http_request_secs, DEFAULT_HTTP_REQUEST_SECS);
+        assert_eq!(
+            config.timeouts.confirmation_ttl_secs,
+            DEFAULT_CONFIRMATION_TTL_SECS
+        );
+        assert_eq!(
+            config.timeouts.stale_message_secs,
+            DEFAULT_STALE_MESSAGE_SECS
+        );
+        assert_eq!(config.timeouts.http_request_secs, 15);
+        assert_eq!(config.timeouts.confirmation_ttl_secs, 300);
+        assert_eq!(config.timeouts.stale_message_secs, 300);
+    }
+
+    #[test]
+    fn debug_output_redacts_allowlist_ids_and_project_paths() {
+        let dir = tempdir().expect("create tempdir");
+        let config = Config::from_toml_str(&basic_config(dir.path(), "http://127.0.0.1:4096"))
+            .expect("valid config");
+
+        let rendered = format!("{config:?}");
+
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        assert!(!rendered.contains(&ALLOWED_ID.to_string()), "{rendered}");
+        assert!(
+            !rendered.contains(&dir.path().display().to_string()),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("ghostlink"), "{rendered}");
+    }
+
+    #[test]
+    fn parses_all_timeout_fields() {
+        let dir = tempdir().expect("create tempdir");
+        let input = format!(
+            "{}\n[timeouts]\nhttp_request_secs = 11\nconfirmation_ttl_secs = 22\nstale_message_secs = 33\n",
+            basic_config(dir.path(), "http://127.0.0.1:4096")
+        );
+        let config = Config::from_toml_str(&input).expect("valid config with timeouts");
+
+        assert_eq!(config.timeouts.http_request_secs, 11);
+        assert_eq!(config.timeouts.confirmation_ttl_secs, 22);
+        assert_eq!(config.timeouts.stale_message_secs, 33);
+    }
+
+    #[test]
+    fn partial_timeouts_use_defaults_for_omitted_fields() {
+        let dir = tempdir().expect("create tempdir");
+        let input = format!(
+            "{}\n[timeouts]\nconfirmation_ttl_secs = 45\n",
+            basic_config(dir.path(), "http://127.0.0.1:4096")
+        );
+        let config = Config::from_toml_str(&input).expect("valid config with partial timeouts");
+
+        assert_eq!(config.timeouts.http_request_secs, 15);
+        assert_eq!(config.timeouts.confirmation_ttl_secs, 45);
+        assert_eq!(config.timeouts.stale_message_secs, 300);
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        let dir = tempdir().expect("create tempdir");
+
+        let root_typo = format!(
+            "unknown_root = true\n{}",
+            basic_config(dir.path(), "http://127.0.0.1:4096")
+        );
+        let error = parse_error(&root_typo);
+        assert!(error.contains("unknown field"), "{error}");
+
+        let section_typo = format!(
+            "{}\n[timeouts]\nunknown_timeout = 1\n",
+            basic_config(dir.path(), "http://127.0.0.1:4096")
+        );
+        let error = parse_error(&section_typo);
+        assert!(error.contains("unknown field"), "{error}");
+
+        let nested_typo = format!(
+            r#"
+[telegram]
+allowed_user_ids = [{ALLOWED_ID}]
+extra = true
+
+[opencode]
+url = "http://127.0.0.1:4096"
+
+[projects]
+ghostlink = "{}"
+"#,
+            dir.path().display()
+        );
+        let error = parse_error(&nested_typo);
+        assert!(error.contains("unknown field"), "{error}");
+    }
+
+    #[test]
+    fn rejects_missing_required_sections_and_fields() {
+        let dir = tempdir().expect("create tempdir");
+        let project_path = dir.path().display();
+
+        let cases = [
+            format!(
+                "[opencode]\nurl = \"http://127.0.0.1:4096\"\n\n[projects]\nghostlink = \"{project_path}\"\n"
+            ),
+            format!(
+                "[telegram]\n\n[opencode]\nurl = \"http://127.0.0.1:4096\"\n\n[projects]\nghostlink = \"{project_path}\"\n"
+            ),
+            format!(
+                "[telegram]\nallowed_user_ids = [{ALLOWED_ID}]\n\n[projects]\nghostlink = \"{project_path}\"\n"
+            ),
+            format!(
+                "[telegram]\nallowed_user_ids = [{ALLOWED_ID}]\n\n[opencode]\n\n[projects]\nghostlink = \"{project_path}\"\n"
+            ),
+            format!(
+                "[telegram]\nallowed_user_ids = [{ALLOWED_ID}]\n\n[opencode]\nurl = \"http://127.0.0.1:4096\"\n"
+            ),
+        ];
+
+        for input in cases {
+            let error = parse_error(&input);
+            assert!(error.contains("missing field"), "{error}");
+        }
+    }
+
+    #[test]
+    fn rejects_empty_allowlist() {
+        let dir = tempdir().expect("create tempdir");
+        let input = basic_config(dir.path(), "http://127.0.0.1:4096").replace(
+            &format!("allowed_user_ids = [{ALLOWED_ID}]"),
+            "allowed_user_ids = []",
+        );
+        let error = parse_error(&input);
+        assert!(error.contains("allowed_user_ids"), "{error}");
+        assert!(error.contains("at least one"), "{error}");
+    }
+
+    #[test]
+    fn rejects_zero_allowlist_id() {
+        let dir = tempdir().expect("create tempdir");
+        let input = basic_config(dir.path(), "http://127.0.0.1:4096").replace(
+            &format!("allowed_user_ids = [{ALLOWED_ID}]"),
+            "allowed_user_ids = [0]",
+        );
+        let error = parse_error(&input);
+        assert!(error.contains("allowed_user_ids"), "{error}");
+        assert!(error.contains("positive"), "{error}");
+    }
+
+    #[test]
+    fn rejects_duplicate_allowlist_ids_without_echoing_them() {
+        let dir = tempdir().expect("create tempdir");
+        let input = basic_config(dir.path(), "http://127.0.0.1:4096").replace(
+            &format!("allowed_user_ids = [{ALLOWED_ID}]"),
+            &format!("allowed_user_ids = [{ALLOWED_ID}, {ALLOWED_ID}]"),
+        );
+        let error = parse_error(&input);
+        assert!(error.contains("duplicate"), "{error}");
+        assert!(!error.contains(&ALLOWED_ID.to_string()), "{error}");
+    }
+
+    #[test]
+    fn accepts_loopback_url_variants() {
+        let dir = tempdir().expect("create tempdir");
+        let cases = [
+            ("http://127.0.0.1:4096", "http://127.0.0.1:4096/"),
+            ("http://127.0.0.2:4096", "http://127.0.0.2:4096/"),
+            ("http://localhost:4096", "http://localhost:4096/"),
+            ("https://localhost:8443/", "https://localhost:8443/"),
+            ("http://[::1]:4096", "http://[::1]:4096/"),
+            ("http://LOCALHOST:4096", "http://localhost:4096/"),
+        ];
+
+        for (url, expected) in cases {
+            let config = Config::from_toml_str(&basic_config(dir.path(), url))
+                .unwrap_or_else(|error| panic!("{url} should be accepted: {error}"));
+            assert_eq!(config.opencode.url.as_str(), expected);
+            assert_eq!(config.opencode.url.path(), "/");
+        }
+    }
+
+    #[test]
+    fn rejects_non_loopback_urls() {
+        let dir = tempdir().expect("create tempdir");
+        let cases = [
+            "http://example.com:4096",
+            "http://192.168.1.20:4096",
+            "http://10.0.0.5:4096",
+            "http://0.0.0.0:4096",
+            "http://[2001:db8::1]:4096",
+            "http://127.0.0.1.example.com:4096",
+        ];
+
+        for url in cases {
+            let error = parse_error(&basic_config(dir.path(), url));
+            assert!(error.contains("loopback"), "{url}: {error}");
+        }
+    }
+
+    #[test]
+    fn rejects_url_credentials_without_leaking_them() {
+        let dir = tempdir().expect("create tempdir");
+        let url = format!("http://operator:{FAKE_PASSWORD}@127.0.0.1:4096");
+        let error = parse_error(&basic_config(dir.path(), &url));
+
+        assert!(error.contains("credentials"), "{error}");
+        assert!(!error.contains(FAKE_PASSWORD), "{error}");
+        assert!(!error.contains("operator:"), "{error}");
+        assert!(!error.contains(&url), "{error}");
+
+        let username_only = "http://operator@127.0.0.1:4096";
+        let error = parse_error(&basic_config(dir.path(), username_only));
+        assert!(error.contains("credentials"), "{error}");
+        assert!(!error.contains("operator"), "{error}");
+    }
+
+    #[test]
+    fn rejects_invalid_urls_without_echoing_input() {
+        let dir = tempdir().expect("create tempdir");
+        let cases = [
+            ("ftp://127.0.0.1:4096", "http or https"),
+            ("http://127.0.0.1:4096/api", "path"),
+            (
+                "http://127.0.0.1:4096/?token=not-a-real-token",
+                "query string or fragment",
+            ),
+            (
+                "http://127.0.0.1:4096/#not-a-real-fragment",
+                "query string or fragment",
+            ),
+            ("not a url", "valid absolute"),
+            ("", "valid absolute"),
+        ];
+
+        for (url, expected_fragment) in cases {
+            let error = parse_error(&basic_config(dir.path(), url));
+            assert!(error.contains(expected_fragment), "{url}: {error}");
+            assert!(!error.contains("not-a-real-token"), "{error}");
+            assert!(!error.contains("not-a-real-fragment"), "{error}");
+        }
+    }
+
+    #[test]
+    fn rejects_empty_projects() {
+        let input = format!(
+            r#"
+[telegram]
+allowed_user_ids = [{ALLOWED_ID}]
+
+[opencode]
+url = "http://127.0.0.1:4096"
+
+[projects]
+"#
+        );
+        let error = parse_error(&input);
+        assert!(error.contains("projects"), "{error}");
+        assert!(error.contains("at least one"), "{error}");
+    }
+
+    #[test]
+    fn rejects_invalid_project_names() {
+        let dir = tempdir().expect("create tempdir");
+        let project_path = dir.path().display();
+        let long_name = "a".repeat(MAX_PROJECT_NAME_CHARS + 1);
+        let cases = [
+            "\"\"".to_owned(),
+            "\"bad name\"".to_owned(),
+            "\"bad\\tname\"".to_owned(),
+            format!("\"{long_name}\""),
+        ];
+
+        for key in cases {
+            let input = config_with_project(&key, &project_path.to_string());
+            let error = parse_error(&input);
+            assert!(error.contains("projects"), "{key}: {error}");
+            assert!(error.contains("keys"), "{key}: {error}");
+        }
+    }
+
+    #[test]
+    fn accepts_project_name_at_max_length() {
+        let dir = tempdir().expect("create tempdir");
+        let name = "a".repeat(MAX_PROJECT_NAME_CHARS);
+        let input = config_with_project(&name, &dir.path().display().to_string());
+        let config = Config::from_toml_str(&input).expect("64-character project name is valid");
+        assert!(config.projects.contains_key(&name));
+    }
+
+    #[test]
+    fn rejects_relative_project_path() {
+        let input = config_with_project("ghostlink", "relative/project");
+        let error = parse_error(&input);
+        assert!(error.contains("absolute"), "{error}");
+    }
+
+    #[test]
+    fn rejects_nonexistent_project_path_without_echoing_it() {
+        let dir = tempdir().expect("create tempdir");
+        let missing = dir.path().join("does-not-exist");
+        let missing_text = missing.display().to_string();
+        let input = config_with_project("ghostlink", &missing_text);
+
+        let error = parse_error(&input);
+        assert!(error.contains("existing directory"), "{error}");
+        assert!(!error.contains(&missing_text), "{error}");
+    }
+
+    #[test]
+    fn rejects_file_project_path_without_echoing_it() {
+        let dir = tempdir().expect("create tempdir");
+        let file_path = dir.path().join("not-a-directory.txt");
+        fs::write(&file_path, "placeholder").expect("create test file");
+        let file_text = file_path.display().to_string();
+        let input = config_with_project("ghostlink", &file_text);
+
+        let error = parse_error(&input);
+        assert!(error.contains("not a file"), "{error}");
+        assert!(!error.contains(&file_text), "{error}");
+    }
+
+    #[test]
+    fn rejects_filesystem_root_project_path() {
+        let input = config_with_project("ghostlink", "/");
+        let error = parse_error(&input);
+        assert!(error.contains("filesystem root"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_to_filesystem_root() {
+        let dir = tempdir().expect("create tempdir");
+        let link = dir.path().join("root-link");
+        std::os::unix::fs::symlink("/", &link).expect("create symlink");
+        let input = config_with_project("ghostlink", &link.display().to_string());
+
+        let error = parse_error(&input);
+        assert!(error.contains("filesystem root"), "{error}");
+    }
+
+    #[test]
+    fn rejects_zero_timeout_values() {
+        let dir = tempdir().expect("create tempdir");
+        let fields = [
+            "http_request_secs",
+            "confirmation_ttl_secs",
+            "stale_message_secs",
+        ];
+
+        for field in fields {
+            let input = format!(
+                "{}\n[timeouts]\n{field} = 0\n",
+                basic_config(dir.path(), "http://127.0.0.1:4096")
+            );
+            let error = parse_error(&input);
+            assert!(error.contains(field), "{error}");
+            assert!(error.contains("greater than 0"), "{error}");
+        }
+    }
+
+    #[test]
+    fn parses_error_is_readable_without_echoing_source_line() {
+        let input = format!("[opencode]\nurl = \"http://operator:{FAKE_PASSWORD}@127.0.0.1:4096\n");
+        let error = parse_error(&input);
+        assert!(error.contains("invalid TOML configuration"), "{error}");
+        assert!(error.contains("line"), "{error}");
+        assert!(error.contains("column"), "{error}");
+        assert!(!error.contains(FAKE_PASSWORD), "{error}");
+    }
+
+    #[test]
+    fn load_reads_valid_file() {
+        let dir = tempdir().expect("create tempdir");
+        let project_dir = dir.path().join("project");
+        fs::create_dir(&project_dir).expect("create project directory");
+        let config_path = dir.path().join("ghost-link.toml");
+        fs::write(
+            &config_path,
+            basic_config(&project_dir, "http://127.0.0.1:4096"),
+        )
+        .expect("write config file");
+
+        let config = Config::load(&config_path).expect("load valid config");
+        assert_eq!(config.telegram.allowed_user_ids, vec![ALLOWED_ID]);
+        assert_eq!(config.projects.get("ghostlink"), Some(&project_dir));
+    }
+
+    #[test]
+    fn load_includes_file_path_for_validation_errors_without_secrets() {
+        let dir = tempdir().expect("create tempdir");
+        let project_dir = dir.path().join("project");
+        fs::create_dir(&project_dir).expect("create project directory");
+        let config_path = dir.path().join("ghost-link.toml");
+        let url = format!("http://operator:{FAKE_PASSWORD}@127.0.0.1:4096");
+        fs::write(&config_path, basic_config(&project_dir, &url)).expect("write invalid config");
+
+        let error = load_error(&config_path);
+        assert!(
+            error.contains(&config_path.display().to_string()),
+            "{error}"
+        );
+        assert!(error.contains("credentials"), "{error}");
+        assert!(!error.contains(FAKE_PASSWORD), "{error}");
+    }
+
+    #[test]
+    fn load_includes_file_path_for_parse_errors() {
+        let dir = tempdir().expect("create tempdir");
+        let config_path = dir.path().join("broken.toml");
+        fs::write(&config_path, "[telegram\n").expect("write broken config");
+
+        let error = load_error(&config_path);
+        assert!(
+            error.contains(&config_path.display().to_string()),
+            "{error}"
+        );
+        assert!(error.contains("invalid TOML configuration"), "{error}");
+    }
+
+    #[test]
+    fn load_includes_file_path_for_io_errors() {
+        let dir = tempdir().expect("create tempdir");
+        let missing = dir.path().join("missing.toml");
+
+        let error = load_error(&missing);
+        assert!(error.contains(&missing.display().to_string()), "{error}");
+        assert!(error.contains("failed to read"), "{error}");
+    }
+}

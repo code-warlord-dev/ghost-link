@@ -1,0 +1,126 @@
+# Configuration
+
+GhostLink reads non-secret runtime settings from a TOML file and validates them at startup. Invalid
+configuration stops `ghost-linkd` before any runtime work begins. Credentials are never stored in
+this file; their delivery is described in [Secrets](secrets.md).
+
+## Quick start
+
+The repository ships a safe template with placeholder values in
+[`config/ghost-link.example.toml`](../config/ghost-link.example.toml):
+
+```bash
+cp config/ghost-link.example.toml config/ghost-link.local.toml
+# Edit config/ghost-link.local.toml: set your numeric Telegram user ID and real project paths.
+```
+
+`config/*.local.toml` is git-ignored. Validate a configuration without starting anything:
+
+```bash
+cargo run -p ghost-linkd -- --config config/ghost-link.local.toml --check-config
+```
+
+Start the daemon entrypoint (the Telegram/OpenCode runtime loop is not implemented yet; the command
+currently validates the configuration, logs a safe summary, and exits):
+
+```bash
+cargo run -p ghost-linkd -- --config config/ghost-link.local.toml
+```
+
+The example file itself keeps placeholder values and fails `--check-config` until its project path
+exists; copy it locally and edit it for testing.
+
+### CLI options
+
+| Option | Environment fallback | Description |
+| --- | --- | --- |
+| `--config <PATH>` | `GHOSTLINK_CONFIG` | Path to the TOML configuration file. Required unless the environment variable is set. |
+| `--check-config` | — | Validate the configuration, log the safe summary, and exit with status 0 on success. |
+| `--help`, `--version` | — | Show usage or version information. |
+
+On any read, parse, or validation error, `ghost-linkd` logs a concise error and exits non-zero.
+Errors keep the configuration file path for context but never echo URL credentials or project paths.
+
+## Schema
+
+```toml
+[telegram]
+# Numeric Telegram user IDs allowed to control the bot. Required, non-empty, unique, > 0.
+allowed_user_ids = [123456789]
+
+[opencode]
+# Local OpenCode server base URL. Required. http/https on loopback only.
+url = "http://127.0.0.1:4096"
+
+[projects]
+# Trusted project allowlist: name = absolute existing directory (not "/"). Required, non-empty.
+ghostlink = "/home/owner/projects/GhostLink"
+
+[timeouts]
+# Optional section; defaults shown apply when omitted. Values are seconds and must be > 0.
+http_request_secs = 15
+confirmation_ttl_secs = 300
+stale_message_secs = 300
+```
+
+Root and section fields are strict: unknown keys are rejected at parse time, so typos fail fast
+instead of being silently ignored.
+
+## Validation rules
+
+### `telegram.allowed_user_ids`
+
+- Required and non-empty.
+- Numeric Telegram user IDs only; every ID must be greater than `0`.
+- Duplicate IDs are rejected.
+- Only these users can command the bot (subject to the numeric `from.id` allowlist invariant in
+  [Security model](security.md)).
+
+### `opencode.url`
+
+- Required absolute URL parsed with the WHATWG URL parser (`url::Url`).
+- Scheme must be `http` or `https`.
+- Host must be loopback: `localhost` (case-insensitive), an IPv4 address in `127.0.0.0/8`, or IPv6
+  `::1`. Non-loopback hosts are rejected.
+- Embedded credentials (username or password in the URL) are rejected; error messages never include
+  the raw URL.
+- Query strings and fragments are rejected.
+- Only an empty or `/` path is allowed. The URL is stored normalized with path `/` (for example
+  `http://127.0.0.1:4096` becomes `http://127.0.0.1:4096/`).
+
+### `projects`
+
+- Required non-empty table mapping project names to directories.
+- Project names must be 1–64 characters, non-empty, and contain no whitespace or control characters.
+- Each value must be an absolute path to an existing directory (not a file) and must not be the
+  filesystem root `/` or resolve to it.
+- Only projects listed here are trusted; user-supplied paths are never accepted by commands.
+
+### `timeouts`
+
+- The section is optional; defaults are `http_request_secs = 15`, `confirmation_ttl_secs = 300`, and
+  `stale_message_secs = 300`.
+- Every value must be greater than `0`.
+
+## Logging policy
+
+`ghost-linkd` initializes structured logging with `tracing` writing to `stderr` with ANSI escapes
+disabled for production and journal friendliness. The filter comes from `RUST_LOG` when it is valid;
+otherwise it defaults to `info`. Debug verbosity is opt-in through `RUST_LOG`.
+
+- Production logs record identifiers, statuses, counts, and validated connection metadata only.
+- The startup summary logs the number of allowed users, the number of configured projects, the
+  backend host and port, and the timeout values. It does **not** log allowlist IDs, project names or
+  paths, full URLs, config file contents, or credentials.
+- Logs must never contain message text, prompts, tool output, tokens, passwords, authorization
+  headers, or raw update payloads. Debug logging does not relax these rules.
+- Use `ghost_link_core::Redacted<T>` for secret values. Its `Debug` and `Display` implementations
+  always render `[REDACTED]`; access the inner value only explicitly with `expose_secret()`. It does
+  not implement `Serialize`.
+
+## Secrets
+
+This configuration file holds no secrets. The Telegram bot token and OpenCode password are delivered
+through the environment for local development or systemd `LoadCredential=` in production; see
+[Secrets](secrets.md). Secret loading is not implemented yet (Phase 1.3), and the current
+configuration loader only reads the non-secret TOML file.
