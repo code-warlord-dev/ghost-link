@@ -97,6 +97,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   migrations/permissions/duplicates, lock contention/release, credential precedence/redaction,
   state-dir resolution, and poller request ordering against a loopback mock Bot API; no live
   Telegram token or network calls were used.
+- Phase 2.2 OpenCode HTTP/SSE adapter and contract tests: thin `ghost-link-opencode` client with
+  loopback-only HTTP(S) base URL validation, Basic auth (`opencode` + `Redacted` password),
+  redirects disabled, sanitized errors/debug (no password, auth header, or URL), and a pinned
+  OpenCode 2.7.0 JSON health check that rejects HTML/non-JSON 200 responses and version mismatches;
+  typed session create, prompt (`delivery: queue|steer`, `resume`, client IDs, single attempt with
+  no automatic retry/replay), interrupt, permission reply (`decision`), saved-permission list and
+  delete, and form reply/cancel calls; manual incremental SSE parser (`SseParser`) and
+  `EventStream` with comments/heartbeats, arbitrary chunk boundaries, multi-line data, and unknown
+  event kinds; typed permission/form payload decoders and typed `OpencodeError`; 49 tests from the
+  Phase 0.2 fixtures plus loopback mock HTTP/SSE servers (3 unit, 16 fixture contract, 26 mock, 4
+  validation) using latest compatible `reqwest` 0.13.5, `serde` 1.0.230, `serde_json` 1.0.157,
+  `thiserror` 2.0.27, `url` 2.5.9, and `base64` 0.23.1 with dev `tokio` 1.55.1; `deny.toml`
+  unchanged. `ghost-linkd` is not wired to the adapter yet (Phase 2.3).
 
 ### Changed
 
@@ -135,3 +148,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with SQLite inbox and single-instance lock, loads the Telegram token from the systemd credential
   directory or local environment, and returns stub replies until the OpenCode adapter lands in
   Phase 2.2/2.3; Gate G1 and Phase 1.3 target-host verification remain pending.
+- Updated roadmap, README, architecture, STATE, NEXT, and CHANGELOG for Phase 2.2: the OpenCode
+  HTTP/SSE adapter and contract tests are complete and mock/fixture-tested; Phase 2.3 (core run
+  state machine and daemon wiring) is next, the daemon still returns stub replies, and Gate G1 /
+  Phase 1.3 target-host verification remain pending.

@@ -1,0 +1,1195 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use ghost_link_core::Redacted;
+use ghost_link_opencode::{
+    CreateSessionRequest, Delivery, InterruptResult, OpencodeClient, OpencodeError,
+    PINNED_OPENCODE_VERSION, PermissionDecision, PromptInboxItem, PromptRequest, SavedPermission,
+    ServerEvent, ServerInfo, Session, SessionLocation, Url,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+
+const TEST_PASSWORD: &str = "not-a-real-password";
+const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum MockBody {
+    Fixed(Vec<u8>),
+    Chunked(Vec<(Duration, Vec<u8>)>),
+}
+
+struct MockResponse {
+    status: u16,
+    content_type: &'static str,
+    headers: Vec<(&'static str, String)>,
+    body: MockBody,
+}
+
+impl MockResponse {
+    fn json(status: u16, body: Value) -> Self {
+        Self {
+            status,
+            content_type: "application/json",
+            headers: Vec::new(),
+            body: MockBody::Fixed(body.to_string().into_bytes()),
+        }
+    }
+
+    fn raw(status: u16, content_type: &'static str, body: &str) -> Self {
+        Self {
+            status,
+            content_type,
+            headers: Vec::new(),
+            body: MockBody::Fixed(body.as_bytes().to_vec()),
+        }
+    }
+
+    fn empty(status: u16) -> Self {
+        Self {
+            status,
+            content_type: "application/json",
+            headers: Vec::new(),
+            body: MockBody::Fixed(Vec::new()),
+        }
+    }
+
+    fn redirect(location: &str) -> Self {
+        Self {
+            status: 302,
+            content_type: "text/plain",
+            headers: vec![("Location", location.to_owned())],
+            body: MockBody::Fixed(Vec::new()),
+        }
+    }
+
+    fn stream_chunks(chunks: Vec<(Duration, Vec<u8>)>) -> Self {
+        Self {
+            status: 200,
+            content_type: "text/event-stream",
+            headers: Vec::new(),
+            body: MockBody::Chunked(chunks),
+        }
+    }
+}
+
+struct CapturedRequest {
+    method: String,
+    target: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl CapturedRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).map(String::as_str)
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).expect("JSON request body")
+    }
+}
+
+async fn start_mock(responses: Vec<MockResponse>) -> (Url, JoinHandle<Vec<CapturedRequest>>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock listener");
+    let addr = listener.local_addr().expect("mock listener address");
+    let handle = tokio::spawn(async move {
+        let mut captured = Vec::with_capacity(responses.len());
+        for response in responses {
+            let accept = tokio::time::timeout(CALL_TIMEOUT, listener.accept())
+                .await
+                .expect("mock accept timed out");
+            let (mut stream, _) = accept.expect("mock accept failed");
+            let request = tokio::time::timeout(CALL_TIMEOUT, read_request(&mut stream))
+                .await
+                .expect("mock request read timed out");
+            captured.push(request);
+            write_response(&mut stream, &response).await;
+            let _ = stream.shutdown().await;
+        }
+        captured
+    });
+    let base_url = Url::parse(&format!("http://{addr}/")).expect("parse mock base URL");
+    (base_url, handle)
+}
+
+async fn start_closing_mock() -> (Url, JoinHandle<usize>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind closing mock listener");
+    let addr = listener.local_addr().expect("closing mock address");
+    let handle = tokio::spawn(async move {
+        let accept = tokio::time::timeout(CALL_TIMEOUT, listener.accept())
+            .await
+            .expect("closing mock accept timed out");
+        let (mut stream, _) = accept.expect("closing mock accept failed");
+        let _ = tokio::time::timeout(CALL_TIMEOUT, read_request(&mut stream)).await;
+        drop(stream);
+        let second = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+        usize::from(second.is_ok())
+    });
+    let base_url = Url::parse(&format!("http://{addr}/")).expect("parse closing mock URL");
+    (base_url, handle)
+}
+
+async fn read_request(stream: &mut TcpStream) -> CapturedRequest {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let read = stream.read(&mut chunk).await.expect("read request headers");
+        assert!(read > 0, "connection closed before request headers");
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(position) = find_bytes(&buffer, b"\r\n\r\n") {
+            break position + 4;
+        }
+        assert!(buffer.len() < 64 * 1024, "request headers too large");
+    };
+
+    let header_text = std::str::from_utf8(&buffer[..header_end - 4]).expect("UTF-8 headers");
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().expect("request line");
+    let mut request_parts = request_line.split_whitespace();
+    let method = request_parts.next().expect("request method").to_owned();
+    let target = request_parts.next().expect("request target").to_owned();
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+        }
+    }
+    let content_length = headers
+        .get("content-length")
+        .map_or(0, |value| value.parse().expect("valid Content-Length"));
+
+    let total = header_end + content_length;
+    while buffer.len() < total {
+        let read = stream.read(&mut chunk).await.expect("read request body");
+        assert!(read > 0, "connection closed before request body");
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+    let body = buffer[header_end..total].to_vec();
+
+    CapturedRequest {
+        method,
+        target,
+        headers,
+        body,
+    }
+}
+
+async fn write_response(stream: &mut TcpStream, response: &MockResponse) {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n",
+        response.status,
+        reason_phrase(response.status),
+        response.content_type
+    );
+    for (name, value) in &response.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    match &response.body {
+        MockBody::Fixed(body) => {
+            head.push_str(&format!(
+                "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            ));
+            stream
+                .write_all(head.as_bytes())
+                .await
+                .expect("write mock response head");
+            if !body.is_empty() {
+                stream
+                    .write_all(body)
+                    .await
+                    .expect("write mock response body");
+            }
+            stream.flush().await.expect("flush mock response");
+        }
+        MockBody::Chunked(chunks) => {
+            head.push_str("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+            stream
+                .write_all(head.as_bytes())
+                .await
+                .expect("write mock stream head");
+            stream.flush().await.expect("flush mock stream head");
+            for (delay, chunk) in chunks {
+                if !delay.is_zero() {
+                    tokio::time::sleep(*delay).await;
+                }
+                if chunk.is_empty() {
+                    continue;
+                }
+                let size_line = format!("{:x}\r\n", chunk.len());
+                stream
+                    .write_all(size_line.as_bytes())
+                    .await
+                    .expect("write stream chunk size");
+                stream.write_all(chunk).await.expect("write stream chunk");
+                stream
+                    .write_all(b"\r\n")
+                    .await
+                    .expect("write stream chunk terminator");
+                stream.flush().await.expect("flush stream chunk");
+            }
+            stream
+                .write_all(b"0\r\n\r\n")
+                .await
+                .expect("write stream terminator");
+            stream.flush().await.expect("flush stream terminator");
+        }
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        302 => "Found",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        409 => "Conflict",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        _ => "Error",
+    }
+}
+
+fn fixtures_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/spikes/2026-12-29-opencode-v2.7.0-api/fixtures")
+}
+
+fn fixture_text(name: &str) -> String {
+    fs::read_to_string(fixtures_dir().join(name)).expect("read fixture")
+}
+
+fn fixture_json(name: &str) -> Value {
+    serde_json::from_str(&fixture_text(name)).expect("parse fixture JSON")
+}
+
+fn expected_authorization() -> String {
+    format!(
+        "Basic {}",
+        STANDARD.encode(format!("opencode:{TEST_PASSWORD}"))
+    )
+}
+
+fn encoded_auth() -> String {
+    STANDARD.encode(format!("opencode:{TEST_PASSWORD}"))
+}
+
+fn test_client(base_url: Url) -> OpencodeClient {
+    OpencodeClient::new(
+        base_url,
+        Redacted::new(TEST_PASSWORD.to_owned()),
+        Duration::from_secs(2),
+    )
+    .expect("build test client")
+}
+
+fn test_client_with_timeout(base_url: Url, timeout: Duration) -> OpencodeClient {
+    OpencodeClient::new(base_url, Redacted::new(TEST_PASSWORD.to_owned()), timeout)
+        .expect("build test client")
+}
+
+async fn await_call<F: std::future::Future>(future: F) -> F::Output {
+    tokio::time::timeout(CALL_TIMEOUT, future)
+        .await
+        .expect("client call timed out")
+}
+
+async fn finish_mock(server: JoinHandle<Vec<CapturedRequest>>) -> Vec<CapturedRequest> {
+    tokio::time::timeout(CALL_TIMEOUT, server)
+        .await
+        .expect("mock server timed out")
+        .expect("mock server task panicked")
+}
+
+fn assert_authorized(request: &CapturedRequest) {
+    let expected = expected_authorization();
+    assert_eq!(request.header("authorization"), Some(expected.as_str()));
+    assert!(!request.target.contains(TEST_PASSWORD));
+    assert!(!request.target.contains(&encoded_auth()));
+    assert!(!request.target.contains("auth_token"));
+}
+
+fn assert_json_request(request: &CapturedRequest, method: &str, target: &str) {
+    assert_eq!(request.method, method);
+    assert_eq!(request.target, target);
+    assert_authorized(request);
+    let content_type = request.header("content-type").unwrap_or_default();
+    assert!(
+        content_type.starts_with("application/json"),
+        "unexpected Content-Type: {content_type}"
+    );
+}
+
+fn assert_sanitized_error(error: &OpencodeError, extra_secrets: &[&str]) {
+    let encoded = encoded_auth();
+    let pair = format!("opencode:{TEST_PASSWORD}");
+    let display = format!("{error}");
+    let debug = format!("{error:?}");
+    for rendered in [&display, &debug] {
+        assert!(
+            !rendered.contains(TEST_PASSWORD),
+            "password leaked: {rendered}"
+        );
+        assert!(!rendered.contains(&pair), "auth pair leaked: {rendered}");
+        assert!(
+            !rendered.contains(&encoded),
+            "base64 auth leaked: {rendered}"
+        );
+        assert!(!rendered.contains("http://"), "URL leaked: {rendered}");
+        for secret in extra_secrets {
+            assert!(!rendered.contains(secret), "secret leaked: {rendered}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn health_sends_basic_auth_and_parses_fixture_server_info() {
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        200,
+        fixture_json("server-info.json"),
+    )])
+    .await;
+    let client = test_client(base_url);
+
+    let debug = format!("{client:?}");
+    assert!(debug.contains("[REDACTED]"));
+    assert!(!debug.contains(TEST_PASSWORD));
+    assert!(!debug.contains(&encoded_auth()));
+    assert!(!debug.contains("http://"));
+
+    let info: ServerInfo = await_call(client.health()).await.expect("health succeeds");
+    assert_eq!(info.version, PINNED_OPENCODE_VERSION);
+    assert_eq!(info.pid, Some(12_345));
+    assert_eq!(info.urls, vec!["http://127.0.0.1:14096"]);
+    assert_eq!(info.capabilities.get("persistentPty"), Some(&json!(true)));
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].target, "/api/info");
+    assert!(requests[0].body.is_empty());
+    assert_authorized(&requests[0]);
+}
+
+#[tokio::test]
+async fn health_rejects_html_200_and_non_json_body() {
+    let (base_url, server) = start_mock(vec![
+        MockResponse::raw(
+            200,
+            "text/html; charset=utf-8",
+            "<!doctype html><html lang=\"en\"><body>SPA</body></html>",
+        ),
+        MockResponse::raw(200, "application/json", "not valid json"),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    let error = await_call(client.health())
+        .await
+        .expect_err("HTML 200 rejected");
+    match &error {
+        OpencodeError::InvalidResponse(message) => assert!(message.contains("non-JSON")),
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+
+    let error = await_call(client.health())
+        .await
+        .expect_err("malformed JSON rejected");
+    match &error {
+        OpencodeError::InvalidResponse(message) => assert!(message.contains("malformed JSON")),
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.target, "/api/info");
+        assert_authorized(request);
+    }
+}
+
+#[tokio::test]
+async fn health_rejects_version_mismatch() {
+    let mut info = fixture_json("server-info.json");
+    info["version"] = json!("2.6.0");
+    let (base_url, server) = start_mock(vec![MockResponse::json(200, info)]).await;
+    let client = test_client(base_url);
+
+    let error = await_call(client.health())
+        .await
+        .expect_err("version mismatch");
+    match &error {
+        OpencodeError::VersionMismatch { expected, actual } => {
+            assert_eq!(expected, PINNED_OPENCODE_VERSION);
+            assert_eq!(actual, "2.6.0");
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+    assert_eq!(finish_mock(server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn health_maps_401_unauthorized_fixture() {
+    let body = fixture_json("auth-unauthorized-401.json")["body"].clone();
+    let (base_url, server) = start_mock(vec![MockResponse::json(401, body)]).await;
+    let client = test_client(base_url);
+
+    let error = await_call(client.health()).await.expect_err("401 mapped");
+    match &error {
+        OpencodeError::Api {
+            status,
+            tag,
+            message,
+        } => {
+            assert_eq!(*status, 401);
+            assert_eq!(tag.as_deref(), Some("UnauthorizedError"));
+            assert_eq!(message.as_deref(), Some("Authentication required"));
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+    assert_eq!(finish_mock(server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn create_session_sends_fixture_request_and_parses_fixture_response() {
+    let request_json = fixture_json("session-create-request.json");
+    let request: CreateSessionRequest =
+        serde_json::from_value(request_json.clone()).expect("decode request fixture");
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        200,
+        fixture_json("session-create-response.json"),
+    )])
+    .await;
+    let client = test_client(base_url);
+
+    let session: Session = await_call(client.create_session(&request))
+        .await
+        .expect("create session succeeds");
+    assert_eq!(session.id, "ses_test_1");
+    assert_eq!(session.project_id.as_deref(), Some("proj_test_1"));
+    assert_eq!(session.title.as_deref(), Some("Spike session 1"));
+    assert_eq!(
+        session
+            .location
+            .as_ref()
+            .map(|location| location.directory.as_path()),
+        Some(Path::new("/home/test/project"))
+    );
+    assert_eq!(
+        session.time.and_then(|time| time.created),
+        Some(1_798_542_339_680)
+    );
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_json_request(&requests[0], "POST", "/api/session");
+    assert_eq!(requests[0].json(), request_json);
+}
+
+#[tokio::test]
+async fn create_session_omits_optional_fields_and_tolerates_minimal_response() {
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        200,
+        json!({ "data": { "id": "ses_minimal" } }),
+    )])
+    .await;
+    let client = test_client(base_url);
+    let request = CreateSessionRequest {
+        id: None,
+        location: SessionLocation {
+            directory: PathBuf::from("/home/test/project"),
+        },
+        title: None,
+    };
+
+    let session = await_call(client.create_session(&request))
+        .await
+        .expect("minimal session parses");
+    assert_eq!(session.id, "ses_minimal");
+    assert!(session.project_id.is_none());
+    assert!(session.title.is_none());
+    assert!(session.location.is_none());
+    assert!(session.time.is_none());
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_json_request(&requests[0], "POST", "/api/session");
+    assert_eq!(
+        requests[0].json(),
+        json!({ "location": { "directory": "/home/test/project" } })
+    );
+}
+
+#[tokio::test]
+async fn prompt_sends_fixture_shape_and_parses_queue_item() {
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        200,
+        fixture_json("prompt-queue-response.json"),
+    )])
+    .await;
+    let client = test_client(base_url);
+    let request = PromptRequest {
+        id: Some("msg_test_1".to_owned()),
+        text: "Hello spike".to_owned(),
+        delivery: Delivery::Queue,
+        resume: Some(true),
+    };
+
+    let item: PromptInboxItem = await_call(client.prompt("ses_test_1", &request))
+        .await
+        .expect("prompt succeeds");
+    assert_eq!(item.id, "msg_test_1");
+    assert_eq!(item.session_id, "ses_test_1");
+    assert_eq!(item.kind, "user");
+    assert_eq!(item.delivery, Some(Delivery::Queue));
+    assert_eq!(item.payload, json!({ "text": "Hello spike" }));
+    assert_eq!(
+        item.time.and_then(|time| time.created),
+        Some(1_798_542_350_735)
+    );
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_json_request(&requests[0], "POST", "/api/session/ses_test_1/prompt");
+    assert_eq!(
+        requests[0].json(),
+        json!({
+            "id": "msg_test_1",
+            "text": "Hello spike",
+            "delivery": "queue",
+            "resume": true
+        })
+    );
+}
+
+#[tokio::test]
+async fn prompt_conflict_maps_api_error_and_does_not_retry() {
+    let error_shapes = fixture_json("error-shapes.json");
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        409,
+        error_shapes["prompt_id_conflict_409"].clone(),
+    )])
+    .await;
+    let client = test_client(base_url);
+    let request = PromptRequest {
+        id: Some("msg_test_1".to_owned()),
+        text: "Hello spike".to_owned(),
+        delivery: Delivery::Queue,
+        resume: None,
+    };
+
+    let error = await_call(client.prompt("ses_test_1", &request))
+        .await
+        .expect_err("409 conflict");
+    match &error {
+        OpencodeError::Api {
+            status,
+            tag,
+            message,
+        } => {
+            assert_eq!(*status, 409);
+            assert_eq!(tag.as_deref(), Some("ConflictError"));
+            assert_eq!(
+                message.as_deref(),
+                Some("Prompt message ID conflicts with an existing durable record: msg_test_1")
+            );
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_json_request(&requests[0], "POST", "/api/session/ses_test_1/prompt");
+    let body = requests[0].json();
+    assert_eq!(body["delivery"], "queue");
+    assert!(body.get("resume").is_none());
+    assert!(body.get("id").is_some());
+}
+
+#[tokio::test]
+async fn prompt_transport_failure_is_a_single_attempt_and_sanitized() {
+    let (base_url, server) = start_closing_mock().await;
+    let client = test_client(base_url);
+    let request = PromptRequest {
+        id: Some("msg_test_1".to_owned()),
+        text: "Hello spike".to_owned(),
+        delivery: Delivery::Steer,
+        resume: Some(false),
+    };
+
+    let error = await_call(client.prompt("ses_test_1", &request))
+        .await
+        .expect_err("closed connection is a transport error");
+    assert!(matches!(error, OpencodeError::Transport(_)));
+    assert_sanitized_error(&error, &[]);
+
+    let second_connections = tokio::time::timeout(CALL_TIMEOUT, server)
+        .await
+        .expect("closing mock timed out")
+        .expect("closing mock task panicked");
+    assert_eq!(second_connections, 0, "prompt must not retry automatically");
+}
+
+#[tokio::test]
+async fn interrupt_uses_resume_query_for_true_and_false() {
+    let fixture = fixture_json("interrupt-events.json");
+    let (base_url, server) = start_mock(vec![
+        MockResponse::json(200, fixture["running_response"].clone()),
+        MockResponse::json(200, fixture["idle_response"].clone()),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    let running: InterruptResult = await_call(client.interrupt("ses_test_2", true))
+        .await
+        .expect("interrupt running");
+    assert!(running.interrupted);
+    let idle: InterruptResult = await_call(client.interrupt("ses_test_2", false))
+        .await
+        .expect("interrupt idle");
+    assert!(!idle.interrupted);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(
+        requests[0].target,
+        "/api/session/ses_test_2/interrupt?resume=true"
+    );
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(
+        requests[1].target,
+        "/api/session/ses_test_2/interrupt?resume=false"
+    );
+    for request in &requests {
+        assert!(request.body.is_empty());
+        assert_authorized(request);
+    }
+}
+
+#[tokio::test]
+async fn reply_permission_sends_decision_and_accepts_204() {
+    let (base_url, server) = start_mock(vec![
+        MockResponse::empty(204),
+        MockResponse::empty(204),
+        MockResponse::empty(204),
+    ])
+    .await;
+    let client = test_client(base_url);
+    let decisions = [
+        (PermissionDecision::Once, "once"),
+        (PermissionDecision::Always, "always"),
+        (PermissionDecision::Reject, "reject"),
+    ];
+
+    for (decision, _) in decisions {
+        await_call(client.reply_permission("ses_perm_1", "per_test_001", decision))
+            .await
+            .expect("permission reply succeeds");
+    }
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 3);
+    for (request, (_, wire_decision)) in requests.iter().zip(decisions) {
+        assert_json_request(
+            request,
+            "POST",
+            "/api/session/ses_perm_1/permission/per_test_001/reply",
+        );
+        assert_eq!(request.json(), json!({ "decision": wire_decision }));
+    }
+}
+
+#[tokio::test]
+async fn reply_permission_maps_404_permission_not_found_fixture() {
+    let error_shapes = fixture_json("error-shapes.json");
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        404,
+        error_shapes["permission_not_found_404"].clone(),
+    )])
+    .await;
+    let client = test_client(base_url);
+
+    let error =
+        await_call(client.reply_permission("ses_perm_1", "per_test_001", PermissionDecision::Once))
+            .await
+            .expect_err("404 mapped");
+    match &error {
+        OpencodeError::Api {
+            status,
+            tag,
+            message,
+        } => {
+            assert_eq!(*status, 404);
+            assert_eq!(tag.as_deref(), Some("PermissionNotFoundError"));
+            assert_eq!(
+                message.as_deref(),
+                Some("Permission request not found: per_test_001")
+            );
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+    assert_eq!(finish_mock(server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn saved_permissions_encodes_directory_query_and_parses_fixture() {
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        200,
+        fixture_json("permission-saved-list.json"),
+    )])
+    .await;
+    let client = test_client(base_url);
+    let directory = "/home/test/project with space&x";
+
+    let saved: Vec<SavedPermission> = await_call(client.saved_permissions(Path::new(directory)))
+        .await
+        .expect("saved permissions succeed");
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].id, "psv_test_001");
+    assert_eq!(saved[0].project_id.as_deref(), Some("proj_test_1"));
+    assert_eq!(saved[0].action, "shell");
+    assert_eq!(saved[0].resource, "printf *");
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.method, "GET");
+    assert!(request.body.is_empty());
+    assert_authorized(request);
+    assert!(
+        request.target.starts_with("/api/permission/saved?"),
+        "unexpected target: {}",
+        request.target
+    );
+    assert!(
+        request.target.contains("location%5Bdirectory%5D="),
+        "encoded key missing: {}",
+        request.target
+    );
+    assert!(!request.target.contains(' '), "raw space in target");
+    assert!(
+        !request.target.contains("&x"),
+        "raw ampersand in target: {}",
+        request.target
+    );
+
+    let parsed =
+        Url::parse(&format!("http://127.0.0.1:1{}", request.target)).expect("parse target");
+    let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    assert_eq!(
+        params.get("location[directory]").map(String::as_str),
+        Some(directory)
+    );
+}
+
+#[tokio::test]
+async fn delete_saved_permission_sends_delete_and_accepts_204() {
+    let (base_url, server) = start_mock(vec![MockResponse::empty(204)]).await;
+    let client = test_client(base_url);
+
+    await_call(client.delete_saved_permission("psv_test_001"))
+        .await
+        .expect("delete saved permission succeeds");
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "DELETE");
+    assert_eq!(requests[0].target, "/api/permission/saved/psv_test_001");
+    assert!(requests[0].body.is_empty());
+    assert_authorized(&requests[0]);
+}
+
+#[tokio::test]
+async fn reply_form_sends_answer_and_accepts_204() {
+    let (base_url, server) = start_mock(vec![MockResponse::empty(204)]).await;
+    let client = test_client(base_url);
+
+    await_call(client.reply_form("ses_form_1", "frm_test_001", &json!({ "q0": "Alpha" })))
+        .await
+        .expect("form reply succeeds");
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_json_request(
+        &requests[0],
+        "POST",
+        "/api/session/ses_form_1/form/frm_test_001/reply",
+    );
+    assert_eq!(requests[0].json(), json!({ "answer": { "q0": "Alpha" } }));
+}
+
+#[tokio::test]
+async fn reply_form_maps_409_already_settled_fixture() {
+    let error_shapes = fixture_json("error-shapes.json");
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        409,
+        error_shapes["form_already_settled_409"].clone(),
+    )])
+    .await;
+    let client = test_client(base_url);
+
+    let error =
+        await_call(client.reply_form("ses_form_1", "frm_test_001", &json!({ "q0": "Alpha" })))
+            .await
+            .expect_err("409 mapped");
+    match &error {
+        OpencodeError::Api {
+            status,
+            tag,
+            message,
+        } => {
+            assert_eq!(*status, 409);
+            assert_eq!(tag.as_deref(), Some("FormAlreadySettledError"));
+            assert_eq!(
+                message.as_deref(),
+                Some("Form already settled: frm_test_001")
+            );
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+    assert_eq!(finish_mock(server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn cancel_form_encodes_message_query_and_accepts_204() {
+    let (base_url, server) =
+        start_mock(vec![MockResponse::empty(204), MockResponse::empty(204)]).await;
+    let client = test_client(base_url);
+
+    await_call(client.cancel_form(
+        "ses_form_1",
+        "frm_test_002",
+        Some("Spike cancelled form & more"),
+    ))
+    .await
+    .expect("cancel form with message succeeds");
+    await_call(client.cancel_form("ses_form_1", "frm_test_002", None))
+        .await
+        .expect("cancel form without message succeeds");
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(request.method, "DELETE");
+        assert!(request.body.is_empty());
+        assert_authorized(request);
+    }
+    let first = &requests[0];
+    assert!(
+        first
+            .target
+            .starts_with("/api/session/ses_form_1/form/frm_test_002?"),
+        "unexpected target: {}",
+        first.target
+    );
+    assert!(!first.target.contains(' '), "raw space in target");
+    assert!(
+        !first.target.contains("&more"),
+        "raw ampersand in target: {}",
+        first.target
+    );
+    let parsed = Url::parse(&format!("http://127.0.0.1:1{}", first.target)).expect("parse target");
+    let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    assert_eq!(
+        params.get("message").map(String::as_str),
+        Some("Spike cancelled form & more")
+    );
+    assert_eq!(
+        requests[1].target,
+        "/api/session/ses_form_1/form/frm_test_002"
+    );
+}
+
+#[tokio::test]
+async fn non_json_error_body_is_sanitized_and_not_echoed() {
+    let (base_url, server) = start_mock(vec![MockResponse::raw(
+        502,
+        "text/html",
+        "<html>bad gateway not-a-real-password</html>",
+    )])
+    .await;
+    let client = test_client(base_url);
+    let request = CreateSessionRequest {
+        id: None,
+        location: SessionLocation {
+            directory: PathBuf::from("/home/test/project"),
+        },
+        title: None,
+    };
+
+    let error = await_call(client.create_session(&request))
+        .await
+        .expect_err("502 mapped");
+    match &error {
+        OpencodeError::Api {
+            status,
+            tag,
+            message,
+        } => {
+            assert_eq!(*status, 502);
+            assert!(tag.is_none());
+            assert!(message.is_none());
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &["<html>"]);
+    assert_eq!(finish_mock(server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn redirects_are_not_followed() {
+    let (base_url, server) = start_mock(vec![MockResponse::redirect("/api/info")]).await;
+    let client = test_client(base_url);
+
+    let error = await_call(client.health())
+        .await
+        .expect_err("302 is not success");
+    match &error {
+        OpencodeError::Api {
+            status,
+            tag,
+            message,
+        } => {
+            assert_eq!(*status, 302);
+            assert!(tag.is_none());
+            assert!(message.is_none());
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+    assert_eq!(finish_mock(server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn unexpected_2xx_for_no_content_endpoint_is_invalid_response() {
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        200,
+        json!({ "_tag": "UnexpectedSuccess" }),
+    )])
+    .await;
+    let client = test_client(base_url);
+
+    let error = await_call(client.delete_saved_permission("psv_test_001"))
+        .await
+        .expect_err("200 where 204 expected");
+    match &error {
+        OpencodeError::InvalidResponse(message) => assert!(message.contains("expected HTTP 204")),
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+    assert_eq!(finish_mock(server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn api_error_message_echoing_credentials_is_scrubbed() {
+    let encoded = encoded_auth();
+    let message = format!("bad {TEST_PASSWORD} opencode:{TEST_PASSWORD} {encoded}");
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        401,
+        json!({ "_tag": "UnauthorizedError", "message": message }),
+    )])
+    .await;
+    let client = test_client(base_url);
+
+    let error = await_call(client.health()).await.expect_err("401 mapped");
+    match &error {
+        OpencodeError::Api { message, .. } => {
+            let message = message.as_deref().unwrap_or_default();
+            assert!(message.contains("[REDACTED]"));
+            assert!(!message.contains(TEST_PASSWORD));
+            assert!(!message.contains(&encoded));
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+    assert_eq!(finish_mock(server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn event_stream_parses_chunked_fixture_events_and_skips_heartbeats() {
+    let raw = fs::read(fixtures_dir().join("sse-text-raw.sse")).expect("read raw SSE fixture");
+    let mut chunks = vec![(Duration::ZERO, b": heartbeat\n\n".to_vec())];
+    chunks.extend(raw.chunks(37).map(|chunk| (Duration::ZERO, chunk.to_vec())));
+    let (base_url, server) = start_mock(vec![MockResponse::stream_chunks(chunks)]).await;
+    let client = test_client(base_url);
+
+    let mut stream = await_call(client.event_stream())
+        .await
+        .expect("event stream opens");
+    let mut events: Vec<ServerEvent> = Vec::new();
+    loop {
+        let next = await_call(stream.next_event()).await.expect("next event");
+        let Some(event) = next else {
+            break;
+        };
+        events.push(event);
+    }
+
+    let expected: Vec<ServerEvent> = fixture_text("sse-text-events.jsonl")
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("parse JSONL event"))
+        .collect();
+    assert_eq!(events, expected);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].target, "/api/event");
+    assert_eq!(requests[0].header("accept"), Some("text/event-stream"));
+    assert!(requests[0].body.is_empty());
+    assert_authorized(&requests[0]);
+}
+
+#[tokio::test]
+async fn event_stream_handles_multiline_data_crlf_split_and_unknown_kind() {
+    let full = b"id: 99\r\nevent: custom\r\nretry: 1000\r\ndata: {\"id\":\"evt_custom\",\r\ndata: \"type\":\"future.event\",\"data\":{\"value\":1}}\r\n\r\n".to_vec();
+    let split = full
+        .windows(2)
+        .position(|window| window == b"\r\n")
+        .expect("CRLF present")
+        + 1;
+    let chunks = vec![
+        (Duration::ZERO, full[..split].to_vec()),
+        (Duration::ZERO, full[split..].to_vec()),
+    ];
+    let (base_url, server) = start_mock(vec![MockResponse::stream_chunks(chunks)]).await;
+    let client = test_client(base_url);
+
+    let mut stream = await_call(client.event_stream())
+        .await
+        .expect("event stream opens");
+    let event = await_call(stream.next_event())
+        .await
+        .expect("next event")
+        .expect("one event");
+    assert_eq!(event.id.as_deref(), Some("evt_custom"));
+    assert_eq!(event.kind, "future.event");
+    assert_eq!(event.data, json!({ "value": 1 }));
+    assert!(
+        await_call(stream.next_event())
+            .await
+            .expect("stream end")
+            .is_none()
+    );
+    assert_eq!(finish_mock(server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn event_stream_is_not_limited_by_request_timeout() {
+    let chunks = vec![
+        (Duration::ZERO, b": heartbeat\n".to_vec()),
+        (
+            Duration::from_millis(300),
+            b"\ndata: {\"type\":\"server.connected\",\"data\":{}}\n\n".to_vec(),
+        ),
+    ];
+    let (base_url, server) = start_mock(vec![MockResponse::stream_chunks(chunks)]).await;
+    let client = test_client_with_timeout(base_url, Duration::from_millis(100));
+
+    let mut stream = await_call(client.event_stream())
+        .await
+        .expect("event stream opens");
+    let event = await_call(stream.next_event())
+        .await
+        .expect("slow stream still yields event")
+        .expect("one event");
+    assert_eq!(event.kind, "server.connected");
+    assert!(
+        await_call(stream.next_event())
+            .await
+            .expect("stream end")
+            .is_none()
+    );
+    assert_eq!(finish_mock(server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn event_stream_rejects_non_sse_200_and_maps_401() {
+    let (base_url, server) = start_mock(vec![
+        MockResponse::json(200, json!({ "ok": true })),
+        MockResponse::json(
+            401,
+            fixture_json("auth-unauthorized-401.json")["body"].clone(),
+        ),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    let error = match client.event_stream().await {
+        Ok(_) => panic!("JSON 200 is not an SSE stream"),
+        Err(error) => error,
+    };
+    match &error {
+        OpencodeError::InvalidResponse(message) => assert!(message.contains("non-SSE")),
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+
+    let error = match client.event_stream().await {
+        Ok(_) => panic!("401 must fail"),
+        Err(error) => error,
+    };
+    match &error {
+        OpencodeError::Api {
+            status,
+            tag,
+            message,
+        } => {
+            assert_eq!(*status, 401);
+            assert_eq!(tag.as_deref(), Some("UnauthorizedError"));
+            assert_eq!(message.as_deref(), Some("Authentication required"));
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+    assert_eq!(finish_mock(server).await.len(), 2);
+}
+
+#[tokio::test]
+async fn event_stream_invalid_json_event_is_an_invalid_response() {
+    let chunks = vec![(Duration::ZERO, b"data: not-json\n\n".to_vec())];
+    let (base_url, server) = start_mock(vec![MockResponse::stream_chunks(chunks)]).await;
+    let client = test_client(base_url);
+
+    let mut stream = await_call(client.event_stream())
+        .await
+        .expect("event stream opens");
+    let error = await_call(stream.next_event())
+        .await
+        .expect_err("invalid JSON event rejected");
+    match &error {
+        OpencodeError::InvalidResponse(message) => assert!(message.contains("ServerEvent")),
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+    assert_eq!(finish_mock(server).await.len(), 1);
+}

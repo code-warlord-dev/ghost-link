@@ -20,10 +20,11 @@
 
 > [!NOTE]
 > **Pre-alpha.** Repository governance, security baseline, documentation, CI, fail-fast
-> configuration, redacted logging, sandbox templates with bubblewrap dev-sandbox checks, and a
-> long-polling Telegram runtime with a SQLite inbox and single-instance lock are in place. The
-> OpenCode backend adapter is not wired yet, so `/new` and plain-text prompts return stub notices.
-> See [the roadmap](docs/roadmap.md) for what comes next.
+> configuration, redacted logging, sandbox templates with bubblewrap dev-sandbox checks, a
+> long-polling Telegram runtime with a SQLite inbox and single-instance lock, and a thin OpenCode
+> HTTP/SSE adapter (fixture/mock-tested) are in place. The daemon is not wired to the adapter yet,
+> so `/new` and plain-text prompts return stub notices. See [the roadmap](docs/roadmap.md) for what
+> comes next.
 
 **GhostLink** puts a local [OpenCode](https://opencode.ai/) coding agent behind a private Telegram bot.
 The daemon runs on your laptop, talks to Telegram using **outbound-only long polling**, and exposes no
@@ -115,7 +116,7 @@ vulnerability is covered by [SECURITY.md](SECURITY.md).
 | **Bootstrap** | Repository, governance, CI baseline, security hygiene, agent workspace. | Done |
 | **0. Research & decisions** | Decisions D1–D4 accepted (ADR-0002–0005); OpenCode 2.7.0 API spike and sanitized fixtures. | Done — D1–D4 accepted; OpenCode 2.7.0 API spike and fixtures published (Gate G0 closed) |
 | **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | In progress — dev sandbox (bwrap) + templates done; target-host OS-user verification and secrets pending |
-| **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | In progress — Phase 2.1 Telegram polling/inbox done (mock-tested); OpenCode adapter next |
+| **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | In progress — Telegram polling/inbox + OpenCode adapter done (mock-tested); core wiring next |
 | **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | Planned |
 | **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Planned |
 | **5. Heartbeat (optional)** | External offline alert via Cloudflare Worker, Cron, D1. | Optional |
