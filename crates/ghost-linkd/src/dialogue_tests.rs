@@ -68,6 +68,11 @@ const PROJECT_NAME: &str = "ghostlink";
 const SECOND_PROJECT_DIR: &str = "/tmp/ghostlink-test-project-two";
 const SECOND_PROJECT_NAME: &str = "second";
 const FINAL_ANSWER: &str = "MOCK_TEXT: hello from mock";
+/// Short TTL for real-time expiry tests: long enough for deterministic setup
+/// (including the whole-second clock granularity), short enough to keep tests fast.
+const SHORT_TTL_TEST_SECS: u64 = 3;
+/// Generous wall-clock timeout for the background expiry task to fire.
+const EXPIRY_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
 
 struct DialogueRig {
     telegram: MockTelegram,
@@ -2962,7 +2967,7 @@ async fn permission_replied_reject_event_clears_session_siblings() {
 
 #[tokio::test]
 async fn permission_expiry_auto_denies_once_and_clears_siblings_and_keyboards() {
-    let rig = DialogueRig::with_ttl(1).await;
+    let rig = DialogueRig::with_ttl(SHORT_TTL_TEST_SECS).await;
     rig.handle(1, Some("first")).await;
     let session_id = rig.session().expect("session");
     let event_a = permission_asked_event("per_exp_a", &session_id, "shell", &["ls"], &["ls *"]);
@@ -2987,7 +2992,7 @@ async fn permission_expiry_auto_denies_once_and_clears_siblings_and_keyboards() 
     let message_a = permission_pending(&rig, &key_a).message_id.expect("msg a");
     let message_b = permission_pending(&rig, &key_b).message_id.expect("msg b");
 
-    wait_for(Duration::from_secs(4), || {
+    wait_for(EXPIRY_WAIT_TIMEOUT, || {
         rig.opencode.permission_reply_requests().len() == 1
     })
     .await;
@@ -3030,7 +3035,7 @@ async fn permission_expiry_auto_denies_once_and_clears_siblings_and_keyboards() 
 
 #[tokio::test]
 async fn always_confirmation_expiry_rejects_the_pending_request_once() {
-    let rig = DialogueRig::with_ttl(1).await;
+    let rig = DialogueRig::with_ttl(SHORT_TTL_TEST_SECS).await;
     rig.handle(1, Some("first")).await;
     let session_id = rig.session().expect("session");
     let event = permission_asked_event("per_always_exp", &session_id, "shell", &["ls"], &["ls *"]);
@@ -3063,7 +3068,7 @@ async fn always_confirmation_expiry_rejects_the_pending_request_once() {
         .expect("confirm message");
     assert!(rig.opencode.permission_reply_requests().is_empty());
 
-    wait_for(Duration::from_secs(4), || {
+    wait_for(EXPIRY_WAIT_TIMEOUT, || {
         rig.opencode.permission_reply_requests().len() == 1
     })
     .await;
@@ -4788,7 +4793,7 @@ async fn form_cancel_button_calls_cancel_form_once_and_handles_failures_graceful
 
 #[tokio::test]
 async fn form_expiry_cancels_once_clears_state_and_rejects_late_callbacks() {
-    let rig = DialogueRig::with_ttl(1).await;
+    let rig = DialogueRig::with_ttl(SHORT_TTL_TEST_SECS).await;
     rig.handle(1, Some("first")).await;
     let session_id = rig.session().expect("session");
     rig.dialogue
@@ -4810,7 +4815,7 @@ async fn form_expiry_cancels_once_clears_state_and_rejects_late_callbacks() {
     let key = form_cancel_key(&keyboard);
     let message_id = form_action_for(&rig, &key).message_id.expect("msg id");
 
-    wait_for(Duration::from_secs(4), || {
+    wait_for(EXPIRY_WAIT_TIMEOUT, || {
         rig.opencode.form_cancel_requests().len() == 1
     })
     .await;
