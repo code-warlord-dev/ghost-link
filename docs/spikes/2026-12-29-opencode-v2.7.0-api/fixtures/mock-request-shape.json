@@ -1,0 +1,169 @@
+{
+  "method": "POST",
+  "path": "/v1/chat/completions",
+  "headers": {
+    "authorization": "<redacted>",
+    "content-type": "application/json",
+    "user-agent": "opencode/latest/2.7.0/cli",
+    "x-opencode-client": "cli",
+    "x-opencode-project": "proj_test_1"
+  },
+  "body_keys": [
+    "max_completion_tokens",
+    "messages",
+    "model",
+    "stream",
+    "stream_options",
+    "tools"
+  ],
+  "model": "mock-model",
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "tool_choice": null,
+  "tool_names": [
+    "edit",
+    "glob",
+    "grep",
+    "question",
+    "read",
+    "shell",
+    "skill",
+    "subagent",
+    "websearch",
+    "write",
+    "execute"
+  ],
+  "message_roles": [
+    "system",
+    "user"
+  ],
+  "last_user": "Hello spike",
+  "sample_tool_schemas": [
+    {
+      "type": "function",
+      "function": {
+        "name": "question",
+        "description": "Use this tool when you need to ask the user questions during execution. This allows you to:\n1. Gather user preferences or requirements\n2. Clarify ambiguous instructions\n3. Get decisions on implementation choices as you work\n4. Offer choices to the user about what direction to take.\n\nUsage notes:\n- A \"Type your own answer\" option is added automatically; don't include a separate option for free form answers\n- Set `multiple: true` to allow selecting more than one option\n- If you recommend a specific option, make that the first option in the list and add \"(Recommended)\" at the end of the label",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "questions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "question": {
+                    "type": "string",
+                    "description": "Complete question"
+                  },
+                  "header": {
+                    "type": "string",
+                    "description": "Very short label (max 30 chars)"
+                  },
+                  "options": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "label": {
+                          "type": "string",
+                          "description": "Display text (1-5 words, concise)"
+                        },
+                        "description": {
+                          "type": "string",
+                          "description": "Explanation of choice"
+                        }
+                      },
+                      "required": [
+                        "label",
+                        "description"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "description": "Available choices"
+                  },
+                  "multiple": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "question",
+                  "header",
+                  "options"
+                ],
+                "additionalProperties": false
+              },
+              "minItems": 1,
+              "description": "Questions to ask"
+            }
+          },
+          "required": [
+            "questions"
+          ],
+          "additionalProperties": false
+        },
+        "strict": false
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "shell",
+        "description": "Execute a shell command and return its output. Commands run on Linux using bash. Quote file paths containing spaces or special characters. Prefer dedicated tools over shell commands when possible. When output is large, the full result is saved to a file and a truncated preview is returned. Commands still running after their timeout move to the background. Background commands return immediately, and you will be notified when they complete. Before your final message, stop any background process you started that nobody needs after you finish. The current session ID is available in the OPENCODE_SESSION_ID environment variable.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string",
+              "description": "Shell command string to execute"
+            },
+            "workdir": {
+              "type": "string",
+              "description": "Working directory to execute the command in. Defaults to the current working directory. When possible, avoid changing directories in the command and set the working directory here instead."
+            },
+            "timeout": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Optional timeout in milliseconds. The foreground wait defaults to 120000 and is capped at 600000 (10 minutes). After that, the command moves to the background and you will be notified when it finishes. With background: true, an explicit timeout stops the command."
+            },
+            "background": {
+              "type": "boolean",
+              "description": "Run the command in the background and return immediately (useful for dev servers and long-running builds). You do not need to use '&' at the end of the command when using this parameter. You will be notified when it completes. DO NOT poll for completion."
+            },
+            "persistent": {
+              "type": "boolean",
+              "description": "Set persistent: true only when someone will use the process after you finish your task; a process started only to help you complete the task is not persistent. Returns immediately and ignores timeout."
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "additionalProperties": false
+        },
+        "strict": false
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "execute",
+        "description": "Run JavaScript in a confined Code Mode runtime to script tool calls and HTTP requests and compose their results.\nSend plain JavaScript exactly as written: no code fence, JSON or other wrapper.\nThe `sessionID` global is the calling session's ID.\nEach call is a fresh program; nothing carries over from earlier calls.\nUse `fetch` for HTTP requests. Imports, direct filesystem access, and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`.\nInside `execute`, call only tools listed in the Code Mode catalog instructions or returned by `search`, via `tools` with their exact paths and signatures; ignore tools shown outside that catalog, which this runtime lacks. Don't infer or normalize names; keep bracket notation like `tools.<namespace>[\"tool-name\"](input)`.\nPrefer an explicit `return`; if omitted, the final top-level expression becomes the result.\nAwait every call whose completion matters; pending calls are interrupted when the script ends. Do as much as you can in one script: independent calls together with `Promise.allSettled`, dependent steps in order.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code"
+          ],
+          "additionalProperties": false
+        },
+        "strict": false
+      }
+    }
+  ]
+}

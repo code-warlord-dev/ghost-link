@@ -1,0 +1,175 @@
+{
+  "running_response": {
+    "interrupted": true
+  },
+  "idle_response": {
+    "interrupted": false
+  },
+  "events": [
+    {
+      "id": "evt_test_106",
+      "created": 1798542533674,
+      "type": "session.inbox.enqueued",
+      "location": {
+        "directory": "/home/test/project"
+      },
+      "data": {
+        "inboxID": "msg_interrupt_1",
+        "sessionID": "ses_test_2",
+        "item": {
+          "type": "user",
+          "payload": {
+            "text": "Slow to interrupt"
+          },
+          "delivery": "queue"
+        }
+      },
+      "durable": {
+        "aggregateID": "ses_test_2",
+        "seq": 20,
+        "version": 1
+      }
+    },
+    {
+      "id": "evt_test_107",
+      "created": 1798542533681,
+      "type": "session.execution.started",
+      "data": {
+        "sessionID": "ses_test_2"
+      },
+      "durable": {
+        "aggregateID": "ses_test_2",
+        "seq": 21,
+        "version": 1
+      }
+    },
+    {
+      "id": "evt_test_108",
+      "created": 1798542533708,
+      "type": "session.inbox.delivered",
+      "location": {
+        "directory": "/home/test/project"
+      },
+      "data": {
+        "sessionID": "ses_test_2",
+        "inboxID": "msg_interrupt_1"
+      },
+      "durable": {
+        "aggregateID": "ses_test_2",
+        "seq": 22,
+        "version": 1
+      }
+    },
+    {
+      "id": "evt_test_109",
+      "created": 1798542533755,
+      "type": "session.step.started",
+      "location": {
+        "directory": "/home/test/project"
+      },
+      "data": {
+        "sessionID": "ses_test_2",
+        "agent": "build",
+        "model": {
+          "id": "mock-model",
+          "providerID": "mockmock"
+        },
+        "assistantMessageID": "msg_gen_010",
+        "snapshot": "snap_test_001",
+        "started": 1798542533734
+      },
+      "durable": {
+        "aggregateID": "ses_test_2",
+        "seq": 23,
+        "version": 1
+      }
+    },
+    {
+      "id": "evt_test_112",
+      "created": 1798542533763,
+      "type": "session.text.delta",
+      "location": {
+        "directory": "/home/test/project"
+      },
+      "data": {
+        "sessionID": "ses_test_2",
+        "assistantMessageID": "msg_gen_010",
+        "ordinal": 0,
+        "delta": "MOCK_SLOW_START "
+      }
+    },
+    {
+      "id": "evt_test_113",
+      "created": 1798542535273,
+      "type": "session.text.ended",
+      "location": {
+        "directory": "/home/test/project"
+      },
+      "data": {
+        "sessionID": "ses_test_2",
+        "assistantMessageID": "msg_gen_010",
+        "ordinal": 0,
+        "text": "MOCK_SLOW_START "
+      },
+      "durable": {
+        "aggregateID": "ses_test_2",
+        "seq": 26,
+        "version": 1
+      }
+    },
+    {
+      "id": "evt_test_114",
+      "created": 1798542535278,
+      "type": "session.step.streamed",
+      "location": {
+        "directory": "/home/test/project"
+      },
+      "data": {
+        "sessionID": "ses_test_2",
+        "assistantMessageID": "msg_gen_010"
+      },
+      "durable": {
+        "aggregateID": "ses_test_2",
+        "seq": 27,
+        "version": 1
+      }
+    },
+    {
+      "id": "evt_test_115",
+      "created": 1798542535308,
+      "type": "session.step.failed",
+      "location": {
+        "directory": "/home/test/project"
+      },
+      "data": {
+        "sessionID": "ses_test_2",
+        "assistantMessageID": "msg_gen_010",
+        "error": {
+          "type": "aborted",
+          "message": "Step interrupted"
+        },
+        "snapshot": "snap_test_001",
+        "files": []
+      },
+      "durable": {
+        "aggregateID": "ses_test_2",
+        "seq": 28,
+        "version": 1
+      }
+    },
+    {
+      "id": "evt_test_116",
+      "created": 1798542535316,
+      "type": "session.execution.interrupted",
+      "data": {
+        "sessionID": "ses_test_2",
+        "reason": "user"
+      },
+      "durable": {
+        "aggregateID": "ses_test_2",
+        "seq": 29,
+        "version": 1
+      }
+    }
+  ]
+}

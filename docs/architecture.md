@@ -1,11 +1,14 @@
 # Architecture
 
-> **Status:** target design, pre-alpha. No daemon code exists yet. All Phase 0 planning decisions
-> D1–D4 are accepted and recorded in [the ADR index](adr/README.md):
+> **Status:** target design, pre-alpha. No daemon code exists yet. Phase 0 is complete (Gate G0
+> closed 2026-12-29): all Phase 0 planning decisions D1–D4 are accepted and recorded in
+> [the ADR index](adr/README.md):
 > [ADR-0002](adr/0002-toolchain-and-dependency-policy.md) (D4),
 > [ADR-0003](adr/0003-build-custom-rust-daemon.md) (D1),
 > [ADR-0004](adr/0004-direct-opencode-api-backend.md) (D2), and
-> [ADR-0005](adr/0005-telegram-long-polling-transport.md) (D3). The Russian
+> [ADR-0005](adr/0005-telegram-long-polling-transport.md) (D3). The
+> [OpenCode 2.7.0 API spike](spikes/2026-12-29-opencode-v2.7.0-api/README.md) verified the backend
+> contract and permission behavior. The Russian
 > [source planning notes](README.md#source-planning-notes-russian) remain available for context; this
 > document and the ADRs prevail.
 
@@ -120,12 +123,15 @@ Working crate names; the exact split is finalized in Phase 1.1.
 5. The decision is sent to OpenCode exactly once. After expiry the action is denied and the buttons
    are removed or marked expired.
 
-OpenCode 2.7.0+ follow-up: the permission baseline must be verified in the Phase 0.2 spike before
-deployment, including explicit `deny`/`ask` rules for `execute` (Code Mode), `opencode_api`, and
-`external_directory`; see [Security model](security.md#6-opencode-permission-baseline) and
-[ADR-0004](adr/0004-direct-opencode-api-backend.md). Because `reject` rejects all pending permissions
-of the session and `always` saves durable project-scoped rules, the confirmation UI must reflect
-those effects.
+The [OpenCode 2.7.0 API spike](spikes/2026-12-29-opencode-v2.7.0-api/README.md) verified the
+permission behavior behind the baseline in
+[Security model](security.md#6-opencode-permission-baseline): `opencode_api` supports
+`allow`/`ask`/`deny` and `opencode://` blocks permission self-approval; `execute` is a Code Mode
+action-name gate; `external_directory` is enforced for file tools but not for arbitrary shell file
+arguments; the full shell command is in `resources[0]` and the "Always" pattern is in `save[0]`;
+`reject` cancels every pending permission in the session, and `always` saves a project-scoped rule.
+The confirmation UI and state must reflect those effects. See
+[ADR-0004](adr/0004-direct-opencode-api-backend.md).
 
 ### 5.3 Cancellation
 
@@ -136,7 +142,15 @@ reconciliation proves it stopped.
 ### 5.4 Restart, sleep, and reconciliation
 
 - On startup the daemon reconciles active runs and open confirmations with the OpenCode API before
-  serving new work. The event stream is not assumed to replay missed events.
+  serving new work. The event stream is not assumed to replay missed events: `/api/event` is
+  volatile, and the experimental log does not replay under default `opencode serve`
+  (`events.persist=false`), verified in the
+  [Phase 0.2 spike](spikes/2026-12-29-opencode-v2.7.0-api/README.md). Reconciliation uses read
+  endpoints (active sessions, messages, pending permissions/forms).
+- Foreground `opencode serve` does **not** auto-resume runs after a crash (`SIGKILL` was verified);
+  sessions can be left with a partial assistant message and an empty inbox. GhostLink must report
+  the interrupted state and never auto-replay the prompt. Auto-resume under `--service` mode was not
+  live-verified.
 - A prompt whose delivery status is uncertain (for example, the daemon died while dispatching) is
   **not** sent again automatically. The bot asks the user whether to retry.
 - Messages older than a configured threshold (based on Telegram `message.date`) are not executed
@@ -187,11 +201,16 @@ All four Phase 0 planning decisions are accepted:
 - **D4 — Rust** ([ADR-0002](adr/0002-toolchain-and-dependency-policy.md)). Rust for the daemon, with
   `core` free of I/O, on the latest stable toolchain (currently 1.101.0) and edition 2024.
 
-OpenCode 2.7.0 security follow-up: before deployment, the Phase 0.2 spike must verify `execute` (Code
-Mode), `opencode_api`, and explicit `external_directory` deny/ask rules; see
+OpenCode 2.7.0 security baseline (verified in the
+[Phase 0.2 spike](spikes/2026-12-29-opencode-v2.7.0-api/README.md)): the baseline sets
+`opencode_api` and `execute` to `deny`, denies `external_directory`, and relies on OS users/ACLs as
+the real boundary (shell arguments outside the project did not trigger `external_directory`). The
+agent cannot self-approve permissions through `opencode://`. `/api/event` is volatile and the
+default `serve` experimental log does not replay (`events.persist=false`), so the daemon reconciles
+state through read endpoints and reports the real state after restarts. Foreground `opencode serve`
+does not auto-resume after a crash; `--service` auto-resume remains unverified. See
 [ADR-0004](adr/0004-direct-opencode-api-backend.md) and
-[Security model](security.md#6-opencode-permission-baseline). OpenCode auto-resumes sessions with an
-unclosed write-ahead claim on restart, so the daemon must reconcile and report the real state.
+[Security model](security.md#6-opencode-permission-baseline).
 
 ## 8. Failure semantics summary
 

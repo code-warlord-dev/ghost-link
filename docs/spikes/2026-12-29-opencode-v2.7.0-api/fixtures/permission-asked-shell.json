@@ -1,0 +1,24 @@
+{
+  "id": "evt_test_149",
+  "created": 1798542607304,
+  "type": "permission.asked",
+  "location": {
+    "directory": "/home/test/project"
+  },
+  "data": {
+    "id": "per_test_001",
+    "sessionID": "ses_perm_1",
+    "action": "shell",
+    "resources": [
+      "printf 'spike-permission-ok\\n'"
+    ],
+    "save": [
+      "printf *"
+    ],
+    "source": {
+      "type": "tool",
+      "messageID": "msg_gen_012",
+      "id": "call_test_005"
+    }
+  }
+}

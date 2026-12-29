@@ -1,0 +1,30 @@
+{
+  "id": "evt_test_297",
+  "created": 1798542721169,
+  "type": "permission.asked",
+  "location": {
+    "directory": "/home/test/project"
+  },
+  "data": {
+    "id": "per_test_006",
+    "sessionID": "ses_cm_2",
+    "action": "opencode_api",
+    "resources": [
+      "GET /api/info"
+    ],
+    "save": [
+      "GET /api/info"
+    ],
+    "metadata": {
+      "input": {
+        "method": "GET",
+        "url": "opencode:///api/info"
+      }
+    },
+    "source": {
+      "type": "tool",
+      "messageID": "msg_gen_024",
+      "id": "call_test_002"
+    }
+  }
+}

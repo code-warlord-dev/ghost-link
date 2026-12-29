@@ -1,0 +1,14 @@
+{
+  "version": "2.7.0",
+  "pid": 12345,
+  "hostname": "test-host",
+  "urls": [
+    "http://127.0.0.1:14096"
+  ],
+  "paths": {
+    "tmp": "/home/test/tmpdir"
+  },
+  "capabilities": {
+    "persistentPty": true
+  }
+}

@@ -110,8 +110,8 @@ vulnerability is covered by [SECURITY.md](SECURITY.md).
 | Phase | Outcome | Status |
 | --- | --- | --- |
 | **Bootstrap** | Repository, governance, CI baseline, security hygiene, agent workspace. | Done |
-| **0. Research & decisions** | Decisions D1–D4 accepted (ADR-0002–0005); OpenCode 2.7.0 API spike and sanitized fixtures. | In progress — decisions accepted (ADR-0002–0005); API spike next |
-| **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | Planned |
+| **0. Research & decisions** | Decisions D1–D4 accepted (ADR-0002–0005); OpenCode 2.7.0 API spike and sanitized fixtures. | Done — D1–D4 accepted; OpenCode 2.7.0 API spike and fixtures published (Gate G0 closed) |
+| **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | Next |
 | **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | Planned |
 | **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | Planned |
 | **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Planned |

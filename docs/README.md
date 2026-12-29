@@ -15,7 +15,7 @@ language of the maintainer and the orchestrator.
 | [Secrets](secrets.md) | Credential inventory, local and production storage, rotation, leak response. |
 | [Repository settings](repository-settings.md) | Rulesets, required checks, merge policy, labels, security features. |
 | [ADRs](adr/README.md) | Accepted architecture decisions and the record template. |
-| [API spikes](spikes/README.md) | How time-boxed research and sanitized fixtures are stored. |
+| [API spikes](spikes/README.md) | How time-boxed research and sanitized fixtures are stored; includes the [OpenCode 2.7.0 API spike](spikes/2026-12-29-opencode-v2.7.0-api/README.md). |
 | [Contributing](../CONTRIBUTING.md) | Issues, branches, commits, PR flow, local checks, definition of done. |
 | [Security policy](../SECURITY.md) | How to report a vulnerability privately. |
 

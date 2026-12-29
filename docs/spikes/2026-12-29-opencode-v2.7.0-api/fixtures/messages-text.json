@@ -1,0 +1,62 @@
+{
+  "data": [
+    {
+      "id": "msg_gen_002",
+      "time": {
+        "created": 1798542350868
+      },
+      "type": "idle",
+      "outcome": "succeeded"
+    },
+    {
+      "id": "msg_gen_001",
+      "time": {
+        "created": 1798542350817,
+        "firstToken": 1798542350845,
+        "streamed": 1798542350851,
+        "completed": 1798542350862
+      },
+      "type": "assistant",
+      "agent": "build",
+      "model": {
+        "id": "mock-model",
+        "providerID": "mockmock"
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "MOCK_TEXT: hello from mock"
+        }
+      ],
+      "snapshot": {
+        "start": "snap_test_001",
+        "end": "snap_test_001",
+        "files": []
+      },
+      "finish": "stop",
+      "rawFinish": "stop",
+      "cost": 0,
+      "tokens": {
+        "input": 10,
+        "output": 5,
+        "reasoning": 0,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      }
+    },
+    {
+      "id": "msg_test_1",
+      "time": {
+        "created": 1798542350798
+      },
+      "text": "Hello spike",
+      "type": "user"
+    }
+  ],
+  "cursor": {
+    "previous": "<cursor>",
+    "next": "<cursor>"
+  }
+}

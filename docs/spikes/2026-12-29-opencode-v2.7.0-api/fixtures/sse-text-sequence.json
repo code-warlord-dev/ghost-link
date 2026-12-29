@@ -1,0 +1,23 @@
+{
+  "heartbeats_at_seconds": [
+    0.01,
+    15.02,
+    30.01
+  ],
+  "event_types": [
+    "server.connected",
+    "session.inbox.enqueued",
+    "session.execution.started",
+    "session.instructions.updated",
+    "session.inbox.delivered",
+    "session.step.started",
+    "session.step.first-token",
+    "session.text.started",
+    "session.text.delta",
+    "session.text.ended",
+    "session.step.streamed",
+    "session.step.ended",
+    "session.usage.updated",
+    "session.execution.succeeded"
+  ]
+}

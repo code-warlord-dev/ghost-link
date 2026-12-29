@@ -1,0 +1,47 @@
+{
+  "mode": "opencode serve (foreground, default)",
+  "action": "SIGKILL server during slow run, restart on same isolated dirs",
+  "after_restart": {
+    "session_active": {
+      "data": {}
+    },
+    "inbox": {
+      "data": []
+    },
+    "permission_request": {
+      "data": []
+    },
+    "form": {
+      "data": []
+    },
+    "messages": [
+      {
+        "id": "msg_gen_restart_partial",
+        "type": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": ""
+          }
+        ],
+        "time": {
+          "created": 1798542558121,
+          "firstToken": 1798542558137
+        },
+        "note": "no finish/completed; partial message left without synthetic restart notice"
+      },
+      {
+        "id": "msg_restart_slow",
+        "type": "user",
+        "text": "Run before crash"
+      }
+    ],
+    "db_session_v2": {
+      "time_suspended": 1798542558071,
+      "resume_attempts": 0,
+      "doorbell": 0
+    },
+    "resumed_model_call": false
+  },
+  "source_note": "resumeSuspendedSessions runs only when ServerProcess.start receives lifecycle (opencode serve --service); foreground serve passes none."
+}

@@ -1,0 +1,47 @@
+{
+  "default_allow": {
+    "tool": "execute",
+    "code": "const r = await fetch(\"opencode:///api/info\"); return r.status",
+    "permission_asked": false,
+    "result": "status=200 body={version:2.7.0,...}"
+  },
+  "opencode_api_ask": {
+    "session_permissions": [
+      {
+        "action": "opencode_api",
+        "resource": "*",
+        "effect": "ask"
+      }
+    ],
+    "permission_event": "permission-asked-opencode-api.json",
+    "reply": "once",
+    "result": "executed after 204 reply"
+  },
+  "opencode_api_deny": {
+    "session_permissions": [
+      {
+        "action": "opencode_api",
+        "resource": "*",
+        "effect": "deny"
+      }
+    ],
+    "result": "DENIED_ERR=Permission denied: opencode_api",
+    "tool_metadata_status": "error"
+  },
+  "self_approval_attempts": {
+    "post_permission_reply": "opencode:// does not expose POST /api/session/<id>/permission/<id>/reply. It only exposes a curated subset of the OpenCode API (see skill://opencode/api.md); use a built-in tool instead.",
+    "patch_session_permissions": "opencode:// cannot set session permissions."
+  },
+  "external_directory": {
+    "session_permissions": [
+      {
+        "action": "external_directory",
+        "resource": "*",
+        "effect": "ask"
+      }
+    ],
+    "trigger": "read tool on /home/test/outside.txt",
+    "permission_event": "permission-asked-external-directory.json",
+    "shell_note": "shell `cat /home/test/outside.txt` did not raise external_directory in the mock run"
+  }
+}

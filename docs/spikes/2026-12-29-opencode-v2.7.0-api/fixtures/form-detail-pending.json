@@ -1,0 +1,38 @@
+{
+  "data": {
+    "id": "frm_test_001",
+    "sessionID": "ses_form_1",
+    "title": "Questions",
+    "metadata": {
+      "kind": "question",
+      "tool": {
+        "messageID": "msg_gen_036",
+        "id": "call_test_003"
+      }
+    },
+    "fields": [
+      {
+        "key": "q0",
+        "title": "Spike choice",
+        "description": "Which spike option should be chosen?",
+        "type": "string",
+        "options": [
+          {
+            "value": "Alpha",
+            "label": "Alpha",
+            "description": "First option"
+          },
+          {
+            "value": "Beta",
+            "label": "Beta",
+            "description": "Second option"
+          }
+        ],
+        "custom": true
+      }
+    ],
+    "state": {
+      "status": "pending"
+    }
+  }
+}

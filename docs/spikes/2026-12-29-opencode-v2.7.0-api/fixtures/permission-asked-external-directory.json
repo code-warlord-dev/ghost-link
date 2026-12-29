@@ -1,0 +1,24 @@
+{
+  "id": "evt_test_397",
+  "created": 1798542806892,
+  "type": "permission.asked",
+  "location": {
+    "directory": "/home/test/project"
+  },
+  "data": {
+    "id": "per_test_007",
+    "sessionID": "ses_ext_1",
+    "action": "external_directory",
+    "resources": [
+      "/home/test/*"
+    ],
+    "save": [
+      "/home/test/*"
+    ],
+    "source": {
+      "type": "tool",
+      "messageID": "msg_gen_032",
+      "id": "call_test_004"
+    }
+  }
+}

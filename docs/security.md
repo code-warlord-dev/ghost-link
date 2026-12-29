@@ -84,6 +84,7 @@ Additional limits:
 | Owner's Telegram account is taken over | Telegram cloud password (2FA), `deny` rules for destructive commands, full-command confirmation, short TTL | Account compromise is treated as owner compromise within approved limits. |
 | Prompt injection from repository or web page | OS isolation (I3); OpenCode `ask`/`deny` rules (I4); explicit Telegram confirmation; rollback via worktree/snapshot | The user may still approve a malicious command after reading it; presentation must be clear and complete. |
 | Agent tries to read bot token, `~/.ssh`, or other projects | Separate OS users, file modes, ACLs or container mounts, sanitized environment, `external_directory` deny, `*.env` read deny, `git push` deny | Requires `isolation-check` on the real host; container/host misconfiguration can break the boundary. |
+| Agent uses Code Mode or `opencode_api` to call the OpenCode server or widen its own access | `opencode_api` deny, `execute` deny gate, curated `opencode://` allowlist (no permission-reply or session-permission mutations), OS isolation | If the operator enables `opencode_api`, curated routes (including form replies and session prompts) remain reachable; no permission self-approval was observed. |
 | Secret committed to Git or pasted into an issue/PR | `.gitignore`, pre-commit hook, gitleaks CI, GitHub secret scanning and push protection; private reporting | If a secret was ever pushed, treat it as compromised and rotate it. |
 | Secret appears in logs or outbound messages | I10, I11; structured logging allowlist; redaction; review of error paths | Debug modes must be opt-in and still redact tokens. |
 | Duplicate Telegram update or redelivery | I9; unique `update_id`; inbox status transitions | Telegram may redeliver on slow acknowledgement; duplicates are ignored. |
@@ -107,17 +108,34 @@ is. Effective behavior must be verified with real tool calls on a test repositor
   { "action": "shell", "resource": "*",     "effect": "ask"   },
   { "action": "shell", "resource": "git status *", "effect": "allow" },
   { "action": "shell", "resource": "git push *",   "effect": "deny"  },
-  { "action": "external_directory", "resource": "*", "effect": "deny" }
+  { "action": "external_directory", "resource": "*", "effect": "deny" },
+  { "action": "opencode_api", "resource": "*", "effect": "deny" },
+  { "action": "execute",      "resource": "*", "effect": "deny" }
 ]
 ```
 
-> **Warning — OpenCode 2.7.0+:** this baseline is **not deployable** on OpenCode 2.7.0 or newer until
-> the Phase 0.2 spike verifies it. OpenCode 2.7.0 adds Code Mode `execute` and the `opencode_api`
-> permission, letting an agent call `fetch("opencode:///api/...")`; the default base policy allows
-> `*` and `external_directory` defaults to allow in V2. The spike must test whether the agent can
-> self-approve permissions through `execute` or `opencode_api`, and confirm explicit `deny`/`ask`
-> rules including `external_directory`. Update this section only after verification; do not deploy
-> against 2.7.0+ before then.
+Verified in the [OpenCode 2.7.0 API spike](spikes/2026-12-29-opencode-v2.7.0-api/README.md)
+(2026-12-29): top-level config `permissions` are appended after each agent's own rules, so the last
+matching rule wins, and `GET /api/agent` shows the effective lists. The 2.7.0-specific actions:
+
+- `opencode_api`: live-verified `allow`, `ask`, and `deny`. The default `build` agent policy is
+  `* allow`, so the agent can call curated `opencode:///api/...` routes (reads, prompt/interrupt,
+  form reply, and similar) without a prompt. `opencode://` blocks permission-reply `POST` and
+  session-permission `PATCH`, so the agent cannot self-approve or rewrite its policies (the server
+  injects credentials after the script hands the request over). Still enforce `deny` or a
+  deliberately confirmed `ask`; the baseline uses `deny`.
+- `execute`: an action-name gate for Code Mode (source-derived; deny was not exercised end-to-end
+  live). If `execute` is denied, Code Mode is unavailable and the codemode tools become direct tools
+  guarded by their own policies. Verify end-to-end deny in Phase 1.2 with real calls and
+  `/api/agent`; the baseline denies `execute`.
+- `external_directory`: live-verified for file tools (`read`, `edit`, `write`) using the parent
+  directory glob as the resource (for example `/home/test/*`). A shell command with an external file
+  argument (`cat /home/test/outside.txt`) did **not** trigger it in the spike. OS users and ACLs
+  remain the real boundary.
+- `reject`: live-verified to cancel every pending permission request in the session, so the UI and
+  state must clear or reject sibling confirmation buttons. Show the full command from
+  `resources[0]`; for `always`, show the exact rule from `save[0]` before confirming. Saved rules
+  are project-scoped, listed by `GET /api/permission/saved`, and removable with `DELETE`.
 
 Command templates are convenience, not a boundary. Do not use `--auto`. Confirm that no
 auto-approval mode or environment variable silently bypasses the rules.
@@ -136,6 +154,10 @@ Before connecting a production bot to real projects:
 - [ ] `isolation-check` has been run on the target host with recorded evidence.
 - [ ] OpenCode rules were exercised with real edit/shell permission events, including `git push` and
       `*.env` denial.
+- [ ] Effective agent policies were checked via `GET /api/agent`, including `opencode_api`,
+      `execute`, and `external_directory` deny/ask rules.
+- [ ] Saved permission rules (`GET /api/permission/saved`) were reviewed and stale project-scoped
+      rules removed.
 - [ ] Rollback path exists (separate git worktree or filesystem snapshot).
 - [ ] Confirmation TTL and stale-message threshold are configured and tested.
 - [ ] Logs were sampled and contain no message text, prompts, tokens, or real user IDs beyond what is

@@ -1,0 +1,446 @@
+{
+  "stream_a_seen": [
+    {
+      "t": 0.01,
+      "event": {
+        "id": "evt_test_076",
+        "type": "server.connected",
+        "data": {
+          "stream": "4274cf56-8069-494e-be4d-5f194c476867"
+        }
+      }
+    },
+    {
+      "t": 1.039,
+      "event": {
+        "id": "evt_test_077",
+        "created": 1798542502113,
+        "type": "session.inbox.enqueued",
+        "location": {
+          "directory": "/home/test/project"
+        },
+        "data": {
+          "inboxID": "msg_slow_disc",
+          "sessionID": "ses_test_1",
+          "item": {
+            "type": "user",
+            "payload": {
+              "text": "Slow for disconnect"
+            },
+            "delivery": "queue"
+          }
+        },
+        "durable": {
+          "aggregateID": "ses_test_1",
+          "seq": 38,
+          "version": 1
+        }
+      }
+    },
+    {
+      "t": 1.041,
+      "event": {
+        "id": "evt_test_079",
+        "created": 1798542502124,
+        "type": "session.execution.started",
+        "data": {
+          "sessionID": "ses_test_1"
+        },
+        "durable": {
+          "aggregateID": "ses_test_1",
+          "seq": 39,
+          "version": 1
+        }
+      }
+    },
+    {
+      "t": 1.041,
+      "event": {
+        "id": "evt_test_080",
+        "created": 1798542502143,
+        "type": "session.inbox.delivered",
+        "location": {
+          "directory": "/home/test/project"
+        },
+        "data": {
+          "sessionID": "ses_test_1",
+          "inboxID": "msg_slow_disc"
+        },
+        "durable": {
+          "aggregateID": "ses_test_1",
+          "seq": 40,
+          "version": 1
+        }
+      }
+    },
+    {
+      "t": 1.064,
+      "event": {
+        "id": "evt_test_081",
+        "created": 1798542502183,
+        "type": "session.step.started",
+        "location": {
+          "directory": "/home/test/project"
+        },
+        "data": {
+          "sessionID": "ses_test_1",
+          "agent": "build",
+          "model": {
+            "id": "mock-model",
+            "providerID": "mockmock"
+          },
+          "assistantMessageID": "msg_gen_008",
+          "snapshot": "snap_test_001",
+          "started": 1798542502164
+        },
+        "durable": {
+          "aggregateID": "ses_test_1",
+          "seq": 41,
+          "version": 1
+        }
+      }
+    },
+    {
+      "t": 1.064,
+      "event": {
+        "id": "evt_test_082",
+        "created": 1798542502188,
+        "type": "session.step.first-token",
+        "location": {
+          "directory": "/home/test/project"
+        },
+        "data": {
+          "sessionID": "ses_test_1",
+          "assistantMessageID": "msg_gen_008"
+        },
+        "durable": {
+          "aggregateID": "ses_test_1",
+          "seq": 42,
+          "version": 1
+        }
+      }
+    },
+    {
+      "t": 1.064,
+      "event": {
+        "id": "evt_test_083",
+        "created": 1798542502190,
+        "type": "session.text.started",
+        "location": {
+          "directory": "/home/test/project"
+        },
+        "data": {
+          "sessionID": "ses_test_1",
+          "assistantMessageID": "msg_gen_008",
+          "ordinal": 0
+        },
+        "durable": {
+          "aggregateID": "ses_test_1",
+          "seq": 43,
+          "version": 1
+        }
+      }
+    },
+    {
+      "t": 1.064,
+      "event": {
+        "id": "evt_test_084",
+        "created": 1798542502193,
+        "type": "session.text.delta",
+        "location": {
+          "directory": "/home/test/project"
+        },
+        "data": {
+          "sessionID": "ses_test_1",
+          "assistantMessageID": "msg_gen_008",
+          "ordinal": 0,
+          "delta": "MOCK_SLOW_START "
+        }
+      }
+    }
+  ],
+  "stream_b_seen": [
+    {
+      "t": 0.009,
+      "event": {
+        "id": "evt_test_085",
+        "type": "server.connected",
+        "data": {
+          "stream": "9276884d-a93d-42b9-8a23-45a1c43894dd"
+        }
+      }
+    },
+    {
+      "t": 5.005,
+      "event": {
+        "id": "evt_test_086",
+        "created": 1798542510174,
+        "type": "session.text.delta",
+        "location": {
+          "directory": "/home/test/project"
+        },
+        "data": {
+          "sessionID": "ses_test_1",
+          "assistantMessageID": "msg_gen_008",
+          "ordinal": 0,
+          "delta": "MOCK_SLOW_END"
+        }
+      }
+    },
+    {
+      "t": 5.005,
+      "event": {
+        "id": "evt_test_087",
+        "created": 1798542510176,
+        "type": "session.text.ended",
+        "location": {
+          "directory": "/home/test/project"
+        },
+        "data": {
+          "sessionID": "ses_test_1",
+          "assistantMessageID": "msg_gen_008",
+          "ordinal": 0,
+          "text": "MOCK_SLOW_START MOCK_SLOW_END"
+        },
+        "durable": {
+          "aggregateID": "ses_test_1",
+          "seq": 44,
+          "version": 1
+        }
+      }
+    },
+    {
+      "t": 5.006,
+      "event": {
+        "id": "evt_test_088",
+        "created": 1798542510179,
+        "type": "session.step.streamed",
+        "location": {
+          "directory": "/home/test/project"
+        },
+        "data": {
+          "sessionID": "ses_test_1",
+          "assistantMessageID": "msg_gen_008"
+        },
+        "durable": {
+          "aggregateID": "ses_test_1",
+          "seq": 45,
+          "version": 1
+        }
+      }
+    },
+    {
+      "t": 5.033,
+      "event": {
+        "id": "evt_test_089",
+        "created": 1798542510193,
+        "type": "session.step.ended",
+        "location": {
+          "directory": "/home/test/project"
+        },
+        "data": {
+          "sessionID": "ses_test_1",
+          "assistantMessageID": "msg_gen_008",
+          "finish": "stop",
+          "rawFinish": "stop",
+          "tokens": {
+            "input": 12,
+            "output": 4,
+            "reasoning": 0,
+            "cache": {
+              "read": 0,
+              "write": 0
+            }
+          },
+          "cost": 0,
+          "snapshot": "snap_test_001",
+          "files": []
+        },
+        "durable": {
+          "aggregateID": "ses_test_1",
+          "seq": 46,
+          "version": 1
+        }
+      }
+    },
+    {
+      "t": 5.034,
+      "event": {
+        "id": "evt_test_090",
+        "created": 1798542510197,
+        "type": "session.usage.updated",
+        "data": {
+          "sessionID": "ses_test_1",
+          "cost": 0,
+          "tokens": {
+            "input": 58,
+            "output": 21,
+            "reasoning": 0,
+            "cache": {
+              "read": 0,
+              "write": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "t": 5.034,
+      "event": {
+        "id": "evt_test_091",
+        "created": 1798542510206,
+        "type": "session.execution.succeeded",
+        "data": {
+          "sessionID": "ses_test_1"
+        },
+        "durable": {
+          "aggregateID": "ses_test_1",
+          "seq": 47,
+          "version": 1
+        }
+      }
+    },
+    {
+      "t": 17.857,
+      "event": {
+        "id": "evt_test_099",
+        "created": 1798542523028,
+        "type": "session.text.delta",
+        "location": {
+          "directory": "/home/test/project"
+        },
+        "data": {
+          "sessionID": "ses_test_1",
+          "assistantMessageID": "msg_gen_009",
+          "ordinal": 0,
+          "delta": "MOCK_LOG_FOLLOW_REPLY"
+        }
+      }
+    },
+    {
+      "t": 17.857,
+      "event": {
+        "id": "evt_test_100",
+        "created": 1798542523029,
+        "type": "session.text.ended",
+        "location": {
+          "directory": "/home/test/project"
+        },
+        "data": {
+          "sessionID": "ses_test_1",
+          "assistantMessageID": "msg_gen_009",
+          "ordinal": 0,
+          "text": "MOCK_LOG_FOLLOW_REPLY"
+        },
+        "durable": {
+          "aggregateID": "ses_test_1",
+          "seq": 54,
+          "version": 1
+        }
+      }
+    },
+    {
+      "t": 17.857,
+      "event": {
+        "id": "evt_test_101",
+        "created": 1798542523031,
+        "type": "session.step.streamed",
+        "location": {
+          "directory": "/home/test/project"
+        },
+        "data": {
+          "sessionID": "ses_test_1",
+          "assistantMessageID": "msg_gen_009"
+        },
+        "durable": {
+          "aggregateID": "ses_test_1",
+          "seq": 55,
+          "version": 1
+        }
+      }
+    },
+    {
+      "t": 17.878,
+      "event": {
+        "id": "evt_test_102",
+        "created": 1798542523042,
+        "type": "session.step.ended",
+        "location": {
+          "directory": "/home/test/project"
+        },
+        "data": {
+          "sessionID": "ses_test_1",
+          "assistantMessageID": "msg_gen_009",
+          "finish": "stop",
+          "rawFinish": "stop",
+          "tokens": {
+            "input": 10,
+            "output": 5,
+            "reasoning": 0,
+            "cache": {
+              "read": 0,
+              "write": 0
+            }
+          },
+          "cost": 0,
+          "snapshot": "snap_test_001",
+          "files": []
+        },
+        "durable": {
+          "aggregateID": "ses_test_1",
+          "seq": 56,
+          "version": 1
+        }
+      }
+    },
+    {
+      "t": 17.878,
+      "event": {
+        "id": "evt_test_103",
+        "created": 1798542523045,
+        "type": "session.usage.updated",
+        "data": {
+          "sessionID": "ses_test_1",
+          "cost": 0,
+          "tokens": {
+            "input": 68,
+            "output": 26,
+            "reasoning": 0,
+            "cache": {
+              "read": 0,
+              "write": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "t": 17.878,
+      "event": {
+        "id": "evt_test_104",
+        "created": 1798542523050,
+        "type": "session.execution.succeeded",
+        "data": {
+          "sessionID": "ses_test_1"
+        },
+        "durable": {
+          "aggregateID": "ses_test_1",
+          "seq": 57,
+          "version": 1
+        }
+      }
+    }
+  ],
+  "stream_b_reconnect_after_completion": [
+    {
+      "t": 0.009,
+      "event": {
+        "id": "evt_test_092",
+        "type": "server.connected",
+        "data": {
+          "stream": "924376a7-ad5f-4a27-82f1-1782bb72cb41"
+        }
+      }
+    }
+  ]
+}

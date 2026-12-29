@@ -1,0 +1,13 @@
+{
+  "id": "evt_test_150",
+  "created": 1798542612472,
+  "type": "permission.replied",
+  "location": {
+    "directory": "/home/test/project"
+  },
+  "data": {
+    "sessionID": "ses_perm_1",
+    "requestID": "per_test_001",
+    "reply": "once"
+  }
+}

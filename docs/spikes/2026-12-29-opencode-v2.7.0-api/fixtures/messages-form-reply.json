@@ -1,0 +1,143 @@
+{
+  "data": [
+    {
+      "id": "msg_gen_038",
+      "time": {
+        "created": 1798542828266
+      },
+      "type": "idle",
+      "outcome": "succeeded"
+    },
+    {
+      "id": "msg_gen_037",
+      "time": {
+        "created": 1798542828245,
+        "firstToken": 1798542828252,
+        "streamed": 1798542828256,
+        "completed": 1798542828262
+      },
+      "type": "assistant",
+      "agent": "build",
+      "model": {
+        "id": "mock-model",
+        "providerID": "mockmock"
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "MOCK_QUESTION_DONE last=User has answered your questions: \"Which spike option should be chosen?\"=\"Alpha\". You can now continue with the user's answers in mind."
+        }
+      ],
+      "snapshot": {
+        "start": "snap_test_001",
+        "end": "snap_test_001",
+        "files": []
+      },
+      "finish": "stop",
+      "rawFinish": "stop",
+      "cost": 0,
+      "tokens": {
+        "input": 20,
+        "output": 10,
+        "reasoning": 0,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      }
+    },
+    {
+      "id": "msg_gen_036",
+      "time": {
+        "created": 1798542822725,
+        "firstToken": 1798542822747,
+        "streamed": 1798542822755,
+        "completed": 1798542828233
+      },
+      "type": "assistant",
+      "agent": "build",
+      "model": {
+        "id": "mock-model",
+        "providerID": "mockmock"
+      },
+      "content": [
+        {
+          "type": "tool",
+          "id": "call_test_003",
+          "name": "question",
+          "executed": false,
+          "state": {
+            "status": "completed",
+            "input": {
+              "questions": [
+                {
+                  "question": "Which spike option should be chosen?",
+                  "header": "Spike choice",
+                  "options": [
+                    {
+                      "label": "Alpha",
+                      "description": "First option"
+                    },
+                    {
+                      "label": "Beta",
+                      "description": "Second option"
+                    }
+                  ],
+                  "multiple": false
+                }
+              ]
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "User has answered your questions: \"Which spike option should be chosen?\"=\"Alpha\". You can now continue with the user's answers in mind."
+              }
+            ],
+            "metadata": {
+              "answers": [
+                [
+                  "Alpha"
+                ]
+              ],
+              "truncated": false
+            }
+          },
+          "time": {
+            "created": 1798542822749,
+            "ran": 1798542822753,
+            "completed": 1798542828223
+          }
+        }
+      ],
+      "snapshot": {
+        "start": "snap_test_001",
+        "end": "snap_test_001",
+        "files": []
+      },
+      "finish": "tool-calls",
+      "rawFinish": "tool_calls",
+      "cost": 0,
+      "tokens": {
+        "input": 20,
+        "output": 10,
+        "reasoning": 0,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      }
+    },
+    {
+      "id": "msg_form_1",
+      "time": {
+        "created": 1798542822694
+      },
+      "text": "Ask me a question",
+      "type": "user"
+    }
+  ],
+  "cursor": {
+    "previous": "<cursor>",
+    "next": "<cursor>"
+  }
+}

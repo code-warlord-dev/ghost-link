@@ -1,0 +1,14 @@
+{
+  "data": {
+    "id": "msg_test_1",
+    "sessionID": "ses_test_1",
+    "time": {
+      "created": 1798542350735
+    },
+    "type": "user",
+    "payload": {
+      "text": "Hello spike"
+    },
+    "delivery": "queue"
+  }
+}

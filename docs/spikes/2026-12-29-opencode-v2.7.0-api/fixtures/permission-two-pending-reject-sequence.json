@@ -1,0 +1,123 @@
+[
+  {
+    "id": "evt_test_252",
+    "created": 1798542646085,
+    "type": "permission.asked",
+    "location": {
+      "directory": "/home/test/project"
+    },
+    "data": {
+      "id": "per_test_004",
+      "sessionID": "ses_perm_2",
+      "action": "shell",
+      "resources": [
+        "printf 'spike-two-a\\n'"
+      ],
+      "save": [
+        "printf *"
+      ],
+      "source": {
+        "type": "tool",
+        "messageID": "msg_gen_020",
+        "id": "call_test_005"
+      }
+    }
+  },
+  {
+    "id": "evt_test_253",
+    "created": 1798542646088,
+    "type": "permission.asked",
+    "location": {
+      "directory": "/home/test/project"
+    },
+    "data": {
+      "id": "per_test_005",
+      "sessionID": "ses_perm_2",
+      "action": "shell",
+      "resources": [
+        "printf 'spike-two-b\\n'"
+      ],
+      "save": [
+        "printf *"
+      ],
+      "source": {
+        "type": "tool",
+        "messageID": "msg_gen_020",
+        "id": "call_test_006"
+      }
+    }
+  },
+  {
+    "id": "evt_test_254",
+    "created": 1798542651796,
+    "type": "permission.replied",
+    "location": {
+      "directory": "/home/test/project"
+    },
+    "data": {
+      "sessionID": "ses_perm_2",
+      "requestID": "per_test_004",
+      "reply": "reject"
+    }
+  },
+  {
+    "id": "evt_test_255",
+    "created": 1798542651797,
+    "type": "session.tool.failed",
+    "location": {
+      "directory": "/home/test/project"
+    },
+    "data": {
+      "sessionID": "ses_perm_2",
+      "assistantMessageID": "msg_gen_020",
+      "id": "call_test_005",
+      "error": {
+        "type": "aborted",
+        "message": "The user declined this tool call"
+      },
+      "executed": false
+    },
+    "durable": {
+      "aggregateID": "ses_perm_2",
+      "seq": 14,
+      "version": 2
+    }
+  },
+  {
+    "id": "evt_test_256",
+    "created": 1798542651798,
+    "type": "session.tool.failed",
+    "location": {
+      "directory": "/home/test/project"
+    },
+    "data": {
+      "sessionID": "ses_perm_2",
+      "assistantMessageID": "msg_gen_020",
+      "id": "call_test_006",
+      "error": {
+        "type": "aborted",
+        "message": "Tool execution interrupted"
+      },
+      "executed": false
+    },
+    "durable": {
+      "aggregateID": "ses_perm_2",
+      "seq": 15,
+      "version": 2
+    }
+  },
+  {
+    "id": "evt_test_259",
+    "created": 1798542651807,
+    "type": "session.execution.interrupted",
+    "data": {
+      "sessionID": "ses_perm_2",
+      "reason": "user"
+    },
+    "durable": {
+      "aggregateID": "ses_perm_2",
+      "seq": 17,
+      "version": 1
+    }
+  }
+]
