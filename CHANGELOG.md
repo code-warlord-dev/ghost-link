@@ -303,9 +303,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Queue / Interrupt-and-send buttons, callback admission and one-time pending actions, local queued
   prompts, `/cancel` (`/stop`), and the next steps (Phase 2.4/3.1 output and permission
   confirmations, production readiness, live redeploy).
+- README cover and GitHub social preview assets: added `assets/ghostlink-cover.webp` (1672×941
+  optimized WebP shown as a centered full-width banner at the top of `README.md`) and
+  `assets/social-preview.jpg` (1280×640 optimized JPEG for GitHub's social preview, which must be
+  uploaded manually in repository settings).
 
 ### Fixed
 
+- `scripts/check-config.py` now skips non-YAML/JSON tracked files before UTF-8 decoding, so
+  tracked binary assets such as the README cover and social preview no longer fail configuration
+  validation.
 - `deploy/systemd/opencode.service` now sets `XDG_CONFIG_HOME=/etc` instead of `/etc/opencode`:
   OpenCode 2.7.0 appends `/opencode` to `XDG_CONFIG_HOME`, so the old value made it attempt
   `mkdir /etc/opencode/opencode` and fail with `EROFS` under `ProtectSystem=full`. The new value

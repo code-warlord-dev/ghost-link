@@ -1,4 +1,6 @@
 <div align="center">
+  <img src="assets/ghostlink-cover.webp" alt="GhostLink — Your local AI agent. In your pocket." width="100%">
+
   <img src="assets/logo.svg" alt="GhostLink logo" width="112" height="112">
 
 # GhostLink

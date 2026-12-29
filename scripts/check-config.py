@@ -34,6 +34,8 @@ def main() -> int:
             continue
 
         suffix = path.suffix.lower()
+        if suffix not in {".yml", ".yaml", ".json"}:
+            continue
         try:
             text = path.read_text(encoding="utf-8")
             if suffix in {".yml", ".yaml"}:
