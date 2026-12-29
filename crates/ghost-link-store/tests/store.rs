@@ -6,9 +6,9 @@ use ghost_link_store::{
     NewInboxEntry, NewPendingAction, NewPendingForm, NewQueuedPrompt,
     PENDING_ACTION_KIND_BUSY_CHOICE, PENDING_ACTION_KIND_FORM_CHOICE,
     PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM, PENDING_ACTION_KIND_PERMISSION_CHOICE,
-    PendingFormField, PendingFormOption, PendingPermission, QueuedPrompt, RunRecord,
-    SCHEMA_VERSION, Store, StoreError, TakePendingAction, is_form_action_kind,
-    is_permission_action_kind,
+    PENDING_ACTION_KIND_STALE_MESSAGE, PendingFormField, PendingFormOption, PendingPermission,
+    QueuedPrompt, RUNTIME_STATE_LAST_POLL_AT, RunRecord, SCHEMA_VERSION, Store, StoreError,
+    TakePendingAction, is_form_action_kind, is_permission_action_kind,
 };
 use rusqlite::{Connection, params};
 use tempfile::tempdir;
@@ -72,7 +72,7 @@ fn in_memory_migration_creates_schema_and_user_version() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 7);
+    assert_eq!(SCHEMA_VERSION, 8);
 
     let mut statement = conn
         .prepare(
@@ -95,7 +95,8 @@ fn in_memory_migration_creates_schema_and_user_version() {
             "pending_actions",
             "pending_forms",
             "queued_prompts",
-            "runs"
+            "runs",
+            "runtime_state"
         ]
     );
 
@@ -458,7 +459,7 @@ fn migrates_v1_database_in_place_preserving_inbox_rows() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 7);
+    assert_eq!(SCHEMA_VERSION, 8);
     let inbox_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM inbox", [], |row| row.get(0))
         .expect("count inbox rows");
@@ -1222,7 +1223,7 @@ fn migrates_v2_database_in_place_preserving_all_rows_and_adds_v3_tables() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 7);
+    assert_eq!(SCHEMA_VERSION, 8);
     let mut statement = conn
         .prepare(
             "SELECT name FROM sqlite_master
@@ -1654,7 +1655,7 @@ fn migrates_v3_database_in_place_preserving_busy_pending_actions_and_queued_prom
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 7);
+    assert_eq!(SCHEMA_VERSION, 8);
     let mut statement = conn
         .prepare(
             "SELECT name FROM sqlite_master
@@ -3950,7 +3951,527 @@ fn migrates_v6_database_in_place_preserving_all_rows_and_adds_outbox_table() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
+    let outbox_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+        .expect("count outbox");
+    assert_eq!(outbox_count, 1);
+}
+
+#[test]
+fn runtime_state_round_trips_validates_keys_and_survives_reopen() {
+    let dir = tempdir().expect("create tempdir");
+    let path = dir.path().join("ghost-link.db");
+    {
+        let store = Store::open(&path).expect("open store");
+        assert_eq!(
+            store
+                .get_runtime_state(RUNTIME_STATE_LAST_POLL_AT)
+                .expect("missing state"),
+            None
+        );
+        store
+            .set_runtime_state(RUNTIME_STATE_LAST_POLL_AT, 1_700_000_000)
+            .expect("insert state");
+        assert_eq!(
+            store
+                .get_runtime_state(RUNTIME_STATE_LAST_POLL_AT)
+                .expect("read state"),
+            Some(1_700_000_000)
+        );
+        store
+            .set_runtime_state(RUNTIME_STATE_LAST_POLL_AT, 1_700_000_123)
+            .expect("update state");
+        assert_eq!(
+            store
+                .get_runtime_state(RUNTIME_STATE_LAST_POLL_AT)
+                .expect("read updated state"),
+            Some(1_700_000_123)
+        );
+        store
+            .set_runtime_state("other_marker", i64::MAX)
+            .expect("store extreme value");
+        assert_eq!(
+            store.get_runtime_state("other_marker").expect("extreme"),
+            Some(i64::MAX)
+        );
+        for invalid in [
+            "",
+            " ",
+            "Upper",
+            "bad-key",
+            "bad key",
+            "a.b",
+            "a:b",
+            &"a".repeat(65),
+        ] {
+            assert!(
+                matches!(
+                    store.get_runtime_state(invalid),
+                    Err(StoreError::InvalidInput(_))
+                ),
+                "get key {invalid:?} must be rejected"
+            );
+            assert!(
+                matches!(
+                    store.set_runtime_state(invalid, 1),
+                    Err(StoreError::InvalidInput(_))
+                ),
+                "set key {invalid:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            store.get_runtime_state("missing_key").expect("missing"),
+            None
+        );
+    }
+    let store = Store::open(&path).expect("reopen store");
+    assert_eq!(
+        store
+            .get_runtime_state(RUNTIME_STATE_LAST_POLL_AT)
+            .expect("persisted state"),
+        Some(1_700_000_123)
+    );
+    assert_eq!(
+        store.get_runtime_state("other_marker").expect("persisted"),
+        Some(i64::MAX)
+    );
+}
+
+#[test]
+fn stale_message_pending_action_is_kind_user_chat_and_ttl_bound() {
+    const KEY: &str = "cccccccccccccccccccccccccccccccc";
+    const OTHER_KEY: &str = "dddddddddddddddddddddddddddddddd";
+    let store = Store::open_in_memory().expect("open store");
+    let action = NewPendingAction {
+        key: KEY.to_owned(),
+        kind: PENDING_ACTION_KIND_STALE_MESSAGE.to_owned(),
+        chat_id: CHAT_ID,
+        from_id: ALLOWED_ID,
+        session_id: None,
+        prompt_text: "stale sensitive message body".to_owned(),
+        message_id: Some(501),
+        permission: None,
+        form_id: None,
+        created_at: 1_000,
+        expires_at: 1_300,
+    };
+    let debug = format!("{action:?}");
+    assert!(debug.contains("[REDACTED]"), "{debug}");
+    assert!(!debug.contains(KEY), "{debug}");
+    assert!(!debug.contains("stale sensitive message body"), "{debug}");
+
+    let created = store
+        .create_pending_action(&action)
+        .expect("create stale action");
+    assert_eq!(created.kind, PENDING_ACTION_KIND_STALE_MESSAGE);
+    assert_eq!(created.prompt_text, "stale sensitive message body");
+    assert_eq!(created.session_id, None);
+    let created_debug = format!("{created:?}");
+    assert!(!created_debug.contains(KEY), "{created_debug}");
+    assert!(
+        !created_debug.contains("stale sensitive message body"),
+        "{created_debug}"
+    );
+
+    // Blank prompt text is rejected for stale actions like other non-permission kinds.
+    let mut blank = action.clone();
+    blank.key = OTHER_KEY.to_owned();
+    blank.prompt_text = "   ".to_owned();
+    assert!(matches!(
+        store.create_pending_action(&blank),
+        Err(StoreError::InvalidInput(_))
+    ));
+
+    // Duplicate key is rejected and does not leak content.
+    let duplicate = store
+        .create_pending_action(&action)
+        .expect_err("duplicate stale key");
+    assert!(matches!(duplicate, StoreError::PendingActionExists));
+    assert!(
+        !duplicate
+            .to_string()
+            .contains("stale sensitive message body")
+    );
+
+    // Wrong prefix/kind never consumes or returns the action.
+    assert_eq!(
+        store
+            .take_pending_action_for_kind(KEY, ALLOWED_ID, CHAT_ID, 1_100, "busy_choice")
+            .expect("wrong kind"),
+        TakePendingAction::NotFoundOrUnauthorized
+    );
+    assert_eq!(
+        store
+            .take_pending_action_for_kind(
+                KEY,
+                ALLOWED_ID,
+                CHAT_ID,
+                1_100,
+                PENDING_ACTION_KIND_PERMISSION_CHOICE
+            )
+            .expect("wrong permission kind"),
+        TakePendingAction::NotFoundOrUnauthorized
+    );
+    assert_eq!(
+        store
+            .take_pending_action_for_kind(
+                KEY,
+                ALLOWED_ID + 1,
+                CHAT_ID,
+                1_100,
+                PENDING_ACTION_KIND_STALE_MESSAGE
+            )
+            .expect("wrong user"),
+        TakePendingAction::NotFoundOrUnauthorized
+    );
+    assert_eq!(
+        store
+            .take_pending_action_for_kind(
+                KEY,
+                ALLOWED_ID,
+                CHAT_ID + 1,
+                1_100,
+                PENDING_ACTION_KIND_STALE_MESSAGE
+            )
+            .expect("wrong chat"),
+        TakePendingAction::NotFoundOrUnauthorized
+    );
+    assert_eq!(
+        store
+            .get_pending_action(KEY)
+            .expect("get")
+            .expect("row")
+            .consumed_at,
+        None
+    );
+
+    // Exact TTL boundary (`expires_at <= now`) is expired without consuming.
+    assert_eq!(
+        store
+            .take_pending_action_for_kind(
+                KEY,
+                ALLOWED_ID,
+                CHAT_ID,
+                1_300,
+                PENDING_ACTION_KIND_STALE_MESSAGE
+            )
+            .expect("expired boundary"),
+        TakePendingAction::Expired
+    );
+    assert_eq!(
+        store
+            .get_pending_action(KEY)
+            .expect("get")
+            .expect("row")
+            .consumed_at,
+        None
+    );
+
+    // Valid strictly before expiry, consumed exactly once.
+    let taken = match store
+        .take_pending_action_for_kind(
+            KEY,
+            ALLOWED_ID,
+            CHAT_ID,
+            1_299,
+            PENDING_ACTION_KIND_STALE_MESSAGE,
+        )
+        .expect("take before expiry")
+    {
+        TakePendingAction::Taken(action) => action,
+        other => panic!("expected taken stale action, got {other:?}"),
+    };
+    assert_eq!(taken.kind, PENDING_ACTION_KIND_STALE_MESSAGE);
+    assert_eq!(taken.prompt_text, "stale sensitive message body");
+    assert_eq!(taken.message_id, Some(501));
+    assert_eq!(taken.consumed_at, Some(1_299));
+    assert_eq!(
+        store
+            .take_pending_action_for_kind(
+                KEY,
+                ALLOWED_ID,
+                CHAT_ID,
+                1_299,
+                PENDING_ACTION_KIND_STALE_MESSAGE
+            )
+            .expect("double click"),
+        TakePendingAction::NotFoundOrUnauthorized
+    );
+}
+
+#[test]
+fn stale_message_expiry_claim_clears_only_expired_stale_actions() {
+    const STALE_EXPIRED: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const STALE_ACTIVE: &str = "fffffffffffffffffffffffffffffffe";
+    const BUSY_EXPIRED: &str = "ffffffffffffffffffffffffffffffff";
+    const PERMISSION_EXPIRED: &str = "abababababababababababababababab";
+    let store = Store::open_in_memory().expect("open store");
+    let stale = |key: &str, expires_at: i64| NewPendingAction {
+        key: key.to_owned(),
+        kind: PENDING_ACTION_KIND_STALE_MESSAGE.to_owned(),
+        chat_id: CHAT_ID,
+        from_id: ALLOWED_ID,
+        session_id: None,
+        prompt_text: "stale expiry body".to_owned(),
+        message_id: Some(77),
+        permission: None,
+        form_id: None,
+        created_at: 100,
+        expires_at,
+    };
+    store
+        .create_pending_action(&stale(STALE_EXPIRED, 500))
+        .expect("expired stale");
+    store
+        .create_pending_action(&stale(STALE_ACTIVE, 2_000))
+        .expect("active stale");
+    store
+        .create_pending_action(&pending_action(BUSY_EXPIRED, CHAT_ID, ALLOWED_ID, 400))
+        .expect("expired busy");
+    store
+        .create_pending_action(&permission_choice_action(
+            PERMISSION_EXPIRED,
+            "ses_perm_exp",
+            "per_perm_exp",
+            400,
+        ))
+        .expect("expired permission");
+
+    let listed = store
+        .list_unconsumed_stale_message_actions()
+        .expect("list stale");
+    assert_eq!(listed.len(), 2);
+    assert!(
+        listed
+            .iter()
+            .all(|action| action.kind == PENDING_ACTION_KIND_STALE_MESSAGE)
+    );
+    assert!(listed.iter().any(|action| action.key == STALE_EXPIRED));
+    assert!(listed.iter().any(|action| action.key == STALE_ACTIVE));
+
+    // Not-yet-expired and bounded at exact boundary.
+    assert!(
+        store
+            .claim_expired_stale_message_action(STALE_ACTIVE, 499)
+            .expect("active not expired")
+            .is_none()
+    );
+    assert!(
+        store
+            .claim_expired_stale_message_action(STALE_EXPIRED, 499)
+            .expect("before expiry")
+            .is_none()
+    );
+    let claimed = store
+        .claim_expired_stale_message_action(STALE_EXPIRED, 500)
+        .expect("claim expiry")
+        .expect("claimed");
+    assert_eq!(claimed.key, STALE_EXPIRED);
+    assert_eq!(claimed.consumed_at, Some(500));
+    assert_eq!(claimed.message_id, Some(77));
+    assert!(
+        store
+            .claim_expired_stale_message_action(STALE_EXPIRED, 501)
+            .expect("second claim")
+            .is_none()
+    );
+    // Claim never touches other kinds or not-yet-expired stale actions.
+    for key in [BUSY_EXPIRED, PERMISSION_EXPIRED] {
+        assert!(
+            store
+                .claim_expired_stale_message_action(key, 9_999)
+                .expect("wrong kind")
+                .is_none(),
+            "key {key} must not be claimed"
+        );
+    }
+    assert!(
+        store
+            .claim_expired_stale_message_action(STALE_ACTIVE, 1_999)
+            .expect("active stale not expired yet")
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .get_pending_action(BUSY_EXPIRED)
+            .expect("busy")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    assert_eq!(
+        store
+            .get_pending_action(PERMISSION_EXPIRED)
+            .expect("permission")
+            .expect("exists")
+            .consumed_at,
+        None
+    );
+    assert_eq!(
+        store
+            .list_unconsumed_stale_message_actions()
+            .expect("list remaining")
+            .len(),
+        1
+    );
+    let claimed_debug = format!("{claimed:?}");
+    assert!(
+        !claimed_debug.contains("stale expiry body"),
+        "{claimed_debug}"
+    );
+    assert!(!claimed_debug.contains(STALE_EXPIRED), "{claimed_debug}");
+}
+
+#[test]
+fn migrates_v7_database_in_place_preserving_rows_and_adds_runtime_state_table() {
+    const STALE_KEY: &str = "1234567890abcdef1234567890abcdef";
+    let dir = tempdir().expect("create tempdir");
+    let path = dir.path().join("ghost-link.db");
+    {
+        let store = Store::open(&path).expect("create database with current schema");
+        // Turn the current schema back into the v7 shape (no runtime_state).
+        drop(store);
+    }
+    {
+        let conn = Connection::open(&path).expect("open raw database");
+        conn.execute_batch("DROP TABLE runtime_state;")
+            .expect("drop runtime_state to simulate v7");
+        conn.pragma_update(None, "user_version", 7_i64)
+            .expect("set v7 user_version");
+        conn.execute(
+            "INSERT INTO inbox (
+                 update_id, from_id, chat_id, message_text, message_date, status,
+                 received_at, updated_at
+             ) VALUES (40, ?1, ?2, 'legacy v7 text', ?3, 'done', 100, 110)",
+            params![
+                i64::try_from(ALLOWED_ID).expect("id fits"),
+                CHAT_ID,
+                MESSAGE_DATE
+            ],
+        )
+        .expect("insert inbox");
+        conn.execute(
+            "INSERT INTO chat_state (chat_id, session_id, project_name, updated_at)
+             VALUES (?1, 'ses_v7_existing', 'ghostlink', 100)",
+            [CHAT_ID],
+        )
+        .expect("insert chat_state");
+        conn.execute(
+            "INSERT INTO runs (
+                 chat_id, session_id, prompt_message_id, status, created_at, updated_at
+             ) VALUES (?1, 'ses_v7_existing', 'msg_v7', 'done', 100, 110)",
+            [CHAT_ID],
+        )
+        .expect("insert run");
+        conn.execute(
+            "INSERT INTO pending_actions (
+                 key, kind, chat_id, from_id, session_id, prompt_text, created_at,
+                 expires_at, consumed_at, message_id, permission_request_id,
+                 permission_action, permission_resources, permission_save, form_id
+             ) VALUES (?1, 'stale_message', ?2, ?3, NULL, 'legacy v7 stale prompt',
+                       100, 500, NULL, 88, NULL, NULL, NULL, NULL, NULL)",
+            params![
+                STALE_KEY,
+                CHAT_ID,
+                i64::try_from(ALLOWED_ID).expect("id fits")
+            ],
+        )
+        .expect("insert stale action");
+        conn.execute(
+            "INSERT INTO pending_forms (
+                 form_id, session_id, chat_id, from_id, title, fields_json,
+                 current_field, answers_json, status, created_at, expires_at,
+                 settled_at, message_id
+             ) VALUES ('frm_v7', 'ses_v7_existing', ?1, ?2, 'Legacy v7 form',
+                       '[]', 0, '{}', 'active', 100, 500, NULL, NULL)",
+            params![CHAT_ID, i64::try_from(ALLOWED_ID).expect("id fits")],
+        )
+        .expect("insert pending form");
+        conn.execute(
+            "INSERT INTO queued_prompts (
+                 chat_id, session_id, prompt_text, prompt_message_id, priority, created_at
+             ) VALUES (?1, 'ses_v7_existing', 'legacy v7 queued', 'msg_q_v7', 0, 100)",
+            [CHAT_ID],
+        )
+        .expect("insert queued prompt");
+        conn.execute(
+            "INSERT INTO outbox (
+                 chat_id, kind, payload, fallback_payload, parse_mode, filename,
+                 caption, purpose, run_id, dedupe_key, status, attempts,
+                 next_attempt_at, created_at, updated_at, sent_message_id,
+                 last_error_kind
+             ) VALUES (?1, 'text', ?2, NULL, NULL, NULL, NULL, 'notification', NULL,
+                       'legacy-v7-dedupe', 'pending', 0, 1000, 1000, 1000, NULL, NULL)",
+            params![CHAT_ID, b"legacy v7 outbox body".as_slice()],
+        )
+        .expect("insert outbox");
+    }
+
+    let store = Store::open(&path).expect("migrate v7 to v8");
+    assert_eq!(
+        store.get_session(CHAT_ID).expect("session"),
+        Some("ses_v7_existing".to_owned())
+    );
+    assert_eq!(
+        store.get_project(CHAT_ID).expect("project"),
+        Some("ghostlink".to_owned())
+    );
+    assert_eq!(store.list_all().expect("inbox").len(), 1);
+    assert_eq!(
+        store.list_all().expect("inbox")[0].text.as_deref(),
+        Some("legacy v7 text")
+    );
+    assert!(store.get_run(1).expect("run").is_some());
+    let stale = store
+        .get_pending_action(STALE_KEY)
+        .expect("stale lookup")
+        .expect("stale action preserved");
+    assert_eq!(stale.kind, PENDING_ACTION_KIND_STALE_MESSAGE);
+    assert_eq!(stale.prompt_text, "legacy v7 stale prompt");
+    assert_eq!(stale.message_id, Some(88));
+    assert_eq!(store.list_active_forms().expect("forms").len(), 1);
+    assert_eq!(
+        store
+            .list_queued_prompts("ses_v7_existing")
+            .expect("queue")
+            .len(),
+        1
+    );
+    let outbox = store.list_outbox().expect("outbox");
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(
+        outbox[0].payload.as_deref(),
+        Some(b"legacy v7 outbox body".as_slice())
+    );
+    assert_eq!(outbox[0].dedupe_key.as_deref(), Some("legacy-v7-dedupe"));
+    assert_eq!(
+        store
+            .get_runtime_state(RUNTIME_STATE_LAST_POLL_AT)
+            .expect("runtime state usable after migration"),
+        None
+    );
+    store
+        .set_runtime_state(RUNTIME_STATE_LAST_POLL_AT, 1_234_567)
+        .expect("set runtime state after migration");
+    assert_eq!(
+        store
+            .get_runtime_state(RUNTIME_STATE_LAST_POLL_AT)
+            .expect("read runtime state"),
+        Some(1_234_567)
+    );
+    drop(store);
+
+    let conn = Connection::open(&path).expect("open migrated raw database");
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("read user_version");
+    assert_eq!(version, SCHEMA_VERSION);
+    assert_eq!(version, 8);
+    let runtime_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM runtime_state", [], |row| row.get(0))
+        .expect("count runtime_state");
+    assert_eq!(runtime_rows, 1);
     let outbox_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
         .expect("count outbox");

@@ -14,8 +14,8 @@ use ghost_link_opencode::{OpencodeClient, ServerEvent};
 use ghost_link_store::{
     FormStatus, NewPendingAction, NewPendingForm, NewQueuedPrompt, PENDING_ACTION_KIND_BUSY_CHOICE,
     PENDING_ACTION_KIND_FORM_CHOICE, PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM,
-    PENDING_ACTION_KIND_PERMISSION_CHOICE, PendingAction, PendingForm, PendingFormField,
-    PendingFormOption, PendingPermission, RunRecord, Store,
+    PENDING_ACTION_KIND_PERMISSION_CHOICE, PENDING_ACTION_KIND_STALE_MESSAGE, PendingAction,
+    PendingForm, PendingFormField, PendingFormOption, PendingPermission, RunRecord, Store,
 };
 use ghost_link_tg::Url;
 use serde_json::{Value, json};
@@ -28,10 +28,10 @@ use crate::dialogue::{
     CALLBACK_PERMISSION_ALWAYS_ALLOWED_REPLY, CALLBACK_PERMISSION_ALWAYS_CONFIRM_REPLY,
     CALLBACK_PERMISSION_DENIED_REPLY, CALLBACK_PERMISSION_DOCUMENT_FAILED_REPLY,
     CALLBACK_PERMISSION_FAILED_REPLY, CALLBACK_PERMISSION_ONCE_ALLOWED_REPLY,
-    CALLBACK_QUEUED_REPLY, CALLBACK_UNAVAILABLE_REPLY, CANCEL_NO_ACTIVE_REPLY,
-    CANCEL_REQUESTED_REPLY, Dialogue, FINAL_ANSWER_DELIVERY_FAILED_NOTICE,
-    FORM_ALREADY_SETTLED_NOTICE, FORM_ANSWER_SUBMITTED_NOTICE, FORM_CANCEL_BUTTON_TEXT,
-    FORM_CANCEL_FAILED_NOTICE, FORM_CANCEL_MESSAGE, FORM_CANCELLED_NOTICE,
+    CALLBACK_QUEUED_REPLY, CALLBACK_STALE_CONFIRMED_REPLY, CALLBACK_STALE_DISCARDED_REPLY,
+    CALLBACK_UNAVAILABLE_REPLY, CANCEL_NO_ACTIVE_REPLY, CANCEL_REQUESTED_REPLY, Dialogue,
+    FINAL_ANSWER_DELIVERY_FAILED_NOTICE, FORM_ALREADY_SETTLED_NOTICE, FORM_ANSWER_SUBMITTED_NOTICE,
+    FORM_CANCEL_BUTTON_TEXT, FORM_CANCEL_FAILED_NOTICE, FORM_CANCEL_MESSAGE, FORM_CANCELLED_NOTICE,
     FORM_DELIVERY_FAILED_CANCEL_MESSAGE, FORM_EXPIRED_CANCEL_MESSAGE, FORM_EXPIRED_NOTICE,
     FORM_NEXT_FIELD_FAILED_CANCELLED_NOTICE, FORM_OPTION_ONLY_REMINDER,
     FORM_REQUEST_CONTROLS_FAILED_CANCELLED_NOTICE, FORM_REQUEST_DOCUMENT_CAPTION,
@@ -59,13 +59,17 @@ use crate::dialogue::{
     RESUME_SESSION_NOT_FOUND_REPLY, RESUME_USAGE_REPLY, RESUME_WRONG_PROJECT_REPLY,
     RESUMED_SESSION_PREFIX, RUN_ABORTED_NOTICE, RUN_ENDED_WITHOUT_FINAL_ANSWER_NOTICE,
     RUN_FAILED_NOTICE, RUN_NO_ANSWER_NOTICE, RunOutcome, SESSIONS_ERROR_REPLY,
-    SESSIONS_HEADER_PREFIX, START_REPLY, UNEXPECTED_ARGUMENTS_REPLY, UNKNOWN_COMMAND_REPLY,
-    classify_turn, lock_store, split_message,
+    SESSIONS_HEADER_PREFIX, STALE_MESSAGE_DELIVERY_FAILED_DISCARDED_NOTICE,
+    STALE_MESSAGE_DISCARD_BUTTON_TEXT, STALE_MESSAGE_DOCUMENT_CAPTION,
+    STALE_MESSAGE_DOCUMENT_FAILED_DISCARDED_NOTICE, STALE_MESSAGE_DOCUMENT_PREFIX,
+    STALE_MESSAGE_DOCUMENT_PROMPT, STALE_MESSAGE_EXPIRED_NOTICE, STALE_MESSAGE_SEND_BUTTON_TEXT,
+    START_REPLY, UNEXPECTED_ARGUMENTS_REPLY, UNKNOWN_COMMAND_REPLY, classify_turn, lock_store,
+    split_message,
 };
 use crate::format::{DOCUMENT_THRESHOLD_UTF16_UNITS, TELEGRAM_SAFE_MESSAGE_UTF16_UNITS, utf16_len};
 use crate::test_support::{
-    MockOpencode, MockTelegram, drain_outbox, drain_outbox_at, success_messages_for_prompt,
-    wait_for,
+    LogCapture, MockOpencode, MockTelegram, TestClock, drain_outbox, drain_outbox_at,
+    success_messages_for_prompt, unix_now_secs, wait_for,
 };
 
 const OWNER_ID: u64 = 123_456_789;
@@ -147,6 +151,47 @@ impl DialogueRig {
                 projects,
                 ttl_secs,
             )
+            .with_streaming_throttle(draft_throttle),
+        );
+        Self {
+            telegram,
+            opencode,
+            store,
+            dialogue,
+        }
+    }
+
+    async fn with_stale_clock(ttl_secs: u64, stale_secs: u64, clock: TestClock) -> Self {
+        Self::with_stale_clock_projects(
+            default_projects(),
+            ttl_secs,
+            stale_secs,
+            clock,
+            Duration::from_millis(5),
+        )
+        .await
+    }
+
+    async fn with_stale_clock_projects(
+        projects: BTreeMap<String, PathBuf>,
+        ttl_secs: u64,
+        stale_secs: u64,
+        clock: TestClock,
+        draft_throttle: Duration,
+    ) -> Self {
+        let telegram = MockTelegram::start().await;
+        let opencode = MockOpencode::start().await;
+        let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
+        let dialogue = Arc::new(
+            Dialogue::new(
+                Arc::new(telegram.client()),
+                Arc::new(opencode.client()),
+                Arc::clone(&store),
+                projects,
+                ttl_secs,
+            )
+            .with_stale_message_secs(stale_secs)
+            .with_clock(clock.reader())
             .with_streaming_throttle(draft_throttle),
         );
         Self {
@@ -283,15 +328,25 @@ fn accepted_update(
     chat_id: i64,
     text: Option<&str>,
 ) -> AcceptedUpdate {
+    accepted_update_dated(update_id, from_id, chat_id, text, unix_now_secs())
+}
+
+fn accepted_update_dated(
+    update_id: i64,
+    from_id: u64,
+    chat_id: i64,
+    text: Option<&str>,
+    message_date: i64,
+) -> AcceptedUpdate {
     let update = MessageUpdate {
         update_id,
         from_id: Some(from_id),
         chat_id,
         chat_kind: ChatKind::Private,
         text: text.map(str::to_owned),
-        message_date: MESSAGE_DATE,
+        message_date,
     };
-    match admit_update(&update, &[OWNER_ID]) {
+    match admit_update(&update, &[OWNER_ID, OTHER_CHAT_ID as u64]) {
         Admission::Accepted(accepted) => accepted,
         Admission::Rejected(reason) => panic!("test update must be accepted: {reason}"),
     }
@@ -7398,4 +7453,829 @@ async fn streaming_drafts_are_isolated_per_chat_and_session() {
     );
     assert_ne!(drafts[0]["chat_id"], drafts[1]["chat_id"]);
     assert_ne!(drafts[0]["draft_id"], drafts[1]["draft_id"]);
+}
+
+fn stale_confirm_data(keyboard: &Value) -> String {
+    button_data(keyboard, STALE_MESSAGE_SEND_BUTTON_TEXT)
+}
+
+fn stale_discard_data(keyboard: &Value) -> String {
+    button_data(keyboard, STALE_MESSAGE_DISCARD_BUTTON_TEXT)
+}
+
+fn stale_key(keyboard: &Value) -> String {
+    stale_confirm_data(keyboard)
+        .strip_prefix("sa:")
+        .expect("sa prefix")
+        .to_owned()
+}
+
+#[tokio::test]
+async fn stale_threshold_boundary_fresh_and_stale_commands_require_confirmation_once() {
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let rig = DialogueRig::with_stale_clock(300, 300, clock.clone()).await;
+
+    // Exactly at the threshold is fresh.
+    rig.dialogue
+        .handle_update(&accepted_update_dated(
+            1,
+            OWNER_ID,
+            CHAT_ID,
+            Some("/start"),
+            base - 300,
+        ))
+        .await
+        .expect("fresh boundary");
+    rig.drain_outbox().await;
+    assert_eq!(rig.telegram.sent_texts(), vec![START_REPLY.to_owned()]);
+    assert!(rig.telegram.keyboard_messages().is_empty());
+
+    // Future timestamps (clock skew) are fresh.
+    rig.dialogue
+        .handle_update(&accepted_update_dated(
+            2,
+            OWNER_ID,
+            CHAT_ID,
+            Some("/help"),
+            base + 120,
+        ))
+        .await
+        .expect("future timestamp");
+    rig.drain_outbox().await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![START_REPLY.to_owned(), HELP_REPLY.to_owned()]
+    );
+
+    // One second beyond the threshold is stale: /new must not execute.
+    rig.dialogue
+        .handle_update(&accepted_update_dated(
+            3,
+            OWNER_ID,
+            CHAT_ID,
+            Some("/new"),
+            base - 301,
+        ))
+        .await
+        .expect("stale new");
+    rig.drain_outbox().await;
+    assert!(rig.opencode.requests().is_empty());
+    assert!(rig.session().is_none());
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 1);
+    assert_eq!(keyboards[0]["parse_mode"], json!("HTML"));
+    let text = keyboards[0]["text"].as_str().expect("confirmation text");
+    assert!(text.contains("/new"), "{text}");
+    assert!(text.contains("300"), "{text}");
+    assert!(text.contains("was not executed"), "{text}");
+    let confirm_data = stale_confirm_data(&keyboards[0]["reply_markup"]);
+    let discard_data = stale_discard_data(&keyboards[0]["reply_markup"]);
+    assert_eq!(
+        confirm_data.strip_prefix("sa:"),
+        discard_data.strip_prefix("sd:")
+    );
+    assert!(confirm_data.len() <= 64 && discard_data.len() <= 64);
+    let key = stale_key(&keyboards[0]["reply_markup"]);
+    assert_eq!(key.len(), 32);
+    assert!(
+        key.bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    );
+    let pending = permission_pending(&rig, &key);
+    assert_eq!(pending.kind, PENDING_ACTION_KIND_STALE_MESSAGE);
+    assert_eq!(pending.chat_id, CHAT_ID);
+    assert_eq!(pending.from_id, OWNER_ID);
+    assert_eq!(pending.session_id, None);
+    assert_eq!(pending.prompt_text, "/new");
+    assert_eq!(pending.consumed_at, None);
+    assert_eq!(pending.expires_at - pending.created_at, 300);
+    assert!(pending.message_id.is_some());
+    assert!(!format!("{pending:?}").contains("/new"));
+
+    let confirm = accepted_callback(CallbackAction::StaleMessageConfirm, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm stale /new");
+    rig.drain_outbox().await;
+    assert_eq!(rig.opencode.session_create_requests().len(), 1);
+    assert!(rig.session().is_some());
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_STALE_CONFIRMED_REPLY)
+    );
+    assert_edit_removed_keyboard(
+        &rig,
+        CHAT_ID,
+        pending.message_id.expect("confirmation message id"),
+    )
+    .await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == NEW_SESSION_REPLY)
+    );
+    assert_eq!(permission_pending(&rig, &key).consumed_at, Some(base));
+
+    // Double click/replay never executes the stored message twice.
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("double click");
+    assert_eq!(rig.opencode.session_create_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn stale_plain_text_is_escaped_and_confirmed_prompt_runs_once_with_no_retry() {
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let rig = DialogueRig::with_stale_clock(300, 300, clock.clone()).await;
+    let original = "Run <script>& \"quoted\" </pre> now";
+    rig.dialogue
+        .handle_update(&accepted_update_dated(
+            10,
+            OWNER_ID,
+            CHAT_ID,
+            Some(original),
+            base - 1_000,
+        ))
+        .await
+        .expect("stale prompt");
+    rig.drain_outbox().await;
+    assert!(rig.opencode.requests().is_empty());
+    assert!(rig.session().is_none());
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 1);
+    let html = keyboards[0]["text"].as_str().expect("confirmation html");
+    assert!(html.contains("&lt;script&gt;&amp;"), "{html}");
+    assert!(html.contains("&lt;/pre&gt;"), "{html}");
+    assert!(!html.contains("<script>"), "{html}");
+    assert!(!html.contains("</pre> now"), "{html}");
+    let key = stale_key(&keyboards[0]["reply_markup"]);
+
+    let confirm = accepted_callback(CallbackAction::StaleMessageConfirm, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm stale prompt");
+    rig.drain_outbox().await;
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].json()["text"], json!(original));
+    assert_eq!(rig.opencode.session_create_requests().len(), 1);
+    assert_eq!(rig.active_runs().len(), 1);
+    assert_eq!(permission_pending(&rig, &key).consumed_at, Some(base));
+
+    // Replayed callback does not prompt again.
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("replay");
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert_eq!(rig.opencode.session_create_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn confirmed_stale_prompt_failure_marks_run_failed_and_never_retries() {
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let rig = DialogueRig::with_stale_clock(300, 300, clock).await;
+    rig.opencode.fail_prompt(500);
+    rig.dialogue
+        .handle_update(&accepted_update_dated(
+            11,
+            OWNER_ID,
+            CHAT_ID,
+            Some("stale prompt that fails"),
+            base - 1_000,
+        ))
+        .await
+        .expect("stale prompt");
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let key = stale_key(&keyboard);
+    let confirm = accepted_callback(CallbackAction::StaleMessageConfirm, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm");
+    rig.drain_outbox().await;
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert_eq!(rig.run(1).status, RunStatus::Failed);
+    assert!(rig.active_runs().is_empty());
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == PROMPT_FAILED_REPLY)
+    );
+    // Replaying the callback never retries the failed prompt.
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("replay");
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn stale_discard_callback_clears_keyboard_and_changes_nothing() {
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let rig = DialogueRig::with_stale_clock(300, 300, clock).await;
+    rig.dialogue
+        .handle_update(&accepted_update_dated(
+            12,
+            OWNER_ID,
+            CHAT_ID,
+            Some("stale discard body"),
+            base - 1_000,
+        ))
+        .await
+        .expect("stale message");
+    rig.drain_outbox().await;
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let key = stale_key(&keyboard);
+    let message_id = permission_pending(&rig, &key)
+        .message_id
+        .expect("message id");
+    let messages_before = rig.telegram.sent_messages().len();
+
+    let discard = accepted_callback(CallbackAction::StaleMessageDiscard, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&discard)
+        .await
+        .expect("discard");
+    rig.drain_outbox().await;
+    assert!(rig.opencode.requests().is_empty());
+    assert!(rig.session().is_none());
+    assert!(rig.active_runs().is_empty());
+    assert_eq!(rig.telegram.sent_messages().len(), messages_before);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_STALE_DISCARDED_REPLY)
+    );
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_id).await;
+    assert_eq!(permission_pending(&rig, &key).consumed_at, Some(base));
+
+    // Replayed discard/confirm after consumption never executes.
+    let confirm = accepted_callback(CallbackAction::StaleMessageConfirm, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("replayed confirm");
+    assert!(rig.opencode.requests().is_empty());
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn stale_long_message_sends_document_before_buttons_and_failures_discard() {
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let rig = DialogueRig::with_stale_clock(300, 300, clock).await;
+    let long_text = "A<&>".repeat(1_200);
+    rig.dialogue
+        .handle_update(&accepted_update_dated(
+            13,
+            OWNER_ID,
+            CHAT_ID,
+            Some(&long_text),
+            base - 1_000,
+        ))
+        .await
+        .expect("long stale message");
+    rig.drain_outbox().await;
+    assert!(rig.opencode.requests().is_empty());
+    let documents = rig.telegram.sent_documents();
+    assert_eq!(documents.len(), 1);
+    assert!(
+        documents[0]
+            .filename
+            .starts_with(STALE_MESSAGE_DOCUMENT_PREFIX),
+        "{}",
+        documents[0].filename
+    );
+    assert!(documents[0].filename.ends_with(".txt"));
+    assert_eq!(documents[0].bytes, long_text.as_bytes());
+    assert_eq!(
+        documents[0].caption.as_deref(),
+        Some(STALE_MESSAGE_DOCUMENT_CAPTION)
+    );
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 1);
+    assert_eq!(keyboards[0]["text"], json!(STALE_MESSAGE_DOCUMENT_PROMPT));
+    let key = stale_key(&keyboards[0]["reply_markup"]);
+    let pending = permission_pending(&rig, &key);
+    assert_eq!(pending.prompt_text, long_text);
+    let requests = rig.telegram.requests();
+    let document_index = requests
+        .iter()
+        .position(|request| request.path() == "/bottest-token/sendDocument")
+        .expect("document request");
+    let keyboard_index = requests
+        .iter()
+        .position(|request| {
+            request.path() == "/bottest-token/sendMessage"
+                && request.json().get("reply_markup").is_some()
+        })
+        .expect("keyboard request");
+    assert!(document_index < keyboard_index);
+
+    // Document upload failure: no buttons, no pending action, fail-closed notice.
+    let failed_text = "B<&>".repeat(1_200);
+    rig.telegram
+        .fail_next_document(400, "Bad Request: document rejected");
+    rig.dialogue
+        .handle_update(&accepted_update_dated(
+            14,
+            OWNER_ID,
+            CHAT_ID,
+            Some(&failed_text),
+            base - 1_000,
+        ))
+        .await
+        .expect("failed long stale message");
+    rig.drain_outbox().await;
+    assert_eq!(rig.telegram.keyboard_messages().len(), 1);
+    assert_eq!(
+        lock_store(&rig.store)
+            .list_unconsumed_stale_message_actions()
+            .expect("list stale")
+            .len(),
+        1
+    );
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == STALE_MESSAGE_DOCUMENT_FAILED_DISCARDED_NOTICE)
+    );
+    assert!(rig.opencode.requests().is_empty());
+
+    // Confirmation keyboard send failure: consume the pending action and notify.
+    rig.telegram
+        .fail_next_send(400, "Bad Request: keyboard rejected");
+    rig.dialogue
+        .handle_update(&accepted_update_dated(
+            15,
+            OWNER_ID,
+            CHAT_ID,
+            Some("short stale message whose keyboard fails"),
+            base - 1_000,
+        ))
+        .await
+        .expect("failed keyboard stale message");
+    rig.drain_outbox().await;
+    assert_eq!(
+        lock_store(&rig.store)
+            .list_unconsumed_stale_message_actions()
+            .expect("list stale")
+            .len(),
+        1,
+        "failed confirmation action must be consumed"
+    );
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == STALE_MESSAGE_DELIVERY_FAILED_DISCARDED_NOTICE)
+    );
+    assert!(rig.opencode.requests().is_empty());
+}
+
+#[tokio::test]
+async fn stale_confirmation_rejects_wrong_user_and_ttl_boundary_and_reconciles_expiry() {
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let rig = DialogueRig::with_stale_clock(300, 300, clock.clone()).await;
+    rig.dialogue
+        .handle_update(&accepted_update_dated(
+            16,
+            OWNER_ID,
+            CHAT_ID,
+            Some("stale ttl prompt"),
+            base - 1_000,
+        ))
+        .await
+        .expect("stale message");
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let key = stale_key(&keyboard);
+    let message_id = permission_pending(&rig, &key)
+        .message_id
+        .expect("message id");
+
+    // Wrong allowlisted user cannot consume or execute.
+    let wrong_user = accepted_callback(
+        CallbackAction::StaleMessageConfirm,
+        &key,
+        OTHER_CHAT_ID as u64,
+        OTHER_CHAT_ID,
+    );
+    rig.dialogue
+        .handle_callback(&wrong_user)
+        .await
+        .expect("wrong user");
+    assert!(rig.opencode.requests().is_empty());
+    assert!(rig.telegram.edit_markup_requests().is_empty());
+    assert_eq!(permission_pending(&rig, &key).consumed_at, None);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+
+    // Still valid at one second before TTL: discard works.
+    clock.advance(299);
+    let discard = accepted_callback(CallbackAction::StaleMessageDiscard, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&discard)
+        .await
+        .expect("discard before expiry");
+    assert_eq!(permission_pending(&rig, &key).consumed_at, Some(base + 299));
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_id).await;
+    assert!(rig.opencode.requests().is_empty());
+
+    // Create another action and reach the exact expiry boundary.
+    rig.dialogue
+        .handle_update(&accepted_update_dated(
+            17,
+            OWNER_ID,
+            CHAT_ID,
+            Some("stale expired prompt"),
+            base - 1_000,
+        ))
+        .await
+        .expect("second stale message");
+    let second_keyboard = rig.telegram.last_reply_markup().expect("second keyboard");
+    let second_key = stale_key(&second_keyboard);
+    let second_message_id = permission_pending(&rig, &second_key)
+        .message_id
+        .expect("second message id");
+    // Second action was created at clock base+299 and expires at base+599.
+    clock.set(base + 599);
+    let expired_confirm = accepted_callback(
+        CallbackAction::StaleMessageConfirm,
+        &second_key,
+        OWNER_ID,
+        CHAT_ID,
+    );
+    rig.dialogue
+        .handle_callback(&expired_confirm)
+        .await
+        .expect("expired confirm");
+    assert!(rig.opencode.requests().is_empty());
+    assert_eq!(permission_pending(&rig, &second_key).consumed_at, None);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+
+    // Reconcile claims the expired action once, clears its keyboard, notices.
+    rig.dialogue.reconcile().await.expect("reconcile expiry");
+    rig.drain_outbox().await;
+    assert_eq!(
+        permission_pending(&rig, &second_key).consumed_at,
+        Some(base + 599)
+    );
+    assert_edit_removed_keyboard(&rig, CHAT_ID, second_message_id).await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == STALE_MESSAGE_EXPIRED_NOTICE)
+    );
+    let edits_after_first = rig.telegram.edit_markup_requests().len();
+    let notices_after_first = rig
+        .telegram
+        .sent_texts()
+        .iter()
+        .filter(|text| *text == STALE_MESSAGE_EXPIRED_NOTICE)
+        .count();
+    rig.dialogue.reconcile().await.expect("second reconcile");
+    rig.drain_outbox().await;
+    assert_eq!(rig.telegram.edit_markup_requests().len(), edits_after_first);
+    assert_eq!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .filter(|text| *text == STALE_MESSAGE_EXPIRED_NOTICE)
+            .count(),
+        notices_after_first
+    );
+    assert!(rig.opencode.requests().is_empty());
+
+    // A new action confirmed strictly before its TTL still executes.
+    clock.set(base + 700);
+    rig.dialogue
+        .handle_update(&accepted_update_dated(
+            18,
+            OWNER_ID,
+            CHAT_ID,
+            Some("last chance stale prompt"),
+            base - 1_000,
+        ))
+        .await
+        .expect("third stale message");
+    let third_keyboard = rig.telegram.last_reply_markup().expect("third keyboard");
+    let third_key = stale_key(&third_keyboard);
+    clock.set(base + 999);
+    let valid_confirm = accepted_callback(
+        CallbackAction::StaleMessageConfirm,
+        &third_key,
+        OWNER_ID,
+        CHAT_ID,
+    );
+    rig.dialogue
+        .handle_callback(&valid_confirm)
+        .await
+        .expect("valid confirm");
+    rig.drain_outbox().await;
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert_eq!(
+        rig.opencode.prompt_requests()[0].json()["text"],
+        json!("last chance stale prompt")
+    );
+}
+
+#[tokio::test]
+async fn stale_confirmation_persists_across_restart_and_reconcile() {
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let rig = DialogueRig::with_stale_clock(300, 300, clock.clone()).await;
+    rig.dialogue
+        .handle_update(&accepted_update_dated(
+            19,
+            OWNER_ID,
+            CHAT_ID,
+            Some("persisted stale prompt"),
+            base - 1_000,
+        ))
+        .await
+        .expect("stale message");
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let key = stale_key(&keyboard);
+    assert_eq!(
+        lock_store(&rig.store)
+            .list_unconsumed_stale_message_actions()
+            .expect("stale actions")
+            .len(),
+        1
+    );
+
+    let restarted = Arc::new(
+        Dialogue::new(
+            Arc::new(rig.telegram.client()),
+            Arc::new(rig.opencode.client()),
+            Arc::clone(&rig.store),
+            default_projects(),
+            300,
+        )
+        .with_stale_message_secs(300)
+        .with_clock(clock.reader())
+        .with_streaming_throttle(Duration::from_millis(5)),
+    );
+    restarted.reconcile().await.expect("restart reconcile");
+    assert_eq!(
+        lock_store(&rig.store)
+            .list_unconsumed_stale_message_actions()
+            .expect("stale actions")
+            .len(),
+        1,
+        "unexpired stale action must survive reconciliation"
+    );
+    assert!(rig.telegram.edit_markup_requests().is_empty());
+    assert!(rig.opencode.requests().is_empty());
+
+    let confirm = accepted_callback(CallbackAction::StaleMessageConfirm, &key, OWNER_ID, CHAT_ID);
+    restarted
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm after restart");
+    rig.drain_outbox().await;
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].json()["text"], json!("persisted stale prompt"));
+    assert_eq!(permission_pending(&rig, &key).consumed_at, Some(base));
+}
+
+#[tokio::test]
+async fn stale_text_is_not_routed_to_active_form_before_confirmation() {
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let rig = DialogueRig::with_stale_clock(300, 300, clock).await;
+    rig.handle(1, Some("start run")).await;
+    let session_id = rig.session().expect("session");
+    rig.dialogue
+        .handle_server_event(&form_created_event(
+            "frm_stale_text",
+            &session_id,
+            "Question",
+            json!([form_field("q0", "Details", None, json!([]), true)]),
+        ))
+        .await
+        .expect("form created");
+    let keyboards_before = rig.telegram.keyboard_messages().len();
+    assert_eq!(keyboards_before, 1);
+
+    rig.dialogue
+        .handle_update(&accepted_update_dated(
+            20,
+            OWNER_ID,
+            CHAT_ID,
+            Some("answer for form"),
+            base - 1_000,
+        ))
+        .await
+        .expect("stale text during form");
+    rig.drain_outbox().await;
+    assert!(rig.opencode.form_reply_requests().is_empty());
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert_eq!(
+        rig.telegram.keyboard_messages().len(),
+        keyboards_before + 1,
+        "stale message only adds a confirmation keyboard"
+    );
+    let confirmation = rig
+        .telegram
+        .keyboard_messages()
+        .into_iter()
+        .last()
+        .expect("confirmation keyboard");
+    assert!(
+        confirmation["text"]
+            .as_str()
+            .expect("confirmation text")
+            .contains("answer for form")
+    );
+    let key = stale_key(&confirmation["reply_markup"]);
+    assert_eq!(
+        form_pending(&rig, "frm_stale_text").status,
+        FormStatus::Active
+    );
+
+    // Confirmation dispatches through the normal current-state path, so the
+    // now-active free-text form receives the answer exactly once.
+    let confirm = accepted_callback(CallbackAction::StaleMessageConfirm, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm into form");
+    rig.drain_outbox().await;
+    let replies = rig.opencode.form_reply_requests();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].json(),
+        json!({ "answer": { "q0": "answer for form" } })
+    );
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert_eq!(permission_pending(&rig, &key).consumed_at, Some(base));
+}
+
+#[tokio::test]
+async fn confirmed_stale_plain_text_uses_normal_busy_session_choice() {
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let rig = DialogueRig::with_stale_clock(300, 300, clock).await;
+    rig.handle(1, Some("first prompt")).await;
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert_eq!(rig.active_runs().len(), 1);
+
+    rig.dialogue
+        .handle_update(&accepted_update_dated(
+            21,
+            OWNER_ID,
+            CHAT_ID,
+            Some("stale while busy"),
+            base - 1_000,
+        ))
+        .await
+        .expect("stale while busy");
+    rig.drain_outbox().await;
+    // Stale message did not reach busy-choice UX before confirmation.
+    assert_eq!(rig.telegram.keyboard_messages().len(), 1);
+    let confirmation = rig.telegram.last_reply_markup().expect("confirmation");
+    let key = stale_key(&confirmation);
+    let confirm = accepted_callback(CallbackAction::StaleMessageConfirm, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm while busy");
+    rig.drain_outbox().await;
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert_eq!(rig.active_runs().len(), 1);
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 2);
+    let busy = &keyboards[1]["reply_markup"];
+    assert!(busy.to_string().contains(QUEUE_BUTTON_TEXT));
+    assert!(busy.to_string().contains(INTERRUPT_BUTTON_TEXT));
+    let busy_key = button_data(busy, QUEUE_BUTTON_TEXT)
+        .strip_prefix("q:")
+        .expect("q key")
+        .to_owned();
+    let busy_pending = permission_pending(&rig, &busy_key);
+    assert_eq!(busy_pending.prompt_text, "stale while busy");
+    assert_eq!(busy_pending.kind, PENDING_ACTION_KIND_BUSY_CHOICE);
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == BUSY_SESSION_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn stale_confirmation_and_expiry_logs_never_include_content_or_keys() {
+    let capture = LogCapture::start();
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let rig = DialogueRig::with_stale_clock(300, 300, clock.clone()).await;
+    let secret_text = "SECRET_STALE_PROMPT_TEXT";
+    rig.dialogue
+        .handle_update(&accepted_update_dated(
+            30,
+            OWNER_ID,
+            CHAT_ID,
+            Some(secret_text),
+            base - 1_000,
+        ))
+        .await
+        .expect("stale message");
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let confirm_data = stale_confirm_data(&keyboard);
+    let key = confirm_data.strip_prefix("sa:").expect("sa key").to_owned();
+    let confirm = accepted_callback(CallbackAction::StaleMessageConfirm, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm stale");
+    rig.drain_outbox().await;
+
+    clock.advance(301);
+    let secret_expired = "SECRET_EXPIRED_STALE_TEXT";
+    rig.dialogue
+        .handle_update(&accepted_update_dated(
+            31,
+            OWNER_ID,
+            CHAT_ID,
+            Some(secret_expired),
+            base - 1_000,
+        ))
+        .await
+        .expect("second stale message");
+    let second_keyboard = rig.telegram.last_reply_markup().expect("second keyboard");
+    let second_key = stale_key(&second_keyboard);
+    clock.advance(301);
+    rig.dialogue.reconcile().await.expect("reconcile expiry");
+    rig.drain_outbox().await;
+
+    let logs = capture.contents();
+    assert!(
+        logs.contains("stale message requires confirmation"),
+        "{logs}"
+    );
+    assert!(
+        logs.contains("expired stale message confirmation cleared"),
+        "{logs}"
+    );
+    for secret in [secret_text, secret_expired, &key, &second_key] {
+        assert!(!logs.contains(secret), "log leaked secret: {logs}");
+    }
 }

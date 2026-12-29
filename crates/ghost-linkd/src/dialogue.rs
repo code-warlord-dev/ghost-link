@@ -22,9 +22,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ghost_link_core::{
-    AcceptedCallback, AcceptedUpdate, CallbackAction, Command, CommandError, CommandKind,
-    CommandParse, PermissionDecisionChoice, RunStatus, is_valid_model_id,
-    is_valid_model_provider_id, is_valid_model_variant, is_valid_session_id, split_model_arg,
+    AcceptedCallback, AcceptedUpdate, Admission, CallbackAction, ChatKind, Command, CommandError,
+    CommandKind, CommandParse, MessageUpdate, PermissionDecisionChoice, RunStatus, admit_update,
+    is_message_stale, is_valid_model_id, is_valid_model_provider_id, is_valid_model_variant,
+    is_valid_session_id, split_model_arg,
 };
 use ghost_link_opencode::{
     CreateSessionRequest, Delivery, FormInfo, ModelInfo, ModelRef, OpencodeClient, OpencodeError,
@@ -39,8 +40,9 @@ use ghost_link_store::{
     NewOutboxMessage, NewPendingAction, NewPendingForm, NewQueuedPrompt,
     PENDING_ACTION_KIND_BUSY_CHOICE, PENDING_ACTION_KIND_FORM_CHOICE,
     PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM, PENDING_ACTION_KIND_PERMISSION_CHOICE,
-    PendingAction, PendingForm, PendingFormField, PendingFormOption, PendingPermission,
-    QueuedPrompt, RunRecord, Store, StoreError, TakePendingAction,
+    PENDING_ACTION_KIND_STALE_MESSAGE, PendingAction, PendingForm, PendingFormField,
+    PendingFormOption, PendingPermission, QueuedPrompt, RunRecord, Store, StoreError,
+    TakePendingAction,
 };
 use ghost_link_tg::{InlineButton, TelegramClient, TelegramError};
 use serde_json::Value;
@@ -75,6 +77,33 @@ pub const FORMATTED_PARSE_MODE: &str = "HTML";
 pub const PERMISSION_SAFE_MESSAGE_UTF16_UNITS: usize = 3500;
 /// Safe HTML message budget in UTF-16 code units for form descriptions.
 pub const FORM_SAFE_MESSAGE_UTF16_UNITS: usize = 3500;
+/// Safe HTML message budget in UTF-16 code units for stale-message confirmations.
+pub const STALE_MESSAGE_SAFE_MESSAGE_UTF16_UNITS: usize = 3500;
+/// Filename prefix for long stale-message documents.
+pub const STALE_MESSAGE_DOCUMENT_PREFIX: &str = "stale-message-";
+/// Caption for a long stale-message document.
+pub const STALE_MESSAGE_DOCUMENT_CAPTION: &str =
+    "The full stale message is attached. Choose Send anyway or Discard below.";
+/// Short keyboard prompt after a long stale-message document.
+pub const STALE_MESSAGE_DOCUMENT_PROMPT: &str =
+    "The full stale message is attached above. Send it anyway?";
+/// Label of the stale-message confirm button.
+pub const STALE_MESSAGE_SEND_BUTTON_TEXT: &str = "Send anyway";
+/// Label of the stale-message discard button.
+pub const STALE_MESSAGE_DISCARD_BUTTON_TEXT: &str = "Discard";
+/// Callback answer when a stale message is confirmed and dispatched.
+pub const CALLBACK_STALE_CONFIRMED_REPLY: &str = "Sending the confirmed message.";
+/// Callback answer when a stale message is discarded.
+pub const CALLBACK_STALE_DISCARDED_REPLY: &str = "Stale message discarded.";
+/// Chat notice when the full stale-message document could not be delivered.
+pub const STALE_MESSAGE_DOCUMENT_FAILED_DISCARDED_NOTICE: &str =
+    "Could not deliver the full stale message; it was discarded for safety.";
+/// Chat notice when the stale-message confirmation keyboard could not be delivered.
+pub const STALE_MESSAGE_DELIVERY_FAILED_DISCARDED_NOTICE: &str =
+    "Could not show the stale message confirmation; it was discarded for safety.";
+/// Chat notice when a stale-message confirmation expires.
+pub const STALE_MESSAGE_EXPIRED_NOTICE: &str =
+    "Stale message confirmation expired; the message was discarded.";
 /// Label of the Once permission button.
 pub const PERMISSION_ONCE_BUTTON_TEXT: &str = "Once";
 /// Label of the Always permission button.
@@ -389,6 +418,8 @@ pub struct Dialogue {
     store: Arc<Mutex<Store>>,
     projects: BTreeMap<String, PathBuf>,
     confirmation_ttl_secs: i64,
+    stale_message_secs: u64,
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     in_flight_prompts: Mutex<HashSet<String>>,
     queue_start_lock: Mutex<()>,
     canceling_sessions: Mutex<HashSet<String>>,
@@ -421,6 +452,8 @@ impl Dialogue {
             store,
             projects,
             confirmation_ttl_secs: i64::try_from(confirmation_ttl_secs).unwrap_or(i64::MAX),
+            stale_message_secs: crate::config::DEFAULT_STALE_MESSAGE_SECS,
+            clock: Arc::new(system_unix_now),
             in_flight_prompts: Mutex::new(HashSet::new()),
             queue_start_lock: Mutex::new(()),
             canceling_sessions: Mutex::new(HashSet::new()),
@@ -432,6 +465,24 @@ impl Dialogue {
             #[cfg(test)]
             auto_drain_outbox: true,
         }
+    }
+
+    /// Overrides the age threshold after which a Telegram message is treated as
+    /// stale and requires explicit confirmation before execution.
+    pub fn with_stale_message_secs(mut self, stale_message_secs: u64) -> Self {
+        self.stale_message_secs = stale_message_secs;
+        self
+    }
+
+    /// Overrides the dialogue clock (used by deterministic tests).
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    fn now(&self) -> i64 {
+        (self.clock)()
     }
 
     /// Disables the test-only automatic outbox drain so a test can exercise
@@ -496,8 +547,23 @@ impl Dialogue {
         self: &Arc<Self>,
         accepted: &AcceptedUpdate,
     ) -> Result<(), RuntimeError> {
+        let now = self.now();
+        let result = if is_message_stale(accepted.message_date(), now, self.stale_message_secs) {
+            self.handle_stale_message(accepted, now).await
+        } else {
+            self.handle_fresh_update(accepted).await
+        };
+        #[cfg(test)]
+        self.auto_drain_outbox().await;
+        result
+    }
+
+    async fn handle_fresh_update(
+        self: &Arc<Self>,
+        accepted: &AcceptedUpdate,
+    ) -> Result<(), RuntimeError> {
         let chat_id = accepted.chat_id();
-        let result = match accepted.command_parse() {
+        match accepted.command_parse() {
             CommandParse::Command(Command::Start) => self.reply(chat_id, START_REPLY).await,
             CommandParse::Command(Command::Help) => self.reply(chat_id, HELP_REPLY).await,
             CommandParse::Command(Command::New) => self.handle_new(chat_id).await,
@@ -517,10 +583,126 @@ impl Dialogue {
             CommandParse::Command(Command::Cancel) => self.handle_cancel(chat_id).await,
             CommandParse::Invalid(error) => self.reply(chat_id, command_error_reply(error)).await,
             CommandParse::PlainText => self.handle_plain_text(accepted).await,
+        }
+    }
+
+    async fn handle_stale_message(
+        self: &Arc<Self>,
+        accepted: &AcceptedUpdate,
+        now: i64,
+    ) -> Result<(), RuntimeError> {
+        let chat_id = accepted.chat_id();
+        let from_id = accepted.from_id();
+        let Some(text) = accepted.text().filter(|text| !text.trim().is_empty()) else {
+            tracing::info!(
+                chat_id,
+                "stale message has no usable text; rejected without confirmation"
+            );
+            return self.reply(chat_id, ONLY_TEXT_SUPPORTED_REPLY).await;
         };
-        #[cfg(test)]
-        self.auto_drain_outbox().await;
-        result
+        let key = Uuid::new_v4().simple().to_string();
+        let html = render_stale_message_confirmation(text, self.stale_message_secs);
+        let long = utf16_len(&html) > STALE_MESSAGE_SAFE_MESSAGE_UTF16_UNITS;
+        if long {
+            let filename = format!("{STALE_MESSAGE_DOCUMENT_PREFIX}{}.txt", &key[..12]);
+            if let Err(error) = self
+                .telegram
+                .send_document(
+                    chat_id,
+                    &filename,
+                    text.as_bytes(),
+                    Some(STALE_MESSAGE_DOCUMENT_CAPTION),
+                    None,
+                )
+                .await
+            {
+                tracing::warn!(
+                    chat_id,
+                    error = %error,
+                    "failed to deliver full stale message document; discarding fail-closed"
+                );
+                self.send_notice_best_effort(
+                    chat_id,
+                    STALE_MESSAGE_DOCUMENT_FAILED_DISCARDED_NOTICE,
+                )
+                .await;
+                return Ok(());
+            }
+        }
+        let pending = NewPendingAction {
+            key: key.clone(),
+            kind: PENDING_ACTION_KIND_STALE_MESSAGE.to_owned(),
+            chat_id,
+            from_id,
+            session_id: None,
+            prompt_text: text.to_owned(),
+            message_id: None,
+            permission: None,
+            form_id: None,
+            created_at: now,
+            expires_at: now.saturating_add(self.confirmation_ttl_secs),
+        };
+        let created = { lock_store(&self.store).create_pending_action(&pending)? };
+        let confirm_data = stale_callback_data(CallbackAction::StaleMessageConfirm, &key)?;
+        let discard_data = stale_callback_data(CallbackAction::StaleMessageDiscard, &key)?;
+        let buttons = vec![vec![
+            InlineButton::new(STALE_MESSAGE_SEND_BUTTON_TEXT, confirm_data),
+            InlineButton::new(STALE_MESSAGE_DISCARD_BUTTON_TEXT, discard_data),
+        ]];
+        let send_result = if long {
+            self.telegram
+                .send_message_with_keyboard(chat_id, STALE_MESSAGE_DOCUMENT_PROMPT, &buttons)
+                .await
+        } else {
+            self.telegram
+                .send_formatted_message_with_keyboard(
+                    chat_id,
+                    &html,
+                    FORMATTED_PARSE_MODE,
+                    &buttons,
+                )
+                .await
+        };
+        match send_result {
+            Ok(message_id) => {
+                if let Err(error) =
+                    lock_store(&self.store).set_pending_action_message_id(&created.key, message_id)
+                {
+                    tracing::warn!(
+                        chat_id,
+                        error = %error,
+                        "failed to persist stale message confirmation message id"
+                    );
+                }
+                tracing::info!(
+                    chat_id,
+                    stale_message_secs = self.stale_message_secs,
+                    document = long,
+                    "stale message requires confirmation"
+                );
+                Ok(())
+            }
+            Err(error) => {
+                tracing::warn!(
+                    chat_id,
+                    error = %error,
+                    "failed to send stale message confirmation; discarding fail-closed"
+                );
+                let _ = lock_store(&self.store).take_pending_action_for_kind(
+                    &created.key,
+                    from_id,
+                    chat_id,
+                    now,
+                    PENDING_ACTION_KIND_STALE_MESSAGE,
+                );
+                self.send_notice_best_effort(
+                    chat_id,
+                    STALE_MESSAGE_DELIVERY_FAILED_DISCARDED_NOTICE,
+                )
+                .await;
+                Ok(())
+            }
+        }
     }
 
     /// Enqueues a plain static reply or notice in the durable outbox,
@@ -1121,7 +1303,7 @@ impl Dialogue {
         if let Some(session_id) = existing_session.as_deref()
             && !text.trim_start().starts_with('/')
         {
-            let now = unix_now();
+            let now = self.now();
             let next_key = Uuid::new_v4().simple().to_string();
             let next_expires_at = now.saturating_add(self.confirmation_ttl_secs);
             let outcome = {
@@ -1199,7 +1381,7 @@ impl Dialogue {
                 None
             } else {
                 self.mark_in_flight(&session);
-                let created = store.create_run(chat_id, &session, Some(&prompt_id), unix_now());
+                let created = store.create_run(chat_id, &session, Some(&prompt_id), self.now());
                 match created {
                     Ok(run) => Some(run),
                     Err(StoreError::ActiveRunExists { .. }) => {
@@ -1264,7 +1446,7 @@ impl Dialogue {
         session_id: &str,
         text: &str,
     ) -> Result<(), RuntimeError> {
-        let now = unix_now();
+        let now = self.now();
         let key = Uuid::new_v4().simple().to_string();
         let queue_data = CallbackAction::Queue
             .callback_data(&key)
@@ -1350,7 +1532,7 @@ impl Dialogue {
         accepted: impl std::borrow::Borrow<AcceptedCallback>,
     ) -> Result<(), RuntimeError> {
         let accepted = accepted.borrow();
-        let now = unix_now();
+        let now = self.now();
         if accepted.action().is_form() {
             return self.handle_form_callback(accepted, now).await;
         }
@@ -1425,11 +1607,79 @@ impl Dialogue {
                 self.handle_permission_always_confirm_callback(accepted, action, now)
                     .await
             }
+            PENDING_ACTION_KIND_STALE_MESSAGE => {
+                self.handle_stale_message_callback(accepted, action, now)
+                    .await
+            }
             _ => {
                 tracing::warn!(
                     chat_id = accepted.chat_id(),
                     kind = %action.kind,
                     "unsupported pending action kind consumed by callback; ignoring"
+                );
+                self.answer_callback_best_effort(
+                    accepted.callback_query_id(),
+                    CALLBACK_UNAVAILABLE_REPLY,
+                )
+                .await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn handle_stale_message_callback(
+        self: &Arc<Self>,
+        accepted: &AcceptedCallback,
+        action: PendingAction,
+        now: i64,
+    ) -> Result<(), RuntimeError> {
+        let message_id = action.message_id.or(accepted.message_id());
+        match accepted.action() {
+            CallbackAction::StaleMessageConfirm => {
+                self.clear_keyboard_best_effort(action.chat_id, message_id)
+                    .await;
+                self.answer_callback_best_effort(
+                    accepted.callback_query_id(),
+                    CALLBACK_STALE_CONFIRMED_REPLY,
+                )
+                .await;
+                let update = MessageUpdate {
+                    update_id: 0,
+                    from_id: Some(action.from_id),
+                    chat_id: action.chat_id,
+                    chat_kind: ChatKind::Private,
+                    text: Some(action.prompt_text),
+                    message_date: now,
+                };
+                let Admission::Accepted(replayed) = admit_update(&update, &[action.from_id]) else {
+                    tracing::warn!(
+                        chat_id = action.chat_id,
+                        "confirmed stale message could not be reconstructed; ignoring"
+                    );
+                    return Ok(());
+                };
+                tracing::info!(
+                    chat_id = action.chat_id,
+                    "confirmed stale message dispatched through fresh path"
+                );
+                self.handle_fresh_update(&replayed).await
+            }
+            CallbackAction::StaleMessageDiscard => {
+                self.clear_keyboard_best_effort(action.chat_id, message_id)
+                    .await;
+                self.answer_callback_best_effort(
+                    accepted.callback_query_id(),
+                    CALLBACK_STALE_DISCARDED_REPLY,
+                )
+                .await;
+                tracing::info!(chat_id = action.chat_id, "stale message discarded");
+                Ok(())
+            }
+            other => {
+                tracing::warn!(
+                    chat_id = accepted.chat_id(),
+                    action = ?other,
+                    "non-stale callback action matched stale pending action; ignoring"
                 );
                 self.answer_callback_best_effort(
                     accepted.callback_query_id(),
@@ -2105,7 +2355,7 @@ impl Dialogue {
 
     async fn clear_session_permission_actions(&self, session_id: &str) {
         let actions = self
-            .invalidate_session_permission_actions(session_id, unix_now())
+            .invalidate_session_permission_actions(session_id, self.now())
             .await;
         self.clear_keyboards_for_actions(&actions).await;
     }
@@ -2150,7 +2400,7 @@ impl Dialogue {
             )
             .await;
         let extra_siblings = self
-            .invalidate_session_permission_actions(&session_id, unix_now())
+            .invalidate_session_permission_actions(&session_id, self.now())
             .await;
         self.clear_keyboard_best_effort(action.chat_id, action.message_id)
             .await;
@@ -2184,7 +2434,7 @@ impl Dialogue {
 
     async fn run_permission_expiry_task(&self, key: &str, expires_at: i64) {
         loop {
-            let now = unix_now();
+            let now = self.now();
             if now >= expires_at {
                 let claimed = { lock_store(&self.store).claim_expired_permission_action(key, now) };
                 match claimed {
@@ -2227,10 +2477,33 @@ impl Dialogue {
         }
     }
 
+    async fn reconcile_stale_message_actions(&self) -> Result<(), RuntimeError> {
+        let actions = lock_store(&self.store).list_unconsumed_stale_message_actions()?;
+        for action in actions {
+            let now = self.now();
+            if action.expires_at <= now {
+                let claimed = {
+                    lock_store(&self.store).claim_expired_stale_message_action(&action.key, now)?
+                };
+                if let Some(claimed) = claimed {
+                    self.clear_keyboard_best_effort(claimed.chat_id, claimed.message_id)
+                        .await;
+                    self.send_notice_best_effort(claimed.chat_id, STALE_MESSAGE_EXPIRED_NOTICE)
+                        .await;
+                    tracing::info!(
+                        chat_id = claimed.chat_id,
+                        "expired stale message confirmation cleared"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn reconcile_permission_actions(self: &Arc<Self>) -> Result<(), RuntimeError> {
         let actions = lock_store(&self.store).list_unconsumed_permission_actions()?;
         for action in actions {
-            let now = unix_now();
+            let now = self.now();
             if action.expires_at <= now {
                 let claimed =
                     { lock_store(&self.store).claim_expired_permission_action(&action.key, now)? };
@@ -2308,7 +2581,7 @@ impl Dialogue {
         let rendered = render_permission_request_message(&request, directory);
         let long = permission_message_too_long(&rendered);
         let key = Uuid::new_v4().simple().to_string();
-        let now = unix_now();
+        let now = self.now();
         let expires_at = now.saturating_add(self.confirmation_ttl_secs);
         if long {
             let filename = format!("{PERMISSION_REQUEST_DOCUMENT_PREFIX}{}.txt", &key[..12]);
@@ -2464,7 +2737,7 @@ impl Dialogue {
             );
             return Ok(());
         }
-        let now = unix_now();
+        let now = self.now();
         let actions = {
             let store = lock_store(&self.store);
             if replied.reply == "reject" {
@@ -2911,7 +3184,7 @@ impl Dialogue {
         cancel_message: &str,
         notice: &str,
     ) {
-        let now = unix_now();
+        let now = self.now();
         let claimed = { lock_store(&self.store).claim_pending_form_for_cancel(form_id, now) };
         match claimed {
             Ok(Some(claimed)) => {
@@ -3007,7 +3280,7 @@ impl Dialogue {
     }
 
     async fn expire_form_action_best_effort(&self, key: &str) {
-        let now = unix_now();
+        let now = self.now();
         let claimed = { lock_store(&self.store).claim_expired_form_action(key, now) };
         match claimed {
             Ok(Some(claimed)) => self.handle_claimed_expired_form(claimed, None).await,
@@ -3019,7 +3292,7 @@ impl Dialogue {
     }
 
     async fn expire_form_by_id_best_effort(&self, form_id: &str) {
-        let now = unix_now();
+        let now = self.now();
         let claimed = { lock_store(&self.store).claim_expired_form(form_id, now) };
         match claimed {
             Ok(Some(claimed)) => self.handle_claimed_expired_form(claimed, None).await,
@@ -3083,7 +3356,7 @@ impl Dialogue {
 
     async fn run_form_expiry_task(self: &Arc<Self>, key: &str, expires_at: i64) {
         loop {
-            let now = unix_now();
+            let now = self.now();
             if now >= expires_at {
                 let claimed = { lock_store(&self.store).claim_expired_form_action(key, now) };
                 match claimed {
@@ -3112,7 +3385,7 @@ impl Dialogue {
     }
 
     async fn reconcile_form_actions(self: &Arc<Self>) -> Result<(), RuntimeError> {
-        let now = unix_now();
+        let now = self.now();
         let forms = lock_store(&self.store).list_active_forms()?;
         for form in forms {
             if form.expires_at <= now {
@@ -3298,7 +3571,7 @@ impl Dialogue {
             );
             return Ok(());
         }
-        let now = unix_now();
+        let now = self.now();
         let expires_at = now.saturating_add(self.confirmation_ttl_secs);
         let fields = pending_form_fields(&info);
         let new_form = NewPendingForm {
@@ -3516,7 +3789,7 @@ impl Dialogue {
         session_id: &str,
         settled: bool,
     ) -> Result<(), RuntimeError> {
-        let now = unix_now();
+        let now = self.now();
         let invalidation = {
             let store = lock_store(&self.store);
             store.invalidate_pending_form_for_event(form_id, session_id, settled, now)?
@@ -3543,7 +3816,7 @@ impl Dialogue {
 
     async fn clear_session_form_actions(&self, session_id: &str) {
         let result = {
-            lock_store(&self.store).invalidate_pending_forms_for_session(session_id, unix_now())
+            lock_store(&self.store).invalidate_pending_forms_for_session(session_id, self.now())
         };
         match result {
             Ok(invalidation) => {
@@ -3618,7 +3891,7 @@ impl Dialogue {
                 queued.chat_id,
                 session_id,
                 Some(&queued.prompt_message_id),
-                unix_now(),
+                self.now(),
             );
             match created {
                 Ok(run) => QueuedStart::Started(run, queued),
@@ -4038,6 +4311,7 @@ impl Dialogue {
     }
 
     async fn reconcile_inner(self: &Arc<Self>) -> Result<(), RuntimeError> {
+        self.reconcile_stale_message_actions().await?;
         self.reconcile_form_actions().await?;
         self.reconcile_permission_actions().await?;
         let active_runs = lock_store(&self.store).active_runs()?;
@@ -4283,7 +4557,7 @@ impl Dialogue {
     }
 
     fn transition_run(&self, run_id: i64, target: RunStatus) -> Result<bool, StoreError> {
-        let now = unix_now();
+        let now = self.now();
         let store = lock_store(&self.store);
         let Some(run) = store.get_run(run_id)? else {
             return Ok(false);
@@ -4620,7 +4894,23 @@ fn expected_kind_for_callback(action: CallbackAction) -> Option<&'static str> {
         CallbackAction::FormOption | CallbackAction::FormCancel => {
             Some(PENDING_ACTION_KIND_FORM_CHOICE)
         }
+        CallbackAction::StaleMessageConfirm | CallbackAction::StaleMessageDiscard => {
+            Some(PENDING_ACTION_KIND_STALE_MESSAGE)
+        }
     }
+}
+
+fn stale_callback_data(action: CallbackAction, key: &str) -> Result<String, StoreError> {
+    action
+        .callback_data(key)
+        .map_err(|_| StoreError::InvalidData("invalid generated callback key"))
+}
+
+fn render_stale_message_confirmation(text: &str, stale_message_secs: u64) -> String {
+    format!(
+        "<b>Stale message confirmation</b>\nThis message is older than {stale_message_secs} seconds and was not executed.\nSend it anyway?\n<pre>{}</pre>",
+        escape_html_text(text)
+    )
 }
 
 fn opencode_permission_decision(choice: PermissionDecisionChoice) -> PermissionDecision {
@@ -5081,7 +5371,7 @@ fn sanitize_session_title(title: Option<&str>) -> String {
     truncated
 }
 
-fn unix_now() -> i64 {
+fn system_unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| {

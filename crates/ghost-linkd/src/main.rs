@@ -154,13 +154,16 @@ async fn run_daemon(cli: &Cli, config: &Config) -> Result<(), DaemonError> {
         opencode_password,
         Duration::from_secs(config.timeouts.http_request_secs),
     )?);
-    let dialogue = Arc::new(Dialogue::new(
-        Arc::clone(&telegram),
-        opencode,
-        Arc::clone(&store),
-        config.projects.clone(),
-        config.timeouts.confirmation_ttl_secs,
-    ));
+    let dialogue = Arc::new(
+        Dialogue::new(
+            Arc::clone(&telegram),
+            opencode,
+            Arc::clone(&store),
+            config.projects.clone(),
+            config.timeouts.confirmation_ttl_secs,
+        )
+        .with_stale_message_secs(config.timeouts.stale_message_secs),
+    );
 
     telegram.delete_webhook().await?;
     tracing::info!("Telegram webhook disabled for long polling");

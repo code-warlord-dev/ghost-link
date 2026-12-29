@@ -284,19 +284,22 @@ sudo systemctl status opencode.service ghost-linkd.service
 ```
 
 `ghost-linkd --config ...` prepares `/var/lib/ghostlink`, acquires the single-instance lock, opens
-and migrates the SQLite store (schema v7), loads its Telegram token and OpenCode password, registers
+and migrates the SQLite store (schema v8), loads its Telegram token and OpenCode password, registers
 commands, starts the background outbox worker, and runs Telegram long polling alongside an OpenCode
 SSE subscription with reconciliation.
 The current daemon supports `/projects`, `/project <name>`, `/new`, `/sessions`,
 `/resume <session-id>`, `/models`, `/model <provider/model>`, plain-text prompts, `/status`,
 `/cancel` (`/stop`), busy-session Queue / Interrupt buttons, permission confirmations, and
-forms/questions; ephemeral throttled streaming drafts (Phase 4.1) and durable outbox delivery
+forms/questions; ephemeral throttled streaming drafts (Phase 4.1), durable outbox delivery
 (Phase 4.2: `retry_after` on 429, bounded network/5xx retries, startup recovery, terminal payload
-scrubbing; schema v7) are implemented and mock-tested. Gate G1 isolation is closed.
+scrubbing; schema v7), and recovery part 1 (Phase 4.3a: stale-message Send anyway / Discard
+confirmation with full content/documents, >24-hour offline gap reporting through the outbox;
+schema v8 `runtime_state`) are implemented and mock-tested. Gate G1 isolation is closed.
 The Phase 1.3 live bot run (2026-12-29) used a real test bot token and a mock OpenCode provider, and
 the Phase 3.4 live redeploy (2026-12-29) updated the binary/units to main `33445d4`, migrated state
 to schema v6, and passed a startup smoke with the mock provider; the temporary stack was stopped
-after the smoke. The target host has not yet been redeployed with Phase 4.1/4.2 or schema v7. The
+after the smoke. The target host has not yet been redeployed with Phase 4.1/4.2/4.3a or schema
+v7/v8 (the live redeploy must migrate v6→v8). The
 mock provider and test credentials are verification-only, the units remain **disabled at boot**,
 and interactive owner-driven live Telegram smoke remains pending; replace the mock provider with
 production values and decide credentials/enablement before exposing real projects.

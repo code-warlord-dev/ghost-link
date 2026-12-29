@@ -9,6 +9,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Phase 4.3a recovery part 1: stale Telegram update confirmation and >24-hour offline gap
+  reporting (2026-12-30): `ghost-link-core::ingress` adds `CallbackAction::StaleMessageConfirm`
+  (`sa:<key>`) and `CallbackAction::StaleMessageDiscard` (`sd:<key>`) with strict parser/64-byte/
+  16–32 lowercase-hex key validation, `is_stale_message()`, and redacted `Debug`, plus exported
+  `is_message_stale(message_date, now, stale_after_secs)` using the strict boundary
+  `now - message_date > stale_after_secs` (equal threshold and future clock-skew timestamps are
+  fresh; arithmetic in `i128`). `ghost-link-store` adds schema v8 via stepwise v7→v8 migration
+  preserving all existing rows and tables: `runtime_state(key, value, updated_at)` stores small
+  non-content numeric markers such as `last_poll_at` with validated 1–64 lowercase ASCII/digit/
+  underscore keys and `get_runtime_state`/`set_runtime_state`; `PENDING_ACTION_KIND_STALE_MESSAGE`
+  (`stale_message`) reuses `pending_actions`/`prompt_text` with kind/user/chat/TTL atomic take,
+  redacted `Debug`, `list_unconsumed_stale_message_actions`, and atomic
+  `claim_expired_stale_message_action` that only claims expired stale actions. `ghost-linkd`
+  wires `timeouts.stale_message_secs` (default 300) and an injectable clock: admitted messages
+  older than the threshold are checked before command/form/busy/prompt handling, create one
+  durable one-time TTL (`confirmation_ttl_secs`) `stale_message` action, and receive a direct
+  interactive confirmation showing the full HTML-escaped original text (or a
+  `stale-message-<short>.txt` document before the buttons when over 3500 UTF-16 units) with
+  **Send anyway** / **Discard** buttons; document upload failure shows no buttons, creates no
+  action, and sends a fail-closed notice; keyboard send failure consumes the action and notifies
+  fail-closed while the inbox row completes so the offset advances without execution. Confirm
+  atomically consumes the action, removes the keyboard best-effort, and dispatches the stored
+  original once through the normal fresh path (same strict command parser; plain text uses
+  normal current prompt/busy/queue/free-text form logic and is never routed to forms/busy before
+  confirmation); prompt failures keep existing no-automatic-retry semantics. Discard consumes and
+  clears the keyboard with no backend/session/prompt change. Expired, wrong-user, wrong-chat,
+  group, malformed, wrong-prefix, double-clicked, and replayed callbacks answer unavailable and
+  never execute; pending stale actions persist across restarts, expired actions are rejected
+  lazily and cleared with one notice on reconciliation, unexpired actions stay confirmable, and
+  no background expiry timer is added. The poller records `runtime_state.last_poll_at` after
+  every successful `getUpdates` response (including empty polls; failed polls leave it
+  unchanged), never reports on first start, treats future timestamps/backwards clock as non-gaps
+  without regressing the marker, and on a strict >86,400-second gap enqueues once per incident one
+  `OFFLINE_GAP_NOTICE` per allowlisted numeric user ID (positive private chat) through the
+  durable outbox with dedupe key `offline-gap:<previous_poll_at>:<chat_id>` before advancing
+  `last_poll_at` (restarts/polls and crash-before-marker-update do not duplicate; a new separate
+  incident reports again). Stale messages after a gap still require confirmation; poller logs
+  carry only gap seconds and recipient/insertion counts (no user IDs or notice text), and stale
+  message text, stored prompt text, and callback keys are never logged or exposed in `Debug`.
+  Workspace total 441 tests plus 1 doctest (new +25: core +2 for stale callbacks and freshness,
+  store +4 including v7→v8 migration and stale/runtime-state store behavior, daemon +19 covering
+  stale command/plain text/long document/failures/TTL/wrong-user/expiry/reconcile/restart/form/
+  busy/duplicate/no-content-log flows, and gap first-start/boundaries/failed poll/outbox
+  recipients/dedupe/restart/clock-skew/extreme-gap/stale-after-gap/no-ID-log flows); no new
+  crates (`deny.toml` unchanged), no real network/secrets/host changes; target host remains
+  `33445d4`/schema v6/units disabled. Limitations: gap reports on the first successful poll
+  (not before a failed first poll); stale expiry UI cleanup is lazy/reconcile-only; narrow
+  crash windows remain around stale action-create→keyboard-send and consume→dispatch (one-time
+  safe, no duplicates); stale messages without usable text get the static only-text reply and no
+  action. Phase 4.3.1 open-confirmation reconciliation with OpenCode, Phase 4.4 laptop/systemd
+  operations, native draft Stop, and Gate G4 remain pending.
 - Phase 4.2 durable Telegram delivery outbox (2026-12-30):
   `ghost-link-tg` exposes `MAX_RETRY_AFTER_SECS = 86_400` and `TelegramError::retry_after()` and
   parses `parameters.retry_after` only for HTTP/error code 429 as a positive JSON integer clamped

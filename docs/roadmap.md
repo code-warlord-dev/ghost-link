@@ -1,20 +1,26 @@
 # Roadmap
 
-> **Current stage:** **Phase 4.2 complete (2026-12-30, mock-tested) — durable Telegram delivery
-> outbox.**
-> Informational replies, notices, and final agent answers are persisted in SQLite schema v7 and
-> delivered by one background outbox worker in strict global FIFO order. HTTP 429 responses honor
-> normalized `parameters.retry_after` (never earlier), network drops/timeouts/5xx retry with
-> bounded exponential backoff+jitter (1 s initial, 5 min cap; multi-minute outages), startup
-> recovery resets interrupted `sending` rows to due-now pending, HTML parse rejections fall back to
-> plain chunks, permanent document rejections fall back to chunked delivery, and final-answer rows
-> use deterministic dedupe keys with `Done` set only after all rows are delivered. Interactive
-> keyboards/documents, cleanup edits, callback-answer queries, and streaming drafts remain direct
-> and ephemeral (never outboxed or retried); payloads exist at rest only while pending/in-flight
-> and are scrubbed on terminal states. Phase 4.1 streaming drafts remain as implemented; final
-> answer delivery now runs through the outbox. Native draft Stop (`can_stop` /
-> `stopped_message_generation`, Phase 3.3) remains pending; Phase 4.3 recovery and Phase 4.4 laptop
-> operations are next, and Gate G4 remains pending. Phase 3.4 (trusted work context and models) and its live
+> **Current stage:** **Phase 4.3a complete (2026-12-30, mock-tested) — recovery part 1: stale
+> Telegram update confirmation and >24-hour offline gap reporting.**
+> Schema v8 adds `runtime_state` (small numeric markers, including `last_poll_at`), via stepwise
+> v7→v8 migration preserving all rows. Admitted messages older than `timeouts.stale_message_secs`
+> (strictly `message.date` age; future timestamps are fresh) are never executed silently: the bot
+> shows the full original message (escaped HTML, or a `stale-message-<short>.txt` document before
+> buttons when long) with one-time TTL Send anyway / Discard buttons backed by a durable
+> `stale_message` pending action; confirmation dispatches once through the normal fresh path
+> (commands and plain text, including current busy/queue and free-text form state), discard makes no
+> backend change, and expired/wrong-user/group/replayed callbacks never execute. After a successful
+> poll following an offline gap >24 hours, the poller reports once per incident to allowlisted
+> private chats through the durable outbox (deduplicated with a per-incident key) that Telegram may
+> have dropped updates; first start, gaps <=24 hours, and failed polls do not report or update
+> `last_poll_at`. Phase 4.2 remains complete (schema v7 durable outbox with normalized 429
+> `retry_after`, bounded network/5xx backoff+jitter, startup recovery, HTML/document fallbacks, and
+> final-answer dedupe; interactive UI stays direct/ephemeral) and Phase 4.1 streaming drafts remain
+> as implemented. Remaining: **Phase 4.3.1** reconciliation of open confirmations with OpenCode
+> (pending permissions/forms on reconnect/startup, invalidation/UI recovery); Phase 4.4
+> laptop/systemd operations; native draft Stop (`can_stop` / `stopped_message_generation`, Phase
+> 3.3); and Gate G4. The target host remains on `33445d4`/schema v6 and has not been redeployed
+> with Phase 4.1–4.3a. Phase 3.4 (trusted work context and models) and its live
 > redeploy were completed on 2026-12-29: `/projects`, `/project <name>`, `/sessions`,
 > `/resume <session-id>`, `/models`, `/model <provider/model>`, selected-project `/new` and
 > auto-create sessions, richer `/status` with project/session/model and pending counts, SQLite
@@ -23,8 +29,8 @@
 > from v3 to v6 preserving all rows, and a startup smoke with OpenCode 2.7.0 and the loopback mock
 > provider passed; see the [live redeploy report](isolation/2026-12-29-live-redeploy-3.4.md). The
 > temporary stack was stopped after the smoke, both units remain disabled at boot, and the host
-> has not yet been redeployed with Phase 4.1/4.2 (host remains `33445d4`, schema v6). Interactive
-> owner-driven live Telegram smoke (permissions/forms/context/models/streaming/outbox),
+> has not yet been redeployed with Phase 4.1/4.2/4.3a (host remains `33445d4`, schema v6). Interactive
+> owner-driven live Telegram smoke (permissions/forms/context/models/streaming/outbox/stale/gap),
 > replacing the mock provider with a real trusted provider, and test credentials/rotation and
 > unit-enablement decisions remain open production-readiness items. Phase 3.3 basic cancellation
 > (`/cancel` / `/stop`) shipped in Phase 2.3c; native draft Stop support remains pending. Phase 2
@@ -99,7 +105,7 @@
 | 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | Done — Gate G1 closed; Phase 1.3 live bot run passed (mock OpenCode provider); replace mock provider before production |
 | 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | Done — Phase 2.1–2.4 complete (dialogue, busy controls/queue/`/cancel`, formatted output/documents; mock-tested) |
 | 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | In progress — Phase 3.1 permissions, Phase 3.2 forms/questions, and Phase 3.4 trusted project/session/model context done; target-host redeploy to `33445d4` and schema v6 startup smoke passed with mock provider (temporary stack stopped; interactive smoke pending); Phase 3.3 native Stop support pending; Phase 4.1 streaming drafts and Phase 4.2 outbox done |
-| 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | In progress — Phase 4.1 streaming drafts and Phase 4.2 durable outbox done (mock-tested, schema v7); Phase 4.3–4.4 and Gate G4 pending |
+| 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | In progress — Phase 4.1 streaming drafts, Phase 4.2 durable outbox, and Phase 4.3a stale confirmations + >24h gap reporting done (mock-tested, schema v8); Phase 4.3.1 confirmation reconciliation, Phase 4.4, and Gate G4 pending |
 | 5. External heartbeat | S | Optional Cloudflare Worker alert when the laptop goes silent. | Optional |
 | 6. Verification and release | M | Tests, attack scenarios, checklist, runbook, first release. | Planned |
 
@@ -459,16 +465,56 @@ including one denied permission and one cancelled run.
   strict global FIFO head-of-line blocking; document fallback chunks are newly appended rows;
   ambiguous timeout/crash may duplicate informational messages; narrow crash gaps remain between
   terminal transition/cleanup and starting the next queued prompt. Gate G4 remains open.
-- **4.3 Recovery — next.** On startup reconcile active runs and open confirmations with OpenCode. Messages
-  older than a threshold (by `message.date`) require confirmation instead of executing silently.
-  Report gaps longer than 24 hours.
+- **4.3a Recovery part 1: stale updates and long offline gaps — done (2026-12-30, mock-tested).**
+  `ghost-link-core` adds stale-message callback actions `sa:<key>` (Send anyway) and `sd:<key>`
+  (Discard) with strict parser/64-byte/key checks and redacted `Debug`, plus the pure
+  `is_message_stale` strict boundary check (`now - message.date > stale_message_secs`, future
+  timestamps not stale). `ghost-link-store` adds schema v8 via stepwise v7→v8 migration preserving
+  all rows (`inbox`, `chat_state`, `runs`, `pending_actions`, `pending_forms`, `queued_prompts`,
+  `outbox`): `runtime_state(key, value, updated_at)` for small numeric markers such as
+  `last_poll_at` (validated keys, no content), plus stale-action listing and atomic expiry claim;
+  stale pending actions use kind `stale_message` with stored prompt text, redacted `Debug`, wrong
+  kind never consumes, and TTL/from/chat binding is enforced by the existing atomic take.
+  `ghost-linkd` checks stale dates before any command, form, busy, or prompt dispatch: textual
+  stale messages create one-time TTL (`confirmation_ttl_secs`) pending action and show the full
+  original message escaped in HTML with Send anyway / Discard buttons (long content becomes a
+  `stale-message-<short>.txt` document sent before the buttons; document upload failure shows no
+  buttons, creates no action, and posts a fail-closed notice; keyboard send failure consumes the
+  action and notifies fail-closed). Confirm consumes the action atomically, removes the keyboard
+  best-effort, and dispatches the stored message once through the normal fresh path (same command
+  parser; plain text follows normal prompt/busy/queue/current free-text form handling; nothing is
+  routed to a form or busy UI before confirmation); prompt failures follow existing no-retry
+  semantics. Discard consumes and cleans up without backend calls; expired/wrong-user/group/
+  malformed/replayed callbacks answer unavailable and never execute. Pending stale actions persist
+  across restart; unexpired actions survive reconciliation, expired actions are claimed and cleared
+  with a notice on reconcile; lazy TTL rejection is the minimum and no background expiry timer is
+  added. The poller records `last_poll_at` in `runtime_state` after every successful `getUpdates`
+  (including empty responses; failed polls leave it unchanged), never reports on first start, and
+  on a strict >24-hour gap enqueues one durable outbox notice per allowlisted private chat with a
+  per-incident dedupe key `offline-gap:<previous>:<chat_id>` before advancing `last_poll_at`; clock
+  skew/future timestamps are preserved without false gaps; stale messages arriving after a gap are
+  still confirmed. Loopback mock/unit tests cover core callback/freshness boundaries, schema
+  v7→v8 migration and runtime-state/stale-action store behavior, stale plain text/commands/long
+  documents/failures/escaped HTML/TTL/wrong user/expiry/reconcile/restart/form and busy current
+  state/duplicate updates and callbacks/no-content logs, and gap first-start/boundaries/failed
+  polls/outbox recipients/dedupe/restart/clock skew/extreme gaps/stale-after-gap/no-ID logs.
+  Workspace total: 441 tests plus 1 doctest (new +25: core +2, store +4, daemon +19); no new
+  crates (`deny.toml` unchanged), no real network/secrets; target host remains `33445d4`/schema
+  v6/units disabled. Limitations: the poller reports the gap on the first successful poll (not
+  before a failed first poll); stale expiry UI cleanup runs lazily on callback rejection or
+  reconciliation (no background expiry task); narrow crash windows remain around stale
+  action-create→keyboard-send and action-consume→dispatch (one-time safe, never duplicates);
+  non-text/blank stale messages receive the static only-text reply with no action. Remaining
+  Phase 4.3.1: on startup/reconnect reconcile open confirmations with OpenCode (pending
+  permissions/forms, invalidation/UI recovery).
 - **4.4 Laptop operations.** systemd units with `Restart=on-failure` and `WatchdogSec`; inhibit sleep
   during an active run (`systemd-inhibit` or D-Bus logind); handle lid close, power, and network
   loss; notify on long-task completion or crash.
 
 **Gate G4 (pending):** after `kill -9`, an OpenCode restart, and laptop sleep, GhostLink returns to a
-consistent state and reports the truth without manual cleanup. Phase 4.1 streaming drafts and
-Phase 4.2 durable outbox are complete; Phase 4.3–4.4 remain before the gate can be evaluated.
+consistent state and reports the truth without manual cleanup. Phase 4.1 streaming drafts, Phase
+4.2 durable outbox, and Phase 4.3a stale confirmation + >24h gap reporting are complete; Phase
+4.3.1 confirmation reconciliation and Phase 4.4 remain before the gate can be evaluated.
 
 ## Phase 5 — External heartbeat (optional)
 

@@ -6,10 +6,12 @@
 //! with Telegram message IDs and permission request context (schema v4), and
 //! Phase 3.2 adds durable form state (`pending_forms`) plus form pending
 //! actions (schema v5), Phase 3.4a adds the per-chat selected trusted project
-//! name to `chat_state` (schema v6), and Phase 4.2 adds the durable outbound
-//! Telegram `outbox` (schema v7), all with stepwise in-place migrations that
-//! preserve existing rows. Content in the outbox is stored at rest only while
-//! pending/in-flight and is scrubbed when an item reaches a terminal state.
+//! name to `chat_state` (schema v6), Phase 4.2 adds the durable outbound
+//! Telegram `outbox` (schema v7), and Phase 4.3a adds `runtime_state` (schema
+//! v8) for small non-content runtime markers such as the last successful poll
+//! time, all with stepwise in-place migrations that preserve existing rows.
+//! Content in the outbox is stored at rest only while pending/in-flight and is
+//! scrubbed when an item reaches a terminal state.
 //! The store is synchronous and opens database files with
 //! restrictive `0600` permissions on Unix; the daemon creates the parent state
 //! directory with mode `0700`.
@@ -27,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 /// Kind value for pending actions that offer Queue / Interrupt-and-send choice.
 pub const PENDING_ACTION_KIND_BUSY_CHOICE: &str = "busy_choice";
@@ -37,6 +39,10 @@ pub const PENDING_ACTION_KIND_PERMISSION_CHOICE: &str = "permission_choice";
 pub const PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM: &str = "permission_always_confirm";
 /// Kind value for a form field prompt (option buttons / Cancel / free text).
 pub const PENDING_ACTION_KIND_FORM_CHOICE: &str = "form_choice";
+/// Kind value for a stale-message confirmation (Send anyway / Discard).
+pub const PENDING_ACTION_KIND_STALE_MESSAGE: &str = "stale_message";
+/// Runtime-state key storing the last successful Telegram poll time (Unix seconds).
+pub const RUNTIME_STATE_LAST_POLL_AT: &str = "last_poll_at";
 
 /// How long SQLite waits for a competing writer before returning `SQLITE_BUSY`.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -196,6 +202,14 @@ CREATE INDEX outbox_pending_fifo
 
 CREATE INDEX outbox_run
     ON outbox(run_id, purpose, status);
+";
+
+const SCHEMA_V8: &str = r"
+CREATE TABLE runtime_state (
+    key TEXT PRIMARY KEY,
+    value INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 ";
 
 /// Durable SQLite store for GhostLink.
@@ -1402,12 +1416,60 @@ impl Store {
                     .execute_batch(SCHEMA_V7)
                     .map_err(StoreError::Initialize)?;
             }
+            if version < 8 {
+                transaction
+                    .execute_batch(SCHEMA_V8)
+                    .map_err(StoreError::Initialize)?;
+            }
             transaction
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(StoreError::Initialize)?;
             transaction.commit().map_err(StoreError::Initialize)?;
         }
 
+        Ok(())
+    }
+
+    /// Reads one small non-content runtime state value by key.
+    ///
+    /// Runtime state holds numeric markers such as the last successful poll
+    /// timestamp; message and prompt content must never be stored here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for an empty or malformed key, or
+    /// [`StoreError::Read`] if the query fails.
+    pub fn get_runtime_state(&self, key: &str) -> Result<Option<i64>, StoreError> {
+        validate_runtime_state_key(key)?;
+        self.conn
+            .query_row(
+                "SELECT value FROM runtime_state WHERE key = ?1",
+                [key],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(StoreError::Read)
+    }
+
+    /// Stores or replaces one small non-content runtime state value by key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for an empty or malformed key, or
+    /// [`StoreError::Write`] if the upsert fails.
+    pub fn set_runtime_state(&self, key: &str, value: i64) -> Result<(), StoreError> {
+        validate_runtime_state_key(key)?;
+        let updated_at = unix_now();
+        self.conn
+            .execute(
+                "INSERT INTO runtime_state (key, value, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET
+                     value = excluded.value,
+                     updated_at = excluded.updated_at",
+                params![key, value, updated_at],
+            )
+            .map_err(StoreError::Write)?;
         Ok(())
     }
 
@@ -2560,6 +2622,90 @@ impl Store {
             );
         }
         Ok(actions)
+    }
+
+    /// Lists all unconsumed stale-message confirmation actions ordered by
+    /// creation.
+    ///
+    /// Used during reconciliation to clear expired stale confirmations;
+    /// unexpired actions remain persisted and confirmable until their TTL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the query fails or stored data is invalid.
+    pub fn list_unconsumed_stale_message_actions(&self) -> Result<Vec<PendingAction>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
+                        created_at, expires_at, consumed_at, message_id,
+                        permission_request_id, permission_action, permission_resources,
+                        permission_save, form_id
+                 FROM pending_actions
+                 WHERE consumed_at IS NULL
+                   AND kind = ?1
+                 ORDER BY created_at ASC, key ASC",
+            )
+            .map_err(StoreError::Read)?;
+        let mut rows = statement
+            .query([PENDING_ACTION_KIND_STALE_MESSAGE])
+            .map_err(StoreError::Read)?;
+        let mut actions = Vec::new();
+        while let Some(row) = rows.next().map_err(StoreError::Read)? {
+            actions.push(
+                RawPendingActionRow::from_row(row)
+                    .map_err(StoreError::Read)?
+                    .into_action()?,
+            );
+        }
+        Ok(actions)
+    }
+
+    /// Atomically claims an expired stale-message confirmation action by key.
+    ///
+    /// Only unconsumed `stale_message` actions whose TTL has elapsed
+    /// (`expires_at <= now`) are consumed; busy, permission, and form actions
+    /// are never touched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the transaction, read, or update fails or
+    /// stored data is invalid.
+    pub fn claim_expired_stale_message_action(
+        &self,
+        key: &str,
+        now: i64,
+    ) -> Result<Option<PendingAction>, StoreError> {
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let Some(mut action) = load_pending_action(&transaction, key)? else {
+            return Ok(None);
+        };
+        if action.consumed_at.is_some()
+            || action.kind != PENDING_ACTION_KIND_STALE_MESSAGE
+            || action.expires_at > now
+        {
+            return Ok(None);
+        }
+        let changed = transaction
+            .execute(
+                "UPDATE pending_actions
+                 SET consumed_at = ?2
+                 WHERE key = ?1
+                   AND kind = ?3
+                   AND consumed_at IS NULL
+                   AND expires_at <= ?2",
+                params![key, now, PENDING_ACTION_KIND_STALE_MESSAGE],
+            )
+            .map_err(StoreError::Write)?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        transaction.commit().map_err(StoreError::Write)?;
+        action.consumed_at = Some(now);
+        Ok(Some(action))
     }
 
     /// Inserts a new durable pending form.
@@ -5091,6 +5237,20 @@ fn validate_non_blank(message: &'static str, value: &str) -> Result<(), StoreErr
     } else {
         Ok(())
     }
+}
+
+fn validate_runtime_state_key(key: &str) -> Result<(), StoreError> {
+    if key.is_empty()
+        || key.len() > 64
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        return Err(StoreError::InvalidInput(
+            "runtime state key must be 1-64 lowercase ASCII letters, digits, or underscores",
+        ));
+    }
+    Ok(())
 }
 
 fn is_unique_violation(error: &rusqlite::Error) -> bool {

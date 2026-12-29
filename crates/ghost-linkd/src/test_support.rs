@@ -3,11 +3,14 @@
 //! All mock servers bind ephemeral loopback ports, require only fake
 //! credentials, and never touch real Telegram or OpenCode networks.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -26,6 +29,132 @@ use crate::outbox::{OutboxProcessReport, OutboxWorker, unix_ms_now};
 pub const TEST_TELEGRAM_TOKEN: &str = "test-token";
 /// Fake OpenCode password used by the mock server.
 pub const TEST_OPENCODE_PASSWORD: &str = "not-a-real-password";
+
+/// Returns the current wall-clock Unix timestamp in seconds.
+pub fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+        })
+}
+
+thread_local! {
+    static LOG_CAPTURE_BUFFER: RefCell<Option<Arc<Mutex<Vec<u8>>>>> = const { RefCell::new(None) };
+}
+
+struct CaptureWriter;
+
+impl io::Write for CaptureWriter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        LOG_CAPTURE_BUFFER.with(|cell| {
+            if let Some(target) = cell.borrow().as_ref() {
+                target
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend_from_slice(buffer);
+            }
+        });
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct CaptureWriterFactory;
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriterFactory {
+    type Writer = CaptureWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        CaptureWriter
+    }
+}
+
+/// Thread-scoped log capture backed by one global test subscriber.
+///
+/// Using a global subscriber avoids `tracing` callsite-interest caching races
+/// when tests run in parallel; each test only receives events emitted on its
+/// own thread while the capture guard is alive.
+pub struct LogCapture {
+    buffer: Arc<Mutex<Vec<u8>>>,
+}
+
+impl LogCapture {
+    /// Starts capturing logs on the current thread.
+    pub fn start() -> Self {
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .with_writer(CaptureWriterFactory)
+                .finish();
+            let _ = tracing::subscriber::set_global_default(subscriber);
+        });
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        LOG_CAPTURE_BUFFER.with(|cell| {
+            *cell.borrow_mut() = Some(Arc::clone(&buffer));
+        });
+        Self { buffer }
+    }
+
+    /// Returns captured UTF-8 log output.
+    pub fn contents(&self) -> String {
+        let bytes = self
+            .buffer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        String::from_utf8(bytes).expect("captured logs must be UTF-8")
+    }
+}
+
+impl Drop for LogCapture {
+    fn drop(&mut self) {
+        LOG_CAPTURE_BUFFER.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
+/// Deterministic mutable clock for dialogue and poller tests.
+#[derive(Clone)]
+pub struct TestClock {
+    now: Arc<AtomicI64>,
+}
+
+impl TestClock {
+    /// Creates a clock set to `now` Unix seconds.
+    pub fn new(now: i64) -> Self {
+        Self {
+            now: Arc::new(AtomicI64::new(now)),
+        }
+    }
+
+    /// Returns the current clock value.
+    pub fn now(&self) -> i64 {
+        self.now.load(Ordering::SeqCst)
+    }
+
+    /// Sets the clock to `now` Unix seconds.
+    pub fn set(&self, now: i64) {
+        self.now.store(now, Ordering::SeqCst);
+    }
+
+    /// Advances the clock by `seconds` (may be negative).
+    pub fn advance(&self, seconds: i64) {
+        self.now.fetch_add(seconds, Ordering::SeqCst);
+    }
+
+    /// Returns a cloneable clock reader for injection.
+    pub fn reader(&self) -> Arc<dyn Fn() -> i64 + Send + Sync> {
+        let now = Arc::clone(&self.now);
+        Arc::new(move || now.load(Ordering::SeqCst))
+    }
+}
 
 /// One HTTP request captured by a mock server.
 #[derive(Clone, Debug)]
@@ -189,6 +318,7 @@ struct TelegramMockState {
     successful_messages: Vec<Value>,
     updates: VecDeque<Value>,
     next_message_id: i64,
+    get_updates_errors: VecDeque<(u16, String)>,
     send_errors: VecDeque<(u16, String, Option<u64>)>,
     drop_sends: VecDeque<bool>,
     document_errors: VecDeque<(u16, String)>,
@@ -219,6 +349,7 @@ impl MockTelegram {
             successful_messages: Vec::new(),
             updates: VecDeque::new(),
             next_message_id: 100,
+            get_updates_errors: VecDeque::new(),
             send_errors: VecDeque::new(),
             drop_sends: VecDeque::new(),
             document_errors: VecDeque::new(),
@@ -256,6 +387,13 @@ impl MockTelegram {
     /// Queues one `getUpdates` result array.
     pub fn push_updates(&self, updates: Value) {
         lock(&self.state).updates.push_back(updates);
+    }
+
+    /// Makes the next `getUpdates` call return a Telegram API error.
+    pub fn fail_next_get_updates(&self, status: u16, description: &str) {
+        lock(&self.state)
+            .get_updates_errors
+            .push_back((status, description.to_owned()));
     }
 
     /// Makes the next `sendMessage` call return a Telegram API error.
@@ -412,8 +550,19 @@ async fn handle_telegram(mut stream: TcpStream, state: Arc<Mutex<TelegramMockSta
         let mut state = lock(&state);
         let path = path.as_str();
         if request.method == "POST" && path == "/bottest-token/getUpdates" {
-            let result = state.updates.pop_front().unwrap_or_else(|| json!([]));
-            (200, json!({ "ok": true, "result": result }))
+            if let Some((status, description)) = state.get_updates_errors.pop_front() {
+                (
+                    status,
+                    json!({
+                        "ok": false,
+                        "error_code": status,
+                        "description": description
+                    }),
+                )
+            } else {
+                let result = state.updates.pop_front().unwrap_or_else(|| json!([]));
+                (200, json!({ "ok": true, "result": result }))
+            }
         } else if request.method == "POST" && path == "/bottest-token/sendMessage" {
             if let Some((status, description, retry_after)) = state.send_errors.pop_front() {
                 let mut body = json!({

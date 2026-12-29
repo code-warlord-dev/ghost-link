@@ -65,7 +65,7 @@ Telegram servers ──Bot API over HTTPS──▶ ghost-linkd  [service OS user
 | **I9** | **Inbox is written before acknowledgement, and duplicate `update_id` values are ignored.** When webhooks are used (alternative branch), HTTP 200 is returned only after the inbox write. | Persistence-order and duplicate-update tests. |
 | **I10** | **Secrets are delivered by environment or systemd `LoadCredential=` and never stored in the repository or logs.** | `gitleaks`, secret scanning, log review, `docs/secrets.md` checklist. |
 | **I11** | **Logs contain identifiers and statuses only.** No message text, prompts, token values, or raw update payloads at default level. | Log-field review and redaction tests. |
-| **I12** | **Stale updates are not executed silently.** After a long offline gap the bot asks before acting and reports gaps over 24 hours. | Recovery tests with old `message.date` and simulated downtime. |
+| **I12** | **Stale updates are not executed silently.** Admitted messages whose `message.date` is older than `timeouts.stale_message_secs` require a one-time TTL Send anyway / Discard confirmation showing the full original message (document before buttons when long); confirmed messages execute once through the normal fresh path, while expired/wrong-user/group/replayed callbacks never execute. After a successful poll following an offline gap strictly over 24 hours, the bot reports the gap once per incident through the durable outbox to allowlisted private chats; first start, <=24-hour gaps, and failed polls do not report. | Core freshness boundary and stale callback parser tests; store schema v8/stale-action tests; loopback mock tests for stale commands/plain text/long documents/failures/TTL/wrong user/expiry/reconcile/restart/duplicate updates, and gap first-start/boundaries/failed polls/outbox recipients/dedupe/restart/clock skew/stale-after-gap. |
 
 Additional limits:
 
@@ -91,7 +91,8 @@ Additional limits:
   filesystem paths are rejected before lookup (path-like/unknown `/project` arguments get a safe
   reply pointing to `/projects`), and only a trusted config directory is ever sent to OpenCode as
   `location.directory`. Selected project names are stored in `chat_state` (introduced in schema
-  v6; current schema v7 adds the outbox only) and bounded;
+  v6; schema v7 added the outbox and current schema v8 adds only the numeric `runtime_state`
+  table) and bounded;
   stale names no longer in config fall back to the sorted default and repair state. `/sessions`
   and `/resume` operate only on the current trusted project using exact configured path string
   comparison (no canonicalization); `/resume` refuses sessions with a missing or mismatched
@@ -116,7 +117,8 @@ Additional limits:
   provider/model, refers only to safe bounded identifiers, display-sanitizes/truncates names,
   caps output at 30 lines with a count/hint, and marks the current model only if the session lookup
   matches the current trusted project. Model selection is stored in OpenCode session state, not
-  SQLite (schema v7 adds only the outbox, no model fields), so no persistent model fields are
+  SQLite (schema v7 added only the outbox and schema v8 adds only numeric `runtime_state`, no
+  model fields), so no persistent model fields are
   written; `/status` reads the session model (with optional validated `#variant`) or reports
   `none`/`unavailable`.
   `ModelInfo` / `ModelRef` parse tolerantly but the client validates non-empty safe bounded IDs and
@@ -141,6 +143,49 @@ Additional limits:
   the normal `sendMessage`/document pipeline. The Telegram client validates positive private
   `chat_id`, positive `draft_id`, UTF-16 text length, strict `true` result, and single-attempt
   sanitized errors. Native draft Stop (`can_stop` / `stopped_message_generation`) remains pending.
+- Stale-message confirmation (Phase 4.3a): admitted message updates are checked against the
+  allowlist/private-chat admission first, then `message.date` is compared strictly against
+  `timeouts.stale_message_secs` (`now - message_date > stale_message_secs`; equal threshold and
+  future clock-skew timestamps are fresh). Stale messages with text are never parsed as commands,
+  routed to forms, or handed to busy/prompt logic before confirmation: they create a durable
+  `pending_actions` row of kind `stale_message` with a random 32-lowercase-hex key, original text
+  stored locally in `prompt_text`, `from_id`/`chat_id` binding, and TTL
+  `timeouts.confirmation_ttl_secs`. The direct HTML confirmation shows the full escaped original
+  message; content over 3500 UTF-16 units is first sent as `stale-message-<short>.txt` and the
+  buttons appear only after successful upload. Document upload failure creates no action, shows no
+  buttons, and sends a fail-closed outbox notice; keyboard send failure consumes the action and
+  notifies fail-closed; the inbox row is marked done so Telegram offset advances and the message is
+  not redelivered. Callback data carries only `sa:<key>` (Send anyway) or `sd:<key>` (Discard),
+  ≤64 bytes; the strict parser validates lowercase hex key length. Confirm/discard callbacks pass
+  normal ingress admission plus atomic kind/from/chat/TTL one-time consumption
+  (`take_pending_action_for_kind`); wrong user, wrong chat, group, malformed, wrong-prefix,
+  expired, double-clicked, or replayed callbacks answer unavailable and never consume/execute
+  another kind. Confirm removes the keyboard best-effort then dispatches the stored original text
+  once through the normal fresh path (same strict command parser; plain text follows normal
+  current-state prompt/busy/queue/free-text form logic; nothing is routed to a form or busy UI
+  before confirmation). Prompt/OpenCode failures keep existing no-automatic-retry semantics. Discard
+  consumes the action, removes the keyboard, and makes no backend/session/prompt change. Stale
+  actions persist across restarts; expired actions are rejected lazily (never executed) and
+  reconciled by atomically claiming `expires_at <= now` actions, clearing keyboards best-effort,
+  and sending one expired notice; there is no background stale-expiry timer. Stale message text,
+  stored prompt text, and callback keys are never logged; `Debug` redacts them. Stale messages
+  without usable text receive the static only-text reply and create no action.
+- Offline gap reporting (Phase 4.3a): schema v8 adds only `runtime_state(key, value, updated_at)`
+  for small non-content numeric markers; `last_poll_at` (Unix seconds) is updated after every
+  successful `getUpdates` poll (including empty/long-poll timeout responses) and never on a failed
+  poll. Detection runs only after a successful poll (including the first poll after a restart);
+  there is no separate startup report before success. First start (no stored value), gaps <=86,400
+  seconds (strict > required), and future clock-skew timestamps never report; `last_poll_at` is
+  never regressed by a backwards clock. When a gap is detected, one `OFFLINE_GAP_NOTICE` per
+  allowlisted numeric user ID (used as a positive private chat ID; deduplicated, never groups or
+  strangers) is enqueued through the durable outbox with per-incident dedupe key
+  `offline-gap:<previous_poll_at>:<chat_id>` before advancing `last_poll_at`, so repeated polls,
+  restarts, and a crash between enqueue and marker update do not duplicate the notice while a
+  later separate gap incident reports again. The notice states only that GhostLink was offline
+  for more than 24 hours and that Telegram may have dropped updates (no exact count, message
+  content, or IDs). Poller logs contain only gap seconds and recipient/insertion counts, no user
+  IDs or notice text; the outbox retains only its normal metadata/dedupe behavior. Stale updates
+  that still arrive after a gap go through the stale confirmation flow above.
 - Durable Telegram outbox (schema v7): only informational replies/notices and final agent
   answers are persisted in `outbox`; action-bearing busy/permission/form keyboards and documents,
   `editMessageReplyMarkup` cleanup, and backend actions stay synchronous/direct with no automatic
@@ -184,7 +229,8 @@ Additional limits:
 | Malformed or foreign streaming event leaks content or targets another chat | Active-run session lookup plus positive private chat ID; tolerant decoders with redacted `Debug`; strict tool-name allowlist and short status-only line; malformed/unknown/other-session/duplicate events ignored without content logs; draft send failures non-fatal; final answer remains normal message | A compromised local OpenCode process can emit events for its own active sessions within the existing trust boundary. |
 | Duplicate Telegram update or redelivery | I9; unique `update_id`; inbox status transitions | Telegram may redeliver on slow acknowledgement; duplicates are ignored. |
 | Crash or timeout while sending a prompt | I6; persist `dispatching`; reconcile with OpenCode; ask user | Reconciliation cannot always prove the prompt was not accepted; asking is the safe default. |
-| Laptop sleeps for hours and wakes | I12; check `message.date`; report gaps over 24 hours; reconcile active runs | Telegram retention may drop older updates; the gap is reported. |
+| Stale update replayed or clicked after a long offline gap | I12 plus I7-style controls: strict `message.date` threshold before parsing/routing; full escaped content or document before buttons; one-time TTL `stale_message` action bound to from/chat/kind; `sa:`/`sd:` parser ≤64 bytes; confirm consumes before one-time fresh dispatch; discard has no backend effect; expired callbacks never execute; failures fail closed and notices are content-free | Stale keyboards may remain visible until clicked or reconcile if `editMessageReplyMarkup` fails, but consumed/expired actions still reject reuse; narrow crash windows around action creation/keyboard send or consume/dispatch are one-time safe and never duplicate execution. |
+| Laptop sleeps for hours and wakes | I12; check `message.date`; durable `runtime_state.last_poll_at`; report gaps over 24 hours once through the outbox to allowlisted private chats; reconcile active runs | Telegram retention may drop older updates; the gap is reported without claiming an exact count; stale messages that still arrive require confirmation. First successful poll after reconnect reports; failed polls do not update contact. |
 | Telegram outage or rate limiting | Durable outbox with `retry_after`, bounded backoff/jitter, startup recovery, deterministic final-answer dedupe; action-bearing UI remains direct/fail-closed and never retried; final answers finalized only after delivery | Informational responses may be delayed or duplicated after an ambiguous timeout/crash; never lose or duplicate an approval decision/action. |
 | Leaked workflow token or malicious dependency | Least-privilege `permissions: contents: read`, pinned action SHAs, Dependabot, protected `main`, no `pull_request_target` | Review dependency and workflow changes carefully. |
 | Local database or config read by another user | Service-user-only directory (`0700`), database (`0600`), config and credentials inaccessible to agent user | Backups must preserve restrictive permissions. |
@@ -290,7 +336,8 @@ Before connecting a production bot to real projects:
 - [ ] Saved permission rules (`GET /api/permission/saved`) were reviewed and stale project-scoped
       rules removed.
 - [ ] Rollback path exists (separate git worktree or filesystem snapshot).
-- [ ] Confirmation TTL and stale-message threshold are configured and tested.
+- [ ] Confirmation TTL and stale-message threshold are configured and tested; the >24-hour offline
+      gap notice reaches only allowlisted private chats through the outbox.
 - [ ] Logs were sampled and contain no message text, prompts, tokens, or real user IDs beyond what is
       operationally required.
 - [ ] OpenCode version is pinned and contract tests pass.

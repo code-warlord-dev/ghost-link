@@ -227,6 +227,10 @@ pub enum CallbackAction {
     FormOption,
     /// Cancel the current form.
     FormCancel,
+    /// Confirm sending a stale message anyway.
+    StaleMessageConfirm,
+    /// Discard a stale message without executing it.
+    StaleMessageDiscard,
 }
 
 /// Final OpenCode permission decision represented by a callback action.
@@ -265,6 +269,8 @@ impl CallbackAction {
             Self::PermissionAlwaysDeny => "yn",
             Self::FormOption => "fo",
             Self::FormCancel => "fc",
+            Self::StaleMessageConfirm => "sa",
+            Self::StaleMessageDiscard => "sd",
         }
     }
 
@@ -290,6 +296,11 @@ impl CallbackAction {
         matches!(self, Self::FormOption | Self::FormCancel)
     }
 
+    /// Whether this action belongs to the stale-message confirmation UI.
+    pub const fn is_stale_message(self) -> bool {
+        matches!(self, Self::StaleMessageConfirm | Self::StaleMessageDiscard)
+    }
+
     /// Final OpenCode decision represented by this action, when it decides.
     ///
     /// [`Self::PermissionAlways`] only opens the Always-rule confirmation and
@@ -305,7 +316,9 @@ impl CallbackAction {
             | Self::Queue
             | Self::InterruptAndSend
             | Self::FormOption
-            | Self::FormCancel => None,
+            | Self::FormCancel
+            | Self::StaleMessageConfirm
+            | Self::StaleMessageDiscard => None,
         }
     }
 
@@ -380,10 +393,25 @@ impl CallbackAction {
             "ya" => Self::PermissionAlwaysConfirm,
             "yn" => Self::PermissionAlwaysDeny,
             "fc" => Self::FormCancel,
+            "sa" => Self::StaleMessageConfirm,
+            "sd" => Self::StaleMessageDiscard,
             _ => return None,
         };
         Some((action, rest.to_owned(), None))
     }
+}
+
+/// Returns whether a message timestamp is stale relative to `now`.
+///
+/// A message is stale only when it is older than `stale_after_secs` seconds
+/// strictly (`now - message_date > stale_after_secs`). A message exactly at the
+/// threshold and future timestamps (clock skew) are not stale. Arithmetic is
+/// done in `i128`, so extreme timestamps cannot overflow.
+pub fn is_message_stale(message_date: i64, now: i64, stale_after_secs: u64) -> bool {
+    if message_date >= now {
+        return false;
+    }
+    i128::from(now) - i128::from(message_date) > i128::from(stale_after_secs)
 }
 
 /// Largest option index representable in compact form callback data.
@@ -1608,6 +1636,8 @@ mod tests {
             (CallbackAction::PermissionAlwaysConfirm, "ya"),
             (CallbackAction::PermissionAlwaysDeny, "yn"),
             (CallbackAction::FormCancel, "fc"),
+            (CallbackAction::StaleMessageConfirm, "sa"),
+            (CallbackAction::StaleMessageDiscard, "sd"),
         ] {
             for key in [KEY_16, KEY_32] {
                 let data = action.callback_data(key).expect("valid callback data");
@@ -1691,7 +1721,21 @@ mod tests {
             assert!(action.is_form());
             assert!(!action.is_permission());
             assert!(!action.is_busy_choice());
+            assert!(!action.is_stale_message());
         }
+        for action in [
+            CallbackAction::StaleMessageConfirm,
+            CallbackAction::StaleMessageDiscard,
+        ] {
+            assert!(action.is_stale_message());
+            assert!(!action.is_busy_choice());
+            assert!(!action.is_permission());
+            assert!(!action.is_form());
+            assert_eq!(action.permission_decision(), None);
+        }
+        assert!(!CallbackAction::Queue.is_stale_message());
+        assert!(!CallbackAction::FormCancel.is_stale_message());
+        assert!(!CallbackAction::PermissionOnce.is_stale_message());
         assert_eq!(CallbackAction::Queue.permission_decision(), None);
         assert_eq!(CallbackAction::InterruptAndSend.permission_decision(), None);
         assert_eq!(CallbackAction::PermissionAlways.permission_decision(), None);
@@ -1729,6 +1773,8 @@ mod tests {
             ),
             (CallbackAction::PermissionAlwaysDeny, format!("yn:{KEY_32}")),
             (CallbackAction::FormCancel, format!("fc:{KEY_32}")),
+            (CallbackAction::StaleMessageConfirm, format!("sa:{KEY_32}")),
+            (CallbackAction::StaleMessageDiscard, format!("sd:{KEY_16}")),
         ] {
             let query = callback(
                 Some(ALLOWED_USER),
@@ -1856,6 +1902,14 @@ mod tests {
             Some("fc:0123456789ABCDEF"),
             Some("FC:0123456789abcdef"),
             Some("fo:0123456789ABCDEF:0"),
+            Some("sa:0123456789abcde"),
+            Some("sa:0123456789ABCDEF"),
+            Some("SA:0123456789abcdef"),
+            Some("sa:0123456789abcdef:extra"),
+            Some("sd:0123456789abcdef0123456789abcdef0"),
+            Some("sd:0123456789abcdeg"),
+            Some("sd:0123456789abcdef:1"),
+            Some("sd"),
             Some(too_long.as_str()),
         ];
         for data in malformed {
@@ -1882,6 +1936,85 @@ mod tests {
             admit_callback(&query, ALLOWED),
             CallbackRejectReason::MalformedData,
         );
+    }
+
+    #[test]
+    fn stale_message_callbacks_are_admitted_strictly_and_redacted() {
+        for (action, data) in [
+            (CallbackAction::StaleMessageConfirm, format!("sa:{KEY_32}")),
+            (CallbackAction::StaleMessageDiscard, format!("sd:{KEY_16}")),
+        ] {
+            assert!(data.len() <= CALLBACK_DATA_MAX_BYTES);
+            let query = callback(
+                Some(ALLOWED_USER),
+                Some(PRIVATE_CHAT),
+                Some(ChatKind::Private),
+                Some(&data),
+            );
+            let accepted = expect_callback_accepted(admit_callback(&query, ALLOWED));
+            assert_eq!(accepted.action(), action);
+            assert_eq!(accepted.option_index(), None);
+            assert!(!format!("{accepted:?}").contains(accepted.key()));
+            let rendered = format!("{accepted:?}");
+            assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        }
+        for data in [
+            format!("sa:{}", "a".repeat(15)),
+            format!("sa:{}", "a".repeat(33)),
+            format!("sd:{}", "A".repeat(32)),
+            format!("SA:{KEY_32}"),
+            format!("SD:{KEY_32}"),
+            format!("sa:{KEY_32}:0"),
+            format!("sd:{KEY_32}:extra"),
+            format!("sa:{KEY_32} "),
+        ] {
+            let query = callback(
+                Some(ALLOWED_USER),
+                Some(PRIVATE_CHAT),
+                Some(ChatKind::Private),
+                Some(&data),
+            );
+            expect_callback_rejected(
+                admit_callback(&query, ALLOWED),
+                CallbackRejectReason::MalformedData,
+            );
+        }
+        let stranger = callback(
+            Some(STRANGER),
+            Some(PRIVATE_CHAT),
+            Some(ChatKind::Private),
+            Some(&format!("sa:{KEY_32}")),
+        );
+        expect_callback_rejected(
+            admit_callback(&stranger, ALLOWED),
+            CallbackRejectReason::NotAllowlisted,
+        );
+        let group = callback(
+            Some(ALLOWED_USER),
+            Some(-100),
+            Some(ChatKind::Group),
+            Some(&format!("sa:{KEY_32}")),
+        );
+        expect_callback_rejected(
+            admit_callback(&group, ALLOWED),
+            CallbackRejectReason::NotPrivateChat,
+        );
+    }
+
+    #[test]
+    fn stale_message_freshness_boundary_and_clock_skew() {
+        assert!(!is_message_stale(1_000, 1_300, 300));
+        assert!(!is_message_stale(1_000, 1_299, 300));
+        assert!(is_message_stale(1_000, 1_301, 300));
+        assert!(!is_message_stale(2_000, 1_000, 300));
+        assert!(!is_message_stale(1_000, 1_000, 300));
+        assert!(!is_message_stale(1_000, 1_300, u64::MAX));
+        assert!(is_message_stale(1_000, 1_300, 0));
+        assert!(is_message_stale(1_000, 1_001, 0));
+        assert!(is_message_stale(i64::MIN, i64::MAX, 300));
+        assert!(!is_message_stale(i64::MAX, i64::MIN, u64::MAX));
+        assert!(!is_message_stale(0, 86_400, 86_400));
+        assert!(is_message_stale(0, 86_401, 86_400));
     }
 
     #[test]

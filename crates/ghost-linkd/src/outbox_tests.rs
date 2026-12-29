@@ -22,7 +22,8 @@ use crate::dialogue::{
 use crate::format::DOCUMENT_THRESHOLD_UTF16_UNITS;
 use crate::outbox::{OutboxBackoff, OutboxProcessReport, OutboxWorker, unix_ms_now};
 use crate::test_support::{
-    MockOpencode, MockTelegram, TEST_TELEGRAM_TOKEN, success_messages_for_prompt, wait_for,
+    MockOpencode, MockTelegram, TEST_TELEGRAM_TOKEN, success_messages_for_prompt, unix_now_secs,
+    wait_for,
 };
 
 const OWNER_ID: u64 = 123_456_789;
@@ -139,7 +140,7 @@ fn accepted_update(update_id: i64, text: &str) -> AcceptedUpdate {
         chat_id: CHAT_ID,
         chat_kind: ChatKind::Private,
         text: Some(text.to_owned()),
-        message_date: MESSAGE_DATE,
+        message_date: unix_now_secs(),
     };
     match admit_update(&update, &[OWNER_ID]) {
         Admission::Accepted(accepted) => accepted,
