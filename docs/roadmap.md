@@ -1,23 +1,26 @@
 # Roadmap
 
-> **Current stage:** **Phase 1 complete (2026-12-29)** — Gate G1 isolation is closed and the
-> Phase 1.3 live bot run passed with a real test bot token and a mock OpenCode provider (`/start`,
-> `/new`, `/status`, plain-text prompt → mock reply). Production caveat: replace the mock provider in
+> **Current stage:** **Phase 2.3 complete (2026-12-29) — busy inline buttons, callback routing,
+> pending-action TTL, local queue, and `/cancel` (`/stop`), mock-tested**; next is **Phase 2.4 / 3.1
+> — Telegram output polish and permission confirmations**. Phase 2.3a/b/c are complete: the daemon
+> loads the OpenCode password, creates sessions in the deterministic trusted project, sends prompts
+> once, offers Queue / Interrupt-and-send buttons for busy sessions, commits callbacks through
+> one-time TTL pending actions, dispatches locally queued prompts after terminal runs, supports
+> `/cancel` (`/stop`), reconciles active runs on SSE connect/reconnect via the OpenCode read
+> methods, and delivers final answers or failure notices without automatic prompt replay.
+> **Phase 1 is complete (2026-12-29):** Gate G1 isolation is closed and the Phase 1.3 live bot run
+> passed with a real test bot token and a mock OpenCode provider (`/start`, `/new`, `/status`,
+> plain-text prompt → mock reply). Production caveat: replace the mock provider in
 > `/etc/opencode/opencode.json` with a real trusted provider before real use, decide whether to keep
 > or rotate test credentials, and decide whether to enable the units (currently disabled at boot).
-> **Phase 2.3b minimal dialogue wiring complete (mock-tested) — `/new`, prompts, `/status`, SSE
-> reconnect/reconcile, and final Telegram delivery**; next is **Phase 2.3c — inline Queue /
-> Interrupt-and-send buttons, callback routing with pending-action TTL, and `/cancel`**. The daemon
-> now loads the OpenCode password, creates sessions in the deterministic trusted project, sends
-> prompts once, reconciles active runs on SSE connect/reconnect via the OpenCode read methods, and
-> delivers final answers or failure notices without automatic prompt replay. Phase 2.1 is complete
-> (2026-12-29): the Telegram adapter and ingress filter (2.1a) plus the SQLite inbox, single-instance
-> lock, token loading, polling loop, offset-after-inbox ordering, and duplicate suppression (2.1b)
-> are implemented and tested against a local mock Bot API. Phase 2.2 is complete (2026-12-29): the
-> thin `ghost-link-opencode` adapter is fixture/mock-tested (loopback Basic auth, pinned OpenCode
-> 2.7.0 JSON health, session/prompt/interrupt/permissions/forms, incremental SSE parser and stream,
-> read methods). Phase 1.2 dev sandbox and templates are complete (2026-12-29): bubblewrap isolation
-> checks, the OpenCode 2.7.0 permission baseline, deploy templates, and the sanitized
+> Phase 2.1 is complete (2026-12-29): the Telegram adapter and ingress filter (2.1a) plus the SQLite
+> inbox, single-instance lock, token loading, polling loop, offset-after-inbox ordering, and
+> duplicate suppression (2.1b) are implemented and tested against a local mock Bot API. Phase 2.2 is
+> complete (2026-12-29): the thin `ghost-link-opencode` adapter is fixture/mock-tested (loopback
+> Basic auth, pinned OpenCode 2.7.0 JSON health, session/prompt/interrupt/permissions/forms,
+> incremental SSE parser and stream, read methods). Phase 1.2 dev sandbox and templates are complete
+> (2026-12-29): bubblewrap isolation checks, the OpenCode 2.7.0 permission baseline, deploy
+> templates, and the sanitized
 > [bubblewrap sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md) are published. **Gate G1
 > (isolation) is closed on the target host (2026-12-29):** real OS users/ACLs, the fixed
 > `opencode.service` (`XDG_CONFIG_HOME=/etc`), effective permissions and live tool calls,
@@ -49,7 +52,7 @@
 | Bootstrap | S | Public repository, governance, CI baseline, security hygiene, agent workspace. | Done |
 | 0. Research and decisions | S | Planning decisions D1–D4 accepted as ADRs; OpenCode 2.7.0 API fixtures captured. | Done — Gate G0 closed |
 | 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | Done — Gate G1 closed; Phase 1.3 live bot run passed (mock OpenCode provider); replace mock provider before production |
-| 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | In progress — Phase 2.1 Telegram polling/inbox, Phase 2.2 OpenCode adapter, Phase 2.3a core run state/persistence, and Phase 2.3b minimal dialogue/SSE/reconcile done (mock-tested); Phase 2.3c busy UX/callbacks/cancel next |
+| 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | In progress — Phase 2.3 dialogue control done (2.3a core run state/persistence, 2.3b dialogue/SSE/reconcile, 2.3c busy buttons/queue/`/cancel`; mock-tested); Phase 2.4 output polish + permission confirmations next |
 | 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | Planned |
 | 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Planned |
 | 5. External heartbeat | S | Optional Cloudflare Worker alert when the laptop goes silent. | Optional |
@@ -220,12 +223,17 @@ closed.
   calls `prompt`. Loopback mock Telegram/OpenCode tests cover `/new`, prompts, busy handling,
   failures, SSE events, disconnect/reconnect, restart-like reconciliation, and delivery-once
   behavior; no real network or credentials were used. `uuid` 1.30.0 added (no `deny.toml` change).
-- **2.3c Busy UX, callbacks, and `/cancel` — next.** Inline Queue / Interrupt-and-send buttons in
-  place of the busy text reply, `callback_query` admission/routing, one-time TTL pending actions
-  bound to `from.id`/chat/session, and `/cancel` via OpenCode interrupt.
-- **2.4 Telegram output.** Split messages over 4096 characters without breaking code blocks; render
-  with entities or HTML and fall back to plain text (never MarkdownV2); send large diffs and logs via
-  `sendDocument`.
+- **2.3c Busy UX, callbacks, and `/cancel` — done (2026-12-29, mock-tested).** Busy prompts now
+  send inline Queue / Interrupt and send buttons and persist one-time TTL pending actions bound to
+  `from.id`/chat/session; callback queries pass separate ingress admission and are guarded by an
+  atomic pending-action take; `/cancel` (`/stop`) requests OpenCode interrupt and clears the local
+  queue. SQLite schema v3 adds `pending_actions` and `queued_prompts` with in-place migrations;
+  queued prompts dispatch once after terminal runs (priority first, then FIFO). Loopback mock
+  Telegram/OpenCode tests cover busy buttons, queue/interrupt sequencing, wrong-user/expired/double
+  click callbacks, cancel success/failure, and schema migration; no real network or credentials.
+- **2.4 Telegram output — next.** Split messages over 4096 characters without breaking code blocks;
+  render with entities or HTML and fall back to plain text (never MarkdownV2); send large diffs and
+  logs via `sendDocument`.
 
 **Gate G2:** `/new`, a question, and an answer work from the phone; an unauthorized account gets
 silence; restarting the daemon does not duplicate a prompt.
@@ -238,8 +246,9 @@ silence; restarting the daemon does not duplicate a prompt.
   to `pending_actions`; verify `from.id` on every callback; one-time use with TTL; "Always" shows the
   rule that will be saved; long commands are sent as a file before buttons appear.
 - **3.2 Agent questions.** Forms with option buttons or free-text answers; cancellation supported.
-- **3.3 Cancellation.** `/cancel` maps to OpenCode interrupt (`/stop` is an alias). Support the native
-  draft Stop button if the client supports `can_stop` and `stopped_message_generation`.
+- **3.3 Cancellation.** Basic `/cancel` (and `/stop` alias) via OpenCode interrupt shipped in Phase
+  2.3c. Support the native draft Stop button if the client supports `can_stop` and
+  `stopped_message_generation`.
 - **3.4 Work context.** `/projects` and `/project` accept only values from trusted config, never raw
   paths; `/sessions` and `/resume`; `/models` and `/model`; `/status` reports backend, active run,
   pending confirmations, project, and model. `/system` and `/tools` are out of MVP scope.

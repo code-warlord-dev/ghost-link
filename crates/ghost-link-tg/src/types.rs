@@ -1,6 +1,6 @@
 //! Public Bot API value types used by the thin Telegram client.
 
-use ghost_link_core::MessageUpdate;
+use ghost_link_core::{CallbackQueryUpdate, MessageUpdate};
 use serde::Serialize;
 
 /// A Telegram bot command menu entry used by `setMyCommands`.
@@ -24,14 +24,34 @@ impl BotCommand {
         }
     }
 
-    /// Returns the Phase 2.1 command menu registered at startup.
+    /// Returns the command menu registered at startup.
     pub fn default_commands() -> Vec<Self> {
         vec![
             Self::new("start", "Start using GhostLink"),
             Self::new("help", "Show available commands"),
             Self::new("new", "Start a new OpenCode session"),
             Self::new("status", "Show GhostLink status"),
+            Self::new("cancel", "Cancel the active run"),
         ]
+    }
+}
+
+/// One button in an inline keyboard attached to a Telegram message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InlineButton {
+    /// Button label shown to the user.
+    pub text: String,
+    /// Opaque callback data (at most 64 bytes).
+    pub callback_data: String,
+}
+
+impl InlineButton {
+    /// Creates an inline button.
+    pub fn new(text: impl Into<String>, callback_data: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            callback_data: callback_data.into(),
+        }
     }
 }
 
@@ -40,9 +60,12 @@ impl BotCommand {
 pub enum Update {
     /// A message update reduced to the fields needed by ingress admission.
     Message(MessageUpdate),
+    /// A callback query update reduced to the fields needed for ingress
+    /// admission and callback routing.
+    CallbackQuery(CallbackQueryUpdate),
     /// Any update type not handled yet, carrying only the identifier needed to
-    /// advance the polling offset. This includes `callback_query`,
-    /// `stopped_message_generation`, and `edited_message`.
+    /// advance the polling offset. This includes `stopped_message_generation`
+    /// and `edited_message`.
     Unsupported {
         /// Telegram update identifier.
         update_id: i64,

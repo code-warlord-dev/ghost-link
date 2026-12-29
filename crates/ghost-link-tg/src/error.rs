@@ -33,4 +33,8 @@ pub enum TelegramError {
         "invalid Telegram API base URL; use HTTPS (or loopback HTTP for tests) with root path and no credentials, query, or fragment"
     )]
     InvalidBaseUrl,
+
+    /// A caller supplied a request value that violates Telegram limits.
+    #[error("invalid Telegram request: {0}")]
+    InvalidRequest(String),
 }

@@ -1,132 +1,109 @@
 # STATE — GhostLink
 
 Обновлено: 2026-12-29
-Текущий этап: Phase 1 завершён (Gate G1 закрыт; Phase 1.3 live-run с реальным тестовым токеном и
-mock OpenCode пройден); следующий кодовый шаг — Phase 2.3c (busy buttons, callbacks, `/cancel`).
+Текущий этап: Phase 2.3 завершён (2.3a/b/c, Phase 2.3c — busy inline-кнопки, callbacks,
+одноразовые pending actions с TTL, локальная очередь и `/cancel`); следующий — Phase 2.4/3.1
+(Telegram output + permission confirmations).
 Статус проекта: pre-alpha; Cargo workspace, fail-fast TOML-конфигурация, редактируемое логирование,
 deploy-шаблоны sandbox/OpenCode/systemd, проверка baseline permissions в bubblewrap, pure ingress
-filter/парсинг команд, token-safe Telegram Bot API клиент, SQLite schema v2 (`inbox`, `chat_state`,
-`runs`) с миграциями, single-instance lock, long-polling runtime и OpenCode HTTP/SSE адаптер
-готовы; демон подключён к OpenCode для `/new`, текстовых промптов и `/status`, подписан на SSE с
-reconnect/backoff+jitter и reconcile, доставляет финальные ответы и уведомления о сбоях
-(mock-tested); busy UX/confirmations/streaming ещё нет; Phase 1 завершён (2026-12-29) — Gate G1
-закрыт на целевом хосте (изоляция, ACL, исправленный `opencode.service` с `XDG_CONFIG_HOME=/etc`,
-`LoadCredential=`, read и tool-call проверки), Phase 1.3 live-run с реальным тестовым токеном бота
-и mock OpenCode пройден. Production caveats: mock provider в `/etc/opencode/opencode.json` заменить
-реальным доверенным провайдером, юниты disabled при загрузке (решить включение), тестовый
-токен/credentials — решить ротацию/хранение; секреты остаются root-only. Решения D1–D4 приняты.
+filter/парсинг команд включая `/cancel` (`/stop`), token-safe Telegram Bot API клиент с inline
+keyboard и `answerCallbackQuery`, SQLite schema v3 (`inbox`, `chat_state`, `runs`,
+`pending_actions`, `queued_prompts`) с миграциями, single-instance lock, long-polling runtime,
+OpenCode HTTP/SSE адаптер и диалог с busy-кнопками, локальной очередью, `/cancel` и
+reconnect/reconcile готовы (mock-tested); streaming/rich output и permission/form confirmations
+ещё не реализованы. Gate G1 закрыт, Phase 1 завершён (включая live-run Phase 1.3 с реальным
+тестовым токеном и mock OpenCode); production caveats сохраняются.
 
 ## Сейчас
 
-- Phase 1.3 live-проверка пройдена на целевом хосте (2026-12-29): реальный тестовый токен бота
-  установлен root-only в `/etc/ghostlink/credentials/telegram_bot_token` (`root:root` `0600`), в
-  `/etc/ghostlink/ghost-link.toml` прописан owner numeric allowlist (значение не документируется);
-  `ghost-linkd` пересобран из main `a7d4073` (Phase 2.3b) и установлен; исправленные
-  `opencode.service` и `ghost-linkd.service` запущены вручную (disabled при загрузке); mock
-  OpenCode provider `mockmock/mock-model` со статическим ответом на `127.0.0.1:14099` и OpenCode
-  2.7.0 на `127.0.0.1:4096`; чужая OpenCode-служба на 49374 не затронута. Реальный Telegram-обмен:
-  `/start` → `GhostLink is running. Use /help to see available commands.`;
-  `/new` → `New OpenCode session created.`;
-  `/status` → `GhostLink is running.` / `OpenCode: connected (version 2.7.0)` /
-  `Active run: none`; текст `Привет.` → финальный ответ
-  `MOCK_LIVE_REPLY: mock provider online on target host`. По
-  логам токен принят Telegram (`deleteWebhook`, `setMyCommands`), циклы запущены, OpenCode event
-  stream подключён; `ghost-linkd` active, `NRestarts=0`; state DB
-  `/var/lib/ghostlink/ghost-link.db` создана, SQLite inbox/runs в `done`, активного run нет.
-  Секреты не логировались и не записывались. Caveats: mock provider и тестовые credentials
-  заменить перед эксплуатацией, юниты disabled, решить включение и судьбу тестового токена.
-  Доказательства: `docs/isolation/2026-12-29-target-host-verification.md`.
-- Gate G1 (изоляция) закрыт на целевом хосте (2026-12-29): созданы системные пользователи `agent`
-  (956:956) и `ghostlink` (955:955); проверены права/ACL синтетического проекта
-  `/srv/ghostlink/projects/test-app`, root-only credentials и `LoadCredential=` (transient unit,
-  `CREDENTIALS_OK`); исправлен `opencode.service` — `XDG_CONFIG_HOME=/etc` вместо
-  `/etc/opencode`, чтобы OpenCode читал `/etc/opencode/opencode.json` без `EROFS` при read-only
-  `/etc`; fixed unit проверен без drop-in: 20/20 runtime system checks, `/api/info` 401/200 JSON
-  2.7.0, `/api/agent` 10 baseline rules (27 всего), 16/16 live tool-call проверок, 42/42 OS
-  isolation read tests, rollback worktree PASS, cleanup 27/27 PASS; порты 4096/14099 закрыты, чужая
-  служба на 49374 не затронута. На момент Gate G1 юниты оставались installed/disabled/inactive,
-  mock provider и placeholder credentials — тестовые; последующая live-проверка Phase 1.3 и текущие
-  caveats описаны выше. Доказательства: `docs/isolation/2026-12-29-target-host-verification.md`.
-- Phase 2.3b завершён (2026-12-29): базовая связка Telegram ↔ OpenCode.
-  - `ghost-linkd::credentials`: загрузка пароля OpenCode из
-    `$CREDENTIALS_DIRECTORY/opencode_password` (приоритет при заданном `CREDENTIALS_DIRECTORY`)
-    или `OPENCODE_PASSWORD`, обрезка trailing whitespace, отклонение отсутствующего/пустого/не
-    UTF-8 значения, возврат `Redacted<String>` без логирования значения; Telegram token loading
-    без изменений. В `run_daemon` оба credential загружаются до сетевых вызовов, при ошибке
-    старт завершается чисто; `OpencodeClient` создаётся с `config.opencode.url` и
-    `timeouts.http_request_secs`; недоступность OpenCode на старте не требуется.
-  - Команды и диалог (`dialogue.rs`): `/start` и `/help` — статические тексты; `/new` создаёт
-    сессию с клиентским `ses_<uuid>` ID в детерминированном первом по имени проекте из
-    `[projects]` (временная замена `/project`), `location.directory`, title `"GhostLink"`,
-    сохраняет `chat_state`; при активном run текущей сессии отвечает отказом, при ошибке
-    OpenCode — честным сообщением без сохранения mapping. Plain text автосоздаёт сессию при
-    необходимости, проверяет активный run (busy-текст без inline-кнопок), создаёт run `running`
-    с клиентским `msg_<uuid>` prompt ID, отправляет ровно один prompt (`delivery: queue`,
-    `resume: true`); при ошибке prompt API переводит run в `failed`, отвечает честно и никогда не
-    повторяет prompt автоматически; при успехе сразу ничего не пишет. `/status` проверяет
-    `health()` с таймаутом, показывает `connected (version …)` или `unavailable` и статус
-    активного run; работает при недоступном OpenCode.
-  - SSE и reconcile (`events.rs`, `dialogue.rs`): параллельный цикл подписки на `/api/event` с
-    bounded exponential backoff 1s→30s и jitter (`ReconnectBackoff`, unit-тестируемо); на каждом
-    (пере)подключении reconcile активных run через `active_sessions()` и `session_messages()`.
-    События `session.execution.succeeded` / `.failed` / `.interrupted` завершают run: финальный
-    текст assistant извлекается из сообщений и отправляется в Telegram чанками до 4096 символов
-    по UTF-8 границам, затем run переходит в `done` (для `awaiting_input` через `running`);
-    failure/interrupted переводят в `failed`/`aborted` и шлют краткое уведомление без сырого
-    текста ошибки; пустой ответ — fallback-уведомление и `failed`; неизвестные события и события
-    без активного run игнорируются. Reconcile проверяет ID последнего user-сообщения против
-    `prompt_message_id`, чтобы не выдать старый ответ за новый, и никогда не вызывает `prompt`;
-    частичный ответ после падения OpenCode помечается `failed` с уведомлением без replay.
-    `Store::active_runs()` добавлен для обхода активных run.
-  - Тесты: 222 в workspace (рост с 180): `ghost-linkd` 96 unit + 9 CLI, новые loopback mock
-    Telegram/OpenCode серверы на ephemeral-портах с проверкой Basic auth; покрыты credentials,
-    `/new`, plain text/автосоздание сессии, busy, prompt failure без retry, дубликаты Telegram
-    update, SSE success/failure/interrupted, fallback, chunking, disconnect/reconnect reconcile,
-    restart-like reconcile без prompt, backoff/jitter; реальная сеть/секреты не использовались.
-  - Зависимости: добавлен `uuid` 1.30.0 (feature `v4`); `deny.toml` не менялся, `cargo deny check`
-    проходит. `ghost-link-opencode` подключён к `ghost-linkd`.
-  - Ограничения: busy-session inline-кнопки Queue/Interrupt-and-send, `callback_query`, pending
-    actions с TTL и `/cancel` — Phase 2.3c; streaming/documents/rich formatting и permission/form
-    confirmations — Phase 2.3c/2.4. При ошибке отправки финального ответа run остаётся активным и
-    доставка повторяется только при следующем reconcile (outbox — Phase 4); crash после успешной
-    отправки финального ответа, но до перехода run в `done`, может привести к повторной отправке
-    информационного сообщения при reconcile. `/new` использует первый проект из `[projects]` до
-    появления `/project`.
-- Phase 2.3a завершён (2026-12-29): `ghost-link-core::run` (статусы, переходы, busy/prompt
-  решения, dispatch certainty), schema v2 (`chat_state`/`runs`, partial unique index один активный
-  run на сессию), OpenCode read-методы `session_messages`/`active_sessions` (см. CHANGELOG).
-- Phase 2.2 (OpenCode HTTP/SSE адаптер) и Phase 2.1 (Telegram polling/inbox, single-instance lock)
-  завершены ранее; Phase 1 завершён: Gate G1 закрыт и Phase 1.3 live-run пройден (2026-12-29);
-  mock provider заменить перед эксплуатацией.
+- Phase 2.3c завершён (2026-12-29): busy-session controls, callback routing, local queue и
+  `/cancel` (`/stop`) реализованы и покрыты loopback mock-тестами.
+  - `ghost-link-tg`: `callback_query` разбирается в `Update::CallbackQuery(CallbackQueryUpdate)`
+    (`callback_query_id`, `from_id`, `chat_id`, `message_id`, `chat_kind`, `data`; отсутствие `id`
+    безопасно становится `Unsupported`, отсутствие `from` доходит до ingress как `None` и
+    отклоняется); добавлены `send_message_with_keyboard` (`InlineButton`, сериализация
+    `reply_markup.inline_keyboard`, проверка `callback_data` 1–64 байта, `InvalidRequest` без
+    токена) и `answer_callback_query` (ожидает boolean `true`); `setMyCommands` включает `/cancel`;
+    ошибки и `Debug` не раскрывают токен.
+  - `ghost-link-core::ingress`: независимый `admit_callback` (сначала numeric `from.id` allowlist,
+    затем private chat + `chat_id`, затем компактные данные `q:<key>`/`x:<key>` с ключом 16–32
+    lowercase hex, максимум 64 байта); `CallbackAction` (`Queue`, `InterruptAndSend`) с builder/
+    parser; `AcceptedCallback` с redacted `Debug`; `Command::Cancel` парсит `/cancel` и `/stop`
+    (опциональный `@botname`, без аргументов), `as_str()` возвращает `/cancel`.
+  - `ghost-link-store` schema v3 (`SCHEMA_VERSION = 3`): миграции v1/v2→v3 на месте сохраняют
+    существующие строки. `pending_actions` хранит короткий ключ, `kind` (`busy_choice`),
+    `chat_id`, `from_id`, `session_id`, `prompt_text`, `created_at`, `expires_at`, `consumed_at`;
+    `take_pending_action` атомарно потребляет ровно один раз только подходящие `from_id`+`chat_id`,
+    не истёкшие (`expires_at > now`), помечает `consumed_at`; чужой пользователь/чат/повторный
+    клик получают `NotFoundOrUnauthorized` без мутации, истёкшая запись — `Expired` без
+    потребления. `queued_prompts` — локальная очередь на сессию с `priority DESC, id ASC`,
+    зарезервированным `msg_<uuid>` client id, атомарным `dequeue_next_prompt` (claim + delete),
+    `clear_queued_prompts`, `count`/`list`; `Debug` редактирует key/prompt text.
+  - `ghost-linkd`: `Dialogue::new` принимает `confirmation_ttl_secs` из
+    `timeouts.confirmation_ttl_secs`. Busy plain text не создаёт второй run и не вызывает prompt:
+    сохраняется pending action с TTL и отправляется сообщение с inline-кнопками Queue /
+    Interrupt and send (`q:<key>` / `x:<key>`); при ошибке отправки pending остаётся до истечения
+    TTL, inbox ведёт себя как раньше (`dispatching`). Poller отклоняет невалидные callbacks
+    молча (без ответа/записи), принятые передаёт в `Dialogue::handle_callback` и только затем
+    сдвигает offset; в `inbox` callbacks не пишутся — одноразовая атомарная проверка pending
+    action является их защитой от повторного выполнения. Queue ставит prompt с priority 0,
+    Interrupt-and-send — с priority 1 и вызывает OpenCode `interrupt(session, false)`; старый run
+    закрывается только по SSE `session.execution.*`/reconcile, после чего следующий queued prompt
+    атомарно извлекается и отправляется ровно один раз с `delivery: queue`, `resume: true`.
+    Ошибка prompt API для queued prompt помечает run `failed`, уведомляет пользователя, не
+    повторяет prompt и останавливает цепочку, оставляя остаток очереди. `/cancel` (`/stop`) без
+    активного run отвечает без backend-вызова; при активном — запрашивает interrupt, при успехе
+    очищает очередь и отвечает, при ошибке оставляет run и очередь без изменений; `Aborted`
+    выставляется только после подтверждения события/reconcile. `answerCallbackQuery` best-effort,
+    ошибки логируются без секретов/ключей; help и команды обновлены.
+  - Тесты: 265 тестов + 1 doctest (core 35, opencode 57, store 24, tg 19, ghost-linkd 121 unit +
+    9 CLI): callback admission/форматы/команды, schema v1/v2→v3, pending TTL/one-time/wrong-user/
+    expired, очередь priority/FIFO/изоляция/clear, mock Telegram/OpenCode с busy-кнопками, Queue и
+    Interrupt-and-send сценариями, double-click/redelivery, expired/wrong/unknown/group callbacks,
+    `/cancel` и `/stop` (успех/no-op/ошибка interrupt), конкурентная финализация SSE+reconcile без
+    двойного старта/доставки, продолжение очереди после reconcile, остановка цепочки при ошибке
+    queued prompt. Реальная сеть/секреты не использовались; новых зависимостей нет, `deny.toml` не
+    менялся.
+  - Ограничения Phase 2.3c: `pending_actions` потребляется до постановки/отправки prompt —
+    узкое crash-окно может потерять действие, но не дублирует его; outbox/повторная доставка
+    сообщений ещё впереди, ошибка `sendMessage` оставляет inbox в `dispatching`, а ошибка
+    доставки финального ответа оставляет run активным до reconcile; старые inline-кнопки остаются
+    видимыми до нажатия/TTL (повтор отклоняется сервером); при ошибке queued prompt остаток
+    очереди не стартует автоматически; события `permission.asked`/form и native
+    `stopped_message_generation` пока не обрабатываются; `/status` не показывает pending
+    confirmations/project/model; `/project` ещё не реализован (используется первый проект из
+    `[projects]`). Live stack на целевом хосте всё ещё работает на бинаре из main `a7d4073`
+    (Phase 2.3b) и не передеплоен на Phase 2.3c — передеплой выполняет оркестратор после merge.
+- Phase 1 завершён и Gate G1 закрыт (2026-12-29): целевой хост проверен (отдельные OS-пользователи
+  `agent`/`ghostlink`, ACL, исправленный `opencode.service` с `XDG_CONFIG_HOME=/etc`,
+  `LoadCredential=`, baseline permissions и live tool-calls, rollback/cleanup); Phase 1.3 live-run
+  с реальным тестовым токеном и mock OpenCode пройден (`/start`, `/new`, `/status`, plain prompt →
+  mock reply; `ghost-linkd` active, `NRestarts=0`, секреты не логировались). Доказательства:
+  `docs/isolation/2026-12-29-target-host-verification.md`.
+- Phase 2.3a/b завершены ранее (2026-12-29): pure run state machine, schema v2 (`chat_state`,
+  `runs`, partial unique index), OpenCode read methods, credentials/OpenCode client, `/new`,
+  plain-text prompts, `/status`, SSE reconnect/backoff+jitter/reconcile, финальные ответы чанками
+  ≤4096 символов; подробности в `CHANGELOG.md`. Phase 2.1/2.2 завершены ранее (Telegram polling/
+  inbox/lock, token-safe Bot API; OpenCode HTTP/SSE адаптер).
+- Production readiness caveats (не блокеры разработки): заменить mock provider в
+  `/etc/opencode/opencode.json` на реального доверенного провайдера с неизменным 10-rule baseline;
+  решить, включать ли `ghost-linkd.service`/`opencode.service` при загрузке (сейчас disabled);
+  решить судьбу/ротацию тестового бот-токена и credentials (секреты не печатать/не коммитить);
+  затем повторить live smoke с реальным провайдером.
 
 ## Последний значимый шаг
 
-- 2026-12-29 — Phase 1.3 live-проверка на целевом хосте: реальный тестовый токен бота (root-only)
-  и numeric allowlist, `ghost-linkd` пересобран из main `a7d4073`, исправленные юниты вручную
-  запущены (disabled при загрузке), mock OpenCode provider на 14099 + OpenCode 2.7.0 на 4096;
-  реальный Telegram-обмен `/start`, `/new`, `/status` (connected 2.7.0) и prompt → mock reply
-  подтверждён; логи/БД проверены, секреты не записывались; Phase 1 завершён, Gate G1 остаётся
-  закрыт. Обновлены отчёт `docs/isolation/2026-12-29-target-host-verification.md`, isolation,
-  roadmap, README, security, STATE, NEXT и CHANGELOG
-  ([Issue #27](https://github.com/code-warlord-dev/ghost-link/issues/27)).
-- 2026-12-29 — Gate G1: исправлен `opencode.service` (`XDG_CONFIG_HOME=/etc`, OpenCode читает
-  `/etc/opencode/opencode.json` без `EROFS`), добавлен санитизированный отчёт о target-host
-  проверке `docs/isolation/2026-12-29-target-host-verification.md` (OS users, ACL, 20/20 runtime
-  checks, `/api/info` 401/200 2.7.0, `/api/agent` 10 baseline rules / 27 total, 16/16 live tool
-  calls, 42/42 OS isolation read tests, `LoadCredential=`, rollback, cleanup 27/27), обновлены
-  isolation, roadmap, README, docs/README, STATE, NEXT и CHANGELOG; Gate G1 закрыт на целевом
-  хосте, тогда Phase 1.3 live-запуск с реальным тестовым токеном и заменой mock provider оставался
-  открытым ([Issue #25](https://github.com/code-warlord-dev/ghost-link/issues/25),
-  [PR #26](https://github.com/code-warlord-dev/ghost-link/pull/26)).
+- 2026-12-29 — Phase 2.3c: busy inline-кнопки Queue / Interrupt-and-send, callback admission,
+  одноразовые TTL `pending_actions`, локальная очередь `queued_prompts`, `/cancel` (`/stop`),
+  schema v3 с миграциями, тесты и документация
+  ([Issue #29](https://github.com/code-warlord-dev/ghost-link/issues/29),
+  [PR #30](https://github.com/code-warlord-dev/ghost-link/pull/30)).
 
 ## Блокеры
 
 - Блокеров для разработки нет.
-- Production readiness (caveats, не блокеры): заменить mock provider в `/etc/opencode/opencode.json`
-  на реальный доверенный провайдер с неизменным 10-rule baseline; решить, включать ли
-  `ghost-linkd.service`/`opencode.service` (сейчас disabled при загрузке); решить, ротировать или
-  оставить тестовый бот-токен/credentials (секреты не печатать и не коммитить); затем повторить
-  live smoke через Telegram с реальным провайдером.
+- Production readiness (caveats, не блокеры): см. выше — mock provider, disabled units, судьба
+  тестовых credentials, live redeploy текущего main на целевой хост после merge Phase 2.3c.
 
 ## Открытые решения
 

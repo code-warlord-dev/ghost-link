@@ -168,6 +168,7 @@ struct TelegramMockState {
     updates: VecDeque<Value>,
     next_message_id: i64,
     send_errors: VecDeque<(u16, String)>,
+    answer_callback_errors: VecDeque<(u16, String)>,
 }
 
 /// Loopback Telegram Bot API mock with ephemeral port and fake token.
@@ -192,6 +193,7 @@ impl MockTelegram {
             updates: VecDeque::new(),
             next_message_id: 100,
             send_errors: VecDeque::new(),
+            answer_callback_errors: VecDeque::new(),
         }));
         let task_state = Arc::clone(&state);
         let task = tokio::spawn(async move {
@@ -232,6 +234,13 @@ impl MockTelegram {
             .push_back((status, description.to_owned()));
     }
 
+    /// Makes the next `answerCallbackQuery` call return a Telegram API error.
+    pub fn fail_next_answer_callback(&self, status: u16, description: &str) {
+        lock(&self.state)
+            .answer_callback_errors
+            .push_back((status, description.to_owned()));
+    }
+
     /// Returns all captured requests, in arrival order.
     pub fn requests(&self) -> Vec<MockRequest> {
         lock(&self.state).requests.clone()
@@ -252,6 +261,23 @@ impl MockTelegram {
             .into_iter()
             .filter_map(|body| body.get("text").and_then(Value::as_str).map(str::to_owned))
             .collect()
+    }
+
+    /// Returns the JSON bodies of all `answerCallbackQuery` calls.
+    pub fn answer_callback_requests(&self) -> Vec<Value> {
+        self.requests()
+            .into_iter()
+            .filter(|request| request.path() == "/bottest-token/answerCallbackQuery")
+            .map(|request| request.json())
+            .collect()
+    }
+
+    /// Returns the `reply_markup` of the most recent keyboard message, if any.
+    pub fn last_reply_markup(&self) -> Option<Value> {
+        self.sent_messages()
+            .into_iter()
+            .rev()
+            .find_map(|body| body.get("reply_markup").cloned())
     }
 }
 
@@ -286,6 +312,19 @@ async fn handle_telegram(mut stream: TcpStream, state: Arc<Mutex<TelegramMockSta
                     }),
                 )
             }
+        } else if request.method == "POST" && path == "/bottest-token/answerCallbackQuery" {
+            if let Some((status, description)) = state.answer_callback_errors.pop_front() {
+                (
+                    status,
+                    json!({
+                        "ok": false,
+                        "error_code": status,
+                        "description": description
+                    }),
+                )
+            } else {
+                (200, json!({ "ok": true, "result": true }))
+            }
         } else {
             (200, json!({ "ok": true, "result": true }))
         }
@@ -305,6 +344,7 @@ struct OpencodeMockState {
     health_body: Value,
     session_create_error: Option<u16>,
     prompt_error: Option<u16>,
+    interrupt_error: Option<u16>,
     messages: HashMap<String, Value>,
     active: Vec<String>,
     active_error: Option<u16>,
@@ -347,6 +387,7 @@ impl MockOpencode {
             }),
             session_create_error: None,
             prompt_error: None,
+            interrupt_error: None,
             messages: HashMap::new(),
             active: Vec::new(),
             active_error: None,
@@ -412,6 +453,16 @@ impl MockOpencode {
         lock(&self.state).prompt_error = None;
     }
 
+    /// Makes `POST /api/session/{id}/interrupt` fail with an HTTP error.
+    pub fn fail_interrupt(&self, status: u16) {
+        lock(&self.state).interrupt_error = Some(status);
+    }
+
+    /// Restores successful interrupts.
+    pub fn allow_interrupt(&self) {
+        lock(&self.state).interrupt_error = None;
+    }
+
     /// Sets the `data` array returned by `GET /api/session/{id}/message`.
     pub fn set_messages(&self, session_id: &str, messages: Value) {
         lock(&self.state)
@@ -472,6 +523,13 @@ impl MockOpencode {
     /// Returns all session creation requests.
     pub fn session_create_requests(&self) -> Vec<MockRequest> {
         self.requests_matching("POST", |path| path == "/api/session")
+    }
+
+    /// Returns all interrupt requests.
+    pub fn interrupt_requests(&self) -> Vec<MockRequest> {
+        self.requests_matching("POST", |path| {
+            path.starts_with("/api/session/") && path.ends_with("/interrupt")
+        })
     }
 
     /// Returns all event-stream connection requests.
@@ -555,6 +613,26 @@ async fn handle_opencode(mut stream: TcpStream, state: Arc<Mutex<OpencodeMockSta
                             }
                         });
                         (200, "application/json", response.to_string().into_bytes())
+                    }
+                }
+                ("POST", ["api", "session", _session_id, "interrupt"]) => {
+                    if let Some(status) = state.interrupt_error {
+                        (
+                            status,
+                            "application/json",
+                            json!({
+                                "_tag": "InternalError",
+                                "message": "interrupt failed"
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    } else {
+                        (
+                            200,
+                            "application/json",
+                            json!({ "interrupted": true }).to_string().into_bytes(),
+                        )
                     }
                 }
                 ("POST", ["api", "session", session_id, "prompt"]) => {

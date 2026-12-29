@@ -5,8 +5,9 @@
 //! missed events. On every (re)connect the loop first reconciles active runs
 //! through the OpenCode read endpoints (`active_sessions` and
 //! `session_messages`) and then processes live terminal execution events.
-//! Reconciliation never calls `prompt`, so a disconnect or daemon restart
-//! cannot replay a prompt automatically.
+//! Reconciliation never re-sends the active prompt, so a disconnect or daemon
+//! restart cannot replay an uncertain prompt automatically; after finalizing
+//! an active run it may dispatch a locally queued follow-up prompt once.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -191,6 +192,7 @@ mod tests {
                 Arc::new(opencode.client()),
                 Arc::clone(&store),
                 PathBuf::from(PROJECT_DIR),
+                300,
             ));
             Self {
                 telegram,

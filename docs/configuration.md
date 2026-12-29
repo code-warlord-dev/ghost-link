@@ -29,12 +29,12 @@ cargo run -p ghost-linkd -- --config config/ghost-link.local.toml
 Without `--check-config`, the daemon prepares the state directory (`0700`), acquires the
 single-instance lock, opens the SQLite store, loads the Telegram bot token and OpenCode password,
 calls `deleteWebhook` and `setMyCommands`, and runs Telegram long polling alongside an OpenCode SSE
-subscription with reconnect and reconciliation. `/new`, plain-text prompts, and `/status` use the
-OpenCode backend; it is not required to be reachable at startup, and honest errors are returned
-while it is offline. Busy-session inline buttons, cancellation, streaming, and permission
-confirmations are not implemented yet. `--check-config` remains side-effect free: it validates the
-configuration and logs the safe summary without touching the state directory, lock, credentials, or
-network.
+subscription with reconnect and reconciliation. `/new`, plain-text prompts, `/status`, `/cancel`
+(`/stop`), and busy-session Queue / Interrupt-and-send inline buttons use the OpenCode backend; it is
+not required to be reachable at startup, and honest errors are returned while it is offline.
+Streaming, rich output, and permission confirmations are not implemented yet. `--check-config`
+remains side-effect free: it validates the configuration and logs the safe summary without touching
+the state directory, lock, credentials, or network.
 
 The example file itself keeps placeholder values and fails `--check-config` until its project path
 exists; copy it locally and edit it for testing.
@@ -52,8 +52,8 @@ On any read, parse, or validation error, `ghost-linkd` logs a concise error and 
 Errors keep the configuration file path for context but never echo URL credentials or project paths.
 
 The resolved state directory is created if missing and restricted to `0700` on Unix; it contains
-`ghost-link.db` (SQLite inbox) and `ghost-link.lock` (single-instance lock, `0600`). Starting a
-second daemon against the same state directory fails cleanly without polling.
+`ghost-link.db` (SQLite state database) and `ghost-link.lock` (single-instance lock, `0600`).
+Starting a second daemon against the same state directory fails cleanly without polling.
 
 ## Schema
 
@@ -117,6 +117,8 @@ instead of being silently ignored.
 - The section is optional; defaults are `http_request_secs = 15`, `confirmation_ttl_secs = 300`, and
   `stale_message_secs = 300`.
 - Every value must be greater than `0`.
+- `timeouts.confirmation_ttl_secs` is currently used as the lifetime of busy-session
+  Queue / Interrupt-and-send pending actions and will also bound future confirmation buttons.
 
 ## Logging policy
 
@@ -128,8 +130,8 @@ otherwise it defaults to `info`. Debug verbosity is opt-in through `RUST_LOG`.
 - The startup summary logs the number of allowed users, the number of configured projects, the
   backend host and port, and the timeout values. It does **not** log allowlist IDs, project names or
   paths, full URLs, config file contents, or credentials.
-- Logs must never contain message text, prompts, tool output, tokens, passwords, authorization
-  headers, or raw update payloads. Debug logging does not relax these rules.
+- Logs must never contain message text, prompts, callback keys/data, tool output, tokens, passwords,
+  authorization headers, or raw update payloads. Debug logging does not relax these rules.
 - Use `ghost_link_core::Redacted<T>` for secret values. Its `Debug` and `Display` implementations
   always render `[REDACTED]`; access the inner value only explicitly with `expose_secret()`. It does
   not implement `Serialize`.

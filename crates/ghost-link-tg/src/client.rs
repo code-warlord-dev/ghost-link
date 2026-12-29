@@ -3,7 +3,9 @@
 use std::fmt;
 use std::time::Duration;
 
-use ghost_link_core::{ChatKind, MessageUpdate, Redacted};
+use ghost_link_core::{
+    CALLBACK_DATA_MAX_BYTES, CallbackQueryUpdate, ChatKind, MessageUpdate, Redacted,
+};
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode};
 use serde::de::DeserializeOwned;
@@ -12,7 +14,7 @@ use serde_json::{Map, Value};
 use url::{Host, Url};
 
 use crate::error::TelegramError;
-use crate::types::{BotCommand, Update};
+use crate::types::{BotCommand, InlineButton, Update};
 
 const DEFAULT_BASE_URL: &str = "https://api.telegram.org/";
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -91,9 +93,9 @@ impl TelegramClient {
     ///
     /// `offset` is omitted from the JSON body when `None`. The per-request
     /// HTTP timeout is `timeout_secs + 10` seconds, saturating on overflow.
-    /// Message updates are reduced to [`Update::Message`]; every other update
-    /// type becomes [`Update::Unsupported`] so the caller can advance its
-    /// offset.
+    /// Message updates are reduced to [`Update::Message`], callback queries to
+    /// [`Update::CallbackQuery`], and every other update type becomes
+    /// [`Update::Unsupported`] so the caller can advance its offset.
     pub async fn get_updates(
         &self,
         offset: Option<i64>,
@@ -133,18 +135,83 @@ impl TelegramClient {
             text: &'a str,
         }
 
-        #[derive(Deserialize)]
-        struct MessageResult {
-            message_id: i64,
-        }
-
         let body = SendMessageRequest { chat_id, text };
         let result: MessageResult = self
             .post_json("sendMessage", &body, DEFAULT_REQUEST_TIMEOUT)
             .await?;
-        if result.message_id <= 0 {
+        validate_sent_message(result, "sendMessage")
+    }
+
+    /// Sends a text message with an inline keyboard.
+    ///
+    /// Each row in `buttons` becomes one row of the inline keyboard. Callback
+    /// data must be 1–64 bytes; invalid keyboards are rejected with
+    /// [`TelegramError::InvalidRequest`] before any network request is made.
+    pub async fn send_message_with_keyboard(
+        &self,
+        chat_id: i64,
+        text: &str,
+        buttons: &[Vec<InlineButton>],
+    ) -> Result<(), TelegramError> {
+        validate_inline_keyboard(buttons)?;
+
+        #[derive(Serialize)]
+        struct InlineKeyboardMarkup<'a> {
+            inline_keyboard: &'a [Vec<InlineButton>],
+        }
+
+        #[derive(Serialize)]
+        struct SendMessageWithKeyboardRequest<'a> {
+            chat_id: i64,
+            text: &'a str,
+            reply_markup: InlineKeyboardMarkup<'a>,
+        }
+
+        let body = SendMessageWithKeyboardRequest {
+            chat_id,
+            text,
+            reply_markup: InlineKeyboardMarkup {
+                inline_keyboard: buttons,
+            },
+        };
+        let result: MessageResult = self
+            .post_json("sendMessage", &body, DEFAULT_REQUEST_TIMEOUT)
+            .await?;
+        validate_sent_message(result, "sendMessage")
+    }
+
+    /// Answers a callback query, optionally showing a short notification text.
+    ///
+    /// Telegram's boolean `true` result is required; a `false` result is
+    /// treated as an invalid response.
+    pub async fn answer_callback_query(
+        &self,
+        callback_query_id: &str,
+        text: Option<&str>,
+    ) -> Result<(), TelegramError> {
+        if callback_query_id.trim().is_empty() {
+            return Err(TelegramError::InvalidRequest(
+                "callback_query_id must not be empty".to_owned(),
+            ));
+        }
+
+        #[derive(Serialize)]
+        struct AnswerCallbackQueryRequest<'a> {
+            callback_query_id: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            text: Option<&'a str>,
+        }
+
+        let body = AnswerCallbackQueryRequest {
+            callback_query_id,
+            text,
+        };
+        let result: bool = self
+            .post_json("answerCallbackQuery", &body, DEFAULT_REQUEST_TIMEOUT)
+            .await?;
+        if !result {
             return Err(TelegramError::InvalidResponse(
-                "sendMessage returned a non-positive message_id".to_owned(),
+                "answerCallbackQuery returned false".to_owned(),
             ));
         }
         Ok(())
@@ -231,6 +298,45 @@ impl TelegramClient {
     }
 }
 
+#[derive(Deserialize)]
+struct MessageResult {
+    message_id: i64,
+}
+
+fn validate_sent_message(result: MessageResult, method: &str) -> Result<(), TelegramError> {
+    if result.message_id <= 0 {
+        return Err(TelegramError::InvalidResponse(format!(
+            "{method} returned a non-positive message_id"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_inline_keyboard(buttons: &[Vec<InlineButton>]) -> Result<(), TelegramError> {
+    for row in buttons {
+        if row.is_empty() {
+            return Err(TelegramError::InvalidRequest(
+                "inline keyboard rows must not be empty".to_owned(),
+            ));
+        }
+        for button in row {
+            if button.text.trim().is_empty() {
+                return Err(TelegramError::InvalidRequest(
+                    "inline button text must not be empty".to_owned(),
+                ));
+            }
+            if button.callback_data.is_empty()
+                || button.callback_data.len() > CALLBACK_DATA_MAX_BYTES
+            {
+                return Err(TelegramError::InvalidRequest(format!(
+                    "inline button callback_data must be 1-{CALLBACK_DATA_MAX_BYTES} bytes"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_base_url(url: &Url) -> Result<(), TelegramError> {
     let scheme_and_host_ok = match url.scheme() {
         "https" => url.host().is_some(),
@@ -315,6 +421,9 @@ fn parse_update(value: &Value) -> Result<Update, TelegramError> {
         .ok_or_else(|| invalid_update("update_id is missing or not an integer"))?;
 
     let Some(message_value) = object.get("message") else {
+        if let Some(callback_value) = object.get("callback_query") {
+            return parse_callback_query(update_id, callback_value);
+        }
         return Ok(Update::Unsupported { update_id });
     };
     let message = message_value
@@ -361,6 +470,69 @@ fn parse_update(value: &Value) -> Result<Update, TelegramError> {
     }))
 }
 
+fn parse_callback_query(update_id: i64, value: &Value) -> Result<Update, TelegramError> {
+    let callback = value
+        .as_object()
+        .ok_or_else(|| invalid_update("callback_query is not an object"))?;
+    let Some(callback_query_id) = callback
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+    else {
+        // Without a callback query id there is nothing that can be answered;
+        // skip the update safely instead of failing the whole poll batch.
+        return Ok(Update::Unsupported { update_id });
+    };
+    let from_id = callback
+        .get("from")
+        .and_then(Value::as_object)
+        .and_then(|from| from.get("id"))
+        .and_then(Value::as_i64)
+        .and_then(|id| u64::try_from(id).ok())
+        .filter(|id| *id > 0);
+    let data = callback
+        .get("data")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let (chat_id, message_id, chat_kind) = match callback.get("message") {
+        None | Some(Value::Null) => (None, None, None),
+        Some(message_value) => {
+            let message = message_value
+                .as_object()
+                .ok_or_else(|| invalid_update("callback_query message is not an object"))?;
+            let message_id = message.get("message_id").and_then(Value::as_i64);
+            let chat = match message.get("chat") {
+                None | Some(Value::Null) => None,
+                Some(chat_value) => Some(
+                    chat_value
+                        .as_object()
+                        .ok_or_else(|| invalid_update("callback_query chat is not an object"))?,
+                ),
+            };
+            let chat_id = chat.and_then(|chat| chat.get("id")).and_then(Value::as_i64);
+            let chat_kind = chat.map(|chat| match chat.get("type").and_then(Value::as_str) {
+                Some("private") => ChatKind::Private,
+                Some("group") => ChatKind::Group,
+                Some("supergroup") => ChatKind::Supergroup,
+                Some("channel") => ChatKind::Channel,
+                _ => ChatKind::Unknown,
+            });
+            (chat_id, message_id, chat_kind)
+        }
+    };
+
+    Ok(Update::CallbackQuery(CallbackQueryUpdate {
+        update_id,
+        callback_query_id: callback_query_id.to_owned(),
+        from_id,
+        chat_id,
+        message_id,
+        chat_kind,
+        data,
+    }))
+}
+
 fn invalid_update(reason: &'static str) -> TelegramError {
-    TelegramError::InvalidResponse(format!("invalid getUpdates message: {reason}"))
+    TelegramError::InvalidResponse(format!("invalid getUpdates update: {reason}"))
 }
