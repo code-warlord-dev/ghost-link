@@ -97,6 +97,12 @@ GitHub default labels (`good first issue`, `help wanted`, `question`, `wontfix`,
 
 ## Verification
 
+### Bootstrap verification (2026-12-29)
+
+- Initial CI run [52500453663](https://github.com/code-warlord-dev/ghost-link/actions/runs/52500453663) on the bootstrap push to `main` completed with `success` (`Repository hygiene`, `Markdown lint`, `Secret scan`; `PR title` skipped on push).
+- Rulesets were applied from the committed payloads with no bypass actors: `Protect main` (ID `30784027`, branch) and `Protect release tags` (ID `30784029`, tag).
+- The documentation verification PR passed all four required checks (`Repository hygiene`, `Markdown lint`, `Secret scan`, `PR title`) and was squash-merged into `main` with the branch deleted.
+
 ```bash
 # List rulesets and inspect the main branch rules
 gh ruleset list --repo code-warlord-dev/ghost-link
