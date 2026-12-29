@@ -1,13 +1,15 @@
 # Architecture
 
 > **Status:** target design, pre-alpha. The daemon runtime now has configuration, redacted logging,
-> the Telegram Bot API adapter, SQLite schema v3 persistence (`inbox`, `chat_state`, `runs`,
+> the Telegram Bot API adapter, SQLite schema v4 persistence (`inbox`, `chat_state`, `runs`,
 > `pending_actions`, `queued_prompts`), a single-instance lock, and concurrent Telegram long polling
 > plus OpenCode SSE subscription with reconnect/reconciliation for `/new`, plain-text prompts,
 > `/status`, `/cancel` (`/stop`), busy-session Queue / Interrupt-and-send buttons, one-time TTL
-> pending actions, local queued prompts, and final answer delivery with safe Markdown→Telegram HTML,
-> plain fallback, UTF-16 splitting, and document delivery for long output (mock-tested); streaming
-> and permission confirmations remain pending. `ghost-link-core` has the pure run state
+> pending actions, local queued prompts, final answer delivery with safe Markdown→Telegram HTML,
+> plain fallback, UTF-16 splitting, and document delivery for long output, and OpenCode permission
+> confirmations with full content/document fallback, Always-rule preview, session-wide reject
+> sibling cleanup, expiry auto-deny, and stale keyboard removal (mock-tested). Streaming,
+> forms/questions, and work context remain pending. `ghost-link-core` has the pure run state
 > machine and callback/command ingress rules, and the `ghost-link-opencode` HTTP/SSE adapter with
 > read methods is fixture/mock-tested. Phase 0 is
 > complete (Gate G0 closed 2026-12-29): all Phase 0 planning decisions D1–D4 are accepted and
@@ -133,8 +135,8 @@ across chunks), converted chunk by chunk into Telegram's supported HTML subset, 
 `parse_mode=HTML`. If Telegram rejects a formatted chunk with a 400 parse/entity/tag error, that
 chunk and the remaining chunks are sent once as plain text without retrying HTML. Answers over
 12,000 UTF-16 units are sent as `ghostlink-response.md` with a short caption; if the upload fails,
-delivery falls back to chunked formatting. Streaming drafts, the outbox, and permission
-confirmations remain later work.
+delivery falls back to chunked formatting. Phase 3.1 implements the permission confirmation flow
+in §5.2; streaming drafts, the outbox, forms/questions, and work context remain later work.
 
 ### 5.2 Agent permission request
 
@@ -149,6 +151,27 @@ confirmations remain later work.
    only once. "Always" requires showing which rule would be saved before confirmation.
 5. The decision is sent to OpenCode exactly once. After expiry the action is denied and the buttons
    are removed or marked expired.
+
+Phase 3.1 implements this flow with `pending_actions` kinds `permission_choice` and
+`permission_always_confirm`, compact callback data `po:<key>` (Once), `pa:<key>` (Always preview),
+`pd:<key>` (Deny), `ya:<key>` (Confirm always), and `yn:<key>` (Deny confirmation), bound to the
+chat owner/chat and TTL `timeouts.confirmation_ttl_secs`. `permission.asked` is handled only for a
+session with an active GhostLink run; duplicate request IDs are ignored via the store. The HTML
+message shows action, directory, all resources (full `resources[0]`), `save[]`, and metadata with
+untrusted text escaped; content over 3500 UTF-16 units is sent as `permission-request-<short>.txt`
+before the buttons. If document or button delivery fails, no approval buttons are shown and the
+request is denied fail-closed with a notice. Always consumes the initial action and opens a fresh
+confirmation action showing the exact `save[]` rule (as `Always allow: <action> <resource>`, or a
+`permission-rule-<short>.txt` document when long) before calling `reply_permission(always)`.
+Reject (Deny or confirmation Deny) sends `reply_permission(reject)` once, invalidates sibling
+permission actions in the session, and removes stale keyboards best-effort via
+`editMessageReplyMarkup`. Background expiry tasks sleep until `expires_at`, atomically claim the
+expired action and its session siblings in one store transaction, send `reply_permission(reject)`
+once, remove keyboards, and notify the chat that the request expired and was denied. A
+`permission.replied` event invalidates matching local actions (all session permission actions for
+`reject`) and removes keyboards without sending another decision; reconciliation resumes expiry
+for persisted permission actions and finalizing a run clears its permission UI. Forms
+(`form.*`) are ignored until Phase 3.2.
 
 The [OpenCode 2.7.0 API spike](spikes/2026-12-29-opencode-v2.7.0-api/README.md) verified key
 permission behavior behind the baseline in
@@ -198,17 +221,18 @@ Idle ──▶ Running ⇄ AwaitingInput ──▶ Done
              └──▶ Aborted
 ```
 
-SQLite schema v3 is implemented in `ghost-link-store` with stepwise `PRAGMA user_version`
-migrations: `inbox` landed in Phase 2.1b, `chat_state` and `runs` in Phase 2.3a, and
-`pending_actions` plus `queued_prompts` in Phase 2.3c (v1 and v2 databases migrate in place without
-losing existing rows). `outbox` lands in a later phase:
+SQLite schema v4 is implemented in `ghost-link-store` with stepwise `PRAGMA user_version`
+migrations: `inbox` landed in Phase 2.1b, `chat_state` and `runs` in Phase 2.3a,
+`pending_actions` plus `queued_prompts` in Phase 2.3c, and Phase 3.1 adds Telegram message IDs and
+permission request context to `pending_actions` (v1/v2/v3 databases migrate in place without losing
+existing rows). `outbox` lands in a later phase:
 
 | Table | Purpose |
 | --- | --- |
 | `chat_state` | Implemented: `chat_id`, active `session_id` (nullable), `updated_at`; selected project/model land later. |
 | `inbox` | Implemented: unique `update_id`, payload reference, status (`received`, `dispatching`, `done`), timestamps. Messages only; callbacks use their one-time pending action as the guard. |
 | `runs` | Implemented: `chat_id`, `session_id`, optional client `prompt_message_id`, `status` (`running`, `awaiting_input`, `done`, `failed`, `aborted`), timestamps; a partial unique index enforces one active run per session. Telegram status message ID and failure reason land later. |
-| `pending_actions` | Implemented: short random key, `kind` (for example `busy_choice`), `chat_id`, bound `from_id`, nullable `session_id`, locally stored `prompt_text`, `created_at`, `expires_at`, nullable `consumed_at`; `Debug` redacts key and prompt text. One-time atomic take checks user/chat/TTL (`expires_at > now`) and records `consumed_at`. |
+| `pending_actions` | Implemented: short random key, `kind` (`busy_choice`, `permission_choice`, `permission_always_confirm`), `chat_id`, bound `from_id`, nullable `session_id`, locally stored `prompt_text` (empty for permission actions), Telegram `message_id`, permission `request_id`/`action`/`resources` (JSON)/`save` (JSON), timestamps, nullable `consumed_at`; `Debug` redacts key, prompt text, and permission resources/save. One-time atomic take checks user/chat/TTL/expected kind; a partial unique index allows one active permission action per request ID; expiry claims can atomically consume the expired action and its session siblings, and invalidation by request/session never touches busy-choice rows. |
 | `queued_prompts` | Implemented: local per-session queue with `chat_id`, `session_id`, `prompt_text`, reserved client `prompt_message_id`, integer `priority` (higher first), `created_at`; index `(session_id, priority DESC, id ASC)`; atomic dequeue deletes the claimed row. `Debug` redacts prompt text. |
 | `outbox` | Outbound Telegram messages, retry state, next attempt time, idempotency metadata. |
 
@@ -230,10 +254,15 @@ on reconciliation (outbox/idempotency lands in Phase 4). Final-answer delivery m
 only after every chunk or the document has been accepted by Telegram: an HTML parse/entity rejection
 falls back to plain text for that and subsequent chunks without retrying HTML, and a failed document
 upload falls back to chunked text. Message and document content is sent only to Telegram and is never
-logged or written to SQLite by the output pipeline. A pending action is consumed before its chosen
-prompt is enqueued/dispatched, so a crash in that narrow window can lose the action but never
-duplicate execution; old inline keyboards remain visible until used or expired, but reuse is
-rejected server-side by the one-time key and TTL.
+logged or written to SQLite by the output pipeline. Permission request resources/save rules are
+stored in `pending_actions` for the bounded TTL so the confirmation UI and expiry task can act; they
+are redacted in `Debug`, never logged, and cleared with the action lifecycle. A pending action is
+consumed before its chosen prompt or permission decision is dispatched, so a crash in that narrow
+window can lose the action but never duplicate it; old inline keyboards are removed best-effort
+with `editMessageReplyMarkup`, and reuse is rejected server-side by the one-time key, kind check,
+and TTL. If `reply_permission` fails, the decision is not retried; a reject-path failure still
+clears local sibling permission actions/keyboards, so an OpenCode permission may remain pending
+until interrupt/expiry.
 
 The database lives in a service-user-only directory (`0700` directory, `0600` database file). No
 message text is written to logs; storage of conversation content is limited to what is required to
@@ -273,7 +302,12 @@ auto-resume after a crash; `--service` auto-resume remains unverified. See
 | Situation | Required behavior |
 | --- | --- |
 | Duplicate Telegram update | Ignored by unique `update_id`; no duplicate prompt. Duplicate callback delivery is rejected by the atomic pending-action take and never executes the action twice. |
-| Replayed, wrong-user, or expired callback | Rejected silently or answered with a generic "no longer available" message; no prompt/run/store mutation (expired rows are never taken). |
+| Replayed, wrong-user, wrong-kind, or expired callback | Rejected silently or answered with a generic "no longer available" message; no prompt/run/store mutation (expired rows are never taken). |
+| Duplicate or redelivered `permission.asked` | Ignored when the request ID was already seen or an active action exists; no duplicate UI or decision. |
+| Long permission content | Sent as a document before buttons; document upload failure shows no approval buttons, denies fail-closed, and notifies the chat. |
+| Permission TTL expiry | Atomic expiry claim consumes the action and its session siblings in one transaction; sends `reject` once, removes stale keyboards best-effort, notifies the chat, and never retries automatically. |
+| Permission reject / sibling clearing | Sends `reject` once; locally invalidates all other unconsumed permission actions for the session and removes their keyboards best-effort; later sibling callbacks are unavailable. |
+| `permission.replied` event | Invalidates matching local pending permission actions (all session permissions for `reject`) and removes stale keyboards without sending another decision. |
 | `/cancel` (`/stop`) | Requests OpenCode interrupt (`resume=false`), clears queued prompts on success, and marks the run `aborted` only after the interrupted event or reconciliation confirms it. |
 | Crash after inbox write | Update is processed after restart if not yet dispatched; otherwise left for user decision. |
 | Crash or timeout during prompt dispatch | Run is not retried automatically; user is asked. |

@@ -1,16 +1,21 @@
 # Roadmap
 
-> **Current stage:** **Phase 2.4 complete (2026-12-29) — safe Markdown→HTML output formatting,
-> UTF-16-aware splitting with code-fence preservation, and document delivery for long answers,
-> mock-tested**; next is **Phase 3.1 — permission confirmations and stale keyboard cleanup**.
-> Phase 2.3a/b/c are complete: the daemon loads the OpenCode password, creates sessions in the
-> deterministic trusted project, sends prompts once, offers Queue / Interrupt-and-send buttons for
-> busy sessions, commits callbacks through one-time TTL pending actions, dispatches locally queued
-> prompts after terminal runs, supports `/cancel` (`/stop`), reconciles active runs on SSE
-> connect/reconnect via the OpenCode read methods, and delivers final answers or failure notices
-> without automatic prompt replay. Phase 2.4 adds formatted HTML final answers with plain fallback,
-> a UTF-16-aware splitter that closes/reopens code fences across chunks, and `sendDocument` delivery
-> with chunked fallback for answers over 12,000 UTF-16 units.
+> **Current stage:** **Phase 3.1 complete (2026-12-29) — OpenCode permission confirmations with
+> full content/document fallback, one-time TTL buttons, Always-rule preview, session-wide reject
+> sibling clearing, expiry auto-deny, stale keyboard cleanup, and SQLite schema v4 (mock-tested)**;
+> next is **Phase 3.2–3.4 — forms/questions and work context** (`/projects`, `/project`,
+> `/sessions`, `/resume`, `/models`, `/model`, richer `/status`). Phase 2 is complete: Phase
+> 2.1–2.4 cover the Telegram polling runtime, SQLite inbox/queue, OpenCode HTTP/SSE adapter,
+> `/new`, plain-text prompts, `/status`, `/cancel` (`/stop`), busy-session Queue /
+> Interrupt-and-send buttons, one-time TTL pending actions, local queued prompts, reconciliation,
+> and formatted HTML final answers with code-fence-preserving splitting and `sendDocument` delivery.
+> Phase 3.1 adds permission confirmations: `permission.asked`/`permission.replied` handling,
+> full command/resources with HTML escaping, long-content document delivery before buttons,
+> Once / Always / Deny buttons, exact `save[]` Always preview, reject clearing session siblings,
+> expiry auto-reject once, and `editMessageReplyMarkup` stale-keyboard cleanup. **Live redeploy and
+> production readiness remain pending** (the target host still runs an earlier build); Issue #33
+> (image attachments) remains in the backlog until prioritized.
+>
 > **Phase 1 is complete (2026-12-29):** Gate G1 isolation is closed and the Phase 1.3 live bot run
 > passed with a real test bot token and a mock OpenCode provider (`/start`, `/new`, `/status`,
 > plain-text prompt → mock reply). Production caveat: replace the mock provider in
@@ -55,8 +60,8 @@
 | Bootstrap | S | Public repository, governance, CI baseline, security hygiene, agent workspace. | Done |
 | 0. Research and decisions | S | Planning decisions D1–D4 accepted as ADRs; OpenCode 2.7.0 API fixtures captured. | Done — Gate G0 closed |
 | 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | Done — Gate G1 closed; Phase 1.3 live bot run passed (mock OpenCode provider); replace mock provider before production |
-| 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | In progress — Phase 2.1–2.4 done (dialogue, busy controls/queue/`/cancel`, formatted output/documents; mock-tested); permission confirmations/agent control next |
-| 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | Planned |
+| 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | Done — Phase 2.1–2.4 complete (dialogue, busy controls/queue/`/cancel`, formatted output/documents; mock-tested) |
+| 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | In progress — Phase 3.1 permission confirmations done (one-time TTL buttons, Always preview, reject sibling clearing, expiry auto-deny, keyboard cleanup, schema v4); Phase 3.2–3.4 forms/questions and work context next |
 | 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Planned |
 | 5. External heartbeat | S | Optional Cloudflare Worker alert when the laptop goes silent. | Optional |
 | 6. Verification and release | M | Tests, attack scenarios, checklist, runbook, first release. | Planned |
@@ -254,16 +259,32 @@ silence; restarting the daemon does not duplicate a prompt.
 
 **Goal:** the agent can do real work under explicit human control.
 
-- **3.1 Permission confirmations.** Full command, directory, and context; short callback keys mapped
-  to `pending_actions`; verify `from.id` on every callback; one-time use with TTL; "Always" shows the
-  rule that will be saved; long commands are sent as a file before buttons appear.
-- **3.2 Agent questions.** Forms with option buttons or free-text answers; cancellation supported.
-- **3.3 Cancellation.** Basic `/cancel` (and `/stop` alias) via OpenCode interrupt shipped in Phase
-  2.3c. Support the native draft Stop button if the client supports `can_stop` and
-  `stopped_message_generation`.
-- **3.4 Work context.** `/projects` and `/project` accept only values from trusted config, never raw
-  paths; `/sessions` and `/resume`; `/models` and `/model`; `/status` reports backend, active run,
-  pending confirmations, project, and model. `/system` and `/tools` are out of MVP scope.
+- **3.1 Permission confirmations — done (2026-12-29, mock-tested).** `permission.asked` /
+  `permission.replied` events are handled for sessions with an active GhostLink run; duplicate
+  request IDs are ignored. The HTML message shows action, directory, all resources (full
+  `resources[0]`), metadata, and `save[]` with untrusted content escaped; requests over 3500 UTF-16
+  units are delivered as `permission-request-<short>.txt` before buttons (upload failure shows no
+  buttons and denies fail-closed). Once / Always / Deny buttons use compact callback data
+  (`po:`/`pa:`/`pd:`) mapped to kind-checked one-time TTL `pending_actions` bound to `from.id`/chat;
+  Always opens a fresh `permission_always_confirm` (`ya:`/`yn:`) showing the exact `save[]` rule
+  before `reply_permission(always)`. Deny/reject sends `reply_permission(reject)` once, invalidates
+  sibling permission actions and keyboards, and clears stale inline keyboards via
+  `editMessageReplyMarkup` best-effort. Background TTL expiry atomically claims the action and
+  session siblings, sends `reject` once, notifies the chat, and never retries; `permission.replied`
+  events and reconciliation clean local actions/keyboards without duplicate decisions. SQLite schema
+  v4 adds message IDs and permission context to `pending_actions` with stepwise migration and
+  redacted `Debug`. Loopback mock tests cover schema v4, callback data, `editMessageReplyMarkup`,
+  Once/Always/Deny flows, sibling clearing, short-TTL expiry, `permission.replied`, reconcile,
+  long-content documents, and failed uploads; workspace total 319 tests plus 1 doctest.
+- **3.2 Agent questions — next.** Forms with option buttons or free-text answers; cancellation
+  supported.
+- **3.3 Cancellation — partially done.** Basic `/cancel` (and `/stop` alias) via OpenCode interrupt
+  shipped in Phase 2.3c. Native draft Stop button support if the client supports `can_stop` and
+  `stopped_message_generation` remains pending.
+- **3.4 Work context — next.** `/projects` and `/project` accept only values from trusted config,
+  never raw paths; `/sessions` and `/resume`; `/models` and `/model`; `/status` reports backend,
+  active run, pending confirmations, project, and model. `/system` and `/tools` are out of MVP
+  scope.
 
 **Gate G3:** a task such as "fix the failing test and run it" completes from the phone end-to-end,
 including one denied permission and one cancelled run.

@@ -12,28 +12,34 @@
 //! `.await`, so the Telegram polling loop and the OpenCode event loop can run
 //! concurrently on the same runtime without blocking each other.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ghost_link_core::{AcceptedCallback, AcceptedUpdate, CallbackAction, Command, RunStatus};
+use ghost_link_core::{
+    AcceptedCallback, AcceptedUpdate, CallbackAction, Command, PermissionDecisionChoice, RunStatus,
+};
 use ghost_link_opencode::{
-    CreateSessionRequest, Delivery, OpencodeClient, PromptRequest, ServerEvent, SessionLocation,
-    SessionMessage, assistant_text,
+    CreateSessionRequest, Delivery, OpencodeClient, PermissionDecision, PermissionRequest,
+    PromptRequest, ServerEvent, SessionLocation, SessionMessage, assistant_text,
+    decode_permission_asked, decode_permission_replied,
 };
 use ghost_link_store::{
-    NewPendingAction, NewQueuedPrompt, PENDING_ACTION_KIND_BUSY_CHOICE, PendingAction,
-    QueuedPrompt, RunRecord, Store, StoreError, TakePendingAction,
+    NewPendingAction, NewQueuedPrompt, PENDING_ACTION_KIND_BUSY_CHOICE,
+    PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM, PENDING_ACTION_KIND_PERMISSION_CHOICE,
+    PendingAction, PendingPermission, QueuedPrompt, RunRecord, Store, StoreError,
+    TakePendingAction,
 };
 use ghost_link_tg::{InlineButton, TelegramClient, TelegramError};
 use serde_json::Value;
 use thiserror::Error;
+use tokio::task::AbortHandle;
 use uuid::Uuid;
 
 use crate::format::{
-    DOCUMENT_THRESHOLD_UTF16_UNITS, TELEGRAM_SAFE_MESSAGE_UTF16_UNITS, markdown_to_telegram_html,
-    split_for_telegram, utf16_len,
+    DOCUMENT_THRESHOLD_UTF16_UNITS, TELEGRAM_SAFE_MESSAGE_UTF16_UNITS, escape_html_text,
+    markdown_to_telegram_html, split_for_telegram, utf16_len,
 };
 
 /// Maximum number of characters Telegram accepts in one text message.
@@ -51,8 +57,65 @@ pub const RESPONSE_DOCUMENT_FILENAME: &str = "ghostlink-response.md";
 /// Caption attached to a long assistant answer delivered as a document.
 pub const RESPONSE_DOCUMENT_CAPTION: &str =
     "Response is too long for a message; attached as a file.";
-/// Telegram parse mode used for formatted assistant answer chunks.
+/// Telegram parse mode used for formatted assistant answer chunks and permission UI.
 pub const FORMATTED_PARSE_MODE: &str = "HTML";
+/// Safe HTML message budget in UTF-16 code units for permission descriptions.
+pub const PERMISSION_SAFE_MESSAGE_UTF16_UNITS: usize = 3500;
+/// Label of the Once permission button.
+pub const PERMISSION_ONCE_BUTTON_TEXT: &str = "Once";
+/// Label of the Always permission button.
+pub const PERMISSION_ALWAYS_BUTTON_TEXT: &str = "Always";
+/// Label of the Deny permission button.
+pub const PERMISSION_DENY_BUTTON_TEXT: &str = "Deny";
+/// Label of the Confirm always button on the Always-rule preview.
+pub const PERMISSION_CONFIRM_ALWAYS_BUTTON_TEXT: &str = "Confirm always";
+/// Label of the Deny button on the Always-rule preview.
+pub const PERMISSION_CONFIRM_DENY_BUTTON_TEXT: &str = "Deny";
+/// Filename prefix for long permission request documents.
+pub const PERMISSION_REQUEST_DOCUMENT_PREFIX: &str = "permission-request-";
+/// Filename prefix for long Always-rule documents.
+pub const PERMISSION_RULE_DOCUMENT_PREFIX: &str = "permission-rule-";
+/// Caption for a long permission request document.
+pub const PERMISSION_REQUEST_DOCUMENT_CAPTION: &str =
+    "The full permission request is attached. Choose Once, Always, or Deny below.";
+/// Caption for a long Always-rule document.
+pub const PERMISSION_RULE_DOCUMENT_CAPTION: &str =
+    "The full Always rule is attached. Confirm or deny below.";
+/// Short button-message text after a long permission request document.
+pub const PERMISSION_REQUEST_DOCUMENT_PROMPT: &str =
+    "The full permission request is attached above. Choose an action:";
+/// Short button-message text after a long Always-rule document.
+pub const PERMISSION_RULE_DOCUMENT_PROMPT: &str =
+    "The full Always rule is attached above. Confirm or deny:";
+/// Callback answer when a permission request is allowed once.
+pub const CALLBACK_PERMISSION_ONCE_ALLOWED_REPLY: &str = "Allowed once.";
+/// Callback answer when the Always-rule preview is opened.
+pub const CALLBACK_PERMISSION_ALWAYS_CONFIRM_REPLY: &str =
+    "Confirm whether to save this Always rule.";
+/// Callback answer when the Always rule is saved.
+pub const CALLBACK_PERMISSION_ALWAYS_ALLOWED_REPLY: &str = "Always rule allowed and saved.";
+/// Callback answer when a permission request is denied.
+pub const CALLBACK_PERMISSION_DENIED_REPLY: &str = "Denied.";
+/// Callback answer when a permission decision could not be delivered to OpenCode.
+pub const CALLBACK_PERMISSION_FAILED_REPLY: &str =
+    "Could not deliver the permission decision to OpenCode.";
+/// Callback answer when a long Always rule could not be delivered and was denied.
+pub const CALLBACK_PERMISSION_DOCUMENT_FAILED_REPLY: &str =
+    "Could not show the full Always rule; the permission request was denied.";
+/// Chat notice when a permission request expires and is denied.
+pub const PERMISSION_EXPIRED_NOTICE: &str = "Permission request expired and was denied.";
+/// Chat notice when a full permission request document could not be delivered.
+pub const PERMISSION_REQUEST_DOCUMENT_FAILED_DENIED_NOTICE: &str =
+    "Could not deliver the full permission request; it was denied for safety.";
+/// Chat notice when a permission button message could not be delivered.
+pub const PERMISSION_REQUEST_DELIVERY_FAILED_DENIED_NOTICE: &str =
+    "Could not show the permission buttons; the permission request was denied for safety.";
+/// Chat notice when a full Always-rule document could not be delivered.
+pub const PERMISSION_RULE_DOCUMENT_FAILED_DENIED_NOTICE: &str =
+    "Could not deliver the full Always rule; the permission request was denied for safety.";
+/// Chat notice when an Always confirmation button message could not be delivered.
+pub const PERMISSION_RULE_DELIVERY_FAILED_DENIED_NOTICE: &str =
+    "Could not show the Always confirmation; the permission request was denied for safety.";
 
 /// Static greeting for `/start`.
 pub const START_REPLY: &str = "GhostLink is running. Use /help to see available commands.";
@@ -152,6 +215,7 @@ pub struct Dialogue {
     queue_start_lock: Mutex<()>,
     canceling_sessions: Mutex<HashSet<String>>,
     finalizing_runs: Mutex<HashSet<i64>>,
+    expiry_tasks: Mutex<HashMap<String, AbortHandle>>,
 }
 
 impl Dialogue {
@@ -177,6 +241,7 @@ impl Dialogue {
             queue_start_lock: Mutex::new(()),
             canceling_sessions: Mutex::new(HashSet::new()),
             finalizing_runs: Mutex::new(HashSet::new()),
+            expiry_tasks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -469,16 +534,18 @@ impl Dialogue {
             .callback_data(&key)
             .map_err(|_| StoreError::InvalidData("invalid generated callback key"))?;
         let pending = NewPendingAction {
-            key,
+            key: key.clone(),
             kind: PENDING_ACTION_KIND_BUSY_CHOICE.to_owned(),
             chat_id,
             from_id,
             session_id: Some(session_id.to_owned()),
             prompt_text: text.to_owned(),
+            message_id: None,
+            permission: None,
             created_at: now,
             expires_at: now.saturating_add(self.confirmation_ttl_secs),
         };
-        lock_store(&self.store).create_pending_action(&pending)?;
+        let created = lock_store(&self.store).create_pending_action(&pending)?;
 
         let buttons = vec![
             vec![InlineButton::new(QUEUE_BUTTON_TEXT, queue_data)],
@@ -489,7 +556,17 @@ impl Dialogue {
             .send_message_with_keyboard(chat_id, BUSY_SESSION_REPLY, &buttons)
             .await
         {
-            Ok(()) => {
+            Ok(message_id) => {
+                if let Err(error) =
+                    lock_store(&self.store).set_pending_action_message_id(&created.key, message_id)
+                {
+                    tracing::warn!(
+                        chat_id,
+                        session_id,
+                        error = %error,
+                        "failed to persist busy choice message id"
+                    );
+                }
                 tracing::info!(
                     chat_id,
                     session_id,
@@ -513,23 +590,37 @@ impl Dialogue {
     /// by the caller's ingress admission.
     ///
     /// The pending action is atomically consumed at most once and must match
-    /// the callback's user and chat. Unknown, already-used, wrong-user, and
-    /// expired keys never execute a prompt; they receive a generic unavailable
-    /// callback answer (best effort). Callback answer failures are logged and
-    /// never fail the polling loop.
+    /// the callback's user and chat and the action prefix's expected kind.
+    /// Unknown, already-used, wrong-user, wrong-kind, and expired keys never
+    /// execute an action; they receive a generic unavailable callback answer
+    /// (best effort). Callback answer failures are logged and never fail the
+    /// polling loop.
     pub async fn handle_callback(
-        &self,
+        self: &Arc<Self>,
         accepted: impl std::borrow::Borrow<AcceptedCallback>,
     ) -> Result<(), RuntimeError> {
         let accepted = accepted.borrow();
         let now = unix_now();
+        let Some(expected_kind) = expected_kind_for_callback(accepted.action()) else {
+            tracing::warn!(
+                chat_id = accepted.chat_id(),
+                "callback action has no pending action kind"
+            );
+            self.answer_callback_best_effort(
+                accepted.callback_query_id(),
+                CALLBACK_UNAVAILABLE_REPLY,
+            )
+            .await;
+            return Ok(());
+        };
         let taken = {
             let store = lock_store(&self.store);
-            store.take_pending_action(
+            store.take_pending_action_for_kind(
                 accepted.key(),
                 accepted.from_id(),
                 accepted.chat_id(),
                 now,
+                expected_kind,
             )?
         };
         match taken {
@@ -561,24 +652,48 @@ impl Dialogue {
     }
 
     async fn handle_taken_callback(
+        self: &Arc<Self>,
+        accepted: &AcceptedCallback,
+        action: PendingAction,
+        now: i64,
+    ) -> Result<(), RuntimeError> {
+        match action.kind.as_str() {
+            PENDING_ACTION_KIND_BUSY_CHOICE => {
+                self.handle_busy_choice_callback(accepted, action, now)
+                    .await
+            }
+            PENDING_ACTION_KIND_PERMISSION_CHOICE => {
+                self.abort_expiry_task(&action.key);
+                self.handle_permission_choice_callback(accepted, action, now)
+                    .await
+            }
+            PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM => {
+                self.abort_expiry_task(&action.key);
+                self.handle_permission_always_confirm_callback(accepted, action, now)
+                    .await
+            }
+            _ => {
+                tracing::warn!(
+                    chat_id = accepted.chat_id(),
+                    kind = %action.kind,
+                    "unsupported pending action kind consumed by callback; ignoring"
+                );
+                self.answer_callback_best_effort(
+                    accepted.callback_query_id(),
+                    CALLBACK_UNAVAILABLE_REPLY,
+                )
+                .await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn handle_busy_choice_callback(
         &self,
         accepted: &AcceptedCallback,
         action: PendingAction,
         now: i64,
     ) -> Result<(), RuntimeError> {
-        if action.kind != PENDING_ACTION_KIND_BUSY_CHOICE {
-            tracing::warn!(
-                chat_id = accepted.chat_id(),
-                kind = %action.kind,
-                "unsupported pending action kind consumed by callback; ignoring"
-            );
-            self.answer_callback_best_effort(
-                accepted.callback_query_id(),
-                CALLBACK_UNAVAILABLE_REPLY,
-            )
-            .await;
-            return Ok(());
-        }
         let Some(session_id) = action
             .session_id
             .as_deref()
@@ -596,11 +711,13 @@ impl Dialogue {
             return Ok(());
         };
         let session_id = session_id.to_owned();
+        let chat_id = action.chat_id;
+        let message_id = action.message_id;
         let prompt_id = format!("msg_{}", Uuid::new_v4().simple());
         match accepted.action() {
             CallbackAction::Queue => {
                 self.enqueue_queued_prompt(
-                    action.chat_id,
+                    chat_id,
                     &session_id,
                     action.prompt_text,
                     prompt_id,
@@ -608,11 +725,12 @@ impl Dialogue {
                     now,
                 )?;
                 tracing::info!(
-                    chat_id = action.chat_id,
+                    chat_id,
                     session_id = %session_id,
                     priority = QUEUE_PRIORITY,
                     "prompt queued from busy callback"
                 );
+                self.clear_keyboard_best_effort(chat_id, message_id).await;
                 self.answer_callback_best_effort(
                     accepted.callback_query_id(),
                     CALLBACK_QUEUED_REPLY,
@@ -626,7 +744,7 @@ impl Dialogue {
                     match self.opencode.interrupt(&session_id, false).await {
                         Ok(_) => {
                             tracing::info!(
-                                chat_id = action.chat_id,
+                                chat_id,
                                 session_id = %session_id,
                                 "OpenCode interrupt requested from busy callback"
                             );
@@ -634,7 +752,7 @@ impl Dialogue {
                         }
                         Err(error) => {
                             tracing::warn!(
-                                chat_id = action.chat_id,
+                                chat_id,
                                 session_id = %session_id,
                                 error = %error,
                                 "OpenCode interrupt failed from busy callback; prompt stays queued"
@@ -646,7 +764,7 @@ impl Dialogue {
                     CALLBACK_INTERRUPT_IDLE_REPLY
                 };
                 self.enqueue_queued_prompt(
-                    action.chat_id,
+                    chat_id,
                     &session_id,
                     action.prompt_text,
                     prompt_id,
@@ -654,16 +772,965 @@ impl Dialogue {
                     now,
                 )?;
                 tracing::info!(
-                    chat_id = action.chat_id,
+                    chat_id,
                     session_id = %session_id,
                     priority = INTERRUPT_AND_SEND_PRIORITY,
                     "interrupt-and-send prompt queued from busy callback"
                 );
+                self.clear_keyboard_best_effort(chat_id, message_id).await;
                 self.answer_callback_best_effort(accepted.callback_query_id(), reply)
                     .await;
                 self.start_next_queued_if_idle(&session_id).await
             }
+            other => {
+                tracing::warn!(
+                    chat_id = accepted.chat_id(),
+                    action = ?other,
+                    "non-busy callback action matched busy pending action; ignoring"
+                );
+                self.answer_callback_best_effort(
+                    accepted.callback_query_id(),
+                    CALLBACK_UNAVAILABLE_REPLY,
+                )
+                .await;
+                Ok(())
+            }
         }
+    }
+
+    async fn handle_permission_choice_callback(
+        self: &Arc<Self>,
+        accepted: &AcceptedCallback,
+        action: PendingAction,
+        now: i64,
+    ) -> Result<(), RuntimeError> {
+        let Some(permission) = action.permission.clone() else {
+            tracing::warn!(
+                chat_id = accepted.chat_id(),
+                "permission pending action has no permission context; ignoring"
+            );
+            self.answer_callback_best_effort(
+                accepted.callback_query_id(),
+                CALLBACK_UNAVAILABLE_REPLY,
+            )
+            .await;
+            return Ok(());
+        };
+        let Some(session_id) = action
+            .session_id
+            .as_deref()
+            .filter(|session| !session.trim().is_empty())
+            .map(str::to_owned)
+        else {
+            tracing::warn!(
+                chat_id = accepted.chat_id(),
+                "permission pending action has no session; ignoring"
+            );
+            self.answer_callback_best_effort(
+                accepted.callback_query_id(),
+                CALLBACK_UNAVAILABLE_REPLY,
+            )
+            .await;
+            return Ok(());
+        };
+        let own_message_id = action.message_id.or(accepted.message_id());
+        match accepted.action() {
+            CallbackAction::PermissionOnce => {
+                let Some(decision) = permission_decision_for_action(accepted.action()) else {
+                    self.answer_callback_best_effort(
+                        accepted.callback_query_id(),
+                        CALLBACK_UNAVAILABLE_REPLY,
+                    )
+                    .await;
+                    return Ok(());
+                };
+                let delivered = self
+                    .reply_permission_logged(
+                        &session_id,
+                        &permission.request_id,
+                        decision,
+                        "permission once callback",
+                    )
+                    .await;
+                self.clear_keyboard_best_effort(action.chat_id, own_message_id)
+                    .await;
+                let reply = if delivered {
+                    CALLBACK_PERMISSION_ONCE_ALLOWED_REPLY
+                } else {
+                    CALLBACK_PERMISSION_FAILED_REPLY
+                };
+                self.answer_callback_best_effort(accepted.callback_query_id(), reply)
+                    .await;
+                Ok(())
+            }
+            CallbackAction::PermissionDeny => {
+                let Some(decision) = permission_decision_for_action(accepted.action()) else {
+                    self.answer_callback_best_effort(
+                        accepted.callback_query_id(),
+                        CALLBACK_UNAVAILABLE_REPLY,
+                    )
+                    .await;
+                    return Ok(());
+                };
+                let delivered = self
+                    .reply_permission_logged(
+                        &session_id,
+                        &permission.request_id,
+                        decision,
+                        "permission deny callback",
+                    )
+                    .await;
+                self.clear_keyboard_best_effort(action.chat_id, own_message_id)
+                    .await;
+                let siblings = self
+                    .invalidate_session_permission_actions(&session_id, now)
+                    .await;
+                self.clear_keyboards_for_actions(&siblings).await;
+                let reply = if delivered {
+                    CALLBACK_PERMISSION_DENIED_REPLY
+                } else {
+                    CALLBACK_PERMISSION_FAILED_REPLY
+                };
+                self.answer_callback_best_effort(accepted.callback_query_id(), reply)
+                    .await;
+                Ok(())
+            }
+            CallbackAction::PermissionAlways => {
+                self.handle_permission_always_preview(
+                    accepted,
+                    action.chat_id,
+                    action.from_id,
+                    permission,
+                    session_id,
+                    own_message_id,
+                    now,
+                )
+                .await
+            }
+            other => {
+                tracing::warn!(
+                    chat_id = accepted.chat_id(),
+                    action = ?other,
+                    "non-choice callback action matched permission action; ignoring"
+                );
+                self.answer_callback_best_effort(
+                    accepted.callback_query_id(),
+                    CALLBACK_UNAVAILABLE_REPLY,
+                )
+                .await;
+                Ok(())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_permission_always_preview(
+        self: &Arc<Self>,
+        accepted: &AcceptedCallback,
+        chat_id: i64,
+        from_id: u64,
+        permission: PendingPermission,
+        session_id: String,
+        own_message_id: Option<i64>,
+        now: i64,
+    ) -> Result<(), RuntimeError> {
+        let rendered = render_permission_rule_message(&permission);
+        let long = permission_message_too_long(&rendered);
+        let confirm_key = Uuid::new_v4().simple().to_string();
+        if long {
+            let filename = format!(
+                "{PERMISSION_RULE_DOCUMENT_PREFIX}{}.txt",
+                &confirm_key[..12]
+            );
+            if let Err(error) = self
+                .telegram
+                .send_document(
+                    chat_id,
+                    &filename,
+                    rendered.plain.as_bytes(),
+                    Some(PERMISSION_RULE_DOCUMENT_CAPTION),
+                    None,
+                )
+                .await
+            {
+                tracing::warn!(
+                    chat_id,
+                    session_id = %session_id,
+                    error = %error,
+                    "failed to deliver Always rule document; denying permission"
+                );
+                self.clear_keyboard_best_effort(chat_id, own_message_id)
+                    .await;
+                self.deny_permission_and_clear_session(
+                    &session_id,
+                    &permission.request_id,
+                    chat_id,
+                    PERMISSION_RULE_DOCUMENT_FAILED_DENIED_NOTICE,
+                    now,
+                )
+                .await;
+                self.answer_callback_best_effort(
+                    accepted.callback_query_id(),
+                    CALLBACK_PERMISSION_DOCUMENT_FAILED_REPLY,
+                )
+                .await;
+                return Ok(());
+            }
+        }
+
+        let pending = NewPendingAction {
+            key: confirm_key.clone(),
+            kind: PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM.to_owned(),
+            chat_id,
+            from_id,
+            session_id: Some(session_id.clone()),
+            prompt_text: String::new(),
+            message_id: None,
+            permission: Some(permission.clone()),
+            created_at: now,
+            expires_at: now.saturating_add(self.confirmation_ttl_secs),
+        };
+        let created = { lock_store(&self.store).create_pending_action(&pending) };
+        match created {
+            Ok(_) => {}
+            Err(StoreError::PendingActionExists) => {
+                tracing::warn!(
+                    chat_id,
+                    session_id = %session_id,
+                    "Always confirmation already exists; ignoring duplicate"
+                );
+                self.clear_keyboard_best_effort(chat_id, own_message_id)
+                    .await;
+                self.answer_callback_best_effort(
+                    accepted.callback_query_id(),
+                    CALLBACK_UNAVAILABLE_REPLY,
+                )
+                .await;
+                return Ok(());
+            }
+            Err(error) => {
+                tracing::error!(
+                    chat_id,
+                    session_id = %session_id,
+                    error = %error,
+                    "failed to persist Always confirmation; denying permission"
+                );
+                self.clear_keyboard_best_effort(chat_id, own_message_id)
+                    .await;
+                self.deny_permission_and_clear_session(
+                    &session_id,
+                    &permission.request_id,
+                    chat_id,
+                    PERMISSION_RULE_DELIVERY_FAILED_DENIED_NOTICE,
+                    now,
+                )
+                .await;
+                self.answer_callback_best_effort(
+                    accepted.callback_query_id(),
+                    CALLBACK_PERMISSION_FAILED_REPLY,
+                )
+                .await;
+                return Ok(());
+            }
+        }
+        self.schedule_permission_expiry(&confirm_key, pending.expires_at);
+
+        let confirm_data =
+            permission_callback_data(CallbackAction::PermissionAlwaysConfirm, &confirm_key)?;
+        let deny_data =
+            permission_callback_data(CallbackAction::PermissionAlwaysDeny, &confirm_key)?;
+        let buttons = vec![vec![
+            InlineButton::new(PERMISSION_CONFIRM_ALWAYS_BUTTON_TEXT, confirm_data),
+            InlineButton::new(PERMISSION_CONFIRM_DENY_BUTTON_TEXT, deny_data),
+        ]];
+        let send_result = if long {
+            self.telegram
+                .send_formatted_message_with_keyboard(
+                    chat_id,
+                    PERMISSION_RULE_DOCUMENT_PROMPT,
+                    FORMATTED_PARSE_MODE,
+                    &buttons,
+                )
+                .await
+        } else {
+            self.telegram
+                .send_formatted_message_with_keyboard(
+                    chat_id,
+                    &rendered.html,
+                    FORMATTED_PARSE_MODE,
+                    &buttons,
+                )
+                .await
+        };
+        match send_result {
+            Ok(message_id) => {
+                if let Err(error) =
+                    lock_store(&self.store).set_pending_action_message_id(&confirm_key, message_id)
+                {
+                    tracing::warn!(
+                        chat_id,
+                        session_id = %session_id,
+                        error = %error,
+                        "failed to persist Always confirmation message id"
+                    );
+                }
+                self.clear_keyboard_best_effort(chat_id, own_message_id)
+                    .await;
+                self.answer_callback_best_effort(
+                    accepted.callback_query_id(),
+                    CALLBACK_PERMISSION_ALWAYS_CONFIRM_REPLY,
+                )
+                .await;
+                Ok(())
+            }
+            Err(error) => {
+                tracing::warn!(
+                    chat_id,
+                    session_id = %session_id,
+                    error = %error,
+                    "failed to send Always confirmation buttons; denying permission"
+                );
+                self.abort_expiry_task(&confirm_key);
+                self.clear_keyboard_best_effort(chat_id, own_message_id)
+                    .await;
+                self.deny_permission_and_clear_session(
+                    &session_id,
+                    &permission.request_id,
+                    chat_id,
+                    PERMISSION_RULE_DELIVERY_FAILED_DENIED_NOTICE,
+                    now,
+                )
+                .await;
+                self.answer_callback_best_effort(
+                    accepted.callback_query_id(),
+                    CALLBACK_PERMISSION_FAILED_REPLY,
+                )
+                .await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn handle_permission_always_confirm_callback(
+        &self,
+        accepted: &AcceptedCallback,
+        action: PendingAction,
+        now: i64,
+    ) -> Result<(), RuntimeError> {
+        let Some(permission) = action.permission.as_ref() else {
+            tracing::warn!(
+                chat_id = accepted.chat_id(),
+                "Always confirmation pending action has no permission context; ignoring"
+            );
+            self.answer_callback_best_effort(
+                accepted.callback_query_id(),
+                CALLBACK_UNAVAILABLE_REPLY,
+            )
+            .await;
+            return Ok(());
+        };
+        let Some(session_id) = action
+            .session_id
+            .as_deref()
+            .filter(|session| !session.trim().is_empty())
+            .map(str::to_owned)
+        else {
+            tracing::warn!(
+                chat_id = accepted.chat_id(),
+                "Always confirmation pending action has no session; ignoring"
+            );
+            self.answer_callback_best_effort(
+                accepted.callback_query_id(),
+                CALLBACK_UNAVAILABLE_REPLY,
+            )
+            .await;
+            return Ok(());
+        };
+        let own_message_id = action.message_id.or(accepted.message_id());
+        match accepted.action() {
+            CallbackAction::PermissionAlwaysConfirm => {
+                let Some(decision) = permission_decision_for_action(accepted.action()) else {
+                    self.answer_callback_best_effort(
+                        accepted.callback_query_id(),
+                        CALLBACK_UNAVAILABLE_REPLY,
+                    )
+                    .await;
+                    return Ok(());
+                };
+                let delivered = self
+                    .reply_permission_logged(
+                        &session_id,
+                        &permission.request_id,
+                        decision,
+                        "permission always confirm callback",
+                    )
+                    .await;
+                self.clear_keyboard_best_effort(action.chat_id, own_message_id)
+                    .await;
+                let reply = if delivered {
+                    CALLBACK_PERMISSION_ALWAYS_ALLOWED_REPLY
+                } else {
+                    CALLBACK_PERMISSION_FAILED_REPLY
+                };
+                self.answer_callback_best_effort(accepted.callback_query_id(), reply)
+                    .await;
+                Ok(())
+            }
+            CallbackAction::PermissionAlwaysDeny => {
+                let Some(decision) = permission_decision_for_action(accepted.action()) else {
+                    self.answer_callback_best_effort(
+                        accepted.callback_query_id(),
+                        CALLBACK_UNAVAILABLE_REPLY,
+                    )
+                    .await;
+                    return Ok(());
+                };
+                let delivered = self
+                    .reply_permission_logged(
+                        &session_id,
+                        &permission.request_id,
+                        decision,
+                        "permission always deny callback",
+                    )
+                    .await;
+                self.clear_keyboard_best_effort(action.chat_id, own_message_id)
+                    .await;
+                let siblings = self
+                    .invalidate_session_permission_actions(&session_id, now)
+                    .await;
+                self.clear_keyboards_for_actions(&siblings).await;
+                let reply = if delivered {
+                    CALLBACK_PERMISSION_DENIED_REPLY
+                } else {
+                    CALLBACK_PERMISSION_FAILED_REPLY
+                };
+                self.answer_callback_best_effort(accepted.callback_query_id(), reply)
+                    .await;
+                Ok(())
+            }
+            other => {
+                tracing::warn!(
+                    chat_id = accepted.chat_id(),
+                    action = ?other,
+                    "non-confirmation callback action matched Always confirmation; ignoring"
+                );
+                self.answer_callback_best_effort(
+                    accepted.callback_query_id(),
+                    CALLBACK_UNAVAILABLE_REPLY,
+                )
+                .await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn reply_permission_logged(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        decision: PermissionDecision,
+        context: &'static str,
+    ) -> bool {
+        match self
+            .opencode
+            .reply_permission(session_id, request_id, decision)
+            .await
+        {
+            Ok(()) => {
+                tracing::info!(
+                    session_id,
+                    decision = decision.as_str(),
+                    context,
+                    "OpenCode permission decision delivered"
+                );
+                true
+            }
+            Err(error) => {
+                tracing::warn!(
+                    session_id,
+                    decision = decision.as_str(),
+                    context,
+                    error = %error,
+                    "OpenCode permission decision failed; not retrying"
+                );
+                false
+            }
+        }
+    }
+
+    async fn invalidate_session_permission_actions(
+        &self,
+        session_id: &str,
+        now: i64,
+    ) -> Vec<PendingAction> {
+        match lock_store(&self.store).invalidate_pending_permissions_for_session(session_id, now) {
+            Ok(actions) => {
+                self.abort_expiry_tasks_for_actions(&actions);
+                actions
+            }
+            Err(error) => {
+                tracing::warn!(
+                    session_id,
+                    error = %error,
+                    "failed to invalidate pending permission actions for session"
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    async fn clear_keyboard_best_effort(&self, chat_id: i64, message_id: Option<i64>) {
+        let Some(message_id) = message_id.filter(|message_id| *message_id > 0) else {
+            return;
+        };
+        if let Err(error) = self
+            .telegram
+            .edit_message_reply_markup(chat_id, message_id)
+            .await
+        {
+            tracing::warn!(
+                chat_id,
+                message_id,
+                error = %error,
+                "failed to remove Telegram inline keyboard; continuing"
+            );
+        }
+    }
+
+    async fn clear_keyboards_for_actions(&self, actions: &[PendingAction]) {
+        for action in actions {
+            self.clear_keyboard_best_effort(action.chat_id, action.message_id)
+                .await;
+        }
+    }
+
+    async fn send_notice_best_effort(&self, chat_id: i64, text: &str) {
+        if let Err(error) = self.send_text(chat_id, text).await {
+            tracing::warn!(
+                chat_id,
+                error = %error,
+                "failed to send Telegram notice"
+            );
+        }
+    }
+
+    async fn deny_permission_and_clear_session(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        chat_id: i64,
+        notice: &str,
+        now: i64,
+    ) {
+        let delivered = self
+            .reply_permission_logged(
+                session_id,
+                request_id,
+                PermissionDecision::Reject,
+                "fail-closed permission deny",
+            )
+            .await;
+        let siblings = self
+            .invalidate_session_permission_actions(session_id, now)
+            .await;
+        self.clear_keyboards_for_actions(&siblings).await;
+        if !delivered {
+            tracing::warn!(
+                chat_id,
+                session_id,
+                "fail-closed permission deny could not be delivered to OpenCode"
+            );
+        }
+        self.send_notice_best_effort(chat_id, notice).await;
+    }
+
+    async fn clear_session_permission_actions(&self, session_id: &str) {
+        let actions = self
+            .invalidate_session_permission_actions(session_id, unix_now())
+            .await;
+        self.clear_keyboards_for_actions(&actions).await;
+    }
+
+    async fn handle_expired_permission_action(
+        &self,
+        action: PendingAction,
+        preclaimed_siblings: Vec<PendingAction>,
+    ) {
+        self.abort_expiry_tasks_for_actions(&preclaimed_siblings);
+        let Some(permission) = action.permission.as_ref() else {
+            tracing::warn!(
+                chat_id = action.chat_id,
+                "expired permission action has no permission context; removing keyboard"
+            );
+            self.clear_keyboard_best_effort(action.chat_id, action.message_id)
+                .await;
+            self.clear_keyboards_for_actions(&preclaimed_siblings).await;
+            return;
+        };
+        let Some(session_id) = action
+            .session_id
+            .as_deref()
+            .filter(|session| !session.trim().is_empty())
+            .map(str::to_owned)
+        else {
+            tracing::warn!(
+                chat_id = action.chat_id,
+                "expired permission action has no session; removing keyboard"
+            );
+            self.clear_keyboard_best_effort(action.chat_id, action.message_id)
+                .await;
+            self.clear_keyboards_for_actions(&preclaimed_siblings).await;
+            return;
+        };
+        let delivered = self
+            .reply_permission_logged(
+                &session_id,
+                &permission.request_id,
+                PermissionDecision::Reject,
+                "permission expiry",
+            )
+            .await;
+        let extra_siblings = self
+            .invalidate_session_permission_actions(&session_id, unix_now())
+            .await;
+        self.clear_keyboard_best_effort(action.chat_id, action.message_id)
+            .await;
+        self.clear_keyboards_for_actions(&preclaimed_siblings).await;
+        self.clear_keyboards_for_actions(&extra_siblings).await;
+        self.send_notice_best_effort(action.chat_id, PERMISSION_EXPIRED_NOTICE)
+            .await;
+        tracing::info!(
+            chat_id = action.chat_id,
+            session_id = %session_id,
+            decision_delivered = delivered,
+            siblings_cleared = preclaimed_siblings.len() + extra_siblings.len(),
+            "permission action expired and was denied"
+        );
+    }
+
+    fn schedule_permission_expiry(self: &Arc<Self>, key: &str, expires_at: i64) {
+        let mut tasks = lock_expiry_tasks(&self.expiry_tasks);
+        if tasks.contains_key(key) {
+            return;
+        }
+        let dialogue = Arc::clone(self);
+        let key_owned = key.to_owned();
+        let handle = tokio::spawn(async move {
+            dialogue
+                .run_permission_expiry_task(&key_owned, expires_at)
+                .await;
+        });
+        tasks.insert(key.to_owned(), handle.abort_handle());
+    }
+
+    async fn run_permission_expiry_task(&self, key: &str, expires_at: i64) {
+        loop {
+            let now = unix_now();
+            if now >= expires_at {
+                let claimed = { lock_store(&self.store).claim_expired_permission_action(key, now) };
+                match claimed {
+                    Ok(Some(claimed)) => {
+                        tracing::debug!(
+                            chat_id = claimed.action.chat_id,
+                            "claimed expired permission action"
+                        );
+                        self.handle_expired_permission_action(claimed.action, claimed.siblings)
+                            .await;
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "failed to claim expired permission action"
+                        );
+                        break;
+                    }
+                }
+            }
+            let remaining = u64::try_from(expires_at.saturating_sub(now))
+                .unwrap_or(0)
+                .max(1);
+            tokio::time::sleep(Duration::from_secs(remaining)).await;
+        }
+        lock_expiry_tasks(&self.expiry_tasks).remove(key);
+    }
+
+    fn abort_expiry_task(&self, key: &str) {
+        if let Some(handle) = lock_expiry_tasks(&self.expiry_tasks).remove(key) {
+            handle.abort();
+        }
+    }
+
+    fn abort_expiry_tasks_for_actions(&self, actions: &[PendingAction]) {
+        for action in actions {
+            self.abort_expiry_task(&action.key);
+        }
+    }
+
+    async fn reconcile_permission_actions(self: &Arc<Self>) -> Result<(), RuntimeError> {
+        let actions = lock_store(&self.store).list_unconsumed_permission_actions()?;
+        for action in actions {
+            let now = unix_now();
+            if action.expires_at <= now {
+                let claimed =
+                    { lock_store(&self.store).claim_expired_permission_action(&action.key, now)? };
+                if let Some(claimed) = claimed {
+                    self.handle_expired_permission_action(claimed.action, claimed.siblings)
+                        .await;
+                }
+            } else {
+                self.schedule_permission_expiry(&action.key, action.expires_at);
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_permission_asked_event(
+        self: &Arc<Self>,
+        event: &ServerEvent,
+    ) -> Result<(), RuntimeError> {
+        let request = match decode_permission_asked(event) {
+            Ok(request) => request,
+            Err(error) => {
+                tracing::warn!(
+                    kind = %event.kind,
+                    error = %error,
+                    "ignored malformed permission.asked event"
+                );
+                return Ok(());
+            }
+        };
+        if request.id.trim().is_empty() || request.session_id.trim().is_empty() {
+            tracing::warn!(
+                kind = %event.kind,
+                "ignored permission.asked event with empty identifiers"
+            );
+            return Ok(());
+        }
+        let active_run = { lock_store(&self.store).active_run(&request.session_id)? };
+        let Some(run) = active_run else {
+            tracing::info!(
+                session_id = %request.session_id,
+                "permission request for session without an active run ignored"
+            );
+            return Ok(());
+        };
+        let chat_id = run.chat_id;
+        let Ok(from_id) = u64::try_from(chat_id) else {
+            tracing::warn!(
+                chat_id,
+                session_id = %request.session_id,
+                "permission request chat is not a positive private user id; ignoring"
+            );
+            return Ok(());
+        };
+        if from_id == 0 {
+            tracing::warn!(
+                chat_id,
+                session_id = %request.session_id,
+                "permission request chat is not a positive private user id; ignoring"
+            );
+            return Ok(());
+        }
+        if lock_store(&self.store).permission_request_seen(&request.id)? {
+            tracing::debug!(
+                session_id = %request.session_id,
+                "duplicate permission.asked event ignored"
+            );
+            return Ok(());
+        }
+        let directory = event
+            .location
+            .as_ref()
+            .and_then(|location| location.get("directory"))
+            .and_then(Value::as_str)
+            .filter(|directory| !directory.trim().is_empty());
+        let rendered = render_permission_request_message(&request, directory);
+        let long = permission_message_too_long(&rendered);
+        let key = Uuid::new_v4().simple().to_string();
+        let now = unix_now();
+        let expires_at = now.saturating_add(self.confirmation_ttl_secs);
+        if long {
+            let filename = format!("{PERMISSION_REQUEST_DOCUMENT_PREFIX}{}.txt", &key[..12]);
+            if let Err(error) = self
+                .telegram
+                .send_document(
+                    chat_id,
+                    &filename,
+                    rendered.plain.as_bytes(),
+                    Some(PERMISSION_REQUEST_DOCUMENT_CAPTION),
+                    None,
+                )
+                .await
+            {
+                tracing::warn!(
+                    chat_id,
+                    session_id = %request.session_id,
+                    error = %error,
+                    "failed to deliver full permission request document; denying permission"
+                );
+                self.deny_permission_and_clear_session(
+                    &request.session_id,
+                    &request.id,
+                    chat_id,
+                    PERMISSION_REQUEST_DOCUMENT_FAILED_DENIED_NOTICE,
+                    now,
+                )
+                .await;
+                return Ok(());
+            }
+        }
+        let pending = NewPendingAction {
+            key: key.clone(),
+            kind: PENDING_ACTION_KIND_PERMISSION_CHOICE.to_owned(),
+            chat_id,
+            from_id,
+            session_id: Some(request.session_id.clone()),
+            prompt_text: String::new(),
+            message_id: None,
+            permission: Some(PendingPermission {
+                request_id: request.id.clone(),
+                action: request.action.clone(),
+                resources: request.resources.clone(),
+                save: request.save.clone(),
+            }),
+            created_at: now,
+            expires_at,
+        };
+        match lock_store(&self.store).create_pending_action(&pending) {
+            Ok(_) => {}
+            Err(StoreError::PendingActionExists) => {
+                tracing::debug!(
+                    session_id = %request.session_id,
+                    "duplicate active permission request ignored"
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        }
+        self.schedule_permission_expiry(&key, expires_at);
+
+        let once_data = permission_callback_data(CallbackAction::PermissionOnce, &key)?;
+        let always_data = permission_callback_data(CallbackAction::PermissionAlways, &key)?;
+        let deny_data = permission_callback_data(CallbackAction::PermissionDeny, &key)?;
+        let buttons = vec![
+            vec![
+                InlineButton::new(PERMISSION_ONCE_BUTTON_TEXT, once_data),
+                InlineButton::new(PERMISSION_ALWAYS_BUTTON_TEXT, always_data),
+            ],
+            vec![InlineButton::new(PERMISSION_DENY_BUTTON_TEXT, deny_data)],
+        ];
+        let send_result = if long {
+            self.telegram
+                .send_formatted_message_with_keyboard(
+                    chat_id,
+                    PERMISSION_REQUEST_DOCUMENT_PROMPT,
+                    FORMATTED_PARSE_MODE,
+                    &buttons,
+                )
+                .await
+        } else {
+            self.telegram
+                .send_formatted_message_with_keyboard(
+                    chat_id,
+                    &rendered.html,
+                    FORMATTED_PARSE_MODE,
+                    &buttons,
+                )
+                .await
+        };
+        match send_result {
+            Ok(message_id) => {
+                if let Err(error) =
+                    lock_store(&self.store).set_pending_action_message_id(&key, message_id)
+                {
+                    tracing::warn!(
+                        chat_id,
+                        session_id = %request.session_id,
+                        error = %error,
+                        "failed to persist permission message id"
+                    );
+                }
+                tracing::info!(
+                    chat_id,
+                    session_id = %request.session_id,
+                    action = %request.action,
+                    document = long,
+                    "permission request buttons sent"
+                );
+                Ok(())
+            }
+            Err(error) => {
+                tracing::warn!(
+                    chat_id,
+                    session_id = %request.session_id,
+                    error = %error,
+                    "failed to send permission buttons; denying permission"
+                );
+                self.abort_expiry_task(&key);
+                self.deny_permission_and_clear_session(
+                    &request.session_id,
+                    &request.id,
+                    chat_id,
+                    PERMISSION_REQUEST_DELIVERY_FAILED_DENIED_NOTICE,
+                    now,
+                )
+                .await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn handle_permission_replied_event(
+        &self,
+        event: &ServerEvent,
+    ) -> Result<(), RuntimeError> {
+        let replied = match decode_permission_replied(event) {
+            Ok(replied) => replied,
+            Err(error) => {
+                tracing::warn!(
+                    kind = %event.kind,
+                    error = %error,
+                    "ignored malformed permission.replied event"
+                );
+                return Ok(());
+            }
+        };
+        if replied.session_id.trim().is_empty() || replied.request_id.trim().is_empty() {
+            tracing::warn!(
+                kind = %event.kind,
+                "ignored permission.replied event with empty identifiers"
+            );
+            return Ok(());
+        }
+        let now = unix_now();
+        let actions = {
+            let store = lock_store(&self.store);
+            if replied.reply == "reject" {
+                let mut actions =
+                    store.invalidate_pending_permissions_for_session(&replied.session_id, now)?;
+                let extra =
+                    store.invalidate_pending_permissions_for_request(&replied.request_id, now)?;
+                for action in extra {
+                    if !actions.iter().any(|existing| existing.key == action.key) {
+                        actions.push(action);
+                    }
+                }
+                actions
+            } else {
+                store.invalidate_pending_permissions_for_request(&replied.request_id, now)?
+            }
+        };
+        self.abort_expiry_tasks_for_actions(&actions);
+        self.clear_keyboards_for_actions(&actions).await;
+        tracing::debug!(
+            session_id = %replied.session_id,
+            reply = %replied.reply,
+            invalidated = actions.len(),
+            "permission.replied event cleaned local actions"
+        );
+        Ok(())
     }
 
     fn enqueue_queued_prompt(
@@ -866,9 +1933,24 @@ impl Dialogue {
         }
     }
 
-    /// Handles one OpenCode SSE event. Only terminal execution events affect
-    /// state; unknown or unrelated events are ignored at debug level.
-    pub async fn handle_server_event(&self, event: &ServerEvent) -> Result<(), RuntimeError> {
+    /// Handles one OpenCode SSE event.
+    ///
+    /// Permission events drive the one-time confirmation UI; terminal
+    /// execution events finalize active runs; unknown, form (Phase 3.2), and
+    /// unrelated events are ignored at debug level without logging payloads.
+    pub async fn handle_server_event(
+        self: &Arc<Self>,
+        event: &ServerEvent,
+    ) -> Result<(), RuntimeError> {
+        match event.kind.as_str() {
+            "permission.asked" => return self.handle_permission_asked_event(event).await,
+            "permission.replied" => return self.handle_permission_replied_event(event).await,
+            kind if kind.starts_with("form.") => {
+                tracing::debug!(kind, "ignored OpenCode form event (Phase 3.2)");
+                return Ok(());
+            }
+            _ => {}
+        }
         let target = match event.kind.as_str() {
             "session.execution.succeeded" => Some(RunStatus::Done),
             "session.execution.failed" => Some(RunStatus::Failed),
@@ -951,7 +2033,8 @@ impl Dialogue {
     /// reconciled run reaches a terminal state, the same queue-continuation
     /// helper as the SSE path may dispatch a locally queued follow-up prompt
     /// once, if one exists.
-    pub async fn reconcile(&self) -> Result<(), RuntimeError> {
+    pub async fn reconcile(self: &Arc<Self>) -> Result<(), RuntimeError> {
+        self.reconcile_permission_actions().await?;
         let runs: Vec<RunRecord> = lock_store(&self.store)
             .active_runs()?
             .into_iter()
@@ -1026,6 +2109,7 @@ impl Dialogue {
                             "final answer delivered"
                         );
                         if changed {
+                            self.clear_session_permission_actions(&run.session_id).await;
                             self.start_next_queued_if_idle(&run.session_id).await?;
                         }
                     }
@@ -1079,6 +2163,7 @@ impl Dialogue {
             status = target.as_str(),
             "run finalized"
         );
+        self.clear_session_permission_actions(&run.session_id).await;
         if let Err(error) = self.send_text(run.chat_id, notice).await {
             tracing::warn!(
                 run_id = run.id,
@@ -1169,6 +2254,12 @@ fn lock_session_set(set: &Mutex<HashSet<String>>) -> MutexGuard<'_, HashSet<Stri
 
 fn lock_run_set(set: &Mutex<HashSet<i64>>) -> MutexGuard<'_, HashSet<i64>> {
     set.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock_expiry_tasks(
+    tasks: &Mutex<HashMap<String, AbortHandle>>,
+) -> MutexGuard<'_, HashMap<String, AbortHandle>> {
+    tasks.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn new_queued_prompt_from_record(queued: &QueuedPrompt) -> NewQueuedPrompt {
@@ -1279,6 +2370,140 @@ pub(crate) fn classify_turn(
     }
 
     RunOutcome::Incomplete
+}
+
+struct PermissionMessage {
+    plain: String,
+    html: String,
+}
+
+fn render_permission_request_message(
+    request: &PermissionRequest,
+    directory: Option<&str>,
+) -> PermissionMessage {
+    let mut plain = String::from("Permission request\n");
+    let mut html = String::from("<b>Permission request</b>\n");
+    plain.push_str(&format!("Action: {}\n", request.action));
+    html.push_str(&format!(
+        "Action: <code>{}</code>\n",
+        escape_html_text(&request.action)
+    ));
+    if let Some(directory) = directory {
+        plain.push_str(&format!("Working directory: {directory}\n"));
+        html.push_str(&format!(
+            "Working directory: <code>{}</code>\n",
+            escape_html_text(directory)
+        ));
+    }
+    if request.resources.is_empty() {
+        plain.push_str("Resources: (none reported)\n");
+        html.push_str("Resources: (none reported)\n");
+    } else {
+        let multiple = request.resources.len() > 1;
+        for (index, resource) in request.resources.iter().enumerate() {
+            let label = if multiple {
+                format!("Resource {}:", index + 1)
+            } else if request.action == "shell" {
+                "Command:".to_owned()
+            } else {
+                "Resource:".to_owned()
+            };
+            plain.push_str(&format!("{label}\n{resource}\n"));
+            html.push_str(&format!(
+                "{label}\n<pre>{}</pre>\n",
+                escape_html_text(resource)
+            ));
+        }
+    }
+    if request.save.is_empty() {
+        plain.push_str("Always rule(s): (none reported)\n");
+        html.push_str("Always rule(s): (none reported)\n");
+    } else {
+        plain.push_str("Always rule(s):\n");
+        html.push_str("Always rule(s):\n");
+        for pattern in &request.save {
+            let rule = format!("Always allow: {} {pattern}", request.action);
+            plain.push_str(&format!("{rule}\n"));
+            html.push_str(&format!("<pre>{}</pre>\n", escape_html_text(&rule)));
+        }
+    }
+    if let Some(metadata) = &request.metadata
+        && !metadata.is_null()
+        && let Ok(rendered) = serde_json::to_string_pretty(metadata)
+    {
+        plain.push_str(&format!("Details:\n{rendered}\n"));
+        html.push_str(&format!(
+            "Details:\n<pre>{}</pre>\n",
+            escape_html_text(&rendered)
+        ));
+    }
+    PermissionMessage {
+        plain: plain.trim_end().to_owned(),
+        html: html.trim_end().to_owned(),
+    }
+}
+
+fn render_permission_rule_message(permission: &PendingPermission) -> PermissionMessage {
+    let mut plain = String::from(
+        "Confirm Always rule\nOpenCode will save the following rule(s) for the current project:\n",
+    );
+    let mut html = String::from(
+        "<b>Confirm Always rule</b>\nOpenCode will save the following rule(s) for the current project:\n",
+    );
+    if permission.save.is_empty() {
+        let line = "(OpenCode reported no saved rule pattern for this request.)";
+        plain.push_str(line);
+        html.push_str(line);
+    } else {
+        for pattern in &permission.save {
+            let rule = format!("Always allow: {} {pattern}", permission.action);
+            plain.push_str(&format!("{rule}\n"));
+            html.push_str(&format!("<pre>{}</pre>\n", escape_html_text(&rule)));
+        }
+    }
+    PermissionMessage {
+        plain: plain.trim_end().to_owned(),
+        html: html.trim_end().to_owned(),
+    }
+}
+
+fn permission_message_too_long(message: &PermissionMessage) -> bool {
+    utf16_len(&message.html) > PERMISSION_SAFE_MESSAGE_UTF16_UNITS
+        || utf16_len(&message.plain) > PERMISSION_SAFE_MESSAGE_UTF16_UNITS
+}
+
+fn permission_callback_data(action: CallbackAction, key: &str) -> Result<String, StoreError> {
+    action
+        .callback_data(key)
+        .map_err(|_| StoreError::InvalidData("invalid generated callback key"))
+}
+
+fn expected_kind_for_callback(action: CallbackAction) -> Option<&'static str> {
+    match action {
+        CallbackAction::Queue | CallbackAction::InterruptAndSend => {
+            Some(PENDING_ACTION_KIND_BUSY_CHOICE)
+        }
+        CallbackAction::PermissionOnce
+        | CallbackAction::PermissionAlways
+        | CallbackAction::PermissionDeny => Some(PENDING_ACTION_KIND_PERMISSION_CHOICE),
+        CallbackAction::PermissionAlwaysConfirm | CallbackAction::PermissionAlwaysDeny => {
+            Some(PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM)
+        }
+    }
+}
+
+fn opencode_permission_decision(choice: PermissionDecisionChoice) -> PermissionDecision {
+    match choice {
+        PermissionDecisionChoice::Once => PermissionDecision::Once,
+        PermissionDecisionChoice::Always => PermissionDecision::Always,
+        PermissionDecisionChoice::Reject => PermissionDecision::Reject,
+    }
+}
+
+fn permission_decision_for_action(action: CallbackAction) -> Option<PermissionDecision> {
+    action
+        .permission_decision()
+        .map(opencode_permission_decision)
 }
 
 /// Splits text into chunks of at most `max_chars` characters.

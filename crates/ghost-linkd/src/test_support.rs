@@ -138,6 +138,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
@@ -187,6 +188,7 @@ struct TelegramMockState {
     send_errors: VecDeque<(u16, String)>,
     document_errors: VecDeque<(u16, String)>,
     answer_callback_errors: VecDeque<(u16, String)>,
+    edit_errors: VecDeque<(u16, String)>,
 }
 
 /// Loopback Telegram Bot API mock with ephemeral port and fake token.
@@ -213,6 +215,7 @@ impl MockTelegram {
             send_errors: VecDeque::new(),
             document_errors: VecDeque::new(),
             answer_callback_errors: VecDeque::new(),
+            edit_errors: VecDeque::new(),
         }));
         let task_state = Arc::clone(&state);
         let task = tokio::spawn(async move {
@@ -267,6 +270,13 @@ impl MockTelegram {
             .push_back((status, description.to_owned()));
     }
 
+    /// Makes the next `editMessageReplyMarkup` call return a Telegram API error.
+    pub fn fail_next_edit(&self, status: u16, description: &str) {
+        lock(&self.state)
+            .edit_errors
+            .push_back((status, description.to_owned()));
+    }
+
     /// Returns all captured requests, in arrival order.
     pub fn requests(&self) -> Vec<MockRequest> {
         lock(&self.state).requests.clone()
@@ -304,6 +314,23 @@ impl MockTelegram {
             .into_iter()
             .filter(|request| request.path() == "/bottest-token/answerCallbackQuery")
             .map(|request| request.json())
+            .collect()
+    }
+
+    /// Returns the JSON bodies of all `editMessageReplyMarkup` calls.
+    pub fn edit_markup_requests(&self) -> Vec<Value> {
+        self.requests()
+            .into_iter()
+            .filter(|request| request.path() == "/bottest-token/editMessageReplyMarkup")
+            .map(|request| request.json())
+            .collect()
+    }
+
+    /// Returns the JSON bodies of all `sendMessage` calls carrying a keyboard.
+    pub fn keyboard_messages(&self) -> Vec<Value> {
+        self.sent_messages()
+            .into_iter()
+            .filter(|body| body.get("reply_markup").is_some())
             .collect()
     }
 
@@ -379,6 +406,24 @@ async fn handle_telegram(mut stream: TcpStream, state: Arc<Mutex<TelegramMockSta
                 )
             } else {
                 (200, json!({ "ok": true, "result": true }))
+            }
+        } else if request.method == "POST" && path == "/bottest-token/editMessageReplyMarkup" {
+            if let Some((status, description)) = state.edit_errors.pop_front() {
+                (
+                    status,
+                    json!({
+                        "ok": false,
+                        "error_code": status,
+                        "description": description
+                    }),
+                )
+            } else {
+                let body = request.json();
+                let message_id = body.get("message_id").and_then(Value::as_i64).unwrap_or(0);
+                (
+                    200,
+                    json!({ "ok": true, "result": { "message_id": message_id } }),
+                )
             }
         } else {
             (200, json!({ "ok": true, "result": true }))
@@ -502,6 +547,7 @@ struct OpencodeMockState {
     session_create_error: Option<u16>,
     prompt_error: Option<u16>,
     interrupt_error: Option<u16>,
+    permission_reply_error: Option<u16>,
     messages: HashMap<String, Value>,
     active: Vec<String>,
     active_error: Option<u16>,
@@ -545,6 +591,7 @@ impl MockOpencode {
             session_create_error: None,
             prompt_error: None,
             interrupt_error: None,
+            permission_reply_error: None,
             messages: HashMap::new(),
             active: Vec::new(),
             active_error: None,
@@ -620,6 +667,16 @@ impl MockOpencode {
         lock(&self.state).interrupt_error = None;
     }
 
+    /// Makes `POST /api/session/{id}/permission/{requestID}/reply` fail.
+    pub fn fail_permission_reply(&self, status: u16) {
+        lock(&self.state).permission_reply_error = Some(status);
+    }
+
+    /// Restores successful permission replies.
+    pub fn allow_permission_reply(&self) {
+        lock(&self.state).permission_reply_error = None;
+    }
+
     /// Sets the `data` array returned by `GET /api/session/{id}/message`.
     pub fn set_messages(&self, session_id: &str, messages: Value) {
         lock(&self.state)
@@ -686,6 +743,15 @@ impl MockOpencode {
     pub fn interrupt_requests(&self) -> Vec<MockRequest> {
         self.requests_matching("POST", |path| {
             path.starts_with("/api/session/") && path.ends_with("/interrupt")
+        })
+    }
+
+    /// Returns all permission reply requests.
+    pub fn permission_reply_requests(&self) -> Vec<MockRequest> {
+        self.requests_matching("POST", |path| {
+            path.starts_with("/api/session/")
+                && path.contains("/permission/")
+                && path.ends_with("/reply")
         })
     }
 
@@ -770,6 +836,32 @@ async fn handle_opencode(mut stream: TcpStream, state: Arc<Mutex<OpencodeMockSta
                             }
                         });
                         (200, "application/json", response.to_string().into_bytes())
+                    }
+                }
+                (
+                    "POST",
+                    [
+                        "api",
+                        "session",
+                        _session_id,
+                        "permission",
+                        _request_id,
+                        "reply",
+                    ],
+                ) => {
+                    if let Some(status) = state.permission_reply_error {
+                        (
+                            status,
+                            "application/json",
+                            json!({
+                                "_tag": "InternalError",
+                                "message": "permission reply failed"
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    } else {
+                        (204, "application/json", Vec::new())
                     }
                 }
                 ("POST", ["api", "session", _session_id, "interrupt"]) => {

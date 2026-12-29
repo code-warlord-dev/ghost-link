@@ -1,11 +1,13 @@
 //! SQLite persistence and migrations for GhostLink.
 //!
 //! Phase 2.1b added the durable `inbox` table (schema v1), Phase 2.3a added
-//! `chat_state` and `runs` (schema v2), and Phase 2.3c adds `pending_actions`
-//! and `queued_prompts` (schema v3), all with stepwise in-place migrations
-//! that preserve existing rows. Later phases add the outbox. The store is
-//! synchronous and opens database files with restrictive `0600` permissions on
-//! Unix; the daemon creates the parent state directory with mode `0700`.
+//! `chat_state` and `runs` (schema v2), Phase 2.3c added `pending_actions`
+//! and `queued_prompts` (schema v3), and Phase 3.1 extends `pending_actions`
+//! with Telegram message IDs and permission request context (schema v4), all
+//! with stepwise in-place migrations that preserve existing rows. Later phases
+//! add the outbox. The store is synchronous and opens database files with
+//! restrictive `0600` permissions on Unix; the daemon creates the parent state
+//! directory with mode `0700`.
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -18,10 +20,14 @@ use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Kind value for pending actions that offer Queue / Interrupt-and-send choice.
 pub const PENDING_ACTION_KIND_BUSY_CHOICE: &str = "busy_choice";
+/// Kind value for the initial permission request (Once / Always / Deny).
+pub const PENDING_ACTION_KIND_PERMISSION_CHOICE: &str = "permission_choice";
+/// Kind value for the Always-rule confirmation (Confirm always / Deny).
+pub const PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM: &str = "permission_always_confirm";
 
 /// How long SQLite waits for a competing writer before returning `SQLITE_BUSY`.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -89,6 +95,21 @@ CREATE TABLE queued_prompts (
 
 CREATE INDEX queued_prompts_next
     ON queued_prompts(session_id, priority DESC, id ASC);
+";
+
+const SCHEMA_V4: &str = r"
+ALTER TABLE pending_actions ADD COLUMN message_id INTEGER NULL;
+ALTER TABLE pending_actions ADD COLUMN permission_request_id TEXT NULL;
+ALTER TABLE pending_actions ADD COLUMN permission_action TEXT NULL;
+ALTER TABLE pending_actions ADD COLUMN permission_resources TEXT NULL;
+ALTER TABLE pending_actions ADD COLUMN permission_save TEXT NULL;
+
+CREATE INDEX pending_actions_permission_request
+    ON pending_actions(permission_request_id);
+
+CREATE UNIQUE INDEX pending_actions_one_active_permission
+    ON pending_actions(permission_request_id)
+    WHERE permission_request_id IS NOT NULL AND consumed_at IS NULL;
 ";
 
 /// Durable SQLite store for GhostLink.
@@ -291,10 +312,39 @@ impl fmt::Debug for RunRecord {
     }
 }
 
+/// Permission request context attached to permission pending actions.
+///
+/// `resources` contains the full command/resource strings and `save` the exact
+/// rule patterns that an `always` decision would save. Both are untrusted
+/// OpenCode content and are redacted in [`fmt::Debug`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct PendingPermission {
+    /// OpenCode permission request ID used for the reply endpoint.
+    pub request_id: String,
+    /// Permission action, for example `shell`, `edit`, or `external_directory`.
+    pub action: String,
+    /// Full resources requiring approval; for shell the full command is `resources[0]`.
+    pub resources: Vec<String>,
+    /// Resource patterns that `always` would save; for shell the rule is `save[0]`.
+    pub save: Vec<String>,
+}
+
+impl fmt::Debug for PendingPermission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingPermission")
+            .field("request_id", &self.request_id)
+            .field("action", &self.action)
+            .field("resources", &"[REDACTED]")
+            .field("save", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// A new pending action to persist.
 ///
-/// The manual [`fmt::Debug`] implementation redacts both the short callback
-/// key (a bearer selector until consumed/expired) and the stored prompt text.
+/// The manual [`fmt::Debug`] implementation redacts the short callback key (a
+/// bearer selector until consumed/expired), the stored prompt text, and any
+/// permission resources/save patterns.
 #[derive(Clone, PartialEq, Eq)]
 pub struct NewPendingAction {
     /// Short random key embedded in Telegram callback data.
@@ -308,7 +358,14 @@ pub struct NewPendingAction {
     /// OpenCode session the action belongs to, when applicable.
     pub session_id: Option<String>,
     /// Prompt text held locally until the user chooses an action.
+    ///
+    /// Permission pending actions leave this empty; permission data lives in
+    /// [`Self::permission`].
     pub prompt_text: String,
+    /// Telegram message ID carrying the action's inline keyboard, when sent.
+    pub message_id: Option<i64>,
+    /// Permission request context for permission pending actions.
+    pub permission: Option<PendingPermission>,
     /// Unix timestamp (seconds) when the action was created.
     pub created_at: i64,
     /// Unix timestamp (seconds) after which the action is expired.
@@ -324,6 +381,8 @@ impl fmt::Debug for NewPendingAction {
             .field("from_id", &self.from_id)
             .field("session_id", &self.session_id)
             .field("prompt_text", &"[REDACTED]")
+            .field("message_id", &self.message_id)
+            .field("permission", &self.permission)
             .field("created_at", &self.created_at)
             .field("expires_at", &self.expires_at)
             .finish()
@@ -332,7 +391,8 @@ impl fmt::Debug for NewPendingAction {
 
 /// A pending action row as stored in SQLite.
 ///
-/// The manual [`fmt::Debug`] implementation redacts `key` and `prompt_text`.
+/// The manual [`fmt::Debug`] implementation redacts `key`, `prompt_text`, and
+/// permission resources/save patterns.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PendingAction {
     /// Short random key embedded in Telegram callback data.
@@ -347,6 +407,10 @@ pub struct PendingAction {
     pub session_id: Option<String>,
     /// Prompt text held locally until the user chooses an action.
     pub prompt_text: String,
+    /// Telegram message ID carrying the action's inline keyboard, when sent.
+    pub message_id: Option<i64>,
+    /// Permission request context for permission pending actions.
+    pub permission: Option<PendingPermission>,
     /// Unix timestamp (seconds) when the action was created.
     pub created_at: i64,
     /// Unix timestamp (seconds) after which the action is expired.
@@ -364,11 +428,24 @@ impl fmt::Debug for PendingAction {
             .field("from_id", &self.from_id)
             .field("session_id", &self.session_id)
             .field("prompt_text", &"[REDACTED]")
+            .field("message_id", &self.message_id)
+            .field("permission", &self.permission)
             .field("created_at", &self.created_at)
             .field("expires_at", &self.expires_at)
             .field("consumed_at", &self.consumed_at)
             .finish()
     }
+}
+
+/// Result of atomically claiming an expired permission action together with
+/// its unconsumed permission siblings in the same session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedExpiredPermission {
+    /// The expired action claimed by key (already marked consumed).
+    pub action: PendingAction,
+    /// Other unconsumed permission actions in the same session that were
+    /// consumed in the same transaction (for stale-keyboard cleanup).
+    pub siblings: Vec<PendingAction>,
 }
 
 /// Outcome of atomically consuming a pending action.
@@ -522,6 +599,11 @@ impl Store {
             if version < 3 {
                 transaction
                     .execute_batch(SCHEMA_V3)
+                    .map_err(StoreError::Initialize)?;
+            }
+            if version < 4 {
+                transaction
+                    .execute_batch(SCHEMA_V4)
                     .map_err(StoreError::Initialize)?;
             }
             transaction
@@ -953,29 +1035,83 @@ impl Store {
 
     /// Inserts a new pending action.
     ///
-    /// Keys are unique. Prompt text and key are never included in errors or
-    /// `Debug` output.
+    /// Keys are unique. Permission pending actions require
+    /// [`NewPendingAction::permission`] and leave `prompt_text` empty;
+    /// non-permission actions require non-empty prompt text and no permission
+    /// context. At most one unconsumed permission action may exist per OpenCode
+    /// request ID. Prompt text, keys, and permission resources are never
+    /// included in errors or `Debug` output.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::InvalidInput`] for blank required fields or a
-    /// blank session ID, [`StoreError::SenderIdOutOfRange`] when `from_id`
-    /// does not fit SQLite's signed integer range,
-    /// [`StoreError::PendingActionExists`] when the key is already used, or
-    /// [`StoreError`] if the insert fails.
+    /// Returns [`StoreError::InvalidInput`] for invalid fields,
+    /// [`StoreError::SenderIdOutOfRange`] when `from_id` does not fit SQLite's
+    /// signed integer range, [`StoreError::PendingActionExists`] when the key
+    /// or active permission request is already used, or [`StoreError`] if the
+    /// insert fails.
     pub fn create_pending_action(
         &self,
         action: &NewPendingAction,
     ) -> Result<PendingAction, StoreError> {
         validate_non_blank("pending action key must not be empty", &action.key)?;
         validate_non_blank("pending action kind must not be empty", &action.kind)?;
-        validate_non_blank(
-            "pending action prompt text must not be empty",
-            &action.prompt_text,
-        )?;
         if let Some(session_id) = action.session_id.as_deref() {
             validate_session_id(session_id)?;
         }
+        if let Some(message_id) = action.message_id
+            && message_id <= 0
+        {
+            return Err(StoreError::InvalidInput(
+                "pending action message ID must be positive",
+            ));
+        }
+        if is_permission_action_kind(&action.kind) {
+            let Some(permission) = action.permission.as_ref() else {
+                return Err(StoreError::InvalidInput(
+                    "permission pending action requires permission context",
+                ));
+            };
+            validate_non_blank(
+                "permission request ID must not be empty",
+                &permission.request_id,
+            )?;
+            validate_non_blank("permission action must not be empty", &permission.action)?;
+        } else {
+            if action.permission.is_some() {
+                return Err(StoreError::InvalidInput(
+                    "only permission pending actions may carry permission context",
+                ));
+            }
+            validate_non_blank(
+                "pending action prompt text must not be empty",
+                &action.prompt_text,
+            )?;
+        }
+
+        let permission_request_id = action
+            .permission
+            .as_ref()
+            .map(|permission| permission.request_id.as_str());
+        let permission_action = action
+            .permission
+            .as_ref()
+            .map(|permission| permission.action.as_str());
+        let permission_resources = match action.permission.as_ref() {
+            Some(permission) => {
+                Some(serde_json::to_string(&permission.resources).map_err(|_| {
+                    StoreError::InvalidInput("invalid pending permission resources")
+                })?)
+            }
+            None => None,
+        };
+        let permission_save = match action.permission.as_ref() {
+            Some(permission) => {
+                Some(serde_json::to_string(&permission.save).map_err(|_| {
+                    StoreError::InvalidInput("invalid pending permission save rules")
+                })?)
+            }
+            None => None,
+        };
         let from_id = i64::try_from(action.from_id).map_err(|_| StoreError::SenderIdOutOfRange)?;
         let inserted = self.conn.execute(
             "INSERT INTO pending_actions (
@@ -987,8 +1123,13 @@ impl Store {
                  prompt_text,
                  created_at,
                  expires_at,
-                 consumed_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
+                 consumed_at,
+                 message_id,
+                 permission_request_id,
+                 permission_action,
+                 permission_resources,
+                 permission_save
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12, ?13)",
             params![
                 action.key,
                 action.kind,
@@ -998,6 +1139,11 @@ impl Store {
                 action.prompt_text,
                 action.created_at,
                 action.expires_at,
+                action.message_id,
+                permission_request_id,
+                permission_action,
+                permission_resources,
+                permission_save,
             ],
         );
         match inserted {
@@ -1008,6 +1154,8 @@ impl Store {
                 from_id: action.from_id,
                 session_id: action.session_id.clone(),
                 prompt_text: action.prompt_text.clone(),
+                message_id: action.message_id,
+                permission: action.permission.clone(),
                 created_at: action.created_at,
                 expires_at: action.expires_at,
                 consumed_at: None,
@@ -1020,25 +1168,14 @@ impl Store {
     /// Returns one pending action by key, if present.
     ///
     /// Intended for tests and diagnostics; user-facing callers must use
-    /// [`Self::take_pending_action`] so one-time and TTL rules are enforced.
+    /// [`Self::take_pending_action`] or [`Self::take_pending_action_for_kind`]
+    /// so one-time and TTL rules are enforced.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] if the query fails or stored data is invalid.
     pub fn get_pending_action(&self, key: &str) -> Result<Option<PendingAction>, StoreError> {
-        let raw = self
-            .conn
-            .query_row(
-                "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
-                        created_at, expires_at, consumed_at
-                 FROM pending_actions
-                 WHERE key = ?1",
-                [key],
-                RawPendingActionRow::from_row,
-            )
-            .optional()
-            .map_err(StoreError::Read)?;
-        raw.map(RawPendingActionRow::into_action).transpose()
+        load_pending_action(&self.conn, key)
     }
 
     /// Atomically consumes a pending action if it is valid for this user/chat.
@@ -1061,51 +1198,460 @@ impl Store {
         chat_id: i64,
         now: i64,
     ) -> Result<TakePendingAction, StoreError> {
+        self.take_pending_action_internal(key, from_id, chat_id, now, None)
+    }
+
+    /// Atomically consumes a pending action only when it has `expected_kind`.
+    ///
+    /// Behaves like [`Self::take_pending_action`], but a key whose stored kind
+    /// differs from `expected_kind` is treated as unauthorized/unavailable
+    /// without consuming the row. This prevents a callback with the wrong
+    /// action prefix from consuming another action kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a blank kind, or
+    /// [`StoreError`] if the transaction, read, or update fails or stored data
+    /// is invalid.
+    pub fn take_pending_action_for_kind(
+        &self,
+        key: &str,
+        from_id: u64,
+        chat_id: i64,
+        now: i64,
+        expected_kind: &str,
+    ) -> Result<TakePendingAction, StoreError> {
+        validate_non_blank("pending action kind must not be empty", expected_kind)?;
+        self.take_pending_action_internal(key, from_id, chat_id, now, Some(expected_kind))
+    }
+
+    fn take_pending_action_internal(
+        &self,
+        key: &str,
+        from_id: u64,
+        chat_id: i64,
+        now: i64,
+        expected_kind: Option<&str>,
+    ) -> Result<TakePendingAction, StoreError> {
         let transaction = self
             .conn
             .unchecked_transaction()
             .map_err(StoreError::Write)?;
-        let raw = transaction
-            .query_row(
-                "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
-                        created_at, expires_at, consumed_at
-                 FROM pending_actions
-                 WHERE key = ?1",
-                [key],
-                RawPendingActionRow::from_row,
-            )
-            .optional()
-            .map_err(StoreError::Read)?;
-        let Some(raw) = raw else {
+        let Some(mut action) = load_pending_action(&transaction, key)? else {
             return Ok(TakePendingAction::NotFoundOrUnauthorized);
         };
-        let stored_from_id = raw.from_id;
-        let mut action = raw.into_action()?;
-        if action.from_id != from_id || action.chat_id != chat_id || action.consumed_at.is_some() {
+        if action.from_id != from_id || action.chat_id != chat_id {
+            return Ok(TakePendingAction::NotFoundOrUnauthorized);
+        }
+        let stored_from_id = i64::try_from(action.from_id)
+            .map_err(|_| StoreError::InvalidData("pending action sender ID out of range"))?;
+        if let Some(expected_kind) = expected_kind
+            && action.kind != expected_kind
+        {
+            return Ok(TakePendingAction::NotFoundOrUnauthorized);
+        }
+        if action.consumed_at.is_some() {
             return Ok(TakePendingAction::NotFoundOrUnauthorized);
         }
         if action.expires_at <= now {
             return Ok(TakePendingAction::Expired);
         }
 
-        let changed = transaction
-            .execute(
-                "UPDATE pending_actions
-                 SET consumed_at = ?2
-                 WHERE key = ?1
-                   AND from_id = ?3
-                   AND chat_id = ?4
-                   AND consumed_at IS NULL
-                   AND expires_at > ?2",
-                params![key, now, stored_from_id, chat_id],
-            )
-            .map_err(StoreError::Write)?;
+        let changed = match expected_kind {
+            Some(expected_kind) => transaction
+                .execute(
+                    "UPDATE pending_actions
+                     SET consumed_at = ?2
+                     WHERE key = ?1
+                       AND kind = ?5
+                       AND from_id = ?3
+                       AND chat_id = ?4
+                       AND consumed_at IS NULL
+                       AND expires_at > ?2",
+                    params![key, now, stored_from_id, chat_id, expected_kind],
+                )
+                .map_err(StoreError::Write)?,
+            None => transaction
+                .execute(
+                    "UPDATE pending_actions
+                     SET consumed_at = ?2
+                     WHERE key = ?1
+                       AND from_id = ?3
+                       AND chat_id = ?4
+                       AND consumed_at IS NULL
+                       AND expires_at > ?2",
+                    params![key, now, stored_from_id, chat_id],
+                )
+                .map_err(StoreError::Write)?,
+        };
         if changed != 1 {
             return Ok(TakePendingAction::NotFoundOrUnauthorized);
         }
         transaction.commit().map_err(StoreError::Write)?;
         action.consumed_at = Some(now);
         Ok(TakePendingAction::Taken(Box::new(action)))
+    }
+
+    /// Atomically claims an expired permission pending action by key.
+    ///
+    /// Only unconsumed permission actions (`permission_choice` or
+    /// `permission_always_confirm`) whose TTL has elapsed (`expires_at <= now`)
+    /// are claimed; busy-choice actions are never touched. Concurrent callers
+    /// and user callbacks race on `consumed_at`: only one caller can claim or
+    /// take an action, so expiry auto-deny and button clicks cannot both send
+    /// a decision.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the transaction, read, or update fails or
+    /// stored data is invalid.
+    pub fn take_expired_permission_action(
+        &self,
+        key: &str,
+        now: i64,
+    ) -> Result<Option<PendingAction>, StoreError> {
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let Some(mut action) = load_pending_action(&transaction, key)? else {
+            return Ok(None);
+        };
+        if action.consumed_at.is_some()
+            || !is_permission_action_kind(&action.kind)
+            || action.expires_at > now
+        {
+            return Ok(None);
+        }
+        let changed = transaction
+            .execute(
+                "UPDATE pending_actions
+                 SET consumed_at = ?2
+                 WHERE key = ?1
+                   AND consumed_at IS NULL
+                   AND expires_at <= ?2
+                   AND kind IN ('permission_choice', 'permission_always_confirm')",
+                params![key, now],
+            )
+            .map_err(StoreError::Write)?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        transaction.commit().map_err(StoreError::Write)?;
+        action.consumed_at = Some(now);
+        Ok(Some(action))
+    }
+
+    /// Atomically claims an expired permission action and consumes all of its
+    /// unconsumed permission siblings in the same session.
+    ///
+    /// This is the expiry-auto-deny claim: because the expired action and its
+    /// session siblings are consumed in one transaction, concurrent expiry
+    /// tasks for sibling requests cannot both send a session-wide `reject`.
+    /// Busy-choice actions are never touched. Returns `None` when the key is
+    /// missing, consumed, not a permission action, or not yet expired.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the transaction, read, or update fails or
+    /// stored data is invalid.
+    pub fn claim_expired_permission_action(
+        &self,
+        key: &str,
+        now: i64,
+    ) -> Result<Option<ClaimedExpiredPermission>, StoreError> {
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let Some(mut action) = load_pending_action(&transaction, key)? else {
+            return Ok(None);
+        };
+        if action.consumed_at.is_some()
+            || !is_permission_action_kind(&action.kind)
+            || action.expires_at > now
+        {
+            return Ok(None);
+        }
+        let changed = transaction
+            .execute(
+                "UPDATE pending_actions
+                 SET consumed_at = ?2
+                 WHERE key = ?1
+                   AND consumed_at IS NULL
+                   AND expires_at <= ?2
+                   AND kind IN ('permission_choice', 'permission_always_confirm')",
+                params![key, now],
+            )
+            .map_err(StoreError::Write)?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        action.consumed_at = Some(now);
+        let mut siblings = match action.session_id.as_deref() {
+            Some(session_id) => {
+                let mut statement = transaction
+                    .prepare(
+                        "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
+                                created_at, expires_at, consumed_at, message_id,
+                                permission_request_id, permission_action,
+                                permission_resources, permission_save
+                         FROM pending_actions
+                         WHERE session_id = ?1
+                           AND key <> ?2
+                           AND consumed_at IS NULL
+                           AND kind IN ('permission_choice', 'permission_always_confirm')
+                         ORDER BY created_at ASC, key ASC",
+                    )
+                    .map_err(StoreError::Read)?;
+                let mut rows = statement
+                    .query(params![session_id, key])
+                    .map_err(StoreError::Read)?;
+                let mut siblings = Vec::new();
+                while let Some(row) = rows.next().map_err(StoreError::Read)? {
+                    siblings.push(
+                        RawPendingActionRow::from_row(row)
+                            .map_err(StoreError::Read)?
+                            .into_action()?,
+                    );
+                }
+                siblings
+            }
+            None => Vec::new(),
+        };
+        for sibling in &mut siblings {
+            transaction
+                .execute(
+                    "UPDATE pending_actions
+                     SET consumed_at = ?2
+                     WHERE key = ?1 AND consumed_at IS NULL",
+                    params![sibling.key, now],
+                )
+                .map_err(StoreError::Write)?;
+            sibling.consumed_at = Some(now);
+        }
+        transaction.commit().map_err(StoreError::Write)?;
+        Ok(Some(ClaimedExpiredPermission { action, siblings }))
+    }
+
+    /// Atomically consumes all unconsumed permission actions for a session.
+    ///
+    /// Used when a session-wide `reject` clears sibling permission requests:
+    /// OpenCode `reject` cancels every other pending permission request in the
+    /// session. Busy-choice actions and queued prompts are never affected.
+    /// Returns the consumed actions so callers can abort expiry tasks and
+    /// remove stale keyboards.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a blank session ID, or
+    /// [`StoreError`] if the transaction, read, or update fails or stored data
+    /// is invalid.
+    pub fn invalidate_pending_permissions_for_session(
+        &self,
+        session_id: &str,
+        now: i64,
+    ) -> Result<Vec<PendingAction>, StoreError> {
+        validate_session_id(session_id)?;
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let mut actions = {
+            let mut statement = transaction
+                .prepare(
+                    "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
+                            created_at, expires_at, consumed_at, message_id,
+                            permission_request_id, permission_action, permission_resources,
+                            permission_save
+                     FROM pending_actions
+                     WHERE session_id = ?1
+                       AND consumed_at IS NULL
+                       AND kind IN ('permission_choice', 'permission_always_confirm')
+                     ORDER BY created_at ASC, key ASC",
+                )
+                .map_err(StoreError::Read)?;
+            let mut rows = statement.query([session_id]).map_err(StoreError::Read)?;
+            let mut actions = Vec::new();
+            while let Some(row) = rows.next().map_err(StoreError::Read)? {
+                actions.push(
+                    RawPendingActionRow::from_row(row)
+                        .map_err(StoreError::Read)?
+                        .into_action()?,
+                );
+            }
+            actions
+        };
+        if actions.is_empty() {
+            transaction.commit().map_err(StoreError::Write)?;
+            return Ok(actions);
+        }
+        for action in &mut actions {
+            transaction
+                .execute(
+                    "UPDATE pending_actions
+                     SET consumed_at = ?2
+                     WHERE key = ?1 AND consumed_at IS NULL",
+                    params![action.key, now],
+                )
+                .map_err(StoreError::Write)?;
+            action.consumed_at = Some(now);
+        }
+        transaction.commit().map_err(StoreError::Write)?;
+        Ok(actions)
+    }
+
+    /// Atomically consumes unconsumed permission actions for one OpenCode
+    /// request ID (for example after a `permission.replied` event).
+    ///
+    /// Busy-choice actions and queued prompts are never affected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a blank request ID, or
+    /// [`StoreError`] if the transaction, read, or update fails or stored data
+    /// is invalid.
+    pub fn invalidate_pending_permissions_for_request(
+        &self,
+        request_id: &str,
+        now: i64,
+    ) -> Result<Vec<PendingAction>, StoreError> {
+        validate_non_blank("permission request ID must not be empty", request_id)?;
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let mut actions = {
+            let mut statement = transaction
+                .prepare(
+                    "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
+                            created_at, expires_at, consumed_at, message_id,
+                            permission_request_id, permission_action, permission_resources,
+                            permission_save
+                     FROM pending_actions
+                     WHERE permission_request_id = ?1
+                       AND consumed_at IS NULL
+                       AND kind IN ('permission_choice', 'permission_always_confirm')
+                     ORDER BY created_at ASC, key ASC",
+                )
+                .map_err(StoreError::Read)?;
+            let mut rows = statement.query([request_id]).map_err(StoreError::Read)?;
+            let mut actions = Vec::new();
+            while let Some(row) = rows.next().map_err(StoreError::Read)? {
+                actions.push(
+                    RawPendingActionRow::from_row(row)
+                        .map_err(StoreError::Read)?
+                        .into_action()?,
+                );
+            }
+            actions
+        };
+        if actions.is_empty() {
+            transaction.commit().map_err(StoreError::Write)?;
+            return Ok(actions);
+        }
+        for action in &mut actions {
+            transaction
+                .execute(
+                    "UPDATE pending_actions
+                     SET consumed_at = ?2
+                     WHERE key = ?1 AND consumed_at IS NULL",
+                    params![action.key, now],
+                )
+                .map_err(StoreError::Write)?;
+            action.consumed_at = Some(now);
+        }
+        transaction.commit().map_err(StoreError::Write)?;
+        Ok(actions)
+    }
+
+    /// Returns whether any pending action was ever created for a permission
+    /// request ID.
+    ///
+    /// Consumed rows are retained, so this also detects redelivered
+    /// `permission.asked` events for requests that were already answered or
+    /// expired.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a blank request ID, or
+    /// [`StoreError`] if the query fails.
+    pub fn permission_request_seen(&self, request_id: &str) -> Result<bool, StoreError> {
+        validate_non_blank("permission request ID must not be empty", request_id)?;
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM pending_actions
+                 WHERE permission_request_id = ?1
+                 LIMIT 1",
+                [request_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::Read)?;
+        Ok(found.is_some())
+    }
+
+    /// Stores the Telegram message ID carrying a pending action's keyboard.
+    ///
+    /// Returns `true` when the row exists and was updated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a non-positive message ID, or
+    /// [`StoreError`] if the update fails.
+    pub fn set_pending_action_message_id(
+        &self,
+        key: &str,
+        message_id: i64,
+    ) -> Result<bool, StoreError> {
+        if message_id <= 0 {
+            return Err(StoreError::InvalidInput(
+                "pending action message ID must be positive",
+            ));
+        }
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE pending_actions SET message_id = ?2 WHERE key = ?1",
+                params![key, message_id],
+            )
+            .map_err(StoreError::Write)?;
+        Ok(changed == 1)
+    }
+
+    /// Lists all unconsumed permission pending actions ordered by creation.
+    ///
+    /// Used during reconciliation to resume expiry timers after a restart and
+    /// auto-deny already expired actions. Busy-choice actions are excluded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the query fails or stored data is invalid.
+    pub fn list_unconsumed_permission_actions(&self) -> Result<Vec<PendingAction>, StoreError> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
+                        created_at, expires_at, consumed_at, message_id,
+                        permission_request_id, permission_action, permission_resources,
+                        permission_save
+                 FROM pending_actions
+                 WHERE consumed_at IS NULL
+                   AND kind IN ('permission_choice', 'permission_always_confirm')
+                 ORDER BY created_at ASC, key ASC",
+            )
+            .map_err(StoreError::Read)?;
+        let mut rows = statement.query([]).map_err(StoreError::Read)?;
+        let mut actions = Vec::new();
+        while let Some(row) = rows.next().map_err(StoreError::Read)? {
+            actions.push(
+                RawPendingActionRow::from_row(row)
+                    .map_err(StoreError::Read)?
+                    .into_action()?,
+            );
+        }
+        Ok(actions)
     }
 
     /// Inserts a prompt into the local per-session queue.
@@ -1360,6 +1906,36 @@ impl RawRunRow {
     }
 }
 
+/// Returns true when `kind` is a permission pending-action kind.
+pub fn is_permission_action_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        PENDING_ACTION_KIND_PERMISSION_CHOICE | PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM
+    )
+}
+
+const SELECT_PENDING_ACTION_BY_KEY: &str =
+    "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
+        created_at, expires_at, consumed_at, message_id,
+        permission_request_id, permission_action, permission_resources, permission_save
+ FROM pending_actions
+ WHERE key = ?1";
+
+fn load_pending_action(
+    conn: &rusqlite::Connection,
+    key: &str,
+) -> Result<Option<PendingAction>, StoreError> {
+    let raw = conn
+        .query_row(
+            SELECT_PENDING_ACTION_BY_KEY,
+            [key],
+            RawPendingActionRow::from_row,
+        )
+        .optional()
+        .map_err(StoreError::Read)?;
+    raw.map(RawPendingActionRow::into_action).transpose()
+}
+
 struct RawPendingActionRow {
     key: String,
     kind: String,
@@ -1370,6 +1946,11 @@ struct RawPendingActionRow {
     created_at: i64,
     expires_at: i64,
     consumed_at: Option<i64>,
+    message_id: Option<i64>,
+    permission_request_id: Option<String>,
+    permission_action: Option<String>,
+    permission_resources: Option<String>,
+    permission_save: Option<String>,
 }
 
 impl RawPendingActionRow {
@@ -1384,12 +1965,48 @@ impl RawPendingActionRow {
             created_at: row.get(6)?,
             expires_at: row.get(7)?,
             consumed_at: row.get(8)?,
+            message_id: row.get(9)?,
+            permission_request_id: row.get(10)?,
+            permission_action: row.get(11)?,
+            permission_resources: row.get(12)?,
+            permission_save: row.get(13)?,
         })
     }
 
     fn into_action(self) -> Result<PendingAction, StoreError> {
         let from_id = u64::try_from(self.from_id)
             .map_err(|_| StoreError::InvalidData("negative pending action sender ID"))?;
+        let permission = match (
+            self.permission_request_id,
+            self.permission_action,
+            self.permission_resources,
+            self.permission_save,
+        ) {
+            (None, None, None, None) => None,
+            (Some(request_id), Some(action), Some(resources), Some(save)) => {
+                let resources: Vec<String> = serde_json::from_str(&resources)
+                    .map_err(|_| StoreError::InvalidData("invalid pending permission resources"))?;
+                let save: Vec<String> = serde_json::from_str(&save).map_err(|_| {
+                    StoreError::InvalidData("invalid pending permission save rules")
+                })?;
+                Some(PendingPermission {
+                    request_id,
+                    action,
+                    resources,
+                    save,
+                })
+            }
+            _ => {
+                return Err(StoreError::InvalidData(
+                    "incomplete pending permission context",
+                ));
+            }
+        };
+        if is_permission_action_kind(&self.kind) != permission.is_some() {
+            return Err(StoreError::InvalidData(
+                "pending permission context does not match action kind",
+            ));
+        }
         Ok(PendingAction {
             key: self.key,
             kind: self.kind,
@@ -1397,6 +2014,8 @@ impl RawPendingActionRow {
             from_id,
             session_id: self.session_id,
             prompt_text: self.prompt_text,
+            message_id: self.message_id,
+            permission,
             created_at: self.created_at,
             expires_at: self.expires_at,
             consumed_at: self.consumed_at,

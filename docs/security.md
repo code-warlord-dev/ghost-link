@@ -60,7 +60,7 @@ Telegram servers ──Bot API over HTTPS──▶ ghost-linkd  [service OS user
 | **I4** | **No `--auto` for OpenCode.** Edits and shell commands use `ask`; dangerous operations are denied by rules; confirmation happens in Telegram. | Effective OpenCode rules tested with real permission events. |
 | **I5** | **One active run per session.** New text during a run offers Queue or Interrupt and send. | State-machine tests and backend call assertions. |
 | **I6** | **A prompt is never replayed automatically after a failure.** Uncertain dispatch (`dispatching`) is resolved by asking the user. | Crash/timeout recovery test; no second prompt call without confirmation. |
-| **I7** | **Confirmation buttons are one-time, bound to `from.id`, and expire by TTL.** A user cannot confirm what was not shown in full. | Callback tests: wrong user, double click, expired key, truncated command. |
+| **I7** | **Confirmation buttons are one-time, bound to `from.id`, and expire by TTL.** A user cannot confirm what was not shown in full. | Callback tests: wrong user, double click, expired key, full command/Always rule, document delivery before buttons. |
 | **I8** | **Projects come only from trusted configuration.** User-supplied paths are never accepted. | Command tests with `/project ../../etc` and unknown names. |
 | **I9** | **Inbox is written before acknowledgement, and duplicate `update_id` values are ignored.** When webhooks are used (alternative branch), HTTP 200 is returned only after the inbox write. | Persistence-order and duplicate-update tests. |
 | **I10** | **Secrets are delivered by environment or systemd `LoadCredential=` and never stored in the repository or logs.** | `gitleaks`, secret scanning, log review, `docs/secrets.md` checklist. |
@@ -69,9 +69,14 @@ Telegram servers ──Bot API over HTTPS──▶ ghost-linkd  [service OS user
 
 Additional limits:
 
-- `callback_data` is limited to 64 bytes; it carries a short random key, never a command or path.
+- `callback_data` is limited to 64 bytes; it carries a short random key and action prefix, never a
+  command or path.
 - The "Always" option first shows the exact rule that will be saved.
-- A command longer than one Telegram message is delivered as a file before any approval buttons.
+- A command longer than one Telegram message is delivered as a file before any approval buttons;
+  if the full content cannot be delivered, approval buttons are not shown and the request is denied.
+- Permission actions are one-time, bound to `from.id`/chat, and expire by TTL with an automatic
+  single `reject`; a reject clears sibling permission buttons in the session and stale inline
+  keyboards are removed best-effort with `editMessageReplyMarkup`.
 - Responses may duplicate after an ambiguous `sendMessage` timeout; actions and approvals must not.
 - Outbox retries respect Telegram `retry_after` on HTTP 429 and use backoff.
 
@@ -80,7 +85,7 @@ Additional limits:
 | Threat | Primary controls | Residual risk / notes |
 | --- | --- | --- |
 | A stranger finds the bot and sends `/start` or a prompt | I1, I2; silence and a content-free log entry | Telegram username discovery is out of scope; the bot must not advertise itself in groups. |
-| Forged, replayed, or double-clicked callback | I7; validate `from.id`; random key; single-use row update; TTL | Old messages with inline keyboards remain visible; TTL limits reuse. |
+| Forged, replayed, or double-clicked callback | I7; validate `from.id`; random key; single-use row update; TTL; kind check; keyboard removal after use | Inline keyboards are removed best-effort; if removal fails, TTL and the one-time row still reject reuse. |
 | Owner's Telegram account is taken over | Telegram cloud password (2FA), `deny` rules for destructive commands, full-command confirmation, short TTL | Account compromise is treated as owner compromise within approved limits. |
 | Prompt injection from repository or web page | OS isolation (I3); OpenCode `ask`/`deny` rules (I4); explicit Telegram confirmation; rollback via worktree/snapshot | The user may still approve a malicious command after reading it; presentation must be clear and complete. |
 | Agent tries to read bot token, `~/.ssh`, or other projects | Separate OS users, file modes, ACLs or container mounts, sanitized environment, `external_directory` deny, `*.env`/`*.env.*` read deny, `git push` deny | Requires `isolation-check` on the real host; container/host misconfiguration can break the boundary. |
@@ -152,9 +157,13 @@ and live tool calls with test-only credentials and a mock provider; see the
   argument (`cat /home/test/outside.txt`) did **not** trigger it in the spike. OS users and ACLs
   remain the real boundary.
 - `reject`: live-verified to cancel every pending permission request in the session, so the UI and
-  state must clear or reject sibling confirmation buttons. Show the full command from
-  `resources[0]`; for `always`, show the exact rule from `save[0]` before confirming. Saved rules
-  are project-scoped, listed by `GET /api/permission/saved`, and removable with `DELETE`.
+  state must clear or reject sibling confirmation buttons. Phase 3.1 implements the Telegram flow:
+  the full command from `resources[0]` is shown (or sent as a document before buttons when longer
+  than the safe message budget), the action, directory, all resources, metadata, and `save[]`
+  preview are HTML-escaped, `always` shows the exact `save[0]` rule before confirming, reject
+  clears sibling permission actions/keyboards, expiry auto-rejects once, and stale keyboards are
+  removed via `editMessageReplyMarkup`. Saved rules are project-scoped, listed by
+  `GET /api/permission/saved`, and removable with `DELETE`.
 
 Command templates are convenience, not a boundary. Do not use `--auto`. Confirm that no
 auto-approval mode or environment variable silently bypasses the rules.

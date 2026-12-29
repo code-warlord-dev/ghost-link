@@ -23,6 +23,16 @@ pub fn utf16_len(text: &str) -> usize {
     text.chars().map(char::len_utf16).sum()
 }
 
+/// Escapes untrusted text for Telegram HTML message content.
+///
+/// Ampersands, `<`, and `>` are replaced with HTML entities; the result is
+/// safe to place inside Telegram-supported tags such as `<code>` or `<pre>`.
+pub fn escape_html_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    push_escaped_text(text, &mut out);
+    out
+}
+
 /// Converts Markdown to Telegram-supported HTML with all untrusted text escaped.
 pub fn markdown_to_telegram_html(markdown: &str) -> String {
     let parser = Parser::new_ext(markdown, Options::ENABLE_FOOTNOTES);
@@ -854,6 +864,15 @@ mod tests {
                 utf16_len(chunk)
             );
         }
+    }
+
+    #[test]
+    fn escape_html_text_escapes_untrusted_content() {
+        assert_eq!(
+            escape_html_text("a & <b> > \"q\" 's'"),
+            "a &amp; &lt;b&gt; &gt; \"q\" 's'"
+        );
+        assert_eq!(escape_html_text(""), "");
     }
 
     #[test]

@@ -347,6 +347,7 @@ mod tests {
         let task = rig.start_runtime(Duration::from_millis(10), Duration::from_millis(40));
         wait_for(Duration::from_secs(2), || {
             rig.telegram.sent_texts() == vec![FINAL_ANSWER.to_owned()]
+                && rig.run_status(1) == RunStatus::Done
         })
         .await;
         assert_eq!(rig.run_status(1), RunStatus::Done);
@@ -413,6 +414,7 @@ mod tests {
 
         wait_for(Duration::from_secs(3), || {
             rig.telegram.sent_texts() == vec![FINAL_ANSWER.to_owned()]
+                && rig.run_status(1) == RunStatus::Done
         })
         .await;
 
@@ -457,6 +459,7 @@ mod tests {
         let task = rig.start_runtime(Duration::from_millis(10), Duration::from_millis(40));
         wait_for(Duration::from_secs(2), || {
             rig.telegram.sent_texts() == vec![FINAL_ANSWER.to_owned()]
+                && rig.run_status(1) == RunStatus::Done
         })
         .await;
 

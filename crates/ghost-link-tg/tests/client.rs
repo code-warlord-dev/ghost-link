@@ -1345,3 +1345,156 @@ async fn send_document_handles_api_errors_and_invalid_message_id_sanitized() {
         );
     }
 }
+
+#[tokio::test]
+async fn send_formatted_message_with_keyboard_includes_parse_mode_and_returns_message_id() {
+    let (base_url, server) = start_mock(vec![MockResponse::ok(json!({ "message_id": 52 }))]).await;
+    let client = test_client(base_url);
+    let buttons = vec![
+        vec![
+            InlineButton::new("Once", "po:0123456789abcdef0123456789abcdef"),
+            InlineButton::new("Always", "pa:0123456789abcdef0123456789abcdef"),
+        ],
+        vec![InlineButton::new(
+            "Deny",
+            "pd:0123456789abcdef0123456789abcdef",
+        )],
+    ];
+
+    let message_id = await_call(client.send_formatted_message_with_keyboard(
+        123_456_789,
+        "<b>Permission request</b>",
+        "HTML",
+        &buttons,
+    ))
+    .await
+    .expect("formatted keyboard send should succeed");
+    assert_eq!(message_id, 52);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_json_post(&requests[0], "sendMessage");
+    assert_eq!(
+        requests[0].body,
+        json!({
+            "chat_id": 123_456_789,
+            "text": "<b>Permission request</b>",
+            "parse_mode": "HTML",
+            "reply_markup": {
+                "inline_keyboard": [
+                    [
+                        { "text": "Once", "callback_data": "po:0123456789abcdef0123456789abcdef" },
+                        { "text": "Always", "callback_data": "pa:0123456789abcdef0123456789abcdef" }
+                    ],
+                    [
+                        { "text": "Deny", "callback_data": "pd:0123456789abcdef0123456789abcdef" }
+                    ]
+                ]
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn send_formatted_message_with_keyboard_rejects_bad_parse_mode_without_network() {
+    let (base_url, server) = start_mock(Vec::new()).await;
+    let client = test_client(base_url);
+    let buttons = vec![vec![InlineButton::new("Once", "po:0123456789abcdef")]];
+
+    for parse_mode in ["", "   ", "HTML\n", "H".repeat(33).as_str()] {
+        let error = await_call(
+            client.send_formatted_message_with_keyboard(123, "text", parse_mode, &buttons),
+        )
+        .await
+        .expect_err("invalid parse mode must be rejected");
+        assert!(matches!(error, TelegramError::InvalidRequest(_)));
+        assert_error_is_sanitized(&error, &[]);
+    }
+    assert!(finish_mock(server).await.is_empty());
+}
+
+#[tokio::test]
+async fn edit_message_reply_markup_posts_empty_inline_keyboard_and_accepts_true_or_message() {
+    let (base_url, server) = start_mock(vec![
+        MockResponse::ok(Value::Bool(true)),
+        MockResponse::ok(json!({ "message_id": 55, "chat": { "id": 123 } })),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    await_call(client.edit_message_reply_markup(123_456_789, 456))
+        .await
+        .expect("true result should be accepted");
+    await_call(client.edit_message_reply_markup(123_456_789, 457))
+        .await
+        .expect("edited message object should be accepted");
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 2);
+    for (index, message_id) in [456, 457].into_iter().enumerate() {
+        assert_json_post(&requests[index], "editMessageReplyMarkup");
+        assert_eq!(
+            requests[index].body,
+            json!({
+                "chat_id": 123_456_789,
+                "message_id": message_id,
+                "reply_markup": { "inline_keyboard": [] }
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn edit_message_reply_markup_validation_and_errors_are_sanitized() {
+    let (base_url, server) = start_mock(vec![
+        MockResponse::json(
+            400,
+            json!({
+                "ok": false,
+                "error_code": 400,
+                "description": "Bad Request: message to edit not found"
+            }),
+        ),
+        MockResponse::ok(Value::Bool(false)),
+        MockResponse::ok(json!({ "message_id": 0 })),
+        MockResponse::ok(Value::Null),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    for (chat_id, message_id) in [(0, 10), (-5, 10), (10, 0), (10, -1)] {
+        let error = await_call(client.edit_message_reply_markup(chat_id, message_id))
+            .await
+            .expect_err("invalid IDs must be rejected");
+        assert!(matches!(error, TelegramError::InvalidRequest(_)));
+        assert_error_is_sanitized(&error, &[]);
+    }
+
+    let api_error = await_call(client.edit_message_reply_markup(123, 456))
+        .await
+        .expect_err("API error must be preserved");
+    assert_error_is_sanitized(&api_error, &[]);
+    match api_error {
+        TelegramError::Api {
+            error_code,
+            description,
+            ..
+        } => {
+            assert_eq!(error_code, 400);
+            assert_eq!(description, "Bad Request: message to edit not found");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    for _ in 0..3 {
+        let error = await_call(client.edit_message_reply_markup(123, 456))
+            .await
+            .expect_err("unexpected result must be invalid");
+        assert!(matches!(error, TelegramError::InvalidResponse(_)));
+        assert_error_is_sanitized(&error, &[]);
+    }
+
+    let requests = finish_mock(server).await;
+    // Four requests were expected by the mock: API error + three invalid results.
+    assert_eq!(requests.len(), 4);
+}
