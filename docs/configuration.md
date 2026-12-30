@@ -155,9 +155,12 @@ and standard systemd-provided environment variables read only by the daemon runt
   schema migration is required from v8.
 
 `opencode.service` remains `Type=simple` with `Restart=on-failure`/`RestartSec=5` and no
-`WatchdogSec` because OpenCode 2.7.0 does not implement `sd_notify`. The target host has not yet
-been redeployed with these units/Phase 4.4; it remains on the earlier `33445d4` build/schema v6
-with units disabled.
+`WatchdogSec` because OpenCode 2.7.0 does not implement `sd_notify`. The target host was updated
+to main `03df7c2` with these units and schema v8 on 2026-12-30; the startup and non-interactive
+Gate G4 technical smoke passed, the temporary stack was stopped, and the units remain disabled at
+boot. Remaining Gate G4 live checks (interactive Telegram smoke, laptop sleep/wake, and live
+`systemd-inhibit` behavior) are still pending; see the
+[Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md).
 
 ## Logging policy
 

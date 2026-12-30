@@ -65,15 +65,21 @@
 > automatic approvals/answers) — all mock-tested. Gate G1
 > isolation is closed on the target host and Phase 1
 > is complete (a real Telegram dialogue with the test bot and mock OpenCode backend was verified
-> on 2026-12-29). On the target host, `ghost-linkd` and the systemd units were updated to main
-> `33445d4`, SQLite migrated from schema v3 to v6, and a startup smoke with OpenCode 2.7.0 and the
-> mock provider passed on 2026-12-29; see the
-> [live redeploy report](docs/isolation/2026-12-29-live-redeploy-3.4.md). The temporary stack was
-> stopped after the smoke and the units remain disabled at boot. An interactive owner-driven live
-> Telegram smoke of permissions/forms/context/models/streaming/outbox is still pending; replace
-> the mock provider with a real trusted provider before production, and decide test
-> credentials/rotation and unit enablement. On a cold OpenCode with no session activity `/models`
-> can be empty until the first session triggers provider catalog warm-up. Phase 3.4 (work context
+> on 2026-12-29). On 2026-12-30 the target host was updated to main `03df7c2` (Phase 4.4):
+> `ghost-linkd` and the systemd units were installed, SQLite migrated in place from schema v6 to
+> v8 preserving existing rows, and the startup plus non-interactive Gate G4 technical smoke
+> passed with OpenCode 2.7.0 and the mock provider (`Type=notify`/watchdog startup, `kill -9`
+> restart with one outbox crash notice, OpenCode restart SSE reconnect, watchdog timeout restart
+> with notice, and graceful stop with clean marker); see the
+> [Phase 4 live redeploy report](docs/isolation/2026-12-30-live-redeploy-4.md) and the earlier
+> [Phase 3.4 redeploy report](docs/isolation/2026-12-29-live-redeploy-3.4.md). The temporary stack
+> was stopped after the smoke and the units remain disabled at boot. Gate G4 is not closed: an
+> interactive owner-driven live Telegram smoke of permissions/forms/context/models/streaming/
+> native Stop/outbox/stale/gap/reconcile, laptop sleep/wake recovery, and a live
+> `systemd-inhibit` probe under the hardened service user are still pending; replace the mock
+> provider with a real trusted provider before production, and decide test credentials/rotation
+> and unit enablement. On a cold OpenCode with no session activity `/models` can be empty until
+> the first session triggers provider catalog warm-up. Phase 3.4 (work context
 > and models) is complete, Phase 4.1 (throttled ephemeral streaming drafts with short tool lines)
 > is complete and mock-tested, Phase 4.2 (durable delivery/outbox with `retry_after`, network
 > retries, startup recovery, and payload scrubbing; schema v7) is complete and mock-tested,
@@ -86,10 +92,7 @@
 > shutdown, best-effort `systemd-inhibit` sleep lock during active runs, a numeric
 > `runtime_state.clean_shutdown` marker with one deduplicated content-free restart-after-crash
 > outbox notice, and updated `Type=notify`/`WatchdogSec=60` unit templates with hardening preserved
-> (`opencode.service` stays `Type=simple`). Gate G4 live verification (`kill -9`, OpenCode restart,
-> laptop sleep/wake) and live redeploy remain pending. The target host has not yet been redeployed
-> with Phase 3.3/4.1–4.4 and still runs the previous `33445d4` build with schema v6 (temporary stack
-> stopped, units disabled). See [the roadmap](docs/roadmap.md) for what comes next.
+> (`opencode.service` stays `Type=simple`). See [the roadmap](docs/roadmap.md) for what comes next.
 
 **GhostLink** puts a local [OpenCode](https://opencode.ai/) coding agent behind a private Telegram bot.
 The daemon runs on your laptop, talks to Telegram using **outbound-only long polling**, and exposes no
@@ -187,8 +190,9 @@ are never executed silently. The bot shows the full original message (HTML-escap
 / **Discard** buttons; confirmed commands/plain text run once through the normal current-state path,
 and failed confirmations are discarded. If polling was unavailable for more than 24 hours, the next
 successful poll sends one notice per allowlisted private chat through the durable outbox that
-Telegram may have dropped updates; stale messages that still arrive are confirmed normally. This is
-mock-tested only; the target host has not been redeployed with these Phase 3.3/4.1–4.4 changes.
+Telegram may have dropped updates; stale messages that still arrive are confirmed normally. The
+Phase 4 binary is deployed on the target host with schema v8 and passed the non-interactive Gate
+G4 technical smoke; interactive live Telegram verification of these paths remains pending.
 
 | Command | Purpose |
 | --- | --- |
@@ -213,8 +217,8 @@ mock-tested only; the target host has not been redeployed with these Phase 3.3/4
 | **0. Research & decisions** | Decisions D1–D4 accepted (ADR-0002–0005); OpenCode 2.7.0 API spike and sanitized fixtures. | Done — D1–D4 accepted; OpenCode 2.7.0 API spike and fixtures published (Gate G0 closed) |
 | **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | Done — Gate G1 closed; Phase 1.3 live bot run passed (test token + mock OpenCode provider); replace mock provider before production |
 | **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | Done — Phase 2.1–2.4 complete (dialogue, busy controls, formatted output/documents; mock-tested) |
-| **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | Implementation done (mock-tested) — Phase 3.1 permissions, Phase 3.2 forms/questions, Phase 3.3 `/cancel` + native draft Stop, and Phase 3.4 trusted project/session/model context done; target-host redeploy/live smoke pending |
-| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Implementation complete (mock-tested; schema v8) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale-message confirmation + >24h offline gap reporting, Phase 4.3.1 confirmation reconciliation, and Phase 4.4 laptop/systemd operations (watchdog/notify, graceful shutdown, sleep inhibition, crash notices); Gate G4 live verification/live redeploy pending |
+| **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | Implementation done (mock-tested) — Phase 3.1 permissions, Phase 3.2 forms/questions, Phase 3.3 `/cancel` + native draft Stop, and Phase 3.4 trusted project/session/model context done; target-host redeploy done, interactive live smoke pending |
+| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Implementation complete (mock-tested; schema v8) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale-message confirmation + >24h offline gap reporting, Phase 4.3.1 confirmation reconciliation, and Phase 4.4 laptop/systemd operations (watchdog/notify, graceful shutdown, sleep inhibition, crash notices); live redeploy and non-interactive Gate G4 technical smoke passed on 2026-12-30; remaining Gate G4 live checks pending |
 | **5. Heartbeat (optional)** | External offline alert via Cloudflare Worker, Cron, D1. | Optional |
 | **6. Verification & release** | Tests, attack scenarios, security checklist, runbook, release. | Planned |
 
@@ -253,6 +257,7 @@ deny.toml           cargo-deny policy for advisories, bans, licenses, and source
 | [Isolation](docs/isolation.md) | OS users, filesystem layout, systemd units, ACLs, target-host verification, Gate G1. |
 | [Target-host Gate G1 verification](docs/isolation/2026-12-29-target-host-verification.md) | Phase 1.2 target-host OS-user/ACL/systemd isolation evidence, Gate G1 closure, and Phase 1.3 live Telegram run. |
 | [Live Phase 3.4 redeploy](docs/isolation/2026-12-29-live-redeploy-3.4.md) | Phase 3.4 target-host binary/unit update, schema v3→v6 migration, startup smoke, model catalog warm-up, and remaining production items. |
+| [Live Phase 4 redeploy and Gate G4 technical smoke](docs/isolation/2026-12-30-live-redeploy-4.md) | Phase 4 target-host binary/unit update, schema v6→v8 migration, notify/watchdog/crash/restart/graceful-stop technical smoke, and remaining Gate G4 open items. |
 | [Secrets](docs/secrets.md) | How credentials are stored, delivered, rotated, and redacted. |
 | [Repository settings](docs/repository-settings.md) | Rulesets, required checks, merge policy, labels, security features. |
 | [ADRs](docs/adr/README.md) | Accepted decisions and the template for new records. |

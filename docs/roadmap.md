@@ -1,7 +1,10 @@
 # Roadmap
 
-> **Current stage:** **Phase 4.4 laptop/systemd operations complete (2026-12-30,
-> code/config/mock-tested); Gate G4 pending live verification and live redeploy.** Phase 3.3
+> **Current stage:** **Phase 4.4 laptop/systemd operations complete, and the live Phase 4
+> redeploy plus non-interactive Gate G4 technical smoke passed on the target host (2026-12-30,
+> main `03df7c2`, schema v8). Gate G4 is not closed:** interactive owner-driven live Telegram
+> smoke of Phase 3.3/4.1–4.4 paths, laptop sleep/wake recovery, a live `systemd-inhibit` probe
+> under the hardened service user, and production-readiness decisions remain pending. Phase 3.3
 > native draft Stop and Phase 4.3 recovery remain complete (2026-12-30, mock-tested).
 > Phase 4.4 adds systemd notify/watchdog integration, graceful SIGTERM/SIGINT shutdown, best-effort
 > sleep inhibition during active runs, a clean-shutdown crash marker with a deduplicated
@@ -22,20 +25,26 @@
 > remains complete (schema v7 durable outbox with normalized 429 `retry_after`, bounded
 > network/5xx backoff+jitter, startup recovery, HTML/document fallbacks, and final-answer dedupe;
 > interactive UI stays direct/ephemeral) and Phase 4.1 streaming drafts remain as implemented.
-> Schema remains v8 (Phase 4.3.1, native draft Stop, and Phase 4.4 add no migration). Remaining:
-> **Gate G4 live verification** (kill -9, OpenCode restart, laptop sleep/wake, watchdog/inhibitor
-> behavior on the real unit) and live redeploy of current main. The target host remains on
-> `33445d4`/schema v6 and has not been redeployed with Phase 3.3/4.1–4.4. Phase 3.4 (trusted work context and models) and its live
-> redeploy were completed on 2026-12-29: `/projects`, `/project <name>`, `/sessions`,
-> `/resume <session-id>`, `/models`, `/model <provider/model>`, selected-project `/new` and
-> auto-create sessions, richer `/status` with project/session/model and pending counts, SQLite
-> schema v6, and exact trusted-path session verification (mock-tested). The target host's
+> Schema remains v8 (Phase 4.3.1, native draft Stop, and Phase 4.4 add no migration). The Phase 4
+> live redeploy to main `03df7c2` completed on 2026-12-30: SQLite migrated in place from v6 to v8
+> preserving existing rows, and the startup plus non-interactive Gate G4 technical smoke passed
+> (`Type=notify`/watchdog startup, `kill -9` restart with one content-free outbox crash notice,
+> OpenCode restart SSE reconnect, watchdog timeout restart with notice, and graceful stop with
+> clean marker). The temporary stack was stopped after the smoke and both units remain disabled
+> at boot. Remaining: **Gate G4** interactive owner-driven live Telegram smoke of Phase
+> 3.3/4.1–4.4 paths, laptop sleep/wake recovery, a live `systemd-inhibit` probe under the
+> hardened service user, replacing the mock provider with a real trusted provider, test
+> credentials/token rotation, and unit-enablement decisions. Phase 3.4 (trusted work context and
+> models) and its live redeploy were completed on 2026-12-29: `/projects`, `/project <name>`,
+> `/sessions`, `/resume <session-id>`, `/models`, `/model <provider/model>`, selected-project
+> `/new` and auto-create sessions, richer `/status` with project/session/model and pending counts,
+> SQLite schema v6, and exact trusted-path session verification (mock-tested). The target host's
 > `ghost-linkd` binary and systemd units were updated to main `33445d4`, SQLite migrated in place
 > from v3 to v6 preserving all rows, and a startup smoke with OpenCode 2.7.0 and the loopback mock
-> provider passed; see the [live redeploy report](isolation/2026-12-29-live-redeploy-3.4.md). The
-> temporary stack was stopped after the smoke, both units remain disabled at boot, and the host
-> has not yet been redeployed with Phase 3.3/4.1/4.2/4.3a/4.3.1/4.4 (host remains `33445d4`, schema v6). Interactive
-> owner-driven live Telegram smoke (permissions/forms/context/models/streaming/outbox/stale/gap),
+> provider passed; see the [Phase 3.4 live redeploy report](isolation/2026-12-29-live-redeploy-3.4.md).
+> The Phase 4 redeploy followed on 2026-12-30 (see the
+> [Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md)). Interactive owner-driven
+> live Telegram smoke (permissions/forms/context/models/streaming/outbox/stale/gap/reconcile),
 > replacing the mock provider with a real trusted provider, and test credentials/rotation and
 > unit-enablement decisions remain open production-readiness items. Phase 3.3 is complete: basic
 > cancellation (`/cancel` / `/stop`) shipped in Phase 2.3c, and native draft Stop (`can_stop` /
@@ -62,10 +71,11 @@
 > capped, sanitized model catalog for the current trusted directory, exact enabled-model selection
 > after current-session location and active-run checks, a single `POST /api/session/{id}/model`
 > with no retries, and a model line (`provider/model[#variant]`, `none`, or `unavailable`) in
-> `/status`. The target host now has the `33445d4` binary/units and schema v6 database after the
-> live redeploy startup smoke (temporary stack stopped; units disabled); interactive live
-> verification and production-readiness decisions remain open. Issue #33 (image attachments)
-> remains in the backlog until prioritized.
+> `/status`. The target host now has the `03df7c2` binary/units and schema v8 database after the
+> 2026-12-30 live redeploy and non-interactive Gate G4 technical smoke (temporary stack stopped;
+> units disabled); remaining Gate G4 live checks, interactive live verification, and
+> production-readiness decisions remain open. Issue #33 (image attachments) remains in the
+> backlog until prioritized.
 >
 > **Phase 1 is complete (2026-12-29):** Gate G1 isolation is closed and the Phase 1.3 live bot run
 > passed with a real test bot token and a mock OpenCode provider (`/start`, `/new`, `/status`,
@@ -112,8 +122,8 @@
 | 0. Research and decisions | S | Planning decisions D1–D4 accepted as ADRs; OpenCode 2.7.0 API fixtures captured. | Done — Gate G0 closed |
 | 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | Done — Gate G1 closed; Phase 1.3 live bot run passed (mock OpenCode provider); replace mock provider before production |
 | 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | Done — Phase 2.1–2.4 complete (dialogue, busy controls/queue/`/cancel`, formatted output/documents; mock-tested) |
-| 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | Implementation done (mock-tested) — Phase 3.1 permissions, Phase 3.2 forms/questions, Phase 3.3 `/cancel` + native draft Stop, and Phase 3.4 trusted project/session/model context done; target-host redeploy/live smoke pending |
-| 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Implementation complete (mock-tested) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale confirmations + >24h gap reporting, Phase 4.3.1 open-confirmation reconciliation, and Phase 4.4 systemd watchdog/notify, graceful shutdown, sleep inhibition, and crash notices done (schema v8); Gate G4 pending live verification/live redeploy |
+| 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | Implementation done (mock-tested) — Phase 3.1 permissions, Phase 3.2 forms/questions, Phase 3.3 `/cancel` + native draft Stop, and Phase 3.4 trusted project/session/model context done; target-host redeploy done, interactive live smoke pending |
+| 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Implementation complete (mock-tested) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale confirmations + >24h gap reporting, Phase 4.3.1 open-confirmation reconciliation, and Phase 4.4 systemd watchdog/notify, graceful shutdown, sleep inhibition, and crash notices done (schema v8); live redeploy and non-interactive Gate G4 technical smoke passed on 2026-12-30; remaining Gate G4 live checks pending |
 | 5. External heartbeat | S | Optional Cloudflare Worker alert when the laptop goes silent. | Optional |
 | 6. Verification and release | M | Tests, attack scenarios, checklist, runbook, first release. | Planned |
 
@@ -584,7 +594,8 @@ including one denied permission and one cancelled run.
   the event location; a permission/form whose earlier reply failed remains pending in OpenCode
   until the run ends/interrupts/expires elsewhere but is never re-shown or resubmitted
   automatically; narrow crash windows remain around server-read→action-create/keyboard-send.
-- **4.4 Laptop operations — done (2026-12-30, code/config/mock-tested; live verification pending).**
+- **4.4 Laptop operations — done (2026-12-30; live technical smoke passed 2026-12-30, remaining
+  Gate G4 checks pending).**
   `ghost-linkd` implements a minimal dependency-free `sd_notify` client over
   `std::os::unix::net::UnixDatagram` (`NOTIFY_SOCKET` filesystem path or Linux abstract `@name`;
   unset/empty disables; invalid values log one static warning and disable; 4 KiB message cap):
@@ -623,17 +634,23 @@ including one denied permission and one cancelled run.
   hardened service identity (`systemd-inhibit` must also be on `PATH`); the inhibitor reacts within
   one poll interval; a watchdog timeout restarts only after the configured interval; a crash in the
   narrow window after the startup marker update but before `READY=1` can produce a restart notice;
-  live `kill -9`, OpenCode restart, laptop sleep/wake, and `systemd-analyze verify` on the target
-  host remain unverified until Gate G4/redeploy.
+  the 2026-12-30 live redeploy technical smoke passed `systemd-analyze verify`, `kill -9` restart
+  with outbox crash notice, OpenCode restart SSE reconnect, watchdog timeout restart with notice,
+  and graceful stop on the target host. Laptop sleep/wake and live `systemd-inhibit` behavior under
+  the hardened service user remain open Gate G4 checks.
 
-**Gate G4 (pending live verification):** implementation support is complete — Phase 3.3 native
-draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale confirmation +
->24h gap reporting, Phase 4.3.1 open-confirmation reconciliation, and Phase 4.4 laptop/systemd
-operations are implemented and mock-tested. Closing Gate G4 still requires live redeploy of current
-main (schema v8) and real verification that after `kill -9`/watchdog restart, an OpenCode restart,
-and laptop sleep/wake, GhostLink returns to a consistent state and reports the truth without manual
-cleanup (including whether `systemd-inhibit` actually holds a sleep lock under the deployed unit or
-fails honestly with a sanitized log).
+**Gate G4 (not closed — live technical smoke passed 2026-12-30):** implementation support is
+complete — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase
+4.3a stale confirmation + >24h gap reporting, Phase 4.3.1 open-confirmation reconciliation, and
+Phase 4.4 laptop/systemd operations are implemented and mock-tested. The live redeploy to current
+main (schema v8) and the non-interactive technical smoke passed on 2026-12-30 (`Type=notify`/
+watchdog startup, `kill -9` and watchdog restart with one content-free outbox notice each, OpenCode
+restart reconnect, graceful stop with clean marker); see the
+[Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md). Closing Gate G4 still
+requires the interactive owner-driven live Telegram smoke of Phase 3.3/4.1–4.4 paths, laptop
+sleep/wake recovery, and real verification that after those events GhostLink returns to a
+consistent state and reports the truth without manual cleanup (including whether `systemd-inhibit`
+actually holds a sleep lock under the deployed unit or fails honestly with a sanitized log).
 
 ## Phase 5 — External heartbeat (optional)
 

@@ -4,25 +4,28 @@ GhostLink treats the OpenCode agent as an untrusted workload. The real security 
 user, filesystem permissions/ACLs, and systemd sandboxing; OpenCode permission rules are a
 defense-in-depth layer and a usability contract, not the boundary.
 
-> **Status (2026-12-29):** target-host verification is complete and **Gate G1 isolation is closed
+> **Status (2026-12-30):** target-host verification is complete and **Gate G1 isolation is closed
 > (2026-12-29)**; evidence is in
 > [the target-host verification report](isolation/2026-12-29-target-host-verification.md). **Phase 1.3
 > live bot run passed (2026-12-29)** with a real test bot token and a mock OpenCode provider, and
 > **Phase 1 is complete.** **Phase 3.4 live redeploy completed (2026-12-29):** `ghost-linkd` binary
 > and systemd units on the target host updated to main `33445d4`, state migrated in place from
-> schema v3 to v6, and startup smoke passed with OpenCode 2.7.0 and the mock provider; the temporary
-> stack was stopped afterwards (see the [live redeploy report](isolation/2026-12-29-live-redeploy-3.4.md)).
-> Phase 4.4 laptop/systemd operations (notify/watchdog, graceful shutdown, best-effort sleep
-> inhibition, crash notices, updated unit templates) are implemented and mock-tested in the
-> repository, but the target host has **not** been redeployed with them or with Phase 3.3/4.1–4.3.1
-> (host remains `33445d4`/schema v6 with the older units disabled at boot). Gate G4 live
-> verification (`kill -9`, OpenCode restart, laptop sleep/wake) and unit `systemd-inhibit` behavior
-> remain pending. Production caveats: interactive owner-driven live Telegram smoke of permissions/
-> forms/context/models/streaming/outbox/recovery remains pending; replace the test-only mock provider
-> in `/etc/opencode/opencode.json` with a real trusted provider before real use, decide whether to
-> keep or rotate test credentials, and decide whether to enable the units (currently **disabled at
-> boot**). The production templates and the root-free bubblewrap development sandbox remain in
-> place ([bubblewrap sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md)). See
+> schema v3 to v6, and startup smoke passed with OpenCode 2.7.0 and the mock provider (see the
+> [Phase 3.4 live redeploy report](isolation/2026-12-29-live-redeploy-3.4.md)). **Phase 4 live
+> redeploy and Gate G4 technical smoke completed (2026-12-30):** binary and units updated to main
+> `03df7c2` (Phase 4.4), state migrated in place from schema v6 to v8, and the startup plus
+> non-interactive technical checks passed (`Type=notify`/watchdog, `kill -9` restart with one
+> content-free outbox notice, OpenCode restart SSE reconnect, watchdog timeout restart with notice,
+> graceful stop with clean marker); see the
+> [Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md). The temporary stack was
+> stopped afterwards and the units remain **disabled at boot**. **Gate G4 is not closed:** the
+> interactive owner-driven live Telegram smoke of the Phase 3.3/4.1–4.4 paths, laptop sleep/wake
+> recovery, and a live `systemd-inhibit` probe under the hardened service user remain pending.
+> Production caveats: replace the test-only mock provider in `/etc/opencode/opencode.json` with a
+> real trusted provider before real use, decide whether to keep or rotate test credentials, and
+> decide whether to enable the units (currently **disabled at boot**). The production templates and
+> the root-free bubblewrap development sandbox remain in place
+> ([bubblewrap sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md)). See
 > [Gate G1 status](#gate-g1-status).
 
 ## Trust boundary and OS users
@@ -97,8 +100,8 @@ Notes:
 - The root-only `telegram_bot_token` used for the Phase 1.3 live run is a test bot token and
   `/etc/opencode/opencode.json` contains a test-only mock provider configuration. Replace the mock
   provider with a real trusted provider (preserving the permission baseline) and decide whether to
-  keep or rotate the test credentials before production; the installed units remain disabled at
-  boot.
+  keep or rotate the test credentials before production; the installed units were updated in the
+  2026-12-30 Phase 4 redeploy and remain disabled at boot.
 - `LoadCredential=` reads source files as root and exposes a read-only copy under
   `$CREDENTIALS_DIRECTORY` to the unit's user. The root-only credential files are never read directly
   by `ghost-linkd` or `opencode`; the daemon reads only its exposed copies
@@ -315,21 +318,25 @@ forms/questions; ephemeral throttled streaming drafts (Phase 4.1), durable outbo
 scrubbing; schema v7), and recovery part 1 (Phase 4.3a: stale-message Send anyway / Discard
 confirmation with full content/documents, >24-hour offline gap reporting through the outbox;
 schema v8 `runtime_state`) are implemented and mock-tested. Gate G1 isolation is closed.
-The Phase 1.3 live bot run (2026-12-29) used a real test bot token and a mock OpenCode provider, and
-the Phase 3.4 live redeploy (2026-12-29) updated the binary/units to main `33445d4`, migrated state
-to schema v6, and passed a startup smoke with the mock provider; the temporary stack was stopped
-after the smoke. The target host has not yet been redeployed with Phase 3.3/4.1–4.4 or schema v7/v8
-(the live redeploy must migrate v6→v8 and install the new unit templates). The
-mock provider and test credentials are verification-only, the units remain **disabled at boot**,
-and interactive owner-driven live Telegram smoke remains pending; replace the mock provider with
-production values and decide credentials/enablement before exposing real projects.
-`opencode.service` can run independently for isolation checks.
+The Phase 1.3 live bot run (2026-12-29) used a real test bot token and a mock OpenCode provider.
+The Phase 3.4 live redeploy (2026-12-29) updated the binary/units to main `33445d4`, migrated state
+to schema v6, and passed a startup smoke with the mock provider. The Phase 4 live redeploy
+(2026-12-30) updated the binary/units to main `03df7c2`, migrated SQLite in place from v6 to v8,
+and passed the startup and non-interactive Gate G4 technical smoke (`Type=notify`/watchdog, crash
+restart notice, OpenCode reconnect, graceful stop; see the
+[Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md)). The temporary stack was
+stopped after the smoke and the units remain **disabled at boot**. The mock provider and test
+credentials are verification-only, and interactive owner-driven live Telegram smoke remains
+pending; replace the mock provider with production values and decide credentials/enablement before
+exposing real projects. `opencode.service` can run independently for isolation checks.
 
 The systemd templates and daemon source add no new configuration fields in `ghost-link.toml`:
 notify and watchdog are driven only by systemd's standard `NOTIFY_SOCKET`, `WATCHDOG_USEC`, and
 `WATCHDOG_PID` environment variables, while lifecycle markers (`clean_shutdown`, `last_started_at`)
-live in SQLite `runtime_state` (schema v8, no migration from v8). On the target host, after
-redeploying and before Gate G4 sign-off, verify unit state and attempt a manual sleep-lock probe:
+live in SQLite `runtime_state` (schema v8, no migration from v8). On the target host, before Gate
+G4 sign-off, verify unit state and attempt a manual sleep-lock probe (the 2026-12-30 technical
+smoke checked notify/watchdog, crash/watchdog restarts, OpenCode reconnect, and graceful stop, but
+did not cover the interactive owner-driven Telegram smoke, laptop sleep/wake, or this probe):
 
 ```bash
 systemctl show -p Type -p NotifyAccess -p WatchdogUSec -p Restart -p RestartUSec ghost-linkd.service
@@ -341,9 +348,11 @@ sudo -u ghostlink timeout 3 systemd-inhibit --what=sleep --who=GhostLink \
   --why="Active OpenCode run" --mode=block cat </dev/null || true
 ```
 
-Live checks must also cover `systemctl show -p MainPID -p NRestarts`, `kill -9` restart with one
-content-free outbox notice, `systemctl stop` clean exit with no notice, and laptop sleep/wake
-recovery; these remain pending and are not claimed as verified.
+The 2026-12-30 technical smoke verified `systemctl show -p MainPID -p NRestarts`, `kill -9`
+restart with one content-free outbox notice, watchdog timeout restart with notice, OpenCode
+restart SSE reconnect, and `systemctl stop` clean exit with no extra notice. Still pending and not
+claimed as verified: interactive owner-driven live Telegram smoke, laptop sleep/wake recovery, and
+the live `systemd-inhibit` probe under the hardened service user.
 
 ## Verification on the target host (Gate G1)
 
@@ -509,7 +518,10 @@ from [`docs/security.md`](security.md) and the roadmap:
       [live run](isolation/2026-12-29-target-host-verification.md#live-telegram-run-phase-13-2026-12-29).
       The Phase 3.4 live redeploy (2026-12-29) updated the installed binary/units to main
       `33445d4`, migrated state to schema v6, and passed a startup smoke with the mock provider; see
-      the [live redeploy report](isolation/2026-12-29-live-redeploy-3.4.md).
+      the [Phase 3.4 live redeploy report](isolation/2026-12-29-live-redeploy-3.4.md). The Phase 4
+      live redeploy (2026-12-30) updated the installed binary/units to main `03df7c2`, migrated
+      state to schema v8, and passed the startup and non-interactive Gate G4 technical smoke; see
+      the [Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md).
 - [x] Effective `/api/agent` baseline (10 baseline rules appended, 27 rules total) and 16/16 live
       tool calls repeated on the target host with the deployed config, including `*.env`/`*.env.*`,
       `git push`, `external_directory`, `execute`, and `opencode_api`; no `--auto`, no saved rules.
@@ -541,17 +553,32 @@ updated to main `33445d4` (`ghost-linkd` SHA256
 `f7990f16663586330916580b26bbe2190ee485a39dcfe6e8a938768edfd779e3`), state migrated in place from
 schema v3 to v6 preserving existing rows, and a startup smoke with OpenCode 2.7.0 and the mock
 provider passed (health/auth, active services, Telegram command menu, clean sanitized journal,
-loopback-only listeners, unchanged permissions). The temporary stack was stopped afterwards and the
-units remain **disabled at boot**; see the
-[live redeploy report](isolation/2026-12-29-live-redeploy-3.4.md). Interactive owner-driven live
-Telegram smoke of permissions/forms/context/models remains pending, including the documented
-OpenCode cold-start model-catalog warm-up (an empty `/models` catalog before any session activity).
+loopback-only listeners, unchanged permissions); see the
+[Phase 3.4 live redeploy report](isolation/2026-12-29-live-redeploy-3.4.md).
+
+Phase 4 live redeploy (2026-12-30): the target host's `ghost-linkd` binary and systemd units were
+updated to main `03df7c2` (`ghost-linkd` SHA256
+`784cb5dda571e22228457f7c579bff5ee67d3e6b0037ffe8c64763608e987d88`), state migrated in place from
+schema v6 to v8 preserving existing rows, and the startup plus non-interactive Gate G4 technical
+smoke passed (`Type=notify`/`READY`/watchdog, `kill -9` restart with one outbox crash notice,
+OpenCode restart SSE reconnect, watchdog timeout restart with notice, graceful stop with
+`clean_shutdown=1`; loopback-only listeners and unchanged permissions). The temporary stack was
+stopped afterwards and the units remain **disabled at boot**; see the
+[Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md). Gate G4 is not closed and
+interactive owner-driven live Telegram smoke of permissions/forms/context/models/streaming/outbox/
+recovery remains pending, including the documented OpenCode cold-start model-catalog warm-up (an
+empty `/models` catalog before any session activity).
 
 Remaining production-readiness items (caveats, not open Phase 1 gates):
 
 - [ ] Run an interactive owner-driven live Telegram smoke of permission confirmations,
-      forms/questions, work context, and models (with the mock provider or a coordinated Telegram
-      window/separate test token); account for the cold-start `/models` warm-up behavior.
+      forms/questions, work context, models, streaming drafts, native Stop, durable
+      outbox/`retry_after`, stale confirmation/gap, and reconciliation (with a coordinated
+      Telegram window or separate test token); account for the cold-start `/models` warm-up
+      behavior.
+- [ ] Verify laptop sleep/wake recovery and live `systemd-inhibit` behavior under the hardened
+      `ghostlink` service user during an active run (must hold a sleep lock or fail honestly with
+      a sanitized log; do not weaken unit hardening to force it).
 - [ ] Replace the test-only mock provider in `/etc/opencode/opencode.json` with a real trusted
       provider configuration while preserving the 10-rule permission baseline unchanged.
 - [ ] Decide whether to keep or rotate the test bot token and test credentials (never print or commit

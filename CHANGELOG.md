@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Live Phase 4 redeploy and Gate G4 technical smoke (2026-12-30): the target host was updated to
+  main `03df7c2` with `ghost-linkd` SHA256
+  `784cb5dda571e22228457f7c579bff5ee67d3e6b0037ffe8c64763608e987d88` (`root:root`, `0755`) and
+  the `deploy/systemd` units (`ghost-linkd.service` `Type=notify`, `NotifyAccess=main`,
+  `WatchdogSec=60`, `TimeoutStartSec=30`, `TimeoutStopSec=20`, `Restart=on-failure`/`RestartSec=5`;
+  `opencode.service` stays `Type=simple`/`Restart=on-failure`). SQLite migrated in place from
+  schema v6 to v8 preserving existing rows (`inbox` 16 done, `chat_state` 1, `runs` 6,
+  `pending_actions` 1 `busy_choice`; new `outbox` 0 rows and `runtime_state` 2 rows; active runs
+  0; `PRAGMA quick_check` ok). The non-interactive technical smoke verified `systemd-analyze
+  verify`, `--check-config`, OpenCode 2.7.0 health, `Type=notify`/`READY` startup, `kill -9`
+  restart after 5 s with one content-free outbox crash notice delivered, OpenCode restart SSE
+  reconnect with backoff, watchdog timeout (`SIGSTOP` > 60 s) restart with SIGABRT and a second
+  crash notice, graceful stop with `clean_shutdown=1`, and unchanged isolation
+  permissions/listeners; the temporary stack and mock LLM were stopped and units remain disabled
+  at boot. Sanitized report: `docs/isolation/2026-12-30-live-redeploy-4.md`. Gate G4 remains open
+  (interactive owner-driven live Telegram smoke, laptop sleep/wake, live `systemd-inhibit` probe,
+  real trusted provider, credentials rotation, and unit enablement decisions pending); not a
+  production-readiness claim.
 - Phase 4.4 laptop/systemd operations (2026-12-30): `ghost-linkd` adds a minimal dependency-free
   `sd_notify` client over `std::os::unix::net::UnixDatagram` for `NOTIFY_SOCKET` filesystem paths
   and Linux abstract `@name` sockets (unset/empty no-op; strict validation; 4 KiB message cap;
@@ -630,6 +648,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     remain.
 
 ### Changed
+
+- Updated `README.md`, `docs/roadmap.md`, `docs/isolation.md`, `docs/configuration.md`, `STATE.md`,
+  `NEXT.md`, and `CHANGELOG.md` for the 2026-12-30 Phase 4 live redeploy: current-state claims now
+  record main `03df7c2`, schema v8, the installed units, and the passed non-interactive Gate G4
+  technical smoke, while keeping historical Phase 3.4/earlier entries as history and listing the
+  remaining Gate G4 live checks and production-readiness decisions. No runtime or security-invariant
+  changes.
 
 - Updated `README.md`, `docs/README.md`, `docs/roadmap.md`, `docs/isolation.md`, `STATE.md`, and
   `NEXT.md` to reflect the completed Phase 3.4 live redeploy (`33445d4`, schema v6 startup smoke
