@@ -240,6 +240,41 @@ Additional limits:
   content, or IDs). Poller logs contain only gap seconds and recipient/insertion counts, no user
   IDs or notice text; the outbox retains only its normal metadata/dedupe behavior. Stale updates
   that still arrive after a gap go through the stale confirmation flow above.
+- Laptop/systemd lifecycle (Phase 4.4): `ghost-linkd` reads only `NOTIFY_SOCKET`,
+  `WATCHDOG_USEC`, and `WATCHDOG_PID` for systemd integration (all optional; absent means no-op
+  for local runs/tests). Notify datagrams are capped at 4 KiB and sent over `AF_UNIX` path or
+  Linux abstract `@name` sockets; invalid values, send failures, and watchdog parse/mismatch
+  conditions are logged once with static error kinds only, never raw socket values, payloads, or
+  environment contents, and never fail the daemon or a run. Notifications do not authenticate or
+  authorize anything: allowlist/private-chat admission, one-time TTL confirmations, permission
+  checks, and no-prompt-replay semantics are unchanged; a watchdog timeout merely lets systemd
+  restart the unit. `deploy/systemd/ghost-linkd.service` keeps every hardening directive
+  (`NoNewPrivileges`, `PrivateTmp`, `PrivateDevices`, `ProtectSystem=strict`, `ProtectHome`,
+  kernel/control-group protections, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, empty
+  capability sets, `StateDirectory` `0700`, `UMask=0077`, `LoadCredential=` lines) and only adds
+  `Type=notify`, `NotifyAccess=main`, `WatchdogSec=60`, `TimeoutStartSec=30`, `TimeoutStopSec=20`
+  alongside existing `Restart=on-failure`/`RestartSec=5`; `opencode.service` stays `Type=simple`
+  with `Restart=on-failure` because OpenCode 2.7.0 does not send `sd_notify`. SIGTERM/SIGINT
+  cancels poll/event loops and background tasks, sends `STOPPING=1`, stops the outbox worker
+  without discarding persisted pending rows, persists `runtime_state.clean_shutdown=1`, and exits
+  successfully; SIGKILL/crash cannot set that marker. Startup after an unclean marker (`0`)
+  enqueues one fixed content-free notice ("GhostLink restarted after an unexpected shutdown.
+  Active runs and pending confirmations will be reconciled.") per allowlisted numeric ID as a
+  positive private chat through the durable outbox with a per-incident dedupe key
+  `crash-restart:<previous_started_at>:<chat_id>`; first start and clean restart stay silent.
+  Markers are numeric `runtime_state` keys (`clean_shutdown`, `last_started_at`; schema stays v8)
+  with no content, and logs carry only recipient/insertion counts and static statuses, never chat
+  IDs or notice text. Startup marker updates happen only after fallible startup steps succeed and
+  before `READY=1`; notice enqueue precedes marker updates so crash retries cannot duplicate the
+  same incident. Sleep inhibition while any run is active is best-effort: a monitor spawns
+  `systemd-inhibit --what=sleep --who=GhostLink --why=Active OpenCode run --mode=block cat` with
+  piped stdin, `/dev/null` stdout/stderr, and a **cleared child environment containing only a
+  minimal `PATH`** so daemon credentials/environment never leak to the child. Dropping stdin
+  releases the logind lock; shutdown waits boundedly and kills/reaps a stuck child. Spawn
+  failures, early child exits, or polkit denials are logged once with static error kind/exit
+  status (no stderr/payload/secrets), never block runs or final delivery, and are retried only on
+  the next idle→active transition. Polkit may deny inhibition under the hardened service user;
+  this is documented as a best-effort feature to verify live, not a security boundary.
 - Durable Telegram outbox (schema v7): only informational replies/notices and final agent
   answers are persisted in `outbox`; action-bearing busy/permission/form keyboards and documents,
   `editMessageReplyMarkup` cleanup, and backend actions stay synchronous/direct with no automatic
@@ -286,7 +321,10 @@ Additional limits:
 | Duplicate Telegram update or redelivery | I9; unique `update_id`; inbox status transitions | Telegram may redeliver on slow acknowledgement; duplicates are ignored. |
 | Crash or timeout while sending a prompt | I6; persist `dispatching`; reconcile with OpenCode; ask user | Reconciliation cannot always prove the prompt was not accepted; asking is the safe default. |
 | Stale update replayed or clicked after a long offline gap | I12 plus I7-style controls: strict `message.date` threshold before parsing/routing; full escaped content or document before buttons; one-time TTL `stale_message` action bound to from/chat/kind; `sa:`/`sd:` parser ≤64 bytes; confirm consumes before one-time fresh dispatch; discard has no backend effect; expired callbacks never execute; failures fail closed and notices are content-free | Stale keyboards may remain visible until clicked or reconcile if `editMessageReplyMarkup` fails, but consumed/expired actions still reject reuse; narrow crash windows around action creation/keyboard send or consume/dispatch are one-time safe and never duplicate execution. |
-| Laptop sleeps for hours and wakes | I12; check `message.date`; durable `runtime_state.last_poll_at`; report gaps over 24 hours once through the outbox to allowlisted private chats; reconcile active runs | Telegram retention may drop older updates; the gap is reported without claiming an exact count; stale messages that still arrive require confirmation. First successful poll after reconnect reports; failed polls do not update contact. |
+| Laptop sleeps for hours and wakes | I12; check `message.date`; durable `runtime_state.last_poll_at`; report gaps over 24 hours once through the outbox to allowlisted private chats; reconcile active runs; best-effort `systemd-inhibit` sleep lock during active runs | Telegram retention may drop older updates; the gap is reported without claiming an exact count; stale messages that still arrive require confirmation. First successful poll after reconnect reports; failed polls do not update contact. Polkit may deny sleep inhibition under the hardened service; that is logged sanitized and never blocks runs. |
+| Forged/invalid systemd notify environment, watchdog timeout, or notification failure | Optional env vars parsed strictly (`NOTIFY_SOCKET` path/abstract, positive decimal `WATCHDOG_USEC`, matching `WATCHDOG_PID`); 4 KiB message cap; static one-time sanitized warnings; no raw values/payloads logged; notify failures never fail daemon/runs; watchdog only triggers systemd restart, never bypasses ingress/authorization/confirmation checks; unit hardening preserved | A local process able to write the unit's notify socket already controls the service boundary; watchdog/SIGTERM cause restart or shutdown and startup reconciliation re-establishes truth from SQLite/OpenCode without replaying prompts. |
+| Sleep-inhibitor child leaks environment, hangs, or is denied by polkit | Child spawned with cleared environment and minimal `PATH`, piped stdin, `/dev/null` stdout/stderr; monitor is best-effort; failures/early exits logged once with static kind/exit status; bounded release grace, kill+reap on shutdown/drop; no run/final-delivery dependency | Without polkit permission or `systemd-inhibit`, no sleep lock is held; laptop sleep is still handled by reconnect/reconciliation, stale confirmation, and >24h gap reporting. |
+| Unclean crash/restart marker spoofing or duplicate crash notices | Markers are numeric `runtime_state` values (`clean_shutdown`, `last_started_at`) in service-only SQLite; crash notice uses fixed content-free text, allowlisted positive private chats only, outbox dedupe key per previous start + chat; logs carry counts/static statuses only; first start/clean stop silent | A crash after startup marker update but before `READY=1` can produce one notice; repeated crashes of distinct starts notify per incident; ambiguous informational outbox sends may duplicate after timeout as documented for all notices. |
 | Telegram outage or rate limiting | Durable outbox with `retry_after`, bounded backoff/jitter, startup recovery, deterministic final-answer dedupe; action-bearing UI remains direct/fail-closed and never retried; final answers finalized only after delivery | Informational responses may be delayed or duplicated after an ambiguous timeout/crash; never lose or duplicate an approval decision/action. |
 | Leaked workflow token or malicious dependency | Least-privilege `permissions: contents: read`, pinned action SHAs, Dependabot, protected `main`, no `pull_request_target` | Review dependency and workflow changes carefully. |
 | Local database or config read by another user | Service-user-only directory (`0700`), database (`0600`), config and credentials inaccessible to agent user | Backups must preserve restrictive permissions. |
@@ -400,6 +438,12 @@ Before connecting a production bot to real projects:
 - [ ] Rollback path exists (separate git worktree or filesystem snapshot).
 - [ ] Confirmation TTL and stale-message threshold are configured and tested; the >24-hour offline
       gap notice reaches only allowlisted private chats through the outbox.
+- [ ] `ghost-linkd.service` uses `Type=notify`, `NotifyAccess=main`, `WatchdogSec=60`, keeps
+      `Restart=on-failure` and all hardening lines, passes `systemd-analyze verify`, and dry/live
+      checks confirm `READY=1`/watchdog pings, graceful SIGTERM shutdown, and clean-stop no-restart.
+- [ ] Live checks confirm an unclean restart sends one content-free outbox notice to allowlisted
+      private chats and a clean stop sends none; `systemd-inhibit` sleep inhibition is verified
+      under the `ghostlink` service user or its sanitized denial is documented as best-effort.
 - [ ] Logs were sampled and contain no message text, prompts, tokens, or real user IDs beyond what is
       operationally required.
 - [ ] OpenCode version is pinned and contract tests pass.

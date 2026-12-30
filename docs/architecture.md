@@ -27,7 +27,11 @@
 > offline gap reporting through the outbox with durable `runtime_state` polling markers, and
 > Phase 4.3.1 open-confirmation reconciliation with OpenCode (startup/SSE-reconnect reads of
 > pending permissions/forms, server-pending UI recovery, stale local confirmation cleanup,
-> fail-safe reads; mock-tested). `ghost-link-core`
+> fail-safe reads; mock-tested), and Phase 4.4 laptop/systemd operations (minimal `sd_notify`
+> `READY=1`/`STOPPING=1`/watchdog pings, graceful SIGTERM/SIGINT shutdown, best-effort
+> `systemd-inhibit` sleep lock during active runs, clean-shutdown marker with a deduplicated
+> content-free restart-after-crash outbox notice, and `Type=notify`/`WatchdogSec=60` unit
+> templates; mock-tested; Gate G4 live verification pending). `ghost-link-core`
 > has the pure run state machine and callback/command ingress rules, and the
 > `ghost-link-opencode` HTTP/SSE adapter with session/model read, pending permission/form read,
 > and model-selection methods is fixture/mock-tested. Phase 0 is
@@ -429,6 +433,12 @@ one-interrupt claim, no immediate Telegram reply, and a static outbox notice on 
 - On startup the outbox worker recovers `sending` rows left by an interrupted process to
   `pending` due immediately; pending rows remain due at their scheduled time. Outbox entries retry
   with bounded backoff and respect normalized Telegram `retry_after` on HTTP 429.
+- `runtime_state.clean_shutdown` (`0` running/unclean, `1` clean stop) and `last_started_at`
+  (Unix ms) track daemon lifecycle. A successful start after a previous `0` enqueues one
+  deduplicated content-free outbox notice per allowlisted private chat; first start and clean
+  restart stay silent (§5.11). While active runs exist, a best-effort `systemd-inhibit` sleep lock
+  is held and released when idle or shutting down; SIGTERM/SIGINT performs a graceful shutdown and
+  marks the clean state.
 
 ### 5.8 Durable Telegram outbox (Phase 4.2)
 
@@ -609,6 +619,63 @@ one-interrupt claim, no immediate Telegram reply, and a static outbox notice on 
    terminal answer/notice is sent. A narrow crash window remains between a successful server read
    and local action/keyboard persistence exactly as for live events.
 
+### 5.11 Laptop operations: systemd notify, watchdog, sleep inhibition, shutdown, and crash notices (Phase 4.4)
+
+1. **Minimal `sd_notify` protocol.** `ghost-linkd` sends Unix datagrams directly to
+   `NOTIFY_SOCKET` (filesystem path or Linux abstract `@name`) without new crates or unsafe code.
+   Missing or empty env is a no-op for local development/tests; invalid values, creation failures,
+   and send failures are logged at most once with static error kinds only (never the raw socket
+   value or notification payload) and never fail the daemon or a run. Messages are capped at 4 KiB.
+   After credentials, Telegram webhook/command setup, lifecycle markers, the outbox worker, the
+   sleep-inhibitor monitor, watchdog, and loop tasks are ready, the daemon sends `READY=1` right
+   before waiting for termination. `STOPPING=1` is sent when SIGTERM/SIGINT initiates shutdown.
+   `deploy/systemd/ghost-linkd.service` uses `Type=notify`, `NotifyAccess=main`, `WatchdogSec=60`,
+   `TimeoutStartSec=30`, and `TimeoutStopSec=20`; existing `Restart=on-failure`, `RestartSec=5`,
+   and all hardening lines remain intact. `opencode.service` stays `Type=simple` with
+   `Restart=on-failure` because OpenCode 2.7.0 does not emit READY/WATCHDOG notifications.
+2. **Watchdog.** `WATCHDOG_USEC` is parsed strictly as a positive decimal integer of microseconds
+   (zero/invalid disables); `WATCHDOG_PID`, when present, must parse and equal the daemon PID or
+   the watchdog is disabled. The ping interval is `WATCHDOG_USEC/3`, clamped to at least 1 second
+   and at most 1 hour (20 s for the production `WatchdogSec=60`). A background task sends
+   `WATCHDOG=1` on that interval until shutdown; when the env is absent no pings are sent. A
+   watchdog timeout or failure causes systemd to restart the unit through `Restart=on-failure`;
+   notifications never bypass allowlist/confirmation/permission checks or the unit sandbox.
+3. **Graceful shutdown.** SIGTERM and SIGINT (Ctrl-C) trigger cooperative shutdown: poll and event
+   loops and their retry backoffs observe a `tokio::sync::watch` cancellation signal (also
+   cancelling pending HTTP/SSE waits), `STOPPING=1` is sent, tasks are awaited with bounded
+   timeouts and aborted if stuck, streaming draft workers and expiry tasks are aborted, the sleep
+   inhibitor releases/reaps its child, the outbox worker is stopped without discarding persisted
+   `pending`/`sending` rows (recovered on next start), and the clean-shutdown marker
+   (`clean_shutdown=1`) is persisted before the daemon returns success
+   (`ExitCode::SUCCESS`). `Restart=on-failure` therefore does not restart a clean stop. SIGKILL or
+   a crash cannot set the marker, leaving the previous `clean_shutdown=0` value. `--check-config`
+   and startup failure behavior are unchanged; marker updates happen only after fallible startup
+   steps succeed.
+4. **Sleep inhibition during active runs.** A background monitor polls `store.active_runs()` every
+   second while cancellable on shutdown. While at least one run is active it starts one
+   `systemd-inhibit --what=sleep --who=GhostLink --why=Active OpenCode run --mode=block cat` child
+   with piped stdin and `/dev/null` stdout/stderr; the open stdin pipe keeps `cat` and the logind
+   inhibitor alive. The child gets a cleared environment containing only a minimal `PATH`, so
+   daemon credentials/environment never reach it. When active runs become empty or shutdown is
+   requested, stdin is closed so `systemd-inhibit` releases the lock and exits, with a bounded
+   grace period, kill fallback, and reaping to avoid zombies/leaks. Spawn failure or early child
+   exit is non-fatal, logged once with static error kind/exit status, and is not retried until the
+   next idle→active transition. Sleep inhibition is best-effort: polkit may deny it under the
+   hardened service identity, and runs/final delivery never depend on it.
+5. **Crash marker and restart notice.** `runtime_state` (schema v8) also stores `clean_shutdown`
+   (`0` running/unclean, `1` clean stop) and `last_started_at` (Unix ms). Startup reads the previous
+   marker: missing (first start) and `1` (clean stop) never notify; `0` (unclean previous exit)
+   enqueues one static content-free notice (`GhostLink restarted after an unexpected shutdown.
+   Active runs and pending confirmations will be reconciled.`) per allowlisted numeric user ID as
+   a positive private chat and wakes the outbox worker. Each row uses a dedupe key derived from the
+   previous start timestamp and chat (`crash-restart:<previous_start>:<chat_id>`), so repeated
+   restarts or a crash after enqueue but before marker update cannot duplicate the same incident's
+   notice. After enqueueing, startup persists a strictly newer `last_started_at` and the running
+   marker `0` (in that order, so an early crash never turns a clean/absent marker into a false
+   notice). Logs carry only recipient/insertion counts and static status, never chat IDs or notice
+   text. Long-task completion needs no extra notification path: final answers and terminal run
+   notices already go through the durable outbox with retries.
+
 ## 6. State and persistence
 
 Run state machine:
@@ -626,8 +693,9 @@ migrations: `inbox` landed in Phase 2.1b, `chat_state` and `runs` in Phase 2.3a,
 permission request context to `pending_actions`, Phase 3.2 adds `pending_forms` plus
 `pending_actions.form_id`/indexes, Phase 3.4a adds `chat_state.project_name` (selected trusted
 project name; schema v6), Phase 4.2 adds `outbox` (schema v7), and Phase 4.3a adds
-`runtime_state` (schema v8); Phase 4.3.1 and Phase 3.3 native draft Stop add no schema change
-(v1–v7 databases migrate in place without losing existing rows):
+`runtime_state` (schema v8); Phase 4.3.1, Phase 3.3 native draft Stop, and Phase 4.4 add no schema
+change (Phase 4.4 uses new numeric `runtime_state` keys `clean_shutdown`/`last_started_at`;
+v1–v7 databases migrate in place without losing existing rows):
 
 | Table | Purpose |
 | --- | --- |
@@ -638,7 +706,7 @@ project name; schema v6), Phase 4.2 adds `outbox` (schema v7), and Phase 4.3a ad
 | `pending_forms` | Implemented: durable form context keyed by `form_id`, bound to `session_id`/`chat_id`/`from_id`, storing title, fields JSON, current field index, accumulated answers JSON, status (`active`/`submitting`/`settled`/`cancelled`), timestamps, and latest prompt `message_id`; `Debug` redacts title, fields/descriptions/options, and answers. Terminal/submitting transitions clear content; atomic option/text answer methods validate bindings and option indices, consume the current action, insert the next action, and claim a single submission; Cancel/expiry/event/session invalidation methods return consumed actions/forms for keyboard cleanup. |
 | `queued_prompts` | Implemented: local per-session queue with `chat_id`, `session_id`, `prompt_text`, reserved client `prompt_message_id`, integer `priority` (higher first), `created_at`; index `(session_id, priority DESC, id ASC)`; atomic dequeue deletes the claimed row. `Debug` redacts prompt text. |
 | `outbox` | Implemented schema v7: durable outbound informational Telegram messages (`kind` text/HTML/document, payload/fallback BLOBs, parse mode, optional filename/caption, `purpose` notification/final_answer/run_notice, optional `run_id`, unique optional `dedupe_key`), delivery state (`pending`/`sending`/`done`/`failed`/`superseded`), attempts, `next_attempt_at`/timestamps in Unix ms, optional `sent_message_id`, and static `last_error_kind`. Payload/fallback/filename/caption are cleared on terminal statuses; `Debug` redacts content. Atomic enqueue/dedupe/batch, strict-FIFO claim, retry reschedule, done/failed scrub, startup recovery, HTML plain fallback conversion, document supersede+chunk insertion, and run-state/count queries are implemented. Offline-gap notices use this outbox with per-incident dedupe keys. |
-| `runtime_state` | Implemented schema v8: `key` (validated 1–64 lowercase ASCII letters/digits/underscores), numeric `value`, `updated_at`; stores small non-content runtime markers such as `last_poll_at` (Unix seconds). Migration v7→v8 preserves all existing tables/rows. |
+| `runtime_state` | Implemented schema v8: `key` (validated 1–64 lowercase ASCII letters/digits/underscores), numeric `value`, `updated_at`; stores small non-content runtime markers: `last_poll_at` (Unix seconds), `clean_shutdown` (`0` running/unclean, `1` clean stop), and `last_started_at` (Unix ms). Migration v7→v8 preserves all existing tables/rows. |
 
 Run transitions are defined by the pure state machine in `ghost-link-core::run` and enforced by the
 store on update. The daemon wires commands, prompts, busy callbacks, `/cancel`, SSE
@@ -759,7 +827,10 @@ auto-resume after a crash; `--service` auto-resume remains unverified. See
 | HTML parse rejection / document upload rejection | 400 HTML parse/entity/tag rejection converts current and remaining final-answer chunks to plain text immediately; permanent document rejection atomically supersedes the document with chunked fallback rows; transient failures retry instead of falling back. |
 | Interactive keyboard/document/callback/draft send failure | Busy/permission/form UI, cleanup edits, callback answers, and drafts stay direct with no automatic outbox retry; fail-closed approval/form semantics and one-time TTL actions remain unchanged. Stale-message confirmation document/button send failures discard fail-closed (consume/avoid the action) and enqueue a notice; the inbox row completes and no stale message executes. |
 | Stale Telegram message update (`message.date` older than `stale_message_secs`) | Not parsed or executed; creates a durable one-time TTL `stale_message` action, shows the full escaped content (document before buttons when long) with `sa:` Send anyway / `sd:` Discard, and marks the inbox row done. Confirm dispatches the stored original once via the normal fresh path (commands, busy/queue, or current free-text form); discard has no backend effect; expired/wrong-user/group/replayed callbacks answer unavailable and never execute; expiry is rejected lazily and cleared on reconcile without automatic execution. |
-| Laptop sleep or long offline gap | The first successful poll records `last_poll_at` in `runtime_state`; a strict >24-hour gap enqueues one deduplicated outbox notice per allowlisted private chat that Telegram may have dropped updates, then advances contact. First start, <=24-hour gaps, and failed polls do not report; stale messages that still arrive require confirmation. |
+| Laptop sleep or long offline gap | The first successful poll records `last_poll_at` in `runtime_state`; a strict >24-hour gap enqueues one deduplicated outbox notice per allowlisted private chat that Telegram may have dropped updates, then advances contact. First start, <=24-hour gaps, and failed polls do not report; stale messages that still arrive require confirmation. While runs are active, a best-effort `systemd-inhibit` sleep lock is held and released on idle/shutdown. Lid close/power loss are handled by the OS; on wake reconnect, reconciliation, stale confirmation, and gap reporting apply. Polkit may deny sleep inhibition under the hardened unit; that is logged sanitized and never blocks runs. |
+| systemd notify/watchdog failure or hung daemon | Minimal datagram `sd_notify` with static one-time error logging; `READY=1` only after startup is ready; `WATCHDOG=1` at bounded `WATCHDOG_USEC/3` interval; unit `WatchdogSec=60`/`Restart=on-failure`. Notifications never fail the daemon or a run and never bypass authorization/confirmation invariants. A hung daemon is restarted by systemd, then reconciles persisted state on startup. |
+| SIGTERM/SIGINT graceful shutdown vs crash (`kill -9`) | Signal cancels poll/event loops and backoffs, stops inhibitor/outbox/watchdog tasks, persists clean marker `1`, and exits 0; a crash/SIGKILL cannot set the marker and leaves `clean_shutdown=0`. Pending outbox rows and active runs persist; restart reconciles runs/open confirmations and enqueues one deduplicated content-free restart notice per allowlisted private chat. A crash in the narrow window after startup marker update but before `READY=1` may notify once. |
+| Active-run sleep inhibition unavailable | Best-effort `systemd-inhibit` with cleared child environment, piped stdin, `/dev/null` output; spawn errors/early exits logged once with static kind/status and retried only on the next idle→active transition; release/reap on idle/shutdown. Without a working inhibitor the laptop may sleep during a run, which recovery handles via reconnect/reconciliation, stale confirmation, and >24h gap reporting. |
 | Unauthorized user or group chat | Silent drop before parsing; no agent action. |
 
 ## 9. Decisions

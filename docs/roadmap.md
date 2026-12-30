@@ -1,7 +1,12 @@
 # Roadmap
 
-> **Current stage:** **Phase 3.3 native draft Stop complete (2026-12-30, mock-tested); Phase 4.3
-> recovery complete (2026-12-30, mock-tested).**
+> **Current stage:** **Phase 4.4 laptop/systemd operations complete (2026-12-30,
+> code/config/mock-tested); Gate G4 pending live verification and live redeploy.** Phase 3.3
+> native draft Stop and Phase 4.3 recovery remain complete (2026-12-30, mock-tested).
+> Phase 4.4 adds systemd notify/watchdog integration, graceful SIGTERM/SIGINT shutdown, best-effort
+> sleep inhibition during active runs, a clean-shutdown crash marker with a deduplicated
+> content-free restart notice, and updated systemd unit templates (`Type=notify`, `WatchdogSec=60`)
+> with hardening preserved; see the Phase 4.4 entry below.
 > Phase 4.3a (schema v8 `runtime_state`, strict stale `message.date` confirmation with full
 > content/document before one-time TTL Send anyway / Discard, and >24-hour offline gap notice
 > through the durable outbox once per incident) remains implemented as described below. Phase
@@ -17,9 +22,10 @@
 > remains complete (schema v7 durable outbox with normalized 429 `retry_after`, bounded
 > network/5xx backoff+jitter, startup recovery, HTML/document fallbacks, and final-answer dedupe;
 > interactive UI stays direct/ephemeral) and Phase 4.1 streaming drafts remain as implemented.
-> Schema remains v8 (Phase 4.3.1 and native draft Stop add no migration). Remaining: **Phase 4.4**
-> laptop/systemd operations and Gate G4. The target host remains on `33445d4`/schema v6 and has not
-> been redeployed with Phase 3.3/4.1–4.3.1. Phase 3.4 (trusted work context and models) and its live
+> Schema remains v8 (Phase 4.3.1, native draft Stop, and Phase 4.4 add no migration). Remaining:
+> **Gate G4 live verification** (kill -9, OpenCode restart, laptop sleep/wake, watchdog/inhibitor
+> behavior on the real unit) and live redeploy of current main. The target host remains on
+> `33445d4`/schema v6 and has not been redeployed with Phase 3.3/4.1–4.4. Phase 3.4 (trusted work context and models) and its live
 > redeploy were completed on 2026-12-29: `/projects`, `/project <name>`, `/sessions`,
 > `/resume <session-id>`, `/models`, `/model <provider/model>`, selected-project `/new` and
 > auto-create sessions, richer `/status` with project/session/model and pending counts, SQLite
@@ -28,7 +34,7 @@
 > from v3 to v6 preserving all rows, and a startup smoke with OpenCode 2.7.0 and the loopback mock
 > provider passed; see the [live redeploy report](isolation/2026-12-29-live-redeploy-3.4.md). The
 > temporary stack was stopped after the smoke, both units remain disabled at boot, and the host
-> has not yet been redeployed with Phase 3.3/4.1/4.2/4.3a/4.3.1 (host remains `33445d4`, schema v6). Interactive
+> has not yet been redeployed with Phase 3.3/4.1/4.2/4.3a/4.3.1/4.4 (host remains `33445d4`, schema v6). Interactive
 > owner-driven live Telegram smoke (permissions/forms/context/models/streaming/outbox/stale/gap),
 > replacing the mock provider with a real trusted provider, and test credentials/rotation and
 > unit-enablement decisions remain open production-readiness items. Phase 3.3 is complete: basic
@@ -107,7 +113,7 @@
 | 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | Done — Gate G1 closed; Phase 1.3 live bot run passed (mock OpenCode provider); replace mock provider before production |
 | 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | Done — Phase 2.1–2.4 complete (dialogue, busy controls/queue/`/cancel`, formatted output/documents; mock-tested) |
 | 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | Implementation done (mock-tested) — Phase 3.1 permissions, Phase 3.2 forms/questions, Phase 3.3 `/cancel` + native draft Stop, and Phase 3.4 trusted project/session/model context done; target-host redeploy/live smoke pending |
-| 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | In progress — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale confirmations + >24h gap reporting, and Phase 4.3.1 open-confirmation reconciliation done (mock-tested, schema v8); Phase 4.4 and Gate G4 pending |
+| 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Implementation complete (mock-tested) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale confirmations + >24h gap reporting, Phase 4.3.1 open-confirmation reconciliation, and Phase 4.4 systemd watchdog/notify, graceful shutdown, sleep inhibition, and crash notices done (schema v8); Gate G4 pending live verification/live redeploy |
 | 5. External heartbeat | S | Optional Cloudflare Worker alert when the laptop goes silent. | Optional |
 | 6. Verification and release | M | Tests, attack scenarios, checklist, runbook, first release. | Planned |
 
@@ -578,15 +584,56 @@ including one denied permission and one cancelled run.
   the event location; a permission/form whose earlier reply failed remains pending in OpenCode
   until the run ends/interrupts/expires elsewhere but is never re-shown or resubmitted
   automatically; narrow crash windows remain around server-read→action-create/keyboard-send.
-- **4.4 Laptop operations.** systemd units with `Restart=on-failure` and `WatchdogSec`; inhibit sleep
-  during an active run (`systemd-inhibit` or D-Bus logind); handle lid close, power, and network
-  loss; notify on long-task completion or crash.
+- **4.4 Laptop operations — done (2026-12-30, code/config/mock-tested; live verification pending).**
+  `ghost-linkd` implements a minimal dependency-free `sd_notify` client over
+  `std::os::unix::net::UnixDatagram` (`NOTIFY_SOCKET` filesystem path or Linux abstract `@name`;
+  unset/empty disables; invalid values log one static warning and disable; 4 KiB message cap):
+  sends `READY=1` after credentials/Telegram setup, lifecycle markers, the outbox worker, sleep
+  inhibitor monitor, watchdog, and loop tasks are ready; sends `STOPPING=1` on SIGTERM/SIGINT; and
+  sends `WATCHDOG=1` every `WATCHDOG_USEC/3` clamped to 1 s–1 h (`WATCHDOG_PID` mismatch, invalid
+  or zero values disable; the first failure logs once with static metadata only, never raw data,
+  and never fails the daemon or a run). `run_daemon` handles SIGTERM/SIGINT, cancels poll/event
+  loops and backoff sleeps via a watch-based shutdown signal (cancelling pending HTTP/SSE waits,
+  bounded-waiting/aborting background tasks, and aborting streaming draft workers/expiry tasks),
+  stops the outbox worker without discarding persisted pending rows, and writes the clean-shutdown
+  marker before exiting 0. `--check-config` and
+  fallible startup error behavior are unchanged. While `store.active_runs()` is non-empty, a
+  best-effort sleep inhibitor monitor (1 s poll) holds one
+  `systemd-inhibit --what=sleep --who=GhostLink --why=Active OpenCode run --mode=block cat` child
+  with piped stdin and `/dev/null` output; closing stdin releases the lock when runs go idle;
+  spawn failures and early exits log static kind/exit status and are not retried until the next
+  idle→active transition; the child receives a cleared environment with a minimal `PATH`; and
+  shutdown releases and reaps the child. Schema v8 `runtime_state` stores numeric `clean_shutdown`
+  (`0` running/unclean, `1` clean stop) and `last_started_at` (Unix ms): startup after a previous
+  `0` enqueues one content-free deduplicated outbox notice
+  (`crash-restart:<previous_start>:<chat_id>`) per allowlisted positive private chat, while first
+  start and clean restart stay silent; markers are written only after fallible startup steps and
+  before `READY=1`, and the clean marker is written after loops/tasks stop.
+  `deploy/systemd/ghost-linkd.service` uses `Type=notify`, `NotifyAccess=main`, `WatchdogSec=60`,
+  `TimeoutStartSec=30`, `TimeoutStopSec=20` while keeping `Restart=on-failure`, `RestartSec=5`,
+  and all hardening lines; `opencode.service` stays `Type=simple` with `Restart=on-failure` because
+  OpenCode 2.7.0 does not implement `sd_notify`. Long-task completion remains reported through the
+  existing final-answer and run-notice rows in the durable outbox. Local tests (temp Unix sockets,
+  loopback mocks, `/bin/cat`/safe shell scripts) cover notify formatting/limits/path+abstract
+  sends, watchdog env parsing/interval bounds/loop pings, shutdown-channel and loop cancellation,
+  inhibitor command/state machine/monitor/shutdown-reap, and crash markers/notices/dedupe/clean
+  shutdown/log redaction. Workspace total: 508 tests plus 1 doctest (new +27: daemon unit tests
+  262→289); no new crates, schema stays v8, no real systemd/D-Bus/polkit/network/secrets/host
+  changes. Limitations: sleep inhibition is best-effort and may be denied by polkit under the
+  hardened service identity (`systemd-inhibit` must also be on `PATH`); the inhibitor reacts within
+  one poll interval; a watchdog timeout restarts only after the configured interval; a crash in the
+  narrow window after the startup marker update but before `READY=1` can produce a restart notice;
+  live `kill -9`, OpenCode restart, laptop sleep/wake, and `systemd-analyze verify` on the target
+  host remain unverified until Gate G4/redeploy.
 
-**Gate G4 (pending):** after `kill -9`, an OpenCode restart, and laptop sleep, GhostLink returns to a
-consistent state and reports the truth without manual cleanup. Phase 3.3 native draft Stop, Phase
-4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale confirmation + >24h gap
-reporting, and Phase 4.3.1 open-confirmation reconciliation are complete; Phase 4.4 remains before
-the gate can be evaluated.
+**Gate G4 (pending live verification):** implementation support is complete — Phase 3.3 native
+draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale confirmation +
+>24h gap reporting, Phase 4.3.1 open-confirmation reconciliation, and Phase 4.4 laptop/systemd
+operations are implemented and mock-tested. Closing Gate G4 still requires live redeploy of current
+main (schema v8) and real verification that after `kill -9`/watchdog restart, an OpenCode restart,
+and laptop sleep/wake, GhostLink returns to a consistent state and reports the truth without manual
+cleanup (including whether `systemd-inhibit` actually holds a sleep lock under the deployed unit or
+fails honestly with a sanitized log).
 
 ## Phase 5 — External heartbeat (optional)
 

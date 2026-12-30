@@ -1,7 +1,24 @@
 # STATE — GhostLink
 
 Обновлено: 2026-12-30
-Текущий этап: Phase 3.3 native draft Stop завершён (2026-12-30, Issue #56, mock-tested):
+Текущий этап: Phase 4.4 laptop/systemd operations завершён (2026-12-30, Issue #58, code/config/mock-tested):
+минимальный dependency-free `sd_notify`-клиент (`NOTIFY_SOCKET` path/abstract `@name`, `READY=1`,
+`STOPPING=1`, `WATCHDOG=1` каждые `WATCHDOG_USEC/3` с границами 1 с–1 ч и проверкой `WATCHDOG_PID`,
+статичные one-time warn-логи без payload/env, no-op без env), graceful SIGTERM/SIGINT shutdown
+(cancellation poll/SSE loops и backoff, остановка outbox worker без потери pending rows,
+освобождение sleep inhibitor, `clean_shutdown=1`, exit 0), best-effort sleep inhibition на время
+активного run (`systemd-inhibit --what=sleep --who=GhostLink --why="Active OpenCode run"
+--mode=block cat` с piped stdin, `/dev/null` output, очищенным env/minimal PATH, release/reap на
+idle/shutdown, статичные логи ошибок/early exit, retry только на следующем idle→active), crash
+marker `clean_shutdown`/`last_started_at` в schema v8 `runtime_state` (без миграции) и одно
+дедуплицированное content-free restart notice на allowlisted private chats через outbox после
+unclean exit; `deploy/systemd/ghost-linkd.service`: `Type=notify`, `NotifyAccess=main`,
+`WatchdogSec=60`, `TimeoutStartSec=30`, `TimeoutStopSec=20`, `Restart=on-failure` сохранены,
+hardening не ослаблен; `opencode.service` остаётся `Type=simple`/`Restart=on-failure` (OpenCode
+2.7.0 не шлёт `sd_notify`). Тесты: 508 тестов + 1 doctest (+27 daemon unit, 262→289). Gate G4 и
+live redeploy current main остаются pending; target host по-прежнему на `33445d4`/schema v6/units
+disabled, Phase 3.3/4.1–4.4 не выкатывались. Phase 3.3 native draft Stop завершён ранее
+(2026-12-30, Issue #56, mock-tested):
 `can_stop`/`keep_on_stop` в streaming drafts, typed `stopped_message_generation` (без `from.id`,
 raw payload и с парсингом только идентификаторов/chat kind), pure admission по allowlisted
 private `chat.id` + положительному `draft_id`, один interrupt на run (per-run in-memory claim),
@@ -18,11 +35,12 @@ malformed любого из двух чтений сессия fail-safe сох�
 статические ID/kind/status и не отправляет авторешений; локальный прогресс/Always/siblings/
 submitting/terminal сохраняются, seen/consumed не пересоздаются. Phase 4.2 (durable outbox,
 schema v7) и Phase 4.1 (streaming drafts) остаются завершёнными; Phase 4.4 (laptop/systemd ops)
-и Gate G4 — pending; native Stop (Phase 3.3) завершён 2026-12-30.
+завершён (mock-tested); Gate G4 live verification и live redeploy — pending; native Stop (Phase
+3.3) завершён 2026-12-30.
 Phase 4.1 (streaming drafts) завершён ранее 2026-12-30. Phase 3.4 (work context/models) и live
 redeploy на целевой хост выполнены 2026-12-29 (main `33445d4`, schema v6, startup smoke с mock
 provider; временный стек остановлен, units disabled; хост ещё не обновлён до Phase 3.3/4.1/4.2/
-4.3a/4.3.1 и остаётся на схеме v6).
+4.3a/4.3.1/4.4 и остаётся на схеме v6).
 Статус проекта: pre-alpha; Cargo workspace, fail-fast TOML-конфигурация, редактируемое
 логирование, deploy-шаблоны sandbox/OpenCode/systemd, проверка baseline permissions в bubblewrap,
 pure ingress/парсинг команд включая `/cancel` (`/stop`), команды work context и models
@@ -36,17 +54,90 @@ streaming-декодеры text/tool событий), busy-кнопки/очер
 outbox, permission confirmations (Phase 3.1), form/questions (Phase 3.2), trusted project/
 session context (Phase 3.4a), models + status model line (Phase 3.4b), streaming drafts (Phase
 4.1), native draft Stop (Phase 3.3), durable outbox worker (Phase 4.2), recovery part 1 (Phase
-4.3a: stale confirmation + >24 ч gap) и open-confirmation reconciliation (Phase 4.3.1) готовы
-(mock-tested).
+4.3a: stale confirmation + >24 ч gap), open-confirmation reconciliation (Phase 4.3.1) и laptop/
+systemd ops (Phase 4.4: notify/watchdog, graceful shutdown, sleep inhibit, crash marker/restart
+notice) готовы (mock-tested).
 Live redeploy Phase 3.4 на целевой хост выполнен 2026-12-29 (main `33445d4`, schema v6, startup
 smoke с mock provider; временный стек остановлен, units disabled; см.
-`docs/isolation/2026-12-29-live-redeploy-3.4.md`). Phase 3.3/4.1/4.2/4.3a/4.3.1 на целевой хост
-не выкатывались (там `33445d4`, schema v6, units disabled); laptop ops (4.4) ещё не выполнены;
-interactive owner-driven live smoke и production decisions остаются. Gate G1 закрыт,
+`docs/isolation/2026-12-29-live-redeploy-3.4.md`). Phase 3.3/4.1/4.2/4.3a/4.3.1/4.4 на целевой
+хост не выкатывались (там `33445d4`, schema v6, units disabled); laptop ops (4.4) реализованы и
+mock-tested в репозитории; interactive owner-driven live smoke, Gate G4 live verification и
+production decisions остаются. Gate G1 закрыт,
 Phase 1 завершён (включая live-run Phase 1.3 с тестовым токеном и mock OpenCode); production
 caveats сохраняются.
 
 ## Сейчас
+
+- Phase 4.4 laptop/systemd operations завершён (2026-12-30, Issue #58): реализован и покрыт
+  mock/tmp-socket/unit-тестами без реальных systemd/DBus/polkit/сети; schema остаётся v8
+  (добавлены только числовые ключи `runtime_state`), инварианты I1/I2/I3/I4/I5/I6/I7/I10/I11/I12
+  сохранены, hardening systemd-юнитов не ослаблен, новых крейтов и unsafe-кода нет.
+  - `ghost-linkd::notify`: минимальный `sd_notify` через `std::os::unix::net::UnixDatagram`
+    (`NOTIFY_SOCKET` filesystem path или Linux abstract `@name`; пусто/не задано — no-op; строгая
+    валидация длины/NUL/абсолютного пути/имени, лимит сообщения 4 KiB). `Notifier` отправляет
+    `READY=1`, `STOPPING=1`, `WATCHDOG=1`; ошибки логируются один раз на static state/error_kind
+    без пути сокета/raw payload и никогда не валят daemon/run. `WATCHDOG_USEC` парсится строго как
+    положительное decimal-число микросекунд; `WATCHDOG_PID` при наличии должен совпадать с PID
+    процесса; интервал `WATCHDOG_USEC/3` ограничен 1 с–1 ч (20 с для `WatchdogSec=60`), при
+    отсутствии env watchdog выключен. `watchdog_loop` шлёт пинги до shutdown; при невалидном/
+    чужом env — один static warn и disabled.
+  - `ghost-linkd::lifecycle`: `ShutdownHandle`/`ShutdownSignal` на `tokio::sync::watch`
+    (клоняемый, cancel-safe `requested()`, trigger для тестов); `wait_for_shutdown_signal` ждёт
+    SIGTERM/SIGINT (tokio signal, static warn при ошибке регистрации). `record_daemon_startup`
+    читает `runtime_state.clean_shutdown`/`last_started_at`: первый старт (маркера нет) и чистый
+    рестарт (`1`) молчат; предыдущий `0` (unclean) ставит по одному static content-free notice
+    (`RESTART_AFTER_CRASH_NOTICE`) каждому allowlisted numeric ID как positive private chat через
+    `enqueue_outbox_batch` с dedupe `crash-restart:<previous_start>:<chat_id>`, затем строго
+    увеличивает `last_started_at` (Unix ms) и пишет `clean_shutdown=0`; enqueue идёт до marker-
+    update, поэтому crash-окно не дублирует notice, а падение до marker-update не даёт ложного
+    notice. `mark_clean_shutdown` пишет `1`; логи только counts/static status, без ID/текста.
+  - `ghost-linkd::inhibit`: `InhibitCommand::systemd()` =
+    `systemd-inhibit --what=sleep --who=GhostLink --why=Active OpenCode run --mode=block cat`;
+    `SleepInhibitor` держит один child с piped stdin, `/dev/null` stdout/stderr и очищенным env
+    (только minimal `PATH`), реагирует на `store.active_runs()` в `InhibitMonitor` (poll 1 с через
+    shutdown-signal); idle/shutdown закрывают stdin, ждут exit с bounded grace, при необходимости
+    kill+reap; spawn error/early exit логируются static error_kind/exit status один раз и не
+    повторяются до следующего idle→active, child не течёт (Drop/Shutdown reap), runs/final delivery
+    от inhibitor не зависят. В тестах используются `/bin/cat`, `/bin/false`, `/bin/sh`-скрипты и
+    неблокирующие fake-команды; реальный `systemd-inhibit`/polkit не вызывается.
+  - `ghost-linkd` main/events/outbox: `run_daemon` после fallible startup-шагов (credentials,
+    Telegram, клиенты) вызывает `record_daemon_startup`, будит outbox, стартует outbox worker,
+    inhibit monitor, watchdog и poll/event loops с shutdown-signal, затем шлёт `READY=1` и ждёт
+    SIGTERM/SIGINT; по сигналу `trigger` + `STOPPING=1`, loops отменяются через `tokio::select!`
+    (включая HTTP/SSE/backoff), задачи останавливаются с timeout/abort,
+    `Dialogue::shutdown_background_tasks` отменяет streaming draft workers и expiry tasks (плюс
+    `Drop` абортит `DraftHandle`), outbox worker останавливается без удаления persisted rows,
+    `mark_clean_shutdown` пишет `1`, возвращается
+    `Ok(())` → `ExitCode::SUCCESS`; SIGKILL оставляет `0`. `--check-config` и ошибки старта не
+    изменены. `EventRuntime::run_loop_with_shutdown` отменяет connect/reconcile/stream/backoff;
+    `OutboxWorkerHandle::shutdown` доступен production; `poll_loop` отменяет poll/backoff.
+  - `deploy/systemd`: `ghost-linkd.service` — `Type=notify`, `NotifyAccess=main`,
+    `WatchdogSec=60`, `TimeoutStartSec=30`, `TimeoutStopSec=20`, сохранены
+    `Restart=on-failure`/`RestartSec=5` и все hardening-строки (`LoadCredential=`, `StateDirectory`,
+    `UMask`, `NoNewPrivileges`, `Protect*`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`,
+    пустые capabilities); комментарии про watchdog/notify и polkit-нюанс `systemd-inhibit`.
+    `opencode.service` остаётся `Type=simple`/`Restart=on-failure` с комментарием, что OpenCode
+    2.7.0 не шлёт `sd_notify` (без `WatchdogSec`). `systemd-analyze verify` локально прошёл.
+  - Тесты: 508 тестов + 1 doctest (core 46, opencode 80, store 49, tg 35, ghost-linkd 289 unit +
+    9 CLI); новые +27 (daemon unit 262→289): notify 9 (state-сообщения, path/abstract парсинг,
+    send path+abstract, disabled/лимит, one-time warn без пути/payload, interval bounds,
+    `WATCHDOG_USEC`/`WATCHDOG_PID` parsing, watchdog loop+shutdown), lifecycle 9 (shutdown channel,
+    allowed-получатели, first start silent, unclean notice/dedupe/delivery/logs, crash-window dedupe,
+    clean marker suppress, start timestamp monotonic, graceful sequence `STOPPING=1`+marker),
+    inhibit 7 (args contract, spawn-once/idle/respawn, spawn failure/no spam, early exit/static log,
+    shutdown/reap без zombie, env cleared/PATH resolution, monitor с active runs и fake script),
+    events 1 (cancel reconnect backoff), main 1 (poll_loop cancel during backoff). Валидация: fmt,
+    clippy `-D warnings`, workspace tests (повторные прогоны стабильны), check-repo/check-config;
+    реальная сеть/секреты/systemd/DBus/polkit/хост не использовались; `deny.toml`/Cargo.lock не
+    менялись.
+  - Ограничения Phase 4.4: sleep inhibition best-effort — polkit может отклонить
+    `systemd-inhibit` под hardened service-пользователем (логируется static warn, не блокирует
+    runs; нужна live-проверка на хосте, hardening не ослаблять); реакция inhibitor в пределах
+    poll-интервала (1 с); watchdog рестартует только после настроенного таймаута; crash после
+    marker-update но до `READY=1` может дать одно restart notice; `systemd-inhibit` должен быть в
+    `PATH`; Gate G4 (live `kill -9`/watchdog restart, OpenCode restart, laptop sleep/wake,
+    `systemd-analyze verify` и проверка inhibitor на целевом хосте) и live redeploy current main
+    (schema v8) остаются pending; target host остаётся на `33445d4`/schema v6/units disabled.
 
 - Phase 3.3 native draft Stop завершён (2026-12-30, Issue #56): реализован и покрыт loopback
   mock-тестами; schema остаётся v8 (миграции нет), инварианты I1/I2/I5/I6/I7/I10/I11 сохранены.
@@ -105,8 +196,8 @@ caveats сохраняются.
     interrupt до offset acknowledge может после рестарта привести к повторному interrupt по
     redelivered stop; уже отправленный в сеть in-flight draft-запрос может дойти один раз;
     stop во время нормального завершения может не отменить финальный ответ; failure notice идёт
-    через outbox (может быть отложен/повторён как informational); Phase 4.4, Gate G4 и live
-    redeploy Phase 3.3/4.1–4.3.1 pending.
+    через outbox (может быть отложен/повторён как informational); Gate G4 и live redeploy
+    current main (Phase 3.3/4.1–4.4) pending.
 
 - Phase 4.3.1 завершён (2026-12-30, Issue #54): reconcile открытых подтверждений с OpenCode на
   startup и каждом SSE reconnect; schema остаётся v8 (миграции нет), инварианты I1/I2/I4/I5/I7/
@@ -152,7 +243,7 @@ caveats сохраняются.
     (session list endpoint не отдаёт event location); pending permission/form после неудачного
     reply остаётся на сервере до завершения/interrupt/expiry run, но не пересоздаётся и не
     переотправляется автоматически; узкие crash-окна между server-read и созданием action/
-    отправкой клавиатуры; Phase 4.4, native Stop и Gate G4 pending.
+    отправкой клавиатуры; Gate G4/live redeploy pending (native Stop и Phase 4.4 завершены).
 
 - Phase 4.3a завершён (2026-12-30, Issue #52): recovery part 1 (stale-update confirmation и
   >24 ч offline-gap reporting) реализован и покрыт loopback mock-тестами; schema v8 добавляет
@@ -225,8 +316,8 @@ caveats сохраняются.
     stale action→отправки клавиатуры (action может истечь без показанного prompt) и consume→
     dispatch (одноразово, без дублей); stale сообщения без текста получают статический ответ
     без action; `last_poll_at` хранит только числовой timestamp (без контента); target host
-    остаётся на `33445d4`/schema v6, Phase 4.1/4.2/4.3a не выкатывались; Phase 4.3.1 завершён
-    выше; Phase 4.4, native Stop и Gate G4 pending.
+    остаётся на `33445d4`/schema v6, Phase 4.1/4.2/4.3a не выкатывались; Phase 4.3.1 и Phase 4.4
+    завершены выше; native Stop завершён; Gate G4/live redeploy pending.
 
 - Phase 4.2 завершён (2026-12-30, Issue #50): durable Telegram delivery outbox реализован и
   покрыт loopback mock-тестами; финальные ответы, ответы и уведомления доставляются через SQLite
@@ -288,8 +379,8 @@ caveats сохраняются.
     никогда); узкие crash-окна остаются между terminal transition/cleanup и стартом следующего
     queued prompt; pending/sending payload хранится в SQLite (0600) и очищается в terminal
     (логически + `secure_delete`); native Stop (Phase 3.3), Phase 4.3 recovery и Phase 4.4
-    laptop ops остаются; live redeploy Phase 4.1/4.2 не выполнялся — целевой хост остаётся на
-    `33445d4`/schema v6, временный стек остановлен, units disabled.
+    laptop ops завершены выше; live redeploy Phase 4.1–4.4 не выполнялся — целевой хост остаётся
+    на `33445d4`/schema v6, временный стек остановлен, units disabled.
 
 - Phase 4.1 завершён (2026-12-30, Issue #48): throttled Telegram streaming drafts реализованы и
   покрыты loopback mock-тестами; финальная доставка осталась прежней.

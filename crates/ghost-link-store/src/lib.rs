@@ -43,6 +43,11 @@ pub const PENDING_ACTION_KIND_FORM_CHOICE: &str = "form_choice";
 pub const PENDING_ACTION_KIND_STALE_MESSAGE: &str = "stale_message";
 /// Runtime-state key storing the last successful Telegram poll time (Unix seconds).
 pub const RUNTIME_STATE_LAST_POLL_AT: &str = "last_poll_at";
+/// Runtime-state key storing the daemon lifecycle marker (`0` running/unclean,
+/// `1` clean shutdown).
+pub const RUNTIME_STATE_CLEAN_SHUTDOWN: &str = "clean_shutdown";
+/// Runtime-state key storing the current/last daemon start time (Unix milliseconds).
+pub const RUNTIME_STATE_LAST_STARTED_AT: &str = "last_started_at";
 
 /// How long SQLite waits for a competing writer before returning `SQLITE_BUSY`.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);

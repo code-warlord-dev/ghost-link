@@ -12,12 +12,17 @@ defense-in-depth layer and a usability contract, not the boundary.
 > and systemd units on the target host updated to main `33445d4`, state migrated in place from
 > schema v3 to v6, and startup smoke passed with OpenCode 2.7.0 and the mock provider; the temporary
 > stack was stopped afterwards (see the [live redeploy report](isolation/2026-12-29-live-redeploy-3.4.md)).
-> Production caveats: interactive owner-driven live Telegram smoke of permissions/forms/context/
-> models remains pending; replace the test-only mock provider in `/etc/opencode/opencode.json` with
-> a real trusted provider before real use, decide whether to keep or rotate test credentials, and
-> decide whether to enable the units (currently **disabled at boot**). The production templates and
-> the root-free bubblewrap development sandbox remain in place
-> ([bubblewrap sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md)). See
+> Phase 4.4 laptop/systemd operations (notify/watchdog, graceful shutdown, best-effort sleep
+> inhibition, crash notices, updated unit templates) are implemented and mock-tested in the
+> repository, but the target host has **not** been redeployed with them or with Phase 3.3/4.1–4.3.1
+> (host remains `33445d4`/schema v6 with the older units disabled at boot). Gate G4 live
+> verification (`kill -9`, OpenCode restart, laptop sleep/wake) and unit `systemd-inhibit` behavior
+> remain pending. Production caveats: interactive owner-driven live Telegram smoke of permissions/
+> forms/context/models/streaming/outbox/recovery remains pending; replace the test-only mock provider
+> in `/etc/opencode/opencode.json` with a real trusted provider before real use, decide whether to
+> keep or rotate test credentials, and decide whether to enable the units (currently **disabled at
+> boot**). The production templates and the root-free bubblewrap development sandbox remain in
+> place ([bubblewrap sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md)). See
 > [Gate G1 status](#gate-g1-status).
 
 ## Trust boundary and OS users
@@ -153,6 +158,17 @@ Templates live under [`deploy/systemd/`](../deploy/systemd/):
   `$CREDENTIALS_DIRECTORY/opencode_password`. Keep the `LoadCredential=` lines in the deployed unit
   and create the credential files before starting it; systemd refuses to start when a source is
   missing.
+  The unit uses `Type=notify`, `NotifyAccess=main`, `WatchdogSec=60`, `TimeoutStartSec=30`,
+  `TimeoutStopSec=20`, `Restart=on-failure`, and `RestartSec=5`: the daemon sends `READY=1` after
+  startup is ready, `WATCHDOG=1` about every 20 seconds, and `STOPPING=1` on SIGTERM/SIGINT, and
+  exits 0 after a graceful stop (which systemd does not restart). `AF_UNIX` is also required for
+  notify datagrams and the best-effort `systemd-inhibit` request; do not remove it or other
+  hardening lines. The daemon may spawn `systemd-inhibit --what=sleep --who=GhostLink
+  --why="Active OpenCode run" --mode=block cat` while a run is active, with a cleared child
+  environment and piped stdin. Under the hardened service user, polkit may deny the logind
+  inhibitor request: this is best-effort, logged with a sanitized static warning, and never blocks
+  runs. Verify it manually on the target host (see below) before treating sleep inhibition as
+  working; do not weaken unit hardening to force it.
 - [`opencode.service`](../deploy/systemd/opencode.service) runs as `agent:agent` in
   `/var/lib/opencode` with isolated `HOME`/XDG paths. It sets `XDG_CONFIG_HOME=/etc` so OpenCode
   resolves its config directory as `$XDG_CONFIG_HOME/opencode` → `/etc/opencode` and reads
@@ -160,7 +176,10 @@ Templates live under [`deploy/systemd/`](../deploy/systemd/):
   `/usr/local/bin/opencode serve --hostname 127.0.0.1 --port 4096` (never `--auto`), and injects the
   password from
   `LoadCredential=opencode_password:/etc/opencode/credentials/opencode_password` into
-  `OPENCODE_PASSWORD` before `exec`. It hides daemon paths with
+  `OPENCODE_PASSWORD` before `exec`. It stays `Type=simple` with `Restart=on-failure`/`RestartSec=5`
+  and no `WatchdogSec` because OpenCode 2.7.0 does not implement `sd_notify`; after an OpenCode
+  restart, `ghost-linkd` reconnects its SSE stream and reconciles active runs and open confirmations.
+  It hides daemon paths with
   `InaccessiblePaths=/etc/ghostlink /var/lib/ghostlink`, uses `ProtectSystem=full` (keeps project
   directories writable where OS permissions allow), omits `ProtectHome` so projects under `/home` can
   work, and keeps the remaining hardening flags. Project directories are granted separately via
@@ -285,8 +304,9 @@ sudo systemctl status opencode.service ghost-linkd.service
 
 `ghost-linkd --config ...` prepares `/var/lib/ghostlink`, acquires the single-instance lock, opens
 and migrates the SQLite store (schema v8), loads its Telegram token and OpenCode password, registers
-commands, starts the background outbox worker, and runs Telegram long polling alongside an OpenCode
-SSE subscription with reconciliation.
+commands, records the lifecycle marker, starts the background outbox worker and best-effort sleep
+inhibitor monitor, signals `READY=1`/watchdog pings under systemd, and runs Telegram long polling
+alongside an OpenCode SSE subscription with reconciliation.
 The current daemon supports `/projects`, `/project <name>`, `/new`, `/sessions`,
 `/resume <session-id>`, `/models`, `/model <provider/model>`, plain-text prompts, `/status`,
 `/cancel` (`/stop`), busy-session Queue / Interrupt buttons, permission confirmations, and
@@ -298,12 +318,32 @@ schema v8 `runtime_state`) are implemented and mock-tested. Gate G1 isolation is
 The Phase 1.3 live bot run (2026-12-29) used a real test bot token and a mock OpenCode provider, and
 the Phase 3.4 live redeploy (2026-12-29) updated the binary/units to main `33445d4`, migrated state
 to schema v6, and passed a startup smoke with the mock provider; the temporary stack was stopped
-after the smoke. The target host has not yet been redeployed with Phase 4.1/4.2/4.3a or schema
-v7/v8 (the live redeploy must migrate v6→v8). The
+after the smoke. The target host has not yet been redeployed with Phase 3.3/4.1–4.4 or schema v7/v8
+(the live redeploy must migrate v6→v8 and install the new unit templates). The
 mock provider and test credentials are verification-only, the units remain **disabled at boot**,
 and interactive owner-driven live Telegram smoke remains pending; replace the mock provider with
 production values and decide credentials/enablement before exposing real projects.
 `opencode.service` can run independently for isolation checks.
+
+The systemd templates and daemon source add no new configuration fields in `ghost-link.toml`:
+notify and watchdog are driven only by systemd's standard `NOTIFY_SOCKET`, `WATCHDOG_USEC`, and
+`WATCHDOG_PID` environment variables, while lifecycle markers (`clean_shutdown`, `last_started_at`)
+live in SQLite `runtime_state` (schema v8, no migration from v8). On the target host, after
+redeploying and before Gate G4 sign-off, verify unit state and attempt a manual sleep-lock probe:
+
+```bash
+systemctl show -p Type -p NotifyAccess -p WatchdogUSec -p Restart -p RestartUSec ghost-linkd.service
+systemctl show -p Type -p Restart opencode.service
+systemd-analyze verify /etc/systemd/system/ghost-linkd.service /etc/systemd/system/opencode.service
+# Manual sleep-inhibition check as the service user (expected to hold a sleep block or fail
+# sanitized if polkit denies it; do not weaken unit hardening to force it):
+sudo -u ghostlink timeout 3 systemd-inhibit --what=sleep --who=GhostLink \
+  --why="Active OpenCode run" --mode=block cat </dev/null || true
+```
+
+Live checks must also cover `systemctl show -p MainPID -p NRestarts`, `kill -9` restart with one
+content-free outbox notice, `systemctl stop` clean exit with no notice, and laptop sleep/wake
+recovery; these remain pending and are not claimed as verified.
 
 ## Verification on the target host (Gate G1)
 

@@ -572,7 +572,6 @@ pub(crate) struct OutboxWorkerHandle {
 
 impl OutboxWorkerHandle {
     /// Signals shutdown and waits for the background task to exit.
-    #[cfg(test)]
     pub(crate) async fn shutdown(mut self) {
         self.shutdown.stop();
         if let Some(task) = self.task.take() {

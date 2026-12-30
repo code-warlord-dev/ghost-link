@@ -4509,6 +4509,25 @@ impl Dialogue {
         Ok(())
     }
 
+    /// Aborts streaming draft workers and pending expiry tasks during daemon
+    /// shutdown. Persisted runs/actions/forms remain for startup recovery.
+    pub(crate) async fn shutdown_background_tasks(&self) {
+        let streams: Vec<DraftHandle> = {
+            let mut streams = lock_draft_streams(&self.draft_streams);
+            streams.drain().map(|(_, handle)| handle).collect()
+        };
+        for handle in streams {
+            handle.stop().await;
+        }
+        let expiry: Vec<AbortHandle> = {
+            let mut tasks = lock_expiry_tasks(&self.expiry_tasks);
+            tasks.drain().map(|(_, handle)| handle).collect()
+        };
+        for handle in expiry {
+            handle.abort();
+        }
+    }
+
     async fn stop_streaming(&self, run_id: i64) {
         lock_run_set(&self.suppressed_draft_runs).insert(run_id);
         let handle = { lock_draft_streams(&self.draft_streams).remove(&run_id) };

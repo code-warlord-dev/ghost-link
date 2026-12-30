@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::dialogue::Dialogue;
+use crate::lifecycle::ShutdownSignal;
 
 /// Initial reconnect delay used by the daemon before jitter.
 pub const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
@@ -100,18 +101,46 @@ impl EventRuntime {
 
     /// Connects, reconciles, and consumes OpenCode events forever, reconnecting
     /// with bounded exponential backoff and jitter on any failure or EOF.
+    #[cfg(test)]
     pub async fn run_loop(&self) {
+        self.run_loop_inner(None).await;
+    }
+
+    /// Consumes OpenCode events until `shutdown` is requested, cancelling
+    /// pending connects, reads, reconciliation, and reconnect backoff promptly.
+    pub async fn run_loop_with_shutdown(&self, shutdown: ShutdownSignal) {
+        self.run_loop_inner(Some(shutdown)).await;
+    }
+
+    async fn run_loop_inner(&self, mut shutdown: Option<ShutdownSignal>) {
         let mut attempt: u32 = 0;
-        loop {
-            match self.dialogue.opencode().event_stream().await {
+        'outer: loop {
+            if shutdown.as_ref().is_some_and(ShutdownSignal::is_requested) {
+                break;
+            }
+            let Some(connected) =
+                until_shutdown(&mut shutdown, self.dialogue.opencode().event_stream()).await
+            else {
+                break;
+            };
+            match connected {
                 Ok(mut stream) => {
                     tracing::info!("OpenCode event stream connected");
-                    if let Err(error) = self.dialogue.reconcile().await {
+                    let Some(reconciled) =
+                        until_shutdown(&mut shutdown, self.dialogue.reconcile()).await
+                    else {
+                        break;
+                    };
+                    if let Err(error) = reconciled {
                         tracing::warn!(error = %error, "OpenCode reconciliation failed");
                     }
                     let mut saw_event = false;
                     loop {
-                        match stream.next_event().await {
+                        let Some(next) = until_shutdown(&mut shutdown, stream.next_event()).await
+                        else {
+                            break 'outer;
+                        };
+                        match next {
                             Ok(Some(event)) => {
                                 if !saw_event {
                                     saw_event = true;
@@ -147,8 +176,23 @@ impl EventRuntime {
                 backoff_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
                 "waiting to reconnect OpenCode event stream"
             );
-            tokio::time::sleep(delay).await;
+            let Some(()) = until_shutdown(&mut shutdown, tokio::time::sleep(delay)).await else {
+                break;
+            };
         }
+    }
+}
+
+async fn until_shutdown<T, F>(shutdown: &mut Option<ShutdownSignal>, future: F) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    match shutdown.as_mut() {
+        Some(signal) => tokio::select! {
+            output = future => Some(output),
+            () = signal.requested() => None,
+        },
+        None => Some(future.await),
     }
 }
 
@@ -591,5 +635,30 @@ mod tests {
         assert_eq!(rig.opencode.interrupt_requests().len(), 1);
         task.abort();
         let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn event_loop_with_shutdown_cancels_reconnect_backoff_promptly() {
+        let rig = EventRig::new().await;
+        let runtime = EventRuntime::with_backoff(
+            Arc::clone(&rig.dialogue),
+            ReconnectBackoff::new(Duration::from_secs(60), Duration::from_secs(60)),
+        );
+        let (handle, signal) = crate::lifecycle::shutdown_channel();
+        let task = tokio::spawn(async move {
+            runtime.run_loop_with_shutdown(signal).await;
+        });
+        wait_for(Duration::from_secs(2), || {
+            !rig.opencode.event_stream_requests().is_empty()
+        })
+        .await;
+        handle.trigger();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("event loop stops on shutdown")
+            .expect("join event loop");
+        let requests = rig.opencode.event_stream_requests().len();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(rig.opencode.event_stream_requests().len(), requests);
     }
 }

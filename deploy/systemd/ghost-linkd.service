@@ -22,10 +22,22 @@ After=network-online.target opencode.service
 Wants=network-online.target opencode.service
 
 [Service]
-Type=simple
+# Type=notify: the daemon sends READY=1 after configuration, credentials,
+# Telegram setup, lifecycle markers, the outbox worker, and background tasks
+# are ready, and STOPPING=1 when SIGTERM/SIGINT initiates graceful shutdown.
+# The daemon sends WATCHDOG=1 at WATCHDOG_USEC/3 intervals (about every 20s for
+# WatchdogSec=60, bounded to at least 1s). If it hangs or dies, systemd notices
+# and restarts it via Restart=on-failure; a clean shutdown exits 0 and is not
+# restarted. OpenCode 2.7.0 does not implement sd_notify, so opencode.service
+# stays Type=simple without WatchdogSec and is restarted by its own unit.
+Type=notify
+NotifyAccess=main
 User=ghostlink
 Group=ghostlink
 ExecStart=/usr/local/bin/ghost-linkd --config /etc/ghostlink/ghost-link.toml
+WatchdogSec=60
+TimeoutStartSec=30
+TimeoutStopSec=20
 Restart=on-failure
 RestartSec=5
 
@@ -46,6 +58,9 @@ LoadCredential=opencode_password:/etc/ghostlink/credentials/opencode_password
 
 # Hardening: the daemon needs only outbound network (Telegram + loopback
 # OpenCode), its config (read-only), its state directory, and its credentials.
+# AF_UNIX also carries the systemd notify datagrams and the best-effort
+# systemd-inhibit D-Bus request; polkit may still deny sleep inhibition under
+# this service identity, which is logged and never blocks runs.
 NoNewPrivileges=true
 PrivateTmp=true
 PrivateDevices=true

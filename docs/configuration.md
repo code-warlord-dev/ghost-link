@@ -27,14 +27,16 @@ cargo run -p ghost-linkd -- --config config/ghost-link.local.toml
 ```
 
 Without `--check-config`, the daemon prepares the state directory (`0700`), acquires the
-single-instance lock, opens the SQLite store, loads the Telegram bot token and OpenCode password,
-calls `deleteWebhook` and `setMyCommands`, and runs Telegram long polling alongside an OpenCode SSE
-subscription with reconnect and reconciliation. `/new`, plain-text prompts, `/status`, `/cancel`
-(`/stop`), and busy-session Queue / Interrupt-and-send inline buttons use the OpenCode backend; it is
-not required to be reachable at startup, and honest errors are returned while it is offline.
-Streaming, rich output, and permission confirmations are not implemented yet. `--check-config`
-remains side-effect free: it validates the configuration and logs the safe summary without touching
-the state directory, lock, credentials, or network.
+single-instance lock, opens and migrates the SQLite store (schema v8), loads the Telegram bot token
+and OpenCode password, calls `deleteWebhook` and `setMyCommands`, records lifecycle markers, starts
+the durable outbox worker and best-effort sleep inhibitor monitor, and runs Telegram long polling
+alongside an OpenCode SSE subscription with reconnect and reconciliation. Commands, prompts,
+streaming drafts, native draft Stop, permissions/forms, trusted projects/sessions/models, durable
+outbox delivery, stale-update confirmation, gap reporting, and open-confirmation reconciliation are
+implemented and mock-tested (see [Roadmap](roadmap.md)). The OpenCode backend is not required to be
+reachable at startup; honest errors are returned while it is offline. `--check-config` remains
+side-effect free: it validates the configuration and logs the safe summary without touching the
+state directory, lock, credentials, network, or lifecycle markers.
 
 The example file itself keeps placeholder values and fails `--check-config` until its project path
 exists; copy it locally and edit it for testing.
@@ -127,6 +129,35 @@ instead of being silently ignored.
   stale) are not executed silently and require Send anyway / Discard confirmation.
 - The offline gap report threshold is fixed at 24 hours (86,400 seconds) and is reported once on
   the first successful poll after a longer gap.
+
+## Laptop/systemd operations
+
+Phase 4.4 adds no new TOML configuration fields. Laptop lifecycle behavior is driven by the systemd
+unit template (`deploy/systemd/ghost-linkd.service`: `Type=notify`, `NotifyAccess=main`,
+`WatchdogSec=60`, `TimeoutStartSec=30`, `TimeoutStopSec=20`, `Restart=on-failure`, `RestartSec=5`)
+and standard systemd-provided environment variables read only by the daemon runtime:
+
+- `NOTIFY_SOCKET` — filesystem path or Linux abstract `@name` for `READY=1`, `STOPPING=1`, and
+  `WATCHDOG=1` datagrams. Missing/empty means notify is a no-op (local development/tests); invalid
+  or unreachable values log a static warning once and never fail the daemon.
+- `WATCHDOG_USEC` / `WATCHDOG_PID` — positive microsecond timeout and optional target PID. The
+  daemon pings every `WATCHDOG_USEC/3`, clamped to 1 second–1 hour (20 seconds for `WatchdogSec=60`);
+  absent, zero, malformed, or PID-mismatched values disable watchdog pings.
+- SIGTERM/SIGINT triggers graceful shutdown (cancels loops, stops background tasks and the sleep
+  inhibitor, persists pending outbox rows, sets `runtime_state.clean_shutdown=1`, exits 0).
+  SIGKILL/crash leaves the marker `0`; the next successful startup enqueues one deduplicated
+  content-free outbox notice per allowlisted private chat.
+- While `store.active_runs()` is non-empty, the daemon attempts a best-effort
+  `systemd-inhibit --what=sleep --who=GhostLink --why=Active OpenCode run --mode=block cat` lock. It
+  may be denied by polkit under the hardened service user; denial/failure is logged with a static
+  warning and never blocks runs. Verify manually on the target host before relying on it.
+- `runtime_state` (schema v8) adds only numeric `clean_shutdown` and `last_started_at` keys; no
+  schema migration is required from v8.
+
+`opencode.service` remains `Type=simple` with `Restart=on-failure`/`RestartSec=5` and no
+`WatchdogSec` because OpenCode 2.7.0 does not implement `sd_notify`. The target host has not yet
+been redeployed with these units/Phase 4.4; it remains on the earlier `33445d4` build/schema v6
+with units disabled.
 
 ## Logging policy
 
