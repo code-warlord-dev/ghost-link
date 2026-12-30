@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Message-type banner assets (2026-12-30, Issue #62): add ten optimized `RGBA` WebP banner cards
+  under `assets/banners/` (`trace.step`, `status.session`, `report.result`, `report.milestone`,
+  `question.choice`, `question.confirm`, `warning.soft`, `warning.action`, `error.tool`,
+  `security.alert`), cropped from the owner-provided sheet to a uniform `1378x208` canvas with a
+  `25.5` px anti-aliased rounded-rectangle alpha mask and transparent padding, encoded with WebP
+  quality `84`/method `6` and metadata stripped (17.5–26.0 KiB per file, 207.8 KiB total). Mapping
+  and dimensions documented in `assets/banners/README.md`; no runtime changes.
 - Live Phase 4 redeploy and Gate G4 technical smoke (2026-12-30): the target host was updated to
   main `03df7c2` with `ghost-linkd` SHA256
   `784cb5dda571e22228457f7c579bff5ee67d3e6b0037ffe8c64763608e987d88` (`root:root`, `0755`) and
