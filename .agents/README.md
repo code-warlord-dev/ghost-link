@@ -27,7 +27,7 @@ frontmatter с `name` и `description`, затем инструкции. Ски�
 | [`security-check`](skills/security-check/SKILL.md) | Изменение затрагивает безопасность или инварианты | Таблица инвариантов с доказательствами и вердикт |
 | [`api-spike`](skills/api-spike/SKILL.md) | Неизвестное поведение API OpenCode или Telegram | Отчёт и очищенные фикстуры в `docs/spikes/` |
 | [`isolation-check`](skills/isolation-check/SKILL.md) | Меняются OS-пользователи, права, пути, деплой | Проверенный на стенде отчёт об изоляции |
-| [`telegram-report`](skills/telegram-report/SKILL.md) | Каждый ответ оркестратора в TUI (если не попросили иначе) | Краткий HTML-отчёт с category banner в Telegram-боте без секретов |
+| [`telegram-report`](skills/telegram-report/SKILL.md) | Каждый ответ оркестратора в TUI (если не попросили иначе) | Краткий текстовый HTML-отчёт с emoji-маркером категории в Telegram-боте, без изображений и секретов |
 
 ## Правила для агентов
 

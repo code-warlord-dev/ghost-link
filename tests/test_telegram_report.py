@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -15,7 +16,6 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = ROOT / "scripts" / "telegram-report.py"
-BANNER_DIR = ROOT / "assets" / "banners"
 FAKE_TOKEN = "test-bot-token-not-real"
 FAKE_CHAT_ID = 424242
 
@@ -83,41 +83,15 @@ class MockTelegramServer:
         return Handler
 
 
-def parse_multipart(content_type, body):
-    boundary = content_type.split("boundary=", 1)[1].strip().strip('"')
-    delimiter = b"--" + boundary.encode("ascii")
-    raw_parts = body.split(delimiter)
-    assert raw_parts[0] == b"", "multipart body must start with boundary"
-    fields = {}
-    for raw in raw_parts[1:]:
-        if raw.startswith(b"--"):
-            continue
-        if raw.startswith(b"\r\n"):
-            raw = raw[2:]
-        if raw.endswith(b"\r\n"):
-            raw = raw[:-2]
-        header_blob, data = raw.split(b"\r\n\r\n", 1)
-        headers = header_blob.decode("utf-8").split("\r\n")
-        disposition = headers[0]
-        name = disposition.split('name="', 1)[1].split('"', 1)[0]
-        filename = None
-        if 'filename="' in disposition:
-            filename = disposition.split('filename="', 1)[1].split('"', 1)[0]
-        part_content_type = None
-        for header in headers[1:]:
-            if header.lower().startswith("content-type:"):
-                part_content_type = header.split(":", 1)[1].strip()
-        fields[name] = {
-            "data": data,
-            "filename": filename,
-            "content_type": part_content_type,
-        }
-    return fields
-
-
 def strip_tags(html_text):
     atoms = telegram_report.tokenize_html(html_text)
     return "".join(atom.raw for atom in atoms if atom.kind not in {"open", "close"})
+
+
+def unused_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 class TelegramReportTestBase(unittest.TestCase):
@@ -131,7 +105,7 @@ class TelegramReportTestBase(unittest.TestCase):
             {
                 "GHOSTLINK_TELEGRAM_TOKEN_FILE": str(self.token_file),
                 "GHOSTLINK_REPORT_CHAT_ID": str(FAKE_CHAT_ID),
-                "GHOSTLINK_TELEGRAM_API_BASE": "http://127.0.0.1:9",
+                "GHOSTLINK_TELEGRAM_API_BASE": f"http://127.0.0.1:{unused_port()}",
             },
             clear=False,
         )
@@ -161,75 +135,85 @@ class TelegramReportTestBase(unittest.TestCase):
 
 
 class MappingTests(TelegramReportTestBase):
-    def test_all_subtypes_map_to_cards(self):
+    def test_all_subtypes_map_to_category_and_emoji(self):
         expected = {
-            "trace.ack": "trace.step",
-            "trace.note": "trace.step",
-            "trace.step": "trace.step",
-            "trace.progress": "trace.step",
-            "trace.debug": "trace.step",
-            "status.plan": "status.session",
-            "status.session": "status.session",
-            "status.service": "status.session",
-            "status.control": "status.session",
-            "report.answer": "report.result",
-            "report.result": "report.result",
-            "report.summary": "report.result",
-            "report.artifact": "report.result",
-            "report.milestone": "report.milestone",
-            "question.choice": "question.choice",
-            "question.input": "question.choice",
-            "question.clarify": "question.choice",
-            "question.confirm": "question.confirm",
-            "warning.soft": "warning.soft",
-            "warning.retry": "warning.soft",
-            "warning.action": "warning.action",
-            "error.tool": "error.tool",
-            "error.run": "error.tool",
-            "error.system": "error.tool",
-            "error.blocked": "error.tool",
-            "security.permission": "security.alert",
-            "security.alert": "security.alert",
-            "security.blocked": "security.alert",
+            "trace.ack": "🔍",
+            "trace.note": "🔍",
+            "trace.step": "🔍",
+            "trace.progress": "🔍",
+            "trace.debug": "🔍",
+            "status.plan": "📊",
+            "status.session": "📊",
+            "status.service": "📊",
+            "status.control": "📊",
+            "report.answer": "📄",
+            "report.result": "📄",
+            "report.summary": "📄",
+            "report.artifact": "📄",
+            "report.milestone": "🏁",
+            "question.choice": "❓",
+            "question.input": "❓",
+            "question.clarify": "❓",
+            "question.confirm": "❓",
+            "warning.soft": "⚠️",
+            "warning.retry": "⚠️",
+            "warning.action": "⚠️",
+            "error.tool": "❌",
+            "error.run": "❌",
+            "error.system": "❌",
+            "error.blocked": "❌",
+            "security.permission": "🔒",
+            "security.alert": "🔒",
+            "security.blocked": "🔒",
         }
-        for subtype, card in expected.items():
+        for subtype, emoji in expected.items():
             with self.subTest(subtype=subtype):
                 resolved = telegram_report.resolve_message_type(subtype)
                 self.assertEqual(resolved.subtype, subtype)
                 self.assertEqual(resolved.category, subtype.split(".", 1)[0])
-                self.assertEqual(resolved.card, card)
-                self.assertEqual(resolved.banner_filename, f"{card}.webp")
-                self.assertTrue((BANNER_DIR / resolved.banner_filename).is_file())
+                self.assertEqual(telegram_report.emoji_for(resolved), emoji)
 
     def test_bare_categories_use_documented_defaults(self):
         expected = {
-            "trace": ("trace.step", "trace.step"),
-            "status": ("status.session", "status.session"),
-            "report": ("report.summary", "report.result"),
-            "question": ("question.choice", "question.choice"),
-            "warning": ("warning.action", "warning.action"),
-            "error": ("error.tool", "error.tool"),
-            "security": ("security.alert", "security.alert"),
+            "trace": ("trace.step", "🔍"),
+            "status": ("status.session", "📊"),
+            "report": ("report.summary", "📄"),
+            "question": ("question.choice", "❓"),
+            "warning": ("warning.action", "⚠️"),
+            "error": ("error.tool", "❌"),
+            "security": ("security.alert", "🔒"),
         }
-        for category, (subtype, card) in expected.items():
+        for category, (subtype, emoji) in expected.items():
             with self.subTest(category=category):
                 resolved = telegram_report.resolve_message_type(category)
                 self.assertEqual(resolved.category, category)
                 self.assertEqual(resolved.subtype, subtype)
-                self.assertEqual(resolved.card, card)
-                self.assertTrue((BANNER_DIR / resolved.banner_filename).is_file())
+                self.assertEqual(telegram_report.emoji_for(resolved), emoji)
 
     def test_type_and_priority_are_case_insensitive_and_defaulted(self):
         resolved = telegram_report.resolve_message_type("  RePoRt.MiLeStOnE ")
+        self.assertEqual(resolved.category, "report")
         self.assertEqual(resolved.subtype, "report.milestone")
-        self.assertEqual(resolved.card, "report.milestone")
+        self.assertEqual(telegram_report.emoji_for(resolved), "🏁")
         self.assertEqual(telegram_report.normalize_priority("p1"), "P1")
         parsed = telegram_report.build_parser().parse_args(["--plain", "hello"])
         self.assertEqual(parsed.type, "report.summary")
         self.assertEqual(parsed.priority, "P2")
+        self.assertTrue(parsed.plain)
         self.assertFalse(parsed.silent)
         self.assertFalse(parsed.loud)
-        self.assertFalse(parsed.no_banner)
+        self.assertFalse(parsed.dry_run)
+
+    def test_help_and_module_describe_text_only_emoji_reports(self):
+        help_text = telegram_report.build_parser().format_help()
+        self.assertIn("emoji", help_text)
+        self.assertIn("🔍", help_text)
+        self.assertIn("🏁", help_text)
+        self.assertIn("text-only", help_text)
+        self.assertIn("sendMessage", help_text)
+        docstring = telegram_report.__doc__ or ""
+        self.assertIn("emoji", docstring)
+        self.assertIn("sendMessage", docstring)
 
     def test_invalid_type_is_rejected_safely(self):
         for value in ("bogus", "report.unknown", "trace.", ""):
@@ -412,11 +396,46 @@ class PlanAndPolicyTests(TelegramReportTestBase):
         self.assertEqual(code, 0, stderr)
         self.assertIn("silent=true notify=false", stdout)
 
-    def test_priority_header_and_plain_escaping(self):
+    def test_emoji_header_and_plain_escaping(self):
+        cases = [
+            ("trace", "P4", "🔍 <code>[TRACE · trace.step]</code> · P4"),
+            ("status", "P2", "📊 <code>[STATUS · status.session]</code> · P2"),
+            (
+                "report.summary",
+                "P1",
+                "📄 <code>[REPORT · report.summary]</code> · P1",
+            ),
+            (
+                "report.milestone",
+                "P0",
+                "🏁 <code>[REPORT · report.milestone]</code> · P0",
+            ),
+            (
+                "question",
+                "P2",
+                "❓ <code>[QUESTION · question.choice]</code> · P2",
+            ),
+            (
+                "warning",
+                "P2",
+                "⚠️ <code>[WARNING · warning.action]</code> · P2",
+            ),
+            ("error", "P2", "❌ <code>[ERROR · error.tool]</code> · P2"),
+            (
+                "security",
+                "P0",
+                "🔒 <code>[SECURITY · security.alert]</code> · P0",
+            ),
+        ]
+        for type_value, priority, expected_header in cases:
+            with self.subTest(type_value=type_value):
+                header = telegram_report.build_header(
+                    telegram_report.resolve_message_type(type_value), priority
+                )
+                self.assertEqual(header, expected_header)
+
         message_type = telegram_report.resolve_message_type("report.summary")
         header = telegram_report.build_header(message_type, "P1")
-        self.assertEqual(header, "<code>[REPORT · report.summary]</code> · P1")
-
         plan = telegram_report.build_report_plan(
             'A & B <tag> "quoted"',
             message_type=message_type,
@@ -426,67 +445,55 @@ class PlanAndPolicyTests(TelegramReportTestBase):
         )
         self.assertEqual(plan.header, header)
         self.assertEqual(
-            plan.messages[0],
-            header + '\nA &amp; B &lt;tag&gt; "quoted"',
-        )
-        self.assertTrue(plan.messages[0].startswith(header + "\n"))
-
-        trace_header = telegram_report.build_header(
-            telegram_report.resolve_message_type("trace"), "P4"
-        )
-        self.assertEqual(trace_header, "<code>[TRACE · trace.step]</code> · P4")
-        security_header = telegram_report.build_header(
-            telegram_report.resolve_message_type("security"), "P0"
-        )
-        self.assertEqual(
-            security_header, "<code>[SECURITY · security.alert]</code> · P0"
+            plan.messages,
+            (header + '\nA &amp; B &lt;tag&gt; "quoted"',),
         )
 
-    def test_plan_fits_short_body_in_caption_and_splits_long_body(self):
-        short_type = telegram_report.resolve_message_type("report.milestone")
+    def test_plan_short_report_is_one_message_and_long_report_splits(self):
+        message_type = telegram_report.resolve_message_type("report.milestone")
         short_plan = telegram_report.build_report_plan(
             "<b>Done</b>",
-            message_type=short_type,
+            message_type=message_type,
             priority="P2",
             silent=False,
         )
-        self.assertEqual(len(short_plan.messages), 1)
-        self.assertEqual(short_plan.banner_filename, "report.milestone.webp")
-        self.assertLessEqual(telegram_report.utf16_length(short_plan.messages[0]), 1000)
+        self.assertEqual(
+            short_plan.messages,
+            ("🏁 <code>[REPORT · report.milestone]</code> · P2\n<b>Done</b>",),
+        )
+        self.assertLessEqual(
+            telegram_report.utf16_length(short_plan.messages[0]), 4000
+        )
 
-        body = "".join(f"Раздел {i}: <i>подробности отчёта</i>\n\n" for i in range(120))
+        body = "".join(
+            f"Раздел {i}: <b><i>подробности 😀 отчёта</i></b> &amp; "
+            f'<a href="https://example.com/?a=1&amp;b=2">ссылка</a>\n\n'
+            for i in range(120)
+        ).strip()
         long_plan = telegram_report.build_report_plan(
             body,
-            message_type=short_type,
+            message_type=message_type,
             priority="P1",
             silent=True,
         )
         self.assertGreater(len(long_plan.messages), 1)
-        self.assertLessEqual(telegram_report.utf16_length(long_plan.messages[0]), 1000)
         self.assertTrue(long_plan.messages[0].startswith(long_plan.header + "\n"))
-        for chunk in long_plan.messages[1:]:
-            self.assertGreater(len(chunk), 0)
-            self.assertNotIn(long_plan.header, chunk)
-            self.assertLessEqual(telegram_report.utf16_length(chunk), 4000)
-        for chunk in long_plan.messages:
-            telegram_report.tokenize_html(chunk)
-
-        no_banner_plan = telegram_report.build_report_plan(
-            body,
-            message_type=short_type,
-            priority="P2",
-            silent=False,
-            no_banner=True,
+        for index, chunk in enumerate(long_plan.messages):
+            with self.subTest(chunk_index=index):
+                self.assertTrue(chunk)
+                self.assertLessEqual(
+                    telegram_report.utf16_length(chunk), 4000
+                )
+                telegram_report.tokenize_html(chunk)
+                if index > 0:
+                    self.assertFalse(chunk.startswith(long_plan.header))
+        self.assertEqual(
+            strip_tags(long_plan.messages[0].split("\n", 1)[1])
+            + "".join(strip_tags(chunk) for chunk in long_plan.messages[1:]),
+            strip_tags(body),
         )
-        self.assertIsNone(no_banner_plan.banner_filename)
-        self.assertGreater(len(no_banner_plan.messages), 1)
-        self.assertLessEqual(
-            telegram_report.utf16_length(no_banner_plan.messages[0]), 4000
-        )
-        for chunk in no_banner_plan.messages[1:]:
-            self.assertLessEqual(telegram_report.utf16_length(chunk), 4000)
 
-    def test_missing_banner_fails_safely_and_assets_ignore_cwd(self):
+    def test_plan_works_from_foreign_cwd_without_asset_files(self):
         with tempfile.TemporaryDirectory() as other_cwd:
             original_cwd = os.getcwd()
             os.chdir(other_cwd)
@@ -504,18 +511,10 @@ class PlanAndPolicyTests(TelegramReportTestBase):
             finally:
                 os.chdir(original_cwd)
         self.assertEqual(code, 0, stderr)
-        self.assertIn("banner=report.milestone.webp", stdout)
-
-        missing = Path(self.tempdir.name) / "missing-banners"
-        with mock.patch.object(telegram_report, "BANNER_DIR", missing):
-            code, stdout, stderr = self.run_main(
-                ["--dry-run", "--type", "report.result", "hello"]
-            )
-        self.assertEqual(code, 2)
-        self.assertEqual(stdout, "")
-        self.assertIn("banner asset not found: report.result.webp", stderr)
-        self.assertNotIn(FAKE_TOKEN, stderr)
-        self.assertNotIn(str(FAKE_CHAT_ID), stderr)
+        self.assertEqual(stderr, "")
+        self.assertIn("type=report.milestone", stdout)
+        self.assertIn("priority=P3", stdout)
+        self.assertIn("messages=1", stdout)
 
 
 class DryRunTests(TelegramReportTestBase):
@@ -534,18 +533,19 @@ class DryRunTests(TelegramReportTestBase):
         self.assertEqual(stderr, "")
         lines = stdout.strip().splitlines()
         self.assertEqual(len(lines), 2)
-        self.assertIn("type=report.milestone", lines[0])
-        self.assertIn("card=report.milestone", lines[0])
-        self.assertIn("banner=report.milestone.webp", lines[0])
-        self.assertIn("priority=P1", lines[0])
-        self.assertIn("silent=false notify=true", lines[0])
-        self.assertIn("messages=1", lines[0])
+        self.assertEqual(
+            lines[0],
+            "dry run: type=report.milestone priority=P1 "
+            "silent=false notify=true messages=1",
+        )
         self.assertTrue(lines[1].startswith("dry run chunks (UTF-16 units): "))
         length = int(lines[1].split(": ", 1)[1])
         expected = (
-            "<code>[REPORT · report.milestone]</code> · P1\n<b>Готово</b>"
+            "🏁 <code>[REPORT · report.milestone]</code> · P1\n<b>Готово</b>"
         )
         self.assertEqual(length, telegram_report.utf16_length(expected))
+        self.assertNotIn("card", stdout)
+        self.assertNotIn("file=", stdout)
         self.assertNotIn(FAKE_TOKEN, stdout + stderr)
         self.assertNotIn(str(FAKE_CHAT_ID), stdout + stderr)
 
@@ -557,25 +557,12 @@ class DryRunTests(TelegramReportTestBase):
         self.assertEqual(code, 0, stderr)
         lines = stdout.strip().splitlines()
         self.assertIn("type=warning.retry", lines[0])
-        self.assertIn("card=warning.soft", lines[0])
-        self.assertIn("banner=warning.soft.webp", lines[0])
         self.assertIn("priority=P2", lines[0])
         self.assertIn("silent=false notify=true", lines[0])
         length = int(lines[1].split(": ", 1)[1])
         escaped = "A &amp; B &lt;tag&gt;"
-        header = "<code>[WARNING · warning.retry]</code> · P2"
+        header = "⚠️ <code>[WARNING · warning.retry]</code> · P2"
         self.assertEqual(length, telegram_report.utf16_length(header + "\n" + escaped))
-
-    def test_dry_run_no_banner_skips_banner_asset_check(self):
-        missing = Path(self.tempdir.name) / "missing-banners"
-        with mock.patch.object(telegram_report, "BANNER_DIR", missing):
-            code, stdout, stderr = self.run_main(
-                ["--dry-run", "--no-banner", "--type", "report.result", "hello"]
-            )
-        self.assertEqual(code, 0, stderr)
-        self.assertIn("card=report.result", stdout)
-        self.assertIn("banner=none", stdout)
-        self.assertIn("messages=1", stdout)
 
     def test_dry_run_validates_config(self):
         missing_token = Path(self.tempdir.name) / "missing-token"
@@ -586,6 +573,16 @@ class DryRunTests(TelegramReportTestBase):
         self.assertEqual(code, 2)
         self.assertEqual(stdout, "")
         self.assertIn("token file not found", stderr)
+        self.assertNotIn(FAKE_TOKEN, stdout + stderr)
+
+    def test_dry_run_rejects_invalid_html_without_echoing_content(self):
+        code, stdout, stderr = self.run_main(
+            ["--dry-run", "--type", "report.result", "<b>unclosed"]
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("invalid HTML input", stderr)
+        self.assertNotIn("<b>unclosed", stderr)
 
 
 class DeliveryTests(TelegramReportTestBase):
@@ -605,7 +602,30 @@ class DeliveryTests(TelegramReportTestBase):
         self.env_patch.start()
         self.addCleanup(self.env_patch.stop)
 
-    def test_short_report_sends_only_photo_caption_multipart(self):
+    def assert_send_message_request(self, request, *, silent):
+        self.assertEqual(request.method, "POST")
+        self.assertEqual(request.path, f"/bot{FAKE_TOKEN}/sendMessage")
+        self.assertEqual(request.headers["Content-Type"], "application/json")
+        payload = json.loads(request.body.decode("utf-8"))
+        self.assertEqual(
+            set(payload),
+            {
+                "chat_id",
+                "text",
+                "parse_mode",
+                "disable_notification",
+                "disable_web_page_preview",
+            },
+        )
+        self.assertEqual(payload["chat_id"], FAKE_CHAT_ID)
+        self.assertEqual(payload["parse_mode"], "HTML")
+        self.assertIs(payload["disable_notification"], silent)
+        self.assertIs(payload["disable_web_page_preview"], True)
+        self.assertEqual(telegram_report.utf16_length(payload["text"]) <= 4000, True)
+        telegram_report.tokenize_html(payload["text"])
+        return payload["text"]
+
+    def test_short_report_sends_single_html_message(self):
         body = "<b>Готово</b> &amp; проверено"
         code, stdout, stderr = self.run_main(
             [
@@ -620,45 +640,25 @@ class DeliveryTests(TelegramReportTestBase):
         self.assertEqual(stdout, "sent 1 message(s)\n")
         self.assertEqual(stderr, "")
         self.assertEqual(len(self.server.requests), 1)
-        request = self.server.requests[0]
-        self.assertEqual(request.method, "POST")
-        self.assertEqual(request.path, f"/bot{FAKE_TOKEN}/sendPhoto")
-        content_type = request.headers["Content-Type"]
-        self.assertTrue(content_type.startswith("multipart/form-data; boundary="))
-        fields = parse_multipart(content_type, request.body)
-        self.assertEqual(
-            set(fields),
-            {"chat_id", "caption", "parse_mode", "disable_notification", "photo"},
+        text = self.assert_send_message_request(
+            self.server.requests[0], silent=False
         )
-        self.assertEqual(fields["chat_id"]["data"], str(FAKE_CHAT_ID).encode())
-        self.assertEqual(fields["parse_mode"]["data"], b"HTML")
-        self.assertEqual(fields["disable_notification"]["data"], b"false")
-        header = "<code>[REPORT · report.milestone]</code> · P0"
         self.assertEqual(
-            fields["caption"]["data"].decode("utf-8"), header + "\n" + body
-        )
-        self.assertEqual(fields["photo"]["filename"], "report.milestone.webp")
-        self.assertEqual(fields["photo"]["content_type"], "image/webp")
-        self.assertEqual(
-            fields["photo"]["data"],
-            (BANNER_DIR / "report.milestone.webp").read_bytes(),
+            text,
+            "🏁 <code>[REPORT · report.milestone]</code> · P0\n" + body,
         )
 
-    def test_silent_default_and_loud_override_in_delivery(self):
+    def test_silent_default_and_overrides_in_delivery(self):
         code, stdout, stderr = self.run_main(
             ["--type", "trace.ack", "trace message"]
         )
         self.assertEqual(code, 0, stderr)
         self.assertEqual(stdout, "sent 1 message(s)\n")
-        fields = parse_multipart(
-            self.server.requests[0].headers["Content-Type"],
-            self.server.requests[0].body,
+        text = self.assert_send_message_request(
+            self.server.requests[0], silent=True
         )
-        self.assertEqual(fields["disable_notification"]["data"], b"true")
-        self.assertEqual(fields["photo"]["filename"], "trace.step.webp")
-        self.assertEqual(
-            fields["caption"]["data"].decode("utf-8"),
-            "<code>[TRACE · trace.ack]</code> · P2\ntrace message",
+        self.assertTrue(
+            text.startswith("🔍 <code>[TRACE · trace.ack]</code> · P2\ntrace message")
         )
 
         self.server.requests.clear()
@@ -666,29 +666,21 @@ class DeliveryTests(TelegramReportTestBase):
             ["--type", "trace.ack", "--loud", "loud trace"]
         )
         self.assertEqual(code, 0, stderr)
-        fields = parse_multipart(
-            self.server.requests[0].headers["Content-Type"],
-            self.server.requests[0].body,
-        )
-        self.assertEqual(fields["disable_notification"]["data"], b"false")
+        self.assert_send_message_request(self.server.requests[0], silent=False)
 
         self.server.requests.clear()
         code, stdout, stderr = self.run_main(
             ["--type", "report.result", "--silent", "silent report"]
         )
         self.assertEqual(code, 0, stderr)
-        fields = parse_multipart(
-            self.server.requests[0].headers["Content-Type"],
-            self.server.requests[0].body,
-        )
-        self.assertEqual(fields["disable_notification"]["data"], b"true")
+        self.assert_send_message_request(self.server.requests[0], silent=True)
 
-    def test_long_report_sends_photo_caption_then_message_chunks(self):
+    def test_long_report_sends_sequential_send_message_chunks(self):
         blocks = []
         for index in range(12):
             blocks.append(
-                f"<i>Раздел {index}</i>: "
-                + ("подробность отчёта со <b>ссылкой</b> " * 14)
+                f"<b><i>Раздел {index}</i></b>: "
+                + ("подробность 😀 отчёта со <strong>ссылкой</strong> " * 14)
                 + '\n<a href="https://example.com/?a=1&amp;b=2">ссылка</a>\n\n'
             )
         body = "".join(blocks)
@@ -700,75 +692,45 @@ class DeliveryTests(TelegramReportTestBase):
         self.assertGreaterEqual(len(requests), 3)
         self.assertEqual(stdout, f"sent {len(requests)} message(s)\n")
 
-        first = requests[0]
-        self.assertEqual(first.path, f"/bot{FAKE_TOKEN}/sendPhoto")
-        fields = parse_multipart(
-            first.headers["Content-Type"], first.body
-        )
-        caption = fields["caption"]["data"].decode("utf-8")
-        header = "<code>[REPORT · report.result]</code> · P1"
-        self.assertTrue(caption.startswith(header + "\n"))
-        self.assertLessEqual(telegram_report.utf16_length(caption), 1000)
-        telegram_report.tokenize_html(caption)
-        self.assertEqual(fields["photo"]["filename"], "report.result.webp")
-        self.assertEqual(fields["disable_notification"]["data"], b"false")
-
-        continuation_texts = []
-        for request in requests[1:]:
-            self.assertEqual(request.path, f"/bot{FAKE_TOKEN}/sendMessage")
-            payload = json.loads(request.body.decode("utf-8"))
-            self.assertEqual(payload["chat_id"], FAKE_CHAT_ID)
-            self.assertEqual(payload["parse_mode"], "HTML")
-            self.assertIs(payload["disable_notification"], False)
-            self.assertIs(payload["disable_web_page_preview"], True)
-            text = payload["text"]
-            self.assertTrue(text)
-            self.assertFalse(text.startswith(header))
-            self.assertLessEqual(telegram_report.utf16_length(text), 4000)
-            telegram_report.tokenize_html(text)
-            continuation_texts.append(text)
-
-        caption_body = caption.split("\n", 1)[1]
-        visible = strip_tags(caption_body) + "".join(
-            strip_tags(text) for text in continuation_texts
-        )
-        self.assertEqual(visible, strip_tags(body.strip()))
-
-    def test_no_banner_sends_html_messages_only_without_assets(self):
-        body = "".join(f"<b>Строка {i}</b>: " + ("данные " * 40) + "\n\n" for i in range(14))
-        missing = Path(self.tempdir.name) / "missing-banners"
-        with mock.patch.object(telegram_report, "BANNER_DIR", missing):
-            code, stdout, stderr = self.run_main(
-                ["--no-banner", "--type", "status.plan", body]
-            )
-        self.assertEqual(code, 0, stderr)
-        requests = self.server.requests
-        self.assertGreaterEqual(len(requests), 2)
-        self.assertEqual(stdout, f"sent {len(requests)} message(s)\n")
-        header = "<code>[STATUS · status.plan]</code> · P2"
+        header = "📄 <code>[REPORT · report.result]</code> · P1"
         texts = []
         for index, request in enumerate(requests):
-            self.assertEqual(request.path, f"/bot{FAKE_TOKEN}/sendMessage")
-            payload = json.loads(request.body.decode("utf-8"))
-            self.assertEqual(payload["chat_id"], FAKE_CHAT_ID)
-            self.assertEqual(payload["parse_mode"], "HTML")
-            self.assertIs(payload["disable_notification"], True)
-            self.assertIs(payload["disable_web_page_preview"], True)
-            text = payload["text"]
-            self.assertTrue(text)
-            self.assertLessEqual(telegram_report.utf16_length(text), 4000)
-            telegram_report.tokenize_html(text)
-            if index == 0:
-                self.assertTrue(text.startswith(header + "\n"))
-            else:
-                self.assertFalse(text.startswith(header))
-            texts.append(text)
+            with self.subTest(request_index=index):
+                text = self.assert_send_message_request(request, silent=False)
+                self.assertTrue(text)
+                if index == 0:
+                    self.assertTrue(text.startswith(header + "\n"))
+                else:
+                    self.assertFalse(text.startswith(header))
+                texts.append(text)
+
         visible = strip_tags(texts[0].split("\n", 1)[1]) + "".join(
             strip_tags(text) for text in texts[1:]
         )
         self.assertEqual(visible, strip_tags(body.strip()))
 
-    def test_photo_failure_is_sanitized_and_stops_continuations(self):
+    def test_delivery_works_from_foreign_cwd_without_asset_files(self):
+        with tempfile.TemporaryDirectory() as other_cwd:
+            original_cwd = os.getcwd()
+            os.chdir(other_cwd)
+            try:
+                code, stdout, stderr = self.run_main(
+                    ["--type", "status.service", "status update"]
+                )
+            finally:
+                os.chdir(original_cwd)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(stdout, "sent 1 message(s)\n")
+        self.assertEqual(len(self.server.requests), 1)
+        text = self.assert_send_message_request(
+            self.server.requests[0], silent=True
+        )
+        self.assertEqual(
+            text,
+            "📊 <code>[STATUS · status.service]</code> · P2\nstatus update",
+        )
+
+    def test_http_failure_is_sanitized_and_stops_continuations(self):
         self.server.status = 401
         self.server.response_body = json.dumps(
             {
@@ -776,10 +738,10 @@ class DeliveryTests(TelegramReportTestBase):
                 "description": f"SECRET_RESPONSE_BODY token={FAKE_TOKEN} chat={FAKE_CHAT_ID}",
             }
         ).encode("utf-8")
-        body = "".join(f"<b>Раздел {i}</b>\n" + ("текст " * 400) + "\n\n" for i in range(4))
-        code, stdout, stderr = self.run_main(
-            ["--type", "report.result", body]
+        body = "".join(
+            f"<b>Раздел {i}</b>\n" + ("текст " * 400) + "\n\n" for i in range(4)
         )
+        code, stdout, stderr = self.run_main(["--type", "report.result", body])
         self.assertEqual(code, 1)
         self.assertEqual(stdout, "")
         self.assertEqual(stderr, "telegram http error: 401\n")
@@ -791,7 +753,6 @@ class DeliveryTests(TelegramReportTestBase):
             "SECRET_RESPONSE_BODY",
             "http://",
             "/bot",
-            "sendPhoto",
         ):
             self.assertNotIn(forbidden, combined)
 
@@ -803,7 +764,7 @@ class DeliveryTests(TelegramReportTestBase):
             }
         ).encode("utf-8")
         code, stdout, stderr = self.run_main(
-            ["--no-banner", "--type", "report.result", "hello"]
+            ["--type", "report.result", "hello"]
         )
         self.assertEqual(code, 1)
         self.assertEqual(stdout, "")
@@ -823,7 +784,7 @@ class DeliveryTests(TelegramReportTestBase):
             f"NOT_JSON SECRET_RESPONSE_BODY token={FAKE_TOKEN} chat={FAKE_CHAT_ID}"
         ).encode("utf-8")
         code, stdout, stderr = self.run_main(
-            ["--no-banner", "--type", "report.result", "hello"]
+            ["--type", "report.result", "hello"]
         )
         self.assertEqual(code, 1)
         self.assertEqual(stdout, "")
@@ -836,6 +797,27 @@ class DeliveryTests(TelegramReportTestBase):
             "NOT_JSON",
             "http://",
             "/bot",
+        ):
+            self.assertNotIn(forbidden, combined)
+
+    def test_network_failure_is_sanitized(self):
+        closed_base = f"http://127.0.0.1:{unused_port()}"
+        with mock.patch.dict(
+            os.environ, {"GHOSTLINK_TELEGRAM_API_BASE": closed_base}
+        ):
+            code, stdout, stderr = self.run_main(
+                ["--type", "report.result", "hello"]
+            )
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout, "")
+        self.assertTrue(stderr.startswith("network error: "), stderr)
+        combined = stdout + stderr
+        for forbidden in (
+            FAKE_TOKEN,
+            str(FAKE_CHAT_ID),
+            "http://",
+            "/bot",
+            "127.0.0.1",
         ):
             self.assertNotIn(forbidden, combined)
 

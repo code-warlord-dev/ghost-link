@@ -688,11 +688,14 @@ caveats сохраняются.
 
 ## Последний значимый шаг
 
-- 2026-12-30 — Category banner reports (Issue #64): `scripts/telegram-report.py` подключает
-  карты `assets/banners/*.webp` к отчётам через `--type`/`--priority`, генерируемый
-  HTML-header, `--plain`, silent-политику для `trace`/`status` с `--silent`/`--loud`,
-  multipart `sendPhoto` с HTML-caption и HTML-safe continuation chunks, `--no-banner` и
-  `--dry-run`; добавлены stdlib-тесты и обновлены skill/banner docs.
+- 2026-12-30 — Emoji category headers for Telegram reports (Issue #66): `scripts/telegram-report.py`
+  отправляет только текстовые HTML `sendMessage`-чанки и генерирует emoji-маркер категории
+  (`trace` 🔍, `status` 📊, `report` 📄 / `report.milestone` 🏁, `question` ❓, `warning` ⚠️,
+  `error` ❌, `security` 🔒) перед `<code>[CATEGORY · type.subtype]</code> · Pn`; сохранены
+  `--type`/`--priority`, HTML-safe chunking до 4000 UTF-16 code units, `--plain`, silent defaults
+  для `trace`/`status` с `--silent`/`--loud` и secret-free `--dry-run`. Удалены путь загрузки
+  изображений, form-data сборщик, флаг отказа и неиспользуемые файлы изображений; обновлены
+  skill, agent docs и stdlib-тесты.
 - 2026-12-30 — Live Phase 4 redeploy и технический Gate G4 smoke на целевом хосте (Issue #60,
   PR #61): main `03df7c2`, binary SHA256
   `784cb5dda571e22228457f7c579bff5ee67d3e6b0037ffe8c64763608e987d88`, units `Type=notify`/
