@@ -9,21 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Category banner reports (2026-12-30, Issue #64): `scripts/telegram-report.py` maps message
-  categories/subtypes and bare-category defaults to `assets/banners/*.webp`, generates the
-  `<code>[CATEGORY · type.subtype]</code> · Pn` header with `--priority P0..P4`, accepts Telegram
-  HTML (or literal text via `--plain`), applies silent defaults for `trace`/`status` with
-  `--silent`/`--loud` overrides, sends the banner through multipart `sendPhoto` with an HTML caption
-  up to 1000 UTF-16 code units and HTML-safe `sendMessage` continuation chunks up to 4000, adds a
-  `--no-banner` fallback and secret-free `--dry-run` plan, and covers mapping, splitter, multipart
-  payloads, and sanitized errors with stdlib loopback tests. Skill and banner docs updated.
-- Message-type banner assets (2026-12-30, Issue #62): add ten optimized `RGBA` WebP banner cards
-  under `assets/banners/` (`trace.step`, `status.session`, `report.result`, `report.milestone`,
-  `question.choice`, `question.confirm`, `warning.soft`, `warning.action`, `error.tool`,
-  `security.alert`), cropped from the owner-provided sheet to a uniform `1378x208` canvas with a
-  `25.5` px anti-aliased rounded-rectangle alpha mask and transparent padding, encoded with WebP
-  quality `84`/method `6` and metadata stripped (17.5–26.0 KiB per file, 207.8 KiB total). Mapping
-  and dimensions documented in `assets/banners/README.md`; no runtime changes.
+- Emoji category headers for Telegram reports (2026-12-30, Issue #66): `scripts/telegram-report.py`
+  now sends only text HTML `sendMessage` chunks and generates a header with an emoji category
+  marker (`trace` 🔍, `status` 📊, `report` 📄 / `report.milestone` 🏁, `question` ❓, `warning` ⚠️,
+  `error` ❌, `security` 🔒) before `<code>[CATEGORY · type.subtype]</code> · Pn`. Keeps
+  `--type`/`--priority` validation, bare-category defaults, HTML-safe chunking to 4000 UTF-16
+  code units, `--plain`, silent defaults for `trace`/`status` with `--silent`/`--loud`, and the
+  secret-free `--dry-run` plan. Removed the image upload path, its form-data payload builder, the
+  opt-out flag, and the unused image card files and README; updated skill, agent docs, and stdlib
+  loopback tests.
 - Live Phase 4 redeploy and Gate G4 technical smoke (2026-12-30): the target host was updated to
   main `03df7c2` with `ghost-linkd` SHA256
   `784cb5dda571e22228457f7c579bff5ee67d3e6b0037ffe8c64763608e987d88` (`root:root`, `0755`) and

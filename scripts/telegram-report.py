@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Send an HTML orchestrator report with a category banner to Telegram.
+"""Send a text-only HTML orchestrator report with an emoji category marker to Telegram.
 
 Configuration comes from local agent-only secret files or environment overrides:
   GHOSTLINK_TELEGRAM_TOKEN_FILE  path to the bot token file
@@ -7,12 +7,10 @@ Configuration comes from local agent-only secret files or environment overrides:
   GHOSTLINK_REPORT_CHAT_ID_FILE  path to the chat ID file
   GHOSTLINK_TELEGRAM_API_BASE    Bot API base URL
 
-By default the message body is Telegram HTML. The script prepends a generated
-``<code>[CATEGORY · type.subtype]</code> · Pn`` header, uploads the mapped WebP
-banner from ``assets/banners/`` with ``sendPhoto`` and puts the header plus the
-first body portion in the HTML caption. Remaining HTML-safe chunks are sent with
-``sendMessage``. Use ``--plain`` to HTML-escape literal text input, ``--no-banner``
-to send only HTML messages, and ``--dry-run`` to validate and print the plan.
+By default the message body is Telegram HTML. The script generates an
+``EMOJI <code>[CATEGORY · type.subtype]</code> · Pn`` header and sends only
+``sendMessage`` JSON chunks with ``parse_mode=HTML``. Use ``--plain`` to
+HTML-escape literal text input and ``--dry-run`` to validate and print the plan.
 
 The script never prints or logs the token, chat ID value, request URL, or response body.
 """
@@ -23,15 +21,13 @@ import http.client
 import json
 import os
 import re
-import secrets
 import sys
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
-MAX_CAPTION_UTF16 = 1000
 MAX_MESSAGE_UTF16 = 4000
 REQUEST_TIMEOUT_SECONDS = 20
 DEFAULT_API_BASE = "https://api.telegram.org"
@@ -44,8 +40,6 @@ API_BASE_ENV = "GHOSTLINK_TELEGRAM_API_BASE"
 INTEGER_PATTERN = re.compile(r"[+-]?[0-9]+")
 DEFAULT_MESSAGE_TYPE = "report.summary"
 DEFAULT_PRIORITY = "P2"
-REPO_ROOT = Path(__file__).resolve().parent.parent
-BANNER_DIR = REPO_ROOT / "assets" / "banners"
 
 CATEGORY_DEFAULTS = {
     "trace": "trace.step",
@@ -57,36 +51,52 @@ CATEGORY_DEFAULTS = {
     "security": "security.alert",
 }
 
-SUBTYPE_TO_CARD = {
-    "trace.ack": "trace.step",
-    "trace.note": "trace.step",
-    "trace.step": "trace.step",
-    "trace.progress": "trace.step",
-    "trace.debug": "trace.step",
-    "status.plan": "status.session",
-    "status.session": "status.session",
-    "status.service": "status.session",
-    "status.control": "status.session",
-    "report.answer": "report.result",
-    "report.result": "report.result",
-    "report.summary": "report.result",
-    "report.artifact": "report.result",
-    "report.milestone": "report.milestone",
-    "question.choice": "question.choice",
-    "question.input": "question.choice",
-    "question.clarify": "question.choice",
-    "question.confirm": "question.confirm",
-    "warning.soft": "warning.soft",
-    "warning.retry": "warning.soft",
-    "warning.action": "warning.action",
-    "error.tool": "error.tool",
-    "error.run": "error.tool",
-    "error.system": "error.tool",
-    "error.blocked": "error.tool",
-    "security.permission": "security.alert",
-    "security.alert": "security.alert",
-    "security.blocked": "security.alert",
+CATEGORY_EMOJI = {
+    "trace": "🔍",
+    "status": "📊",
+    "report": "📄",
+    "question": "❓",
+    "warning": "⚠️",
+    "error": "❌",
+    "security": "🔒",
 }
+
+SUBTYPE_EMOJI = {
+    "report.milestone": "🏁",
+}
+
+SUPPORTED_SUBTYPES = frozenset(
+    {
+        "trace.ack",
+        "trace.note",
+        "trace.step",
+        "trace.progress",
+        "trace.debug",
+        "status.plan",
+        "status.session",
+        "status.service",
+        "status.control",
+        "report.answer",
+        "report.result",
+        "report.summary",
+        "report.artifact",
+        "report.milestone",
+        "question.choice",
+        "question.input",
+        "question.clarify",
+        "question.confirm",
+        "warning.soft",
+        "warning.retry",
+        "warning.action",
+        "error.tool",
+        "error.run",
+        "error.system",
+        "error.blocked",
+        "security.permission",
+        "security.alert",
+        "security.blocked",
+    }
+)
 
 SILENT_CATEGORIES = frozenset({"trace", "status"})
 VALID_PRIORITIES = ("P0", "P1", "P2", "P3", "P4")
@@ -140,11 +150,6 @@ class Config:
 class MessageType:
     category: str
     subtype: str
-    card: str
-
-    @property
-    def banner_filename(self) -> str:
-        return f"{self.card}.webp"
 
 
 @dataclass(frozen=True)
@@ -161,8 +166,6 @@ class ReportPlan:
     silent: bool
     header: str
     messages: tuple[str, ...]
-    banner_filename: str | None = None
-    banner_bytes: bytes | None = field(default=None, repr=False)
 
 
 def _path_from_env(env_name: str, default: str) -> Path:
@@ -244,13 +247,12 @@ def resolve_message_type(raw: str) -> MessageType:
     if not value:
         raise ConfigError("message type is empty")
     subtype = CATEGORY_DEFAULTS.get(value, value)
-    card = SUBTYPE_TO_CARD.get(subtype)
-    if card is None:
+    if subtype not in SUPPORTED_SUBTYPES:
         raise ConfigError(
             "unknown message type; expected one of trace, status, report, question, "
             "warning, error, security or a supported category.subtype"
         )
-    return MessageType(category=subtype.split(".", 1)[0], subtype=subtype, card=card)
+    return MessageType(category=subtype.split(".", 1)[0], subtype=subtype)
 
 
 def normalize_priority(raw: str) -> str:
@@ -264,8 +266,16 @@ def default_silent(category: str) -> bool:
     return category in SILENT_CATEGORIES
 
 
+def emoji_for(message_type: MessageType) -> str:
+    special = SUBTYPE_EMOJI.get(message_type.subtype)
+    if special is not None:
+        return special
+    return CATEGORY_EMOJI[message_type.category]
+
+
 def build_header(message_type: MessageType, priority: str) -> str:
     return (
+        f"{emoji_for(message_type)} "
         f"<code>[{message_type.category.upper()} · {message_type.subtype}]</code> · {priority}"
     )
 
@@ -481,32 +491,13 @@ def build_report_plan(
     priority: str,
     silent: bool,
     plain: bool = False,
-    no_banner: bool = False,
 ) -> ReportPlan:
     body_html = html.escape(message, quote=False) if plain else message
     header = build_header(message_type, priority)
     header_overhead = utf16_length(header) + 1
-    if no_banner:
-        first_budget = MAX_MESSAGE_UTF16 - header_overhead
-        if first_budget <= 0:
-            raise ConfigError("generated header exceeds the message limit")
-        body_chunks = split_html_chunks(
-            body_html, limit=MAX_MESSAGE_UTF16, first_limit=first_budget
-        )
-        if not body_chunks:
-            raise ConfigError("message is empty")
-        return ReportPlan(
-            message_type=message_type,
-            priority=priority,
-            silent=silent,
-            header=header,
-            messages=(header + "\n" + body_chunks[0], *body_chunks[1:]),
-            banner_filename=None,
-        )
-
-    first_budget = MAX_CAPTION_UTF16 - header_overhead
+    first_budget = MAX_MESSAGE_UTF16 - header_overhead
     if first_budget <= 0:
-        raise ConfigError("generated header exceeds the caption limit")
+        raise ConfigError("generated header exceeds the message limit")
     body_chunks = split_html_chunks(
         body_html, limit=MAX_MESSAGE_UTF16, first_limit=first_budget
     )
@@ -518,28 +509,7 @@ def build_report_plan(
         silent=silent,
         header=header,
         messages=(header + "\n" + body_chunks[0], *body_chunks[1:]),
-        banner_filename=message_type.banner_filename,
     )
-
-
-def load_banner_bytes(message_type: MessageType) -> bytes:
-    filename = message_type.banner_filename
-    path = BANNER_DIR / filename
-    try:
-        data = path.read_bytes()
-    except FileNotFoundError:
-        raise ConfigError(f"banner asset not found: {filename}") from None
-    except IsADirectoryError:
-        raise ConfigError(f"banner asset is not a regular file: {filename}") from None
-    except PermissionError:
-        raise ConfigError(f"banner asset not readable: {filename}") from None
-    except OSError as exc:
-        raise ConfigError(
-            f"cannot read banner asset: {filename} ({type(exc).__name__})"
-        ) from None
-    if not data:
-        raise ConfigError(f"banner asset is empty: {filename}")
-    return data
 
 
 def _post_request(url: str, payload: bytes, headers: dict[str, str]) -> bytes:
@@ -587,100 +557,9 @@ def send_message_chunk(config: Config, text: str, disable_notification: bool) ->
     _verify_response(body)
 
 
-def build_photo_multipart(
-    *,
-    chat_id: int,
-    caption: str,
-    disable_notification: bool,
-    photo_filename: str,
-    photo_bytes: bytes,
-    boundary: str | None = None,
-) -> tuple[str, bytes]:
-    caption_bytes = caption.encode("utf-8")
-    filename_bytes = photo_filename.encode("utf-8")
-    if boundary is None:
-        while True:
-            candidate = f"----GhostLinkReport{secrets.token_hex(16)}"
-            marker = candidate.encode("ascii")
-            if (
-                marker not in caption_bytes
-                and marker not in filename_bytes
-                and marker not in photo_bytes
-            ):
-                boundary = candidate
-                break
-    parts = [
-        (
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="chat_id"\r\n'
-            f"\r\n"
-            f"{chat_id}\r\n"
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="caption"\r\n'
-            f"\r\n"
-        ).encode("utf-8"),
-        caption_bytes,
-        (
-            f"\r\n--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="parse_mode"\r\n'
-            f"\r\n"
-            f"HTML\r\n"
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="disable_notification"\r\n'
-            f"\r\n"
-            f"{'true' if disable_notification else 'false'}\r\n"
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="photo"; filename="{photo_filename}"\r\n'
-            f"Content-Type: image/webp\r\n"
-            f"\r\n"
-        ).encode("utf-8"),
-        photo_bytes,
-        f"\r\n--{boundary}--\r\n".encode("ascii"),
-    ]
-    return boundary, b"".join(parts)
-
-
-def send_photo(
-    config: Config,
-    *,
-    caption: str,
-    filename: str,
-    photo_bytes: bytes,
-    disable_notification: bool,
-) -> None:
-    boundary, payload = build_photo_multipart(
-        chat_id=config.chat_id,
-        caption=caption,
-        disable_notification=disable_notification,
-        photo_filename=filename,
-        photo_bytes=photo_bytes,
-    )
-    url = f"{config.api_base}/bot{config.token}/sendPhoto"
-    body = _post_request(
-        url,
-        payload,
-        {"Content-Type": f"multipart/form-data; boundary={boundary}"},
-    )
-    _verify_response(body)
-
-
 def send_report(config: Config, plan: ReportPlan) -> int:
     sent = 0
-    if plan.banner_filename is not None:
-        if plan.banner_bytes is None:
-            raise DeliveryError("telegram upload error: missing banner data")
-        send_photo(
-            config,
-            caption=plan.messages[0],
-            filename=plan.banner_filename,
-            photo_bytes=plan.banner_bytes,
-            disable_notification=plan.silent,
-        )
-        sent += 1
-        remaining = plan.messages[1:]
-    else:
-        remaining = plan.messages
-    for chunk in remaining:
+    for chunk in plan.messages:
         send_message_chunk(config, chunk, plan.silent)
         sent += 1
     return sent
@@ -688,10 +567,8 @@ def send_report(config: Config, plan: ReportPlan) -> int:
 
 def print_dry_run(plan: ReportPlan) -> None:
     lengths = ", ".join(str(utf16_length(message)) for message in plan.messages)
-    banner = plan.banner_filename or "none"
     print(
-        f"dry run: type={plan.message_type.subtype} card={plan.message_type.card} "
-        f"banner={banner} priority={plan.priority} "
+        f"dry run: type={plan.message_type.subtype} priority={plan.priority} "
         f"silent={str(plan.silent).lower()} notify={str(not plan.silent).lower()} "
         f"messages={len(plan.messages)}"
     )
@@ -702,23 +579,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="scripts/telegram-report.py",
         description=(
-            "Send an orchestrator report with a category banner to the owner's Telegram chat "
-            "through the Bot API. The body is Telegram HTML by default; the script generates "
-            "the category/priority header and splits long reports into HTML-safe captions and "
-            "sequential chunks. trace/status categories are silent by default."
+            "Send a text-only HTML orchestrator report with an emoji category marker to the "
+            "owner's Telegram chat through the Bot API. The script generates the emoji "
+            "category/priority header and splits long reports into HTML-safe sendMessage "
+            "chunks. trace/status categories are silent by default."
         ),
         epilog=(
-            "message types:\n"
-            "  trace.<ack|note|step|progress|debug>      -> trace.step.webp (silent)\n"
-            "  status.<plan|session|service|control>     -> status.session.webp (silent)\n"
-            "  report.<answer|result|summary|artifact>   -> report.result.webp\n"
-            "  report.milestone                          -> report.milestone.webp\n"
-            "  question.<choice|input|clarify>           -> question.choice.webp\n"
-            "  question.confirm                          -> question.confirm.webp\n"
-            "  warning.<soft|retry>                      -> warning.soft.webp\n"
-            "  warning.action                            -> warning.action.webp\n"
-            "  error.<tool|run|system|blocked>           -> error.tool.webp\n"
-            "  security.<permission|alert|blocked>       -> security.alert.webp\n"
+            "message types (emoji marker + generated header):\n"
+            "  trace.<ack|note|step|progress|debug>      -> 🔍 (silent)\n"
+            "  status.<plan|session|service|control>     -> 📊 (silent)\n"
+            "  report.<answer|result|summary|artifact>   -> 📄\n"
+            "  report.milestone                          -> 🏁\n"
+            "  question.<choice|input|clarify>           -> ❓\n"
+            "  question.confirm                          -> ❓\n"
+            "  warning.<soft|retry|action>               -> ⚠️\n"
+            "  error.<tool|run|system|blocked>           -> ❌\n"
+            "  security.<permission|alert|blocked>       -> 🔒\n"
             "  bare categories use defaults: trace.step, status.session, report.summary,\n"
             "  question.choice, warning.action, error.tool, security.alert (default report.summary)\n"
             "\n"
@@ -770,16 +646,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="force disable_notification=false (mutually exclusive with --silent)",
     )
     parser.add_argument(
-        "--no-banner",
-        action="store_true",
-        help="send HTML messages only (no sendPhoto banner upload)",
-    )
-    parser.add_argument(
         "--dry-run",
         action="store_true",
         help=(
-            "validate configuration and print planned type, card/banner, priority, "
-            "silent/notify state, message count, and chunk UTF-16 lengths without sending"
+            "validate configuration and print planned type, priority, silent/notify state, "
+            "message count, and chunk UTF-16 lengths without sending"
         ),
     )
     return parser
@@ -806,10 +677,7 @@ def main(argv: list[str] | None = None) -> int:
             priority=priority,
             silent=silent,
             plain=args.plain,
-            no_banner=args.no_banner,
         )
-        if plan.banner_filename is not None:
-            plan = replace(plan, banner_bytes=load_banner_bytes(message_type))
         config = load_config()
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
