@@ -24,6 +24,10 @@ Each card is saved as an optimized RGBA WebP on a uniform transparent canvas:
 | `error.tool.webp` | Error | `error.tool` | `[ERROR · error.tool]` |
 | `security.alert.webp` | Security | `security.alert` | `[SECURITY · security.alert]` |
 
+`scripts/telegram-report.py` uses this mapping for `--type` categories and subtypes, including the
+bare-category defaults (for example `report` → `report.summary` → `report.result.webp`), and
+attaches the selected card to outgoing Telegram reports.
+
 ## Dimensions and sizes
 
 All files decode to `1378x208` pixels in `RGBA` mode, with fully transparent corners and an opaque

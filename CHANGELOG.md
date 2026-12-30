@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Category banner reports (2026-12-30, Issue #64): `scripts/telegram-report.py` maps message
+  categories/subtypes and bare-category defaults to `assets/banners/*.webp`, generates the
+  `<code>[CATEGORY · type.subtype]</code> · Pn` header with `--priority P0..P4`, accepts Telegram
+  HTML (or literal text via `--plain`), applies silent defaults for `trace`/`status` with
+  `--silent`/`--loud` overrides, sends the banner through multipart `sendPhoto` with an HTML caption
+  up to 1000 UTF-16 code units and HTML-safe `sendMessage` continuation chunks up to 4000, adds a
+  `--no-banner` fallback and secret-free `--dry-run` plan, and covers mapping, splitter, multipart
+  payloads, and sanitized errors with stdlib loopback tests. Skill and banner docs updated.
 - Message-type banner assets (2026-12-30, Issue #62): add ten optimized `RGBA` WebP banner cards
   under `assets/banners/` (`trace.step`, `status.session`, `report.result`, `report.milestone`,
   `question.choice`, `question.confirm`, `warning.soft`, `warning.action`, `error.tool`,
