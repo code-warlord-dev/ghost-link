@@ -506,9 +506,15 @@ impl DraftHandle {
     }
 
     /// Aborts and awaits the sender task, discarding any pending draft update.
-    pub async fn stop(self) {
+    pub async fn stop(mut self) {
         self.task.abort();
-        let _ = self.task.await;
+        let _ = (&mut self.task).await;
+    }
+}
+
+impl Drop for DraftHandle {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 

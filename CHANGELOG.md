@@ -9,6 +9,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Phase 4.4 laptop/systemd operations (2026-12-30): `ghost-linkd` adds a minimal dependency-free
+  `sd_notify` client over `std::os::unix::net::UnixDatagram` for `NOTIFY_SOCKET` filesystem paths
+  and Linux abstract `@name` sockets (unset/empty no-op; strict validation; 4 KiB message cap;
+  static one-time sanitized failure warnings) and sends `READY=1` after credentials, Telegram
+  setup, lifecycle markers, the outbox worker, sleep-inhibitor monitor, watchdog, and loop tasks
+  are ready, `STOPPING=1` on shutdown, and `WATCHDOG=1` every `WATCHDOG_USEC/3` clamped to 1 s–1 h
+  (honoring `WATCHDOG_PID`; invalid/zero/mismatched values disable). SIGTERM/SIGINT now trigger a
+  graceful shutdown that cancels Telegram polling and OpenCode SSE loops/backoffs via a
+  `tokio::sync::watch` signal (cancelling pending HTTP/SSE waits and bounded-waiting/aborting
+  background tasks), aborts streaming draft workers and pending expiry tasks, stops the outbox
+  worker without discarding persisted pending rows, sends
+  `STOPPING=1`, releases the sleep inhibitor, persists `runtime_state.clean_shutdown=1`, and exits
+  0; a crash/SIGKILL leaves the marker `0`. While `store.active_runs()` is non-empty, a background
+  monitor (1 s poll) holds one best-effort
+  `systemd-inhibit --what=sleep --who=GhostLink --why=Active OpenCode run --mode=block cat` child
+  with piped stdin, `/dev/null` output, and a cleared environment containing only a minimal `PATH`;
+  idle/shutdown closes stdin and releases/reaps the child (bounded grace, kill fallback), while
+  spawn errors/early exits log static error kind/exit status once and are retried only on the next
+  idle→active transition. Schema v8 `runtime_state` adds numeric `clean_shutdown` and
+  `last_started_at` (no migration; constants in `ghost-link-store`); after an unclean previous exit
+  startup enqueues one fixed content-free restart notice per allowlisted positive private chat
+  through the durable outbox with dedupe key `crash-restart:<previous_started_at>:<chat_id>` and
+  wakes the worker, while first start and clean restart stay silent; markers are updated only after
+  fallible startup steps and before `READY=1`, and clean marker 1 is written after tasks stop.
+  `deploy/systemd/ghost-linkd.service` now uses `Type=notify`, `NotifyAccess=main`,
+  `WatchdogSec=60`, `TimeoutStartSec=30`, `TimeoutStopSec=20` while keeping `Restart=on-failure`,
+  `RestartSec=5`, and all hardening lines; `opencode.service` stays `Type=simple` with a comment
+  that OpenCode 2.7.0 does not emit `sd_notify` and is restarted by `Restart=on-failure`.
+  Long-task completion remains covered by existing final-answer/run-notice outbox delivery.
+  Docs updated (`architecture` §5.11 + failure table, `roadmap`, `security`, `isolation`,
+  `configuration`, `README`, `STATE`, `NEXT`) with Gate G4 remaining pending live verification and
+  the target host still on `33445d4`/schema v6/units disabled. Workspace total: 508 tests plus 1
+  doctest (new +27 daemon unit tests, 262→289: notify 9, lifecycle/crash marker 9, sleep inhibitor
+  7, event-loop shutdown 1, poll-loop shutdown 1); no new crates (`deny.toml` unchanged), no
+  schema migration, no unsafe code, no real systemd/D-Bus/polkit/network/secrets/host changes.
+  Limitations: sleep inhibition is best-effort and may be denied by polkit under the hardened
+  service identity (and requires `systemd-inhibit` on `PATH`); the inhibitor reacts within one poll
+  interval; watchdog restarts only after the configured timeout; a crash after the startup marker
+  update but before `READY=1` can produce a restart notice; live `kill -9`/OpenCode restart/laptop
+  sleep/wake and target-host `systemd-analyze verify`/unit checks remain for Gate G4/redeploy.
 - Phase 3.3 native Telegram draft Stop (2026-12-30): `ghost-link-tg` adds `DraftOptions`
   (`can_stop`/`keep_on_stop`, omitted from JSON when `false`) and
   `send_message_draft_with_options` while keeping the existing `send_message_draft` call shape

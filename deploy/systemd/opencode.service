@@ -30,6 +30,9 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+# OpenCode 2.7.0 does not send sd_notify READY/WATCHDOG messages, so this unit
+# stays Type=simple with no WatchdogSec. Restart=on-failure restarts OpenCode
+# after a crash; ghost-linkd reconnects to the SSE stream and reconciles state.
 Type=simple
 User=agent
 Group=agent
