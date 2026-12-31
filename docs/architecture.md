@@ -32,8 +32,19 @@
 > `systemd-inhibit` sleep lock during active runs, clean-shutdown marker with a deduplicated
 > content-free restart-after-crash outbox notice, and `Type=notify`/`WatchdogSec=60` unit
 > templates; mock-tested; live Gate G4 verification completed 2026-12-31, including an honest
-> `systemd-inhibit` denial under the hardened service user; remaining production-readiness
-> decisions are tracked in the roadmap). `ghost-link-core`
+> `systemd-inhibit` denial under the hardened service user). On 2026-12-31 the production
+> configuration was applied (Issue #74): `/etc/opencode/opencode.json` uses the built-in OpenCode
+> Go model `opencode-go/deepseek-v4.1-flash` with the mock provider removed and the 10-rule
+> permission baseline unchanged; the provider OAuth credential lives in the agent-owned OpenCode
+> data store; 8 trusted projects (7 from the owner's projects root plus the existing test project)
+> are configured with ACLs and scoped git `safe.directory` entries; and enablement is hybrid —
+> `opencode.service` is enabled at boot and active while `ghost-linkd.service` remains disabled
+> and inactive for manual starts with the local Telegram TUI bridge active and owning the bot by
+> default. A bounded manual GhostLink validation window with the real provider, bridge handoff,
+> and real projects plus the optional `opencode.service` stop exit-code and `systemd-inhibit`
+> policy decisions remain open; see the
+> [production configuration report](isolation/2026-12-31-production-configuration.md). No full
+> production-readiness claim. `ghost-link-core`
 > has the pure run state machine and callback/command ingress rules, and the
 > `ghost-link-opencode` HTTP/SSE adapter with session/model read, pending permission/form read,
 > and model-selection methods is fixture/mock-tested. Phase 0 is

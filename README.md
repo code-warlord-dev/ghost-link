@@ -79,14 +79,26 @@
 > over-24-hour offline gap notice), laptop sleep/wake recovery, and a live `systemd-inhibit` probe
 > were exercised; the inhibitor request was honestly denied under the hardened service user (no
 > sleep lock held, hardening unchanged). See the
-> [Gate G4 live smoke report](docs/isolation/2026-12-31-gate-g4-smoke.md). The temporary stack was
-> stopped after the smoke and the units remain inactive and disabled at boot. Remaining production
-> decisions: replace the mock provider with a real trusted provider preserving the 10-rule
-> baseline before production, decide test credentials/token rotation and unit enablement, add a
-> bot-silence/laptop runbook, and decide whether to keep the honest inhibit denial or add a
-> narrow polkit permission; optional cleanup covers the `opencode.service` stop exit code
-> (`SuccessExitStatus=143`). The 2026-12-31 live smoke did not press Send anyway, reconciliation,
-> or outbox HTTP 429 retries individually (covered by automated tests). No full
+> [Gate G4 live smoke report](docs/isolation/2026-12-31-gate-g4-smoke.md). On 2026-12-31 the
+> production configuration was applied (Issue #74): `/etc/opencode/opencode.json` now uses the
+> built-in OpenCode Go provider model `opencode-go/deepseek-v4.1-flash` with the mock provider
+> removed and the 10-rule permission baseline unchanged; the OpenCode Go OAuth credential was
+> imported into the agent-owned OpenCode data store (`0600` under `/var/lib/opencode` `0700`,
+> necessarily readable by the `agent` process and not other OS users); the current bot token was
+> kept without rotation; 8 trusted projects (7 from the owner's projects root plus the existing
+> test project) were configured with ACLs and scoped git `safe.directory` entries; and enablement
+> is hybrid: `opencode.service` is enabled at boot and active on loopback `4096` (OpenCode 2.7.0),
+> while `ghost-linkd.service` remains disabled and inactive for manual starts with the owner's
+> local Telegram TUI bridge active and owning the bot by default (same-token single-poller handoff
+> required before starting the daemon). See the
+> [production configuration report](docs/isolation/2026-12-31-production-configuration.md).
+> Remaining before a production-readiness claim: a bounded manual GhostLink validation window
+> with the real OpenCode Go provider, local bridge handoff, and real trusted projects (`/status`,
+> `/models` allowing for the cold-start warm-up, and a prompt/permission flow; then stop the
+> daemon and restore the bridge), decide/apply `SuccessExitStatus=143` for clean
+> `opencode.service` stops, and decide the `systemd-inhibit` honest-denial vs narrow-polkit
+> policy; Issue #33 remains in the backlog. The 2026-12-31 live smoke did not press Send anyway,
+> reconciliation, or outbox HTTP 429 retries individually (covered by automated tests). No full
 > production-readiness claim. Phase 3.4 (work context
 > and models) is complete, Phase 4.1 (throttled ephemeral streaming drafts with short tool lines)
 > is complete and mock-tested, Phase 4.2 (durable delivery/outbox with `retry_after`, network
@@ -224,10 +236,10 @@ G4 technical smoke; interactive live Telegram verification of these paths comple
 | --- | --- | --- |
 | **Bootstrap** | Repository, governance, CI baseline, security hygiene, agent workspace. | Done |
 | **0. Research & decisions** | Decisions D1–D4 accepted (ADR-0002–0005); OpenCode 2.7.0 API spike and sanitized fixtures. | Done — D1–D4 accepted; OpenCode 2.7.0 API spike and fixtures published (Gate G0 closed) |
-| **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | Done — Gate G1 closed; Phase 1.3 live bot run passed (test token + mock OpenCode provider); replace mock provider before production |
+| **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | Done — Gate G1 closed; Phase 1.3 live bot run passed (test token + mock OpenCode provider); production provider configured 2026-12-31 (OpenCode Go, mock removed, 10-rule baseline unchanged) |
 | **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | Done — Phase 2.1–2.4 complete (dialogue, busy controls, formatted output/documents; mock-tested) |
 | **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | Implementation done (mock-tested) — Phase 3.1 permissions, Phase 3.2 forms/questions, Phase 3.3 `/cancel` + native draft Stop, and Phase 3.4 trusted project/session/model context done; target-host redeploy done, interactive live smoke completed 2026-12-31 (see report) |
-| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Implementation complete (mock-tested; schema v8) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale-message confirmation + >24h offline gap reporting, Phase 4.3.1 confirmation reconciliation, and Phase 4.4 laptop/systemd operations (watchdog/notify, graceful shutdown, sleep inhibition, crash notices); live redeploy and non-interactive Gate G4 technical smoke passed 2026-12-30; Gate G4 live verification completed 2026-12-31 (interactive smoke, sleep/wake, honest inhibit denial); remaining production decisions (provider, credentials, enablement, runbook) |
+| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Implementation complete (mock-tested; schema v8) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale-message confirmation + >24h offline gap reporting, Phase 4.3.1 confirmation reconciliation, and Phase 4.4 laptop/systemd operations (watchdog/notify, graceful shutdown, sleep inhibition, crash notices); live redeploy and non-interactive Gate G4 technical smoke passed 2026-12-30; Gate G4 live verification completed 2026-12-31 (interactive smoke, sleep/wake, honest inhibit denial); production configuration applied 2026-12-31 (OpenCode Go provider, 8 trusted projects with ACLs, hybrid enablement: opencode enabled/active, ghost-linkd disabled/manual, local bridge owns bot); remaining: bounded manual real-provider validation window and optional stop-exit/inhibit decisions |
 | **5. Heartbeat (optional)** | External offline alert via Cloudflare Worker, Cron, D1. | Optional |
 | **6. Verification & release** | Tests, attack scenarios, security checklist, runbook, release. | Planned |
 
@@ -269,6 +281,7 @@ deny.toml           cargo-deny policy for advisories, bans, licenses, and source
 | [Live Phase 3.4 redeploy](docs/isolation/2026-12-29-live-redeploy-3.4.md) | Phase 3.4 target-host binary/unit update, schema v3→v6 migration, startup smoke, model catalog warm-up, and remaining production items. |
 | [Live Phase 4 redeploy and Gate G4 technical smoke](docs/isolation/2026-12-30-live-redeploy-4.md) | Phase 4 target-host binary/unit update, schema v6→v8 migration, notify/watchdog/crash/restart/graceful-stop technical smoke, and remaining production items. |
 | [Gate G4 live smoke](docs/isolation/2026-12-31-gate-g4-smoke.md) | Interactive owner-driven Telegram smoke, sleep/wake recovery, honest `systemd-inhibit` denial, cleanup, and remaining production decisions. |
+| [Production configuration applied](docs/isolation/2026-12-31-production-configuration.md) | OpenCode Go provider/model, OAuth credential import, token decision, hybrid systemd enablement, trusted project ACLs, and remaining validation items. |
 | [Secrets](docs/secrets.md) | How credentials are stored, delivered, rotated, and redacted. |
 | [Repository settings](docs/repository-settings.md) | Rulesets, required checks, merge policy, labels, security features. |
 | [ADRs](docs/adr/README.md) | Accepted decisions and the template for new records. |

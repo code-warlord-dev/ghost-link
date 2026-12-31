@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Applied production configuration report (2026-12-31, Issue #74): recorded the target-host
+  deployment state in `docs/isolation/2026-12-31-production-configuration.md` —
+  `/etc/opencode/opencode.json` uses the built-in OpenCode Go provider model
+  `opencode-go/deepseek-v4.1-flash` with the mock provider removed and the 10-rule permission
+  baseline unchanged; the OpenCode Go OAuth credential was imported into the agent-owned OpenCode
+  data store (`/var/lib/opencode/data/opencode/opencode.db`, `0600` under `0700`) with
+  `opencode auth import --standalone`; the real provider probe succeeded (`finish=stop`, synthetic
+  `GHOSTLINK_PROBE_OK`, temporary session deleted, 42 models including
+  `opencode-go/deepseek-v4.1-flash`); the current bot token was kept without rotation; hybrid
+  systemd enablement has `opencode.service` enabled/active on loopback `4096` (OpenCode 2.7.0)
+  and `ghost-linkd.service` disabled/inactive for manual starts with the local Telegram TUI bridge
+  active and owning the bot by default; and 8 trusted projects (7 from the owner's projects root
+  plus the existing test project) were configured with ACLs and scoped git `safe.directory`
+  entries, with `--check-config` passing as `ghostlink`. Documented the credential-storage nuance
+  and re-import/rotation outline in `docs/secrets.md`, current hybrid state/handoff/triage in
+  `docs/runbook.md`, and updated current status in `docs/configuration.md`, `docs/isolation.md`,
+  `docs/architecture.md`, `docs/roadmap.md`, `README.md`, `docs/README.md`, `STATE.md`, and
+  `NEXT.md`. Limits: a bounded manual GhostLink validation window with the real provider, bridge
+  handoff, and real trusted projects remains the final validation step; `SuccessExitStatus=143`
+  for clean `opencode.service` stops and the `systemd-inhibit` honest-denial policy remain open;
+  no full production-readiness claim. No code, scripts, unit files beyond enablement state, or
+  hardening changed.
 - "Bot is silent" and laptop operations runbook (2026-12-31, Issue #72): added `docs/runbook.md`
   with read-only status checks, ordered triage (single bot-token poller ownership with the local TUI
   bridge, service/watchdog/crash markers, Telegram backoff and OpenCode SSE reconnect, stale-message
@@ -686,6 +708,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     remain.
 
 ### Changed
+
+- Updated current-status documentation for the applied 2026-12-31 production configuration
+  (Issue #74): replaced stale current claims that the mock provider remains or both units are
+  disabled with the OpenCode Go provider/model (`opencode-go/deepseek-v4.1-flash`, mock removed,
+  10-rule baseline unchanged), hybrid enablement (`opencode.service` enabled/active;
+  `ghost-linkd.service` disabled/inactive/manual with the local Telegram TUI bridge owning the bot
+  by default), 8 trusted projects with ACLs and scoped `safe.directory` entries, credential-storage
+  nuance (bot token/password root-only; provider OAuth agent-owned `0600`), and remaining
+  real-provider validation, `SuccessExitStatus=143`, and `systemd-inhibit` policy follow-ups across
+  `README.md`, `docs/README.md`, `docs/runbook.md`, `docs/secrets.md`, `docs/configuration.md`,
+  `docs/isolation.md`, `docs/architecture.md`, `docs/roadmap.md`, `STATE.md`, `NEXT.md`, and
+  `CHANGELOG.md`. Historical phase entries remain as history. No runtime or security-invariant
+  changes.
 
 - Updated `README.md`, `docs/roadmap.md`, `docs/isolation.md`, `docs/configuration.md`,
   `docs/architecture.md`, `STATE.md`, `NEXT.md`, and `CHANGELOG.md` to record completed Gate G4
