@@ -42,10 +42,19 @@
 > are configured with ACLs and scoped git `safe.directory` entries; and enablement is hybrid —
 > `opencode.service` is enabled at boot and active while `ghost-linkd.service` remains disabled
 > and inactive for manual starts with the local Telegram TUI bridge active and owning the bot by
-> default. A bounded manual GhostLink validation window with the real provider, bridge handoff,
-> and real projects plus the optional `opencode.service` stop exit-code and `systemd-inhibit`
-> policy decisions remain open; see the
-> [production configuration report](isolation/2026-12-31-production-configuration.md). No full
+> default. The 2026-12-31 final production validation then deployed the release `ghost-linkd` from
+> main `53d9304` (SHA256
+> `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`) with real OpenCode Go and
+> passed `/variant`, `/models` (42 models), a synthetic prompt (`GHOSTLINK_REAL_OK`), and a real
+> permission Once flow with outbox final delivery; startup validation also required switching the
+> installed unit to `ProtectHome=read-only` (all other hardening lines unchanged; `/home` remains
+> non-writable and OS permissions/ACLs protect owner home/SSH/non-trusted files). After cleanup
+> `opencode.service` is enabled and active, `ghost-linkd.service` is disabled and inactive, and
+> the local bridge is active. Remaining follow-ups are the optional `opencode.service` stop
+> exit-code (`SuccessExitStatus=143`) and `systemd-inhibit` policy decisions, hybrid manual
+> `ghost-linkd`, and Issue #33; see the
+> [production configuration report](isolation/2026-12-31-production-configuration.md) and the
+> [final production validation report](isolation/2026-12-31-production-validation.md). No full
 > production-readiness claim. `ghost-link-core`
 > has the pure run state machine and callback/command ingress rules, and the
 > `ghost-link-opencode` HTTP/SSE adapter with session/model read, pending permission/form read,
@@ -672,8 +681,11 @@ one-interrupt claim, no immediate Telegram reply, and a static outbox notice on 
    before waiting for termination. `STOPPING=1` is sent when SIGTERM/SIGINT initiates shutdown.
    `deploy/systemd/ghost-linkd.service` uses `Type=notify`, `NotifyAccess=main`, `WatchdogSec=60`,
    `TimeoutStartSec=30`, and `TimeoutStopSec=20`; existing `Restart=on-failure`, `RestartSec=5`,
-   and all hardening lines remain intact. `opencode.service` stays `Type=simple` with
-   `Restart=on-failure` because OpenCode 2.7.0 does not emit READY/WATCHDOG notifications.
+   and all other hardening lines remain intact. It uses `ProtectHome=read-only` (not `true`) so
+   trusted project paths under `/home` can be traversed read-only for startup config validation;
+   `/home` remains non-writable and OS permissions/ACLs still protect the owner home, SSH files,
+   and non-trusted files. `opencode.service` stays `Type=simple` with `Restart=on-failure` because
+   OpenCode 2.7.0 does not emit READY/WATCHDOG notifications.
 2. **Watchdog.** `WATCHDOG_USEC` is parsed strictly as a positive decimal integer of microseconds
    (zero/invalid disables); `WATCHDOG_PID`, when present, must parse and equal the daemon PID or
    the watchdog is disabled. The ping interval is `WATCHDOG_USEC/3`, clamped to at least 1 second

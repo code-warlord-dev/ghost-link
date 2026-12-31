@@ -28,14 +28,29 @@ defense-in-depth layer and a usability contract, not the boundary.
 > scoped git `safe.directory` entries; `--check-config` passed as `ghostlink`. Enablement is hybrid:
 > `opencode.service` is **enabled at boot and active** on loopback `4096` (OpenCode 2.7.0 health
 > OK), while `ghost-linkd.service` remains **disabled and inactive** for manual starts with the
-> local Telegram TUI bridge active and owning the bot by default; unit hardening is unchanged. See
-> the [production configuration report](isolation/2026-12-31-production-configuration.md). Remaining
-> items: a bounded manual GhostLink validation window with the real OpenCode Go provider, local
-> bridge handoff, and real trusted projects; deciding whether to apply `SuccessExitStatus=143` for
-> clean `opencode.service` stops; deciding whether to keep the honest sleep-inhibit denial or add a narrow
-> polkit permission without weakening hardening; and keeping the Issue #33 backlog scoped. No full
-> production-readiness claim is made. The production templates and the root-free bubblewrap
-> development sandbox remain in place
+> local Telegram TUI bridge active and owning the bot by default. **Final production validation
+> completed (2026-12-31):** the target host now runs `ghost-linkd` built from main `53d9304`
+> (SHA256 `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`; previous binary
+> backup root-only `/var/backups/ghostlink-4/ghost-linkd.pre-53d9304`). Startup validation
+> initially failed with `ProtectHome=true` because trusted project paths under `/home` were hidden;
+> the installed unit was switched to `ProtectHome=read-only` (no bind lines, all other hardening
+> lines unchanged, previous unit backup
+> `/var/backups/ghostlink-4/ghost-linkd.service.pre-projects-bind`), keeping `/home` non-writable
+> and relying on OS permissions/ACLs for the owner home, SSH, and non-trusted files. With the local
+> bridge handed off, real OpenCode Go validation passed: `/help` lists `/variant`, `/projects`
+> lists 8 trusted projects, `/models` returned 42 models including `opencode-go/deepseek-v4.1-flash`,
+> `/variant max`/`default` and `/model ...#high` updated `/status`, a synthetic prompt returned
+> `GHOSTLINK_REAL_OK` via the outbox, and a real permission card for
+> `printf 'ghostlink-real-permission-ok\n'` was approved Once and its answer delivered via the
+> outbox; `systemd-inhibit` remained honestly denied (`exit_code=Some(1)`, no sleep lock). After a
+> clean stop (`clean_shutdown=1`, schema v8, `quick_check=ok`) `opencode.service` is enabled and
+> active, `ghost-linkd.service` is disabled and inactive, and the local bridge is active. See the
+> [final production validation report](isolation/2026-12-31-production-validation.md). Remaining
+> follow-ups: deciding whether to apply `SuccessExitStatus=143` for clean `opencode.service` stops;
+> deciding whether to keep the honest sleep-inhibit denial or add a narrow polkit permission without
+> weakening hardening; keeping `ghost-linkd.service` disabled/manual under the hybrid design; and
+> keeping the Issue #33 backlog scoped. No full production-readiness claim is made. The production
+> templates and the root-free bubblewrap development sandbox remain in place
 > ([bubblewrap sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md)). See
 > [Gate G1 status](#gate-g1-status).
 
@@ -115,14 +130,19 @@ Notes:
   custom `providers` block is present. The 10-rule permission baseline is unchanged. The OpenCode Go
   OAuth credential lives in the agent-owned `/var/lib/opencode/data/opencode/opencode.db` (`0600`
   under `/var/lib/opencode` `0700`) because the `agent` OpenCode process must read it; unlike
-  root-only `LoadCredential=` secrets, other OS users still cannot read it. Root-only config
-  backups are in `/var/backups/ghostlink-4` (`opencode.json.pre-opencode-free`,
-  `opencode.json.pre-go-model`, `ghost-link.toml.pre-projects-production`). The installed units
-  were updated in the 2026-12-30 Phase 4 redeploy and exercised by the 2026-12-31 Gate G4 live
-  smoke; on 2026-12-31 `opencode.service` was enabled at boot and is active, while
-  `ghost-linkd.service` remains disabled and inactive for manual starts with the local Telegram TUI
-  bridge active and owning the bot by default (hybrid decision; unit hardening unchanged). See the
-  [production configuration report](isolation/2026-12-31-production-configuration.md).
+  root-only `LoadCredential=` secrets, other OS users still cannot read it. Root-only backups are
+  in `/var/backups/ghostlink-4` (`opencode.json.pre-opencode-free`, `opencode.json.pre-go-model`,
+  `ghost-link.toml.pre-projects-production`, `ghost-linkd.pre-53d9304`, and
+  `ghost-linkd.service.pre-projects-bind`). The installed units were updated in the 2026-12-30
+  Phase 4 redeploy and exercised by the 2026-12-31 Gate G4 live smoke; during the 2026-12-31 final
+  validation the installed `ghost-linkd.service` switched to `ProtectHome=read-only` (all other
+  hardening lines unchanged) and the deployed binary became main `53d9304` (SHA256
+  `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`). On 2026-12-31
+  `opencode.service` is enabled at boot and active, while `ghost-linkd.service` is disabled and
+  inactive for manual starts with the local Telegram TUI bridge active and owning the bot by
+  default (hybrid decision). See the
+  [production configuration report](isolation/2026-12-31-production-configuration.md) and the
+  [final production validation report](isolation/2026-12-31-production-validation.md).
 - `LoadCredential=` reads source files as root and exposes a read-only copy under
   `$CREDENTIALS_DIRECTORY` to the unit's user. The root-only credential files are never read directly
   by `ghost-linkd` or `opencode`; the daemon reads only its exposed copies
@@ -132,12 +152,18 @@ Notes:
   `/var/lib/ghostlink`.
 - `ghost-linkd` validates configured project directories at startup, so the `ghostlink` user needs
   traversal (`x`) on the parent directories of configured projects even though it does not need to
-  read project contents. Prefer a shared parent such as `/srv/projects` rather than projects under the
-  owner's home directory, which would require opening traversal on home directories.
-- Grant `agent` access only to the exact project directories listed in `ghost-link.toml`. Use ACLs for
-  selected projects instead of group membership on a broad directory. Project directories may live
-  under `/home/owner`, which is why `opencode.service` does not set `ProtectHome=true`; OS users and
-  ACLs keep the rest of the home directory private.
+  read project contents. Prefer a shared parent such as `/srv/projects` rather than projects under
+  the owner's home directory, which requires opening traversal on home directories.
+- Grant `agent` access only to the exact project directories listed in `ghost-link.toml`. Use ACLs
+  for selected projects instead of group membership on a broad directory. Project directories may
+  live under `/home/owner`, which is why `opencode.service` omits `ProtectHome` and
+  `ghost-linkd.service` uses `ProtectHome=read-only` instead of `ProtectHome=true`: under
+  `ProtectHome=true`, `/home` becomes an inaccessible tmpfs and startup validation fails with
+  `project <name> path must be an existing directory` (bind mounts did not help). With
+  `ProtectHome=read-only`, `/home` remains non-writable and can be traversed only where OS
+  permissions/ACLs allow it (`ghostlink` has only `x` on shared project parents/project
+  directories, no read on contents), so the owner home, SSH files, and non-trusted files remain
+  protected by OS permissions/ACLs. All other `ghost-linkd` hardening lines are unchanged.
 - The SQLite directory is created by `StateDirectory=ghostlink` (`0700`) and files are created with
   `UMask=0077`, so the database is `0600` owned by `ghostlink`. Keep backups restrictive too.
 - Credential source files must be root-only and must exist before starting the units; systemd refuses
@@ -180,8 +206,14 @@ Templates live under [`deploy/systemd/`](../deploy/systemd/):
   `UMask=0077`, wires `LoadCredential=telegram_bot_token:/etc/ghostlink/credentials/telegram_bot_token`
   and `LoadCredential=opencode_password:/etc/ghostlink/credentials/opencode_password`, and applies
   hardening (`NoNewPrivileges`, `PrivateTmp`, `PrivateDevices`, `ProtectSystem=strict`,
-  `ProtectHome`, kernel/control-group protections, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`,
-  empty capability sets). The daemon runtime reads `$CREDENTIALS_DIRECTORY/telegram_bot_token` and
+  `ProtectHome=read-only`, kernel/control-group protections, `RestrictAddressFamilies=AF_INET
+  AF_INET6 AF_UNIX`, empty capability sets). `ProtectHome=read-only` is needed because trusted
+  project paths under `/home` must be traversable for startup validation; `/home` remains
+  non-writable and OS permissions/ACLs protect the owner home, SSH files, and non-trusted files
+  (`ghostlink` has only traversal `x` on shared project parents/project directories). The
+  repository template was synced with the installed unit after the 2026-12-31 validation fix; no
+  bind mounts are used and all other hardening lines are unchanged. The daemon runtime reads
+  `$CREDENTIALS_DIRECTORY/telegram_bot_token` and
   `$CREDENTIALS_DIRECTORY/opencode_password`. Keep the `LoadCredential=` lines in the deployed unit
   and create the credential files before starting it; systemd refuses to start when a source is
   missing.
@@ -275,7 +307,10 @@ provider removed; the OpenCode Go OAuth credential is stored in the agent-owned 
 hybrid: `opencode.service` is enabled at boot and active, while `ghost-linkd.service` remains
 disabled and inactive for manual starts with the local Telegram TUI bridge active and owning the
 bot by default; see the
-[production configuration report](isolation/2026-12-31-production-configuration.md).
+[production configuration report](isolation/2026-12-31-production-configuration.md). The
+2026-12-31 final validation then deployed main `53d9304` and switched the installed
+`ghost-linkd.service` to `ProtectHome=read-only`; see the
+[final production validation report](isolation/2026-12-31-production-validation.md).
 
 ### 4. Create credential files
 
@@ -348,9 +383,10 @@ commands, records the lifecycle marker, starts the background outbox worker and 
 inhibitor monitor, signals `READY=1`/watchdog pings under systemd, and runs Telegram long polling
 alongside an OpenCode SSE subscription with reconciliation.
 The current daemon supports `/projects`, `/project <name>`, `/new`, `/sessions`,
-`/resume <session-id>`, `/models`, `/model <provider/model>`, plain-text prompts, `/status`,
-`/cancel` (`/stop`), busy-session Queue / Interrupt buttons, permission confirmations, and
-forms/questions; ephemeral throttled streaming drafts (Phase 4.1), durable outbox delivery
+`/resume <session-id>`, `/models`, `/model <provider/model[#variant]>`, `/variant <name>`,
+plain-text prompts, `/status`, `/cancel` (`/stop`), busy-session Queue / Interrupt buttons,
+permission confirmations, and forms/questions; ephemeral throttled streaming drafts (Phase 4.1),
+durable outbox delivery
 (Phase 4.2: `retry_after` on 429, bounded network/5xx retries, startup recovery, terminal payload
 scrubbing; schema v7), and recovery part 1 (Phase 4.3a: stale-message Send anyway / Discard
 confirmation with full content/documents, >24-hour offline gap reporting through the outbox;
@@ -376,10 +412,23 @@ configured with ACLs and scoped git `safe.directory` entries; `--check-config` p
 `ghostlink`; and `opencode.service` is enabled at boot and active while `ghost-linkd.service`
 remains disabled and inactive for manual starts with the local Telegram TUI bridge active and
 owning the bot by default (see the
-[production configuration report](isolation/2026-12-31-production-configuration.md)). Remaining:
-the bounded manual GhostLink validation window with the real provider and bridge handoff, plus the
-`opencode.service` stop exit-code and `systemd-inhibit` policy decisions. `opencode.service` can
-run independently for isolation checks.
+[production configuration report](isolation/2026-12-31-production-configuration.md)). On
+2026-12-31 the final production validation completed on main `53d9304` (`ghost-linkd` SHA256
+`9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`): startup validation with
+`ProtectHome=true` failed for trusted projects under `/home`, so the installed unit was switched to
+`ProtectHome=read-only` (backup
+`/var/backups/ghostlink-4/ghost-linkd.service.pre-projects-bind`, all other hardening unchanged)
+and the repo template synced; with the local bridge handed off, `/help`, `/projects` (8 trusted
+projects), `/models` (42 models), `/variant max`/`turbo`/`default`, `/model ...#high`, a synthetic
+real-provider prompt returning `GHOSTLINK_REAL_OK`, and a real permission Once flow for
+`printf 'ghostlink-real-permission-ok\n'` all passed with outbox final delivery, while
+`systemd-inhibit` remained honestly denied (`exit_code=Some(1)`, no sleep lock). After a clean stop
+(`clean_shutdown=1`, schema v8, `quick_check=ok`) `opencode.service` is enabled and active,
+`ghost-linkd.service` is disabled and inactive, and the local bridge is active (see the
+[final production validation report](isolation/2026-12-31-production-validation.md)). Remaining:
+the `opencode.service` stop exit-code (`SuccessExitStatus=143`) and `systemd-inhibit` policy
+decisions, hybrid manual `ghost-linkd` by design, and Issue #33 in the backlog. No full
+production-readiness claim is made. `opencode.service` can run independently for isolation checks.
 
 The systemd templates and daemon source add no new configuration fields in `ghost-link.toml`:
 notify and watchdog are driven only by systemd's standard `NOTIFY_SOCKET`, `WATCHDOG_USEC`, and
@@ -408,7 +457,12 @@ under the hardened service user: the request was honestly denied (`sleep inhibit
 continuing without sleep lock exit_code=Some(1)`), no GhostLink inhibitor was held, and runs
 continued normally. Unit hardening was not weakened; whether to keep this honest denial or add a
 narrow polkit permission remains an open policy decision. See the
-[Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md).
+[Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md). The 2026-12-31 final production
+validation repeated `systemd-analyze verify` and `--check-config` as `ghostlink` after switching
+`ghost-linkd.service` to `ProtectHome=read-only`, started with 8 trusted projects, and verified the
+real OpenCode Go `/variant`, prompt, and permission flows with outbox delivery and a clean stop;
+see the
+[final production validation report](isolation/2026-12-31-production-validation.md).
 
 ## Verification on the target host (Gate G1)
 
@@ -580,7 +634,10 @@ from [`docs/security.md`](security.md) and the roadmap:
       the [Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md). The Gate G4
       live smoke (2026-12-31) completed the interactive owner-driven Telegram smoke, sleep/wake
       recovery, and live `systemd-inhibit` probe (honest denial with hardening unchanged); see the
-      [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md).
+      [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md). The 2026-12-31 final
+      production validation then deployed main `53d9304` and switched the installed unit to
+      `ProtectHome=read-only`; see the
+      [final production validation report](isolation/2026-12-31-production-validation.md).
 - [x] Effective `/api/agent` baseline (10 baseline rules appended, 27 rules total) and 16/16 live
       tool calls repeated on the target host with the deployed config, including `*.env`/`*.env.*`,
       `git push`, `external_directory`, `execute`, and `opencode_api`; no `--auto`, no saved rules.
@@ -645,6 +702,25 @@ untouched, and the owner's local Telegram TUI bridge active. See the
 (Send anyway, reconciliation, outbox 429 retries) are covered by automated tests. No full
 production-readiness claim.
 
+Final production validation (2026-12-31): the target host's binary was updated to main `53d9304`
+(`ghost-linkd` SHA256 `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`,
+previous binary backup root-only `/var/backups/ghostlink-4/ghost-linkd.pre-53d9304`). Because
+trusted project paths under `/home` were hidden by `ProtectHome=true` during startup validation,
+the installed unit switched to `ProtectHome=read-only` (backup
+`/var/backups/ghostlink-4/ghost-linkd.service.pre-projects-bind`, all other hardening lines
+unchanged; repo template synced). With real OpenCode Go and the local bridge handoff, `/help`
+listed `/variant`, `/projects` listed 8 trusted projects, `/models` returned 42 models, `/variant
+max`/`turbo`/`default` and `/model ...#high` behaved as expected, a synthetic prompt returned
+`GHOSTLINK_REAL_OK`, and a permission card for `printf 'ghostlink-real-permission-ok\n'` was
+approved Once with output `ghostlink-real-permission-ok`; both final answers were delivered
+through the outbox (`attempts=1`). `systemd-inhibit` was still honestly denied
+(`exit_code=Some(1)`, no sleep lock, hardening unchanged). Cleanup: clean stop with
+`clean_shutdown=1`, active runs 0, runs 12 done + 10 aborted, outbox 50 rows all done,
+`queued_prompts` 0, `quick_check` ok, schema v8; `opencode.service` enabled and active,
+`ghost-linkd.service` disabled and inactive, local bridge active; config still OpenCode Go/no mock
+and the 10-rule permission baseline, permissions, and credentials unchanged. See the
+[final production validation report](isolation/2026-12-31-production-validation.md).
+
 Remaining production-readiness items (caveats, not open Phase 1 gates):
 
 - [x] Run an interactive owner-driven live Telegram smoke of permission confirmations,
@@ -676,19 +752,27 @@ Remaining production-readiness items (caveats, not open Phase 1 gates):
 - [x] Wrote and updated the "bot is silent"/laptop operations runbook (2026-12-31,
       [runbook](runbook.md); Issue #72), including the current provider/hybrid state, cold-start
       `/models` warm-up, and credential hygiene.
-- [ ] Run a bounded manual GhostLink validation window with the real OpenCode Go provider, local
-      bridge handoff, and real trusted projects: confirm `/status`, `/models` (allowing for the
-      cold-start warm-up), and a prompt/permission flow; then stop `ghost-linkd` and restore the
-      local bridge active. Confirm the bot token/password stay root-only, the provider OAuth
-      credential stays agent-owned `0600`, and no secrets appear in docs or logs.
+- [x] Completed the bounded manual GhostLink validation window with the real OpenCode Go provider,
+      local bridge handoff, and real trusted projects on 2026-12-31 (deployed binary main
+      `53d9304`, SHA256 `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`;
+      `ProtectHome=read-only` unit fix with root-only backups
+      `/var/backups/ghostlink-4/ghost-linkd.pre-53d9304` and
+      `/var/backups/ghostlink-4/ghost-linkd.service.pre-projects-bind`). Confirmed `/help` with
+      `/variant`, `/projects` (8 trusted projects), `/models` (42 models including
+      `opencode-go/deepseek-v4.1-flash`), `/variant max`/`turbo`/`default`, `/model ...#high`, a
+      real prompt returning `GHOSTLINK_REAL_OK` and a real permission Once flow for
+      `printf 'ghostlink-real-permission-ok\n'` with outbox final delivery, then stopped
+      `ghost-linkd` cleanly (`clean_shutdown=1`, schema v8, `quick_check=ok`) and restored the
+      local bridge active; bot token/password remain root-only, provider OAuth credential stays
+      agent-owned `0600`, and no secrets appear in docs or logs. See the
+      [final production validation report](isolation/2026-12-31-production-validation.md).
 - [ ] Optional cleanup: make `systemctl stop opencode.service` not leave
       `ActiveState=failed`/`Result=exit-code`/`ExecMainStatus=143` until `reset-failed` (for
       example `SuccessExitStatus=143`), without weakening hardening.
 - [ ] Decide whether to keep the honest `systemd-inhibit` denial or add a narrow polkit permission
       for the hardened service user, without weakening unit hardening.
 - [ ] Keep Issue #33 (image attachments) and the remaining follow-ups scoped in the backlog; no
-      full production-readiness claim until the real-provider validation window and follow-ups are
-      complete.
+      full production-readiness claim until the remaining follow-ups are complete.
 
 See [Secrets](secrets.md), [Security model](security.md), and [Configuration](configuration.md) for
 the related contracts.
