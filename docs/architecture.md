@@ -31,7 +31,9 @@
 > `READY=1`/`STOPPING=1`/watchdog pings, graceful SIGTERM/SIGINT shutdown, best-effort
 > `systemd-inhibit` sleep lock during active runs, clean-shutdown marker with a deduplicated
 > content-free restart-after-crash outbox notice, and `Type=notify`/`WatchdogSec=60` unit
-> templates; mock-tested; Gate G4 live verification pending). `ghost-link-core`
+> templates; mock-tested; live Gate G4 verification completed 2026-12-31, including an honest
+> `systemd-inhibit` denial under the hardened service user; remaining production-readiness
+> decisions are tracked in the roadmap). `ghost-link-core`
 > has the pure run state machine and callback/command ingress rules, and the
 > `ghost-link-opencode` HTTP/SSE adapter with session/model read, pending permission/form read,
 > and model-selection methods is fixture/mock-tested. Phase 0 is

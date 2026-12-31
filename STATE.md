@@ -1,26 +1,23 @@
 # STATE — GhostLink
 
-Обновлено: 2026-12-30
+Обновлено: 2026-12-31
 Текущий этап: Phase 4.4 laptop/systemd operations завершён (2026-12-30, Issue #58, code/config/mock-tested);
-live redeploy current main `03df7c2` и non-interactive Gate G4 technical smoke на целевом хосте
-выполнены 2026-12-30 (Issue #60, PR #61): установлен `ghost-linkd` SHA256
-`784cb5dda571e22228457f7c579bff5ee67d3e6b0037ffe8c64763608e987d88` (`root:root`, `0755`), units
-из `deploy/systemd` обновлены (`ghost-linkd.service`: `Type=notify`, `NotifyAccess=main`,
-`WatchdogSec=60`, `TimeoutStartSec=30`, `TimeoutStopSec=20`; `opencode.service`:
-`Type=simple`/`Restart=on-failure`, `User=agent`, `XDG_CONFIG_HOME=/etc`), SQLite мигрирована на
-месте v6→v8 с сохранением строк, `systemd-analyze verify`/`--check-config` и permissions прошли.
-Подтверждены `Type=notify`/`READY` startup, `kill -9` restart с одним outbox crash notice,
-OpenCode restart reconnect, watchdog timeout restart с notice и graceful stop
-(`clean_shutdown=1`). Временный стек и mock LLM остановлены, units остаются **disabled at boot**,
-локальный Telegram TUI bridge владельца снова active. **Gate G4 не закрыт:** остаются
-interactive owner-driven live Telegram smoke Phase 3.3/4.1–4.4 путей (streaming drafts, native
-Stop, durable outbox/`retry_after`, stale confirmation/gap, reconcile, permissions/forms/context/
-models), laptop sleep/wake recovery, live `systemd-inhibit` под hardened `ghostlink` (или
-sanitized honest denial), замена mock provider в `/etc/opencode/opencode.json` на реального
-доверенного с 10-rule baseline, решение о ротации тестовых credentials/токена и enablement
-units. Production readiness не заявлена. Phase 3.3/4.1/4.2/4.3a/4.3.1/4.4 реализованы и
-mock-tested; Phase 3.4 live redeploy выполнен 2026-12-29 (main `33445d4`, schema v6; см.
-`docs/isolation/2026-12-29-live-redeploy-3.4.md`).
+live redeploy current main `03df7c2` и non-interactive Gate G4 technical smoke выполнены 2026-12-30
+(Issue #60, PR #61); **Gate G4 live verification завершена 2026-12-31 (Issue #68):** на целевом
+хосте с deployed binary `03df7c2`/schema v8 выполнены interactive owner-driven live Telegram
+smoke, laptop sleep/wake recovery и live `systemd-inhibit` probe (honest denial
+`exit_code=Some(1)`, sleep lock не удерживался, hardening не ослаблен); отчёт
+`docs/isolation/2026-12-31-gate-g4-smoke.md`. Временный стек и mock LLM остановлены после smoke,
+units inactive и **disabled at boot**, локальный Telegram TUI bridge владельца восстановлен
+active. Целевой хост остаётся на deployed binary из main `03df7c2`/schema v8; текущий repo main
+`99e2c0b` отличается только docs/scripts/assets изменениями (нового deployed binary нет).
+Остаются production-решения: заменить mock provider в `/etc/opencode/opencode.json` на реального
+доверенного с 10-rule baseline, решить ротацию тестового токена/credentials, enablement units при
+загрузке, runbook для «бот молчит»/laptop ops, опционально очистка stop exit-code
+`opencode.service` (`SuccessExitStatus=143`) и политика `systemd-inhibit` (оставить honest denial
+или узкое polkit-разрешение; hardening не ослаблять). Production readiness не заявлена.
+Phase 3.3/4.1/4.2/4.3a/4.3.1/4.4 реализованы и mock-tested; Phase 3.4 live redeploy выполнен
+2026-12-29 (main `33445d4`, schema v6; см. `docs/isolation/2026-12-29-live-redeploy-3.4.md`).
 Статус проекта: pre-alpha; Cargo workspace, fail-fast TOML-конфигурация, редактируемое
 логирование, deploy-шаблоны sandbox/OpenCode/systemd, проверка baseline permissions в bubblewrap,
 pure ingress/парсинг команд включая `/cancel` (`/stop`), команды work context и models
@@ -40,13 +37,32 @@ notice) готовы (mock-tested).
 Live redeploy Phase 3.4 на целевой хост выполнен 2026-12-29 (main `33445d4`, schema v6, startup
 smoke с mock provider; см. `docs/isolation/2026-12-29-live-redeploy-3.4.md`). Live redeploy
 Phase 4 выполнен 2026-12-30 (main `03df7c2`, schema v8, units `Type=notify`/`WatchdogSec=60`,
-startup + Gate G4 technical smoke; временный стек остановлен, units disabled; см.
-`docs/isolation/2026-12-30-live-redeploy-4.md`); Gate G4 не закрыт — interactive live smoke и
-production decisions остаются. Gate G1 закрыт,
-Phase 1 завершён (включая live-run Phase 1.3 с тестовым токеном и mock OpenCode); production
-caveats сохраняются.
+startup + non-interactive Gate G4 technical smoke; см. `docs/isolation/2026-12-30-live-redeploy-4.md`).
+Gate G4 live verification завершена 2026-12-31: interactive owner-driven live Telegram smoke,
+sleep/wake и honest `systemd-inhibit` denial; временный стек остановлен, units inactive/disabled;
+см. `docs/isolation/2026-12-31-gate-g4-smoke.md`. Production decisions (real provider, ротация
+credentials/токена, enablement units, runbook, optional follow-ups) остаются; production readiness
+не заявлена. Gate G1 закрыт, Phase 1 завершён (включая live-run Phase 1.3 с тестовым токеном и
+mock OpenCode); production caveats сохраняются.
 
 ## Сейчас
+
+- Gate G4 live verification завершена 2026-12-31 (Issue #68): на целевом хосте с deployed binary
+  `03df7c2`/schema v8 и startup journal без WARN/ERROR выполнен interactive owner-driven live
+  Telegram smoke (`/status`, `/projects`/`/project`, `/new`, `/models` с известным cold-start
+  warm-up, `/model`, `/sessions`, streaming draft + durable outbox final answer, `/cancel`, native
+  draft Stop, permission Once/Deny, form option/Cancel, stale confirmation Discard, >24h offline
+  gap notice), laptop sleep/wake recovery (MainPID без изменений, `NRestarts=0`, без crash notice,
+  `/status` после wake) и live `systemd-inhibit` probe (honest denial `exit_code=Some(1)`, sleep
+  lock не удерживался, runs продолжились, hardening не ослаблен; политика остаётся открытой).
+  Cleanup: graceful stop `clean_shutdown=1`, active runs 0, runs 10 done + 10 aborted, outbox 32
+  rows all done, `queued_prompts` 0, `pending_actions`/`pending_forms` только historical/terminal
+  rows, `quick_check` ok, schema v8, config `stale_message_secs=300` восстановлен из root-only
+  backup; permissions неизменны (state dir `700 ghostlink:ghostlink`, DB `600 ghostlink:ghostlink`,
+  token credential `600 root:root`), listeners 4096/14099 закрыты, реальный OpenCode на 49374 не
+  тронут, временный стек и mock LLM остановлены, units inactive/disabled, локальный Telegram TUI
+  bridge владельца active. Не нажаты live отдельно: stale Send anyway, reconcile и outbox 429
+  retries (покрыты automated tests). Отчёт: `docs/isolation/2026-12-31-gate-g4-smoke.md`.
 
 - Live Phase 4 redeploy и Gate G4 technical smoke выполнены 2026-12-30 (Issue #60, main `03df7c2`):
   `ghost-linkd` SHA256 `784cb5dda571e22228457f7c579bff5ee67d3e6b0037ffe8c64763608e987d88`
@@ -57,11 +73,8 @@ caveats сохраняются.
   timeout restart с notice и graceful stop (`clean_shutdown=1`) подтверждены; startup journal
   без WARN/ERROR, permissions/listeners не изменились (loopback 14099 и 4096; реальный
   OpenCode на 49374 не тронут). Временный стек и mock LLM остановлены, units остаются disabled
-  at boot. Gate G4 не закрыт: interactive owner-driven live Telegram smoke Phase 3.3/4.1–4.4,
-  laptop sleep/wake, live `systemd-inhibit` под hardened `ghostlink` (или sanitized honest
-  denial), замена mock provider на реального доверенного с 10-rule baseline, решение о
-  credentials/токене и enablement units остаются pending; см.
-  `docs/isolation/2026-12-30-live-redeploy-4.md`.
+  at boot; Gate G4 live verification завершена 2026-12-31 (см. выше и
+  `docs/isolation/2026-12-31-gate-g4-smoke.md`).
 
 - Phase 4.4 laptop/systemd operations завершён (2026-12-30, Issue #58): реализован и покрыт
   mock/tmp-socket/unit-тестами без реальных systemd/DBus/polkit/сети; schema остаётся v8
@@ -127,14 +140,16 @@ caveats сохраняются.
     менялись.
   - Ограничения Phase 4.4: sleep inhibition best-effort — polkit может отклонить
     `systemd-inhibit` под hardened service-пользователем (логируется static warn, не блокирует
-    runs; нужна live-проверка на хосте, hardening не ослаблять); реакция inhibitor в пределах
-    poll-интервала (1 с); watchdog рестартует только после настроенного таймаута; crash после
-    marker-update но до `READY=1` может дать одно restart notice; `systemd-inhibit` должен быть в
-    `PATH`. Live redeploy 2026-12-30 подтвердил `systemd-analyze verify`, `Type=notify`/watchdog
-    startup, `kill -9`/watchdog restart с outbox notice, OpenCode restart reconnect и graceful
-    stop; laptop sleep/wake, live `systemd-inhibit` под hardened service user и interactive
-    owner-driven live Telegram smoke остаются pending (Gate G4 не закрыт); target host теперь на
-    `03df7c2`/schema v8, temporary stack stopped, units disabled.
+    runs; hardening не ослаблять); реакция inhibitor в пределах poll-интервала (1 с); watchdog
+    рестартует только после настроенного таймаута; crash после marker-update но до `READY=1`
+    может дать одно restart notice; `systemd-inhibit` должен быть в `PATH`. Live redeploy
+    2026-12-30 подтвердил `systemd-analyze verify`, `Type=notify`/watchdog startup, `kill -9`/
+    watchdog restart с outbox notice, OpenCode restart reconnect и graceful stop; live
+    sleep/wake и interactive owner-driven live Telegram smoke выполнены 2026-12-31, live
+    `systemd-inhibit` под hardened service user честно отклонён (`exit_code=Some(1)`, без sleep
+    lock, hardening не ослаблен; политика inhibitor остаётся открытой). Gate G4 live verification
+    завершена 2026-12-31; target host на `03df7c2`/schema v8, temporary stack stopped, units
+    inactive/disabled; см. `docs/isolation/2026-12-31-gate-g4-smoke.md`.
 
 - Phase 3.3 native draft Stop завершён (2026-12-30, Issue #56): реализован и покрыт loopback
   mock-тестами; schema остаётся v8 (миграции нет), инварианты I1/I2/I5/I6/I7/I10/I11 сохранены.
@@ -688,6 +703,13 @@ caveats сохраняются.
 
 ## Последний значимый шаг
 
+- 2026-12-31 — Gate G4 live smoke на целевом хосте (Issue #68): interactive owner-driven live
+  Telegram smoke (context/models с cold-start warm-up, streaming draft + outbox final, `/cancel`,
+  native draft Stop, permission Once/Deny, form option/Cancel, stale Discard, >24h gap notice),
+  laptop sleep/wake recovery и live `systemd-inhibit` probe (honest denial `exit_code=Some(1)`,
+  hardening сохранён); cleanup: `clean_shutdown=1`, outbox 32 all done, `quick_check` ok, config
+  восстановлен, временный стек и mock LLM остановлены, units disabled, локальный TUI bridge
+  восстановлен; отчёт `docs/isolation/2026-12-31-gate-g4-smoke.md`.
 - 2026-12-30 — Emoji category headers for Telegram reports (Issue #66): `scripts/telegram-report.py`
   отправляет только текстовые HTML `sendMessage`-чанки и генерирует emoji-маркер категории
   (`trace` 🔍, `status` 📊, `report` 📄 / `report.milestone` 🏁, `question` ❓, `warning` ⚠️,
@@ -701,8 +723,8 @@ caveats сохраняются.
   `784cb5dda571e22228457f7c579bff5ee67d3e6b0037ffe8c64763608e987d88`, units `Type=notify`/
   `WatchdogSec=60`, SQLite v6→v8, `kill -9`/watchdog restart с outbox crash notice, OpenCode
   restart reconnect, graceful stop `clean_shutdown=1`; временный стек остановлен, units disabled;
-  отчёт `docs/isolation/2026-12-30-live-redeploy-4.md`. Gate G4 не закрыт: interactive live
-  smoke, laptop sleep/wake, live `systemd-inhibit` и production decisions остаются.
+  отчёт `docs/isolation/2026-12-30-live-redeploy-4.md`. Live-часть Gate G4 завершена 2026-12-31
+  (см. выше); production decisions остаются.
 - 2026-12-30 — Phase 4.3a: stale-update confirmation (`sa`/`sd`, durable one-time TTL
   `stale_message` action, escaped full content/document before buttons, fail-closed delivery,
   confirmed dispatch once through fresh path, lazy TTL + reconcile expiry) и >24h offline gap
@@ -736,28 +758,31 @@ caveats сохраняются.
 
 - Блокеров для разработки нет.
 - Production readiness (caveats, не блокеры):
-  - Live redeploy Phase 4 выполнен 2026-12-30: target host на `03df7c2` (units `Type=notify`/
-    `WatchdogSec=60`, `opencode.service` `Type=simple`), SQLite schema v8, startup +
-    non-interactive Gate G4 technical smoke пройдены; временный стек и mock LLM остановлены,
-    постоянный daemon не запущен, `ghost-linkd.service` и `opencode.service` остаются disabled
-    at boot. Gate G4 не закрыт: остаются interactive owner-driven live Telegram smoke Phase
-    3.3/4.1–4.4 (streaming drafts, native Stop, durable outbox/`retry_after`, stale
-    confirmation/gap, reconcile, permissions/forms/context/models; нужно эксклюзивное окно
-    бот-токена или отдельный test token), laptop sleep/wake recovery и live
-    `systemd-inhibit` проверка под hardened `ghostlink` во время активного run (или sanitized
-    honest denial; hardening не ослаблять).
-  - Interactive owner-driven live Telegram smoke permissions/forms/context/models/streaming/outbox
-    /stale/gap/reconcile (permission confirmations Once/Always/Deny/TTL/sibling clearing,
-    forms/questions option/free-text/Cancel/TTL, `/projects`/`/project`/`/sessions`/`/resume`,
-    `/models`/`/model`, `/status` model line, ephemeral streaming drafts с короткой tool-строкой,
-    native Stop, финальный ответ через outbox и поведение при сетевом сбое/429, stale Send
-    anyway/Discard + long document, >24h gap notice) ещё не выполнен — нужно согласованное окно
-    Telegram или отдельный test token; учитывать cold-start warm-up `/models`, 30-секундную
-    эфемерность drafts и ограничения outbox (global FIFO, возможный дубль информационного
-    сообщения при неопределённом таймауте).
-  - Заменить mock provider в `/etc/opencode/opencode.json` на реального доверенного провайдера
-    с неизменным 10-rule baseline; решить судьбу/ротацию тестового бот-токена и credentials
-    (секреты не печатать/не коммитить); решить, включать ли units при загрузке.
+  - Target host: deployed binary из main `03df7c2` (`ghost-linkd` SHA256
+    `784cb5dda571e22228457f7c579bff5ee67d3e6b0037ffe8c64763608e987d88`), units
+    `ghost-linkd.service` (`Type=notify`/`WatchdogSec=60`) и `opencode.service` (`Type=simple`),
+    SQLite schema v8; live redeploy + non-interactive smoke 2026-12-30 и Gate G4 live smoke
+    2026-12-31 пройдены; временный стек и mock LLM остановлены, постоянный daemon не запущен,
+    `ghost-linkd.service` и `opencode.service` inactive и disabled at boot, локальный Telegram TUI
+    bridge владельца active. Текущий repo main `99e2c0b` отличается только docs/scripts/assets
+    (нового deployed binary нет). Отчёты: `docs/isolation/2026-12-30-live-redeploy-4.md`,
+    `docs/isolation/2026-12-31-gate-g4-smoke.md`.
+  - Gate G4 live verification завершена 2026-12-31: interactive owner-driven live Telegram smoke
+    (context/models, streaming draft + outbox final, `/cancel`, native draft Stop, permission
+    Once/Deny, form option/Cancel, stale Discard, >24h gap notice), sleep/wake recovery и live
+    `systemd-inhibit` probe с honest denial (`exit_code=Some(1)`, без sleep lock, hardening не
+    ослаблен). Не нажаты live отдельно stale Send anyway, reconcile и outbox 429 retries —
+    покрыты automated tests. Политика `systemd-inhibit` (оставить honest denial или узкое
+    polkit-разрешение) остаётся открытой; hardening не ослаблять.
+  - Остаются production-решения: заменить mock provider в `/etc/opencode/opencode.json` на
+    реального доверенного провайдера с неизменным 10-rule baseline; решить судьбу/ротацию
+    тестового бот-токена и credentials (секреты не печатать/не коммитить); решить, включать ли
+    units при загрузке; написать runbook для «бот молчит»/laptop ops
+    (watchdog/restart/offline gap/inhibit).
+  - Опциональные follow-ups: убрать `ActiveState=failed`/`Result=exit-code`/`ExecMainStatus=143`
+    после `systemctl stop opencode.service` (например, `SuccessExitStatus=143`) без ослабления
+    hardening; принять решение по узкому polkit-разрешению для `systemd-inhibit` или сохранить
+    honest denial.
   - Полная production readiness не заявлена.
 
 ## Открытые решения

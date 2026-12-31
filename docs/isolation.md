@@ -4,7 +4,7 @@ GhostLink treats the OpenCode agent as an untrusted workload. The real security 
 user, filesystem permissions/ACLs, and systemd sandboxing; OpenCode permission rules are a
 defense-in-depth layer and a usability contract, not the boundary.
 
-> **Status (2026-12-30):** target-host verification is complete and **Gate G1 isolation is closed
+> **Status (2026-12-31):** target-host verification is complete and **Gate G1 isolation is closed
 > (2026-12-29)**; evidence is in
 > [the target-host verification report](isolation/2026-12-29-target-host-verification.md). **Phase 1.3
 > live bot run passed (2026-12-29)** with a real test bot token and a mock OpenCode provider, and
@@ -17,14 +17,22 @@ defense-in-depth layer and a usability contract, not the boundary.
 > non-interactive technical checks passed (`Type=notify`/watchdog, `kill -9` restart with one
 > content-free outbox notice, OpenCode restart SSE reconnect, watchdog timeout restart with notice,
 > graceful stop with clean marker); see the
-> [Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md). The temporary stack was
-> stopped afterwards and the units remain **disabled at boot**. **Gate G4 is not closed:** the
-> interactive owner-driven live Telegram smoke of the Phase 3.3/4.1–4.4 paths, laptop sleep/wake
-> recovery, and a live `systemd-inhibit` probe under the hardened service user remain pending.
-> Production caveats: replace the test-only mock provider in `/etc/opencode/opencode.json` with a
-> real trusted provider before real use, decide whether to keep or rotate test credentials, and
-> decide whether to enable the units (currently **disabled at boot**). The production templates and
-> the root-free bubblewrap development sandbox remain in place
+> [Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md). **Gate G4 live
+> verification completed (2026-12-31):** the interactive owner-driven live Telegram smoke
+> (streaming drafts, native Stop, durable outbox final answers, `/cancel`, permissions, forms,
+> project/session/model context, stale confirmation Discard, and >24-hour offline gap notice),
+> laptop sleep/wake recovery, and a live `systemd-inhibit` probe passed. The inhibitor request was
+> honestly denied under the hardened service user (exit code 1, no sleep lock held, unit hardening
+> unchanged; policy decision remains open); see the
+> [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md). The temporary stack was
+> stopped afterwards and the units remain **inactive and disabled at boot**. Remaining production
+> decisions: replace the test-only mock provider in `/etc/opencode/opencode.json` with a real
+> trusted provider while preserving the 10-rule baseline, decide whether to keep or rotate test
+> credentials/token, decide whether to enable the units at boot, add a runbook for bot silence and
+> laptop operations, optionally clean up the `opencode.service` stop exit code
+> (`SuccessExitStatus=143`), and decide whether to keep the honest sleep-inhibit denial or add a
+> narrow polkit permission without weakening hardening. No full production-readiness claim. The
+> production templates and the root-free bubblewrap development sandbox remain in place
 > ([bubblewrap sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md)). See
 > [Gate G1 status](#gate-g1-status).
 
@@ -101,7 +109,8 @@ Notes:
   `/etc/opencode/opencode.json` contains a test-only mock provider configuration. Replace the mock
   provider with a real trusted provider (preserving the permission baseline) and decide whether to
   keep or rotate the test credentials before production; the installed units were updated in the
-  2026-12-30 Phase 4 redeploy and remain disabled at boot.
+  2026-12-30 Phase 4 redeploy, were exercised again by the 2026-12-31 Gate G4 live smoke, and remain
+  inactive and disabled at boot.
 - `LoadCredential=` reads source files as root and exposes a read-only copy under
   `$CREDENTIALS_DIRECTORY` to the unit's user. The root-only credential files are never read directly
   by `ghost-linkd` or `opencode`; the daemon reads only its exposed copies
@@ -324,19 +333,25 @@ to schema v6, and passed a startup smoke with the mock provider. The Phase 4 liv
 (2026-12-30) updated the binary/units to main `03df7c2`, migrated SQLite in place from v6 to v8,
 and passed the startup and non-interactive Gate G4 technical smoke (`Type=notify`/watchdog, crash
 restart notice, OpenCode reconnect, graceful stop; see the
-[Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md)). The temporary stack was
-stopped after the smoke and the units remain **disabled at boot**. The mock provider and test
-credentials are verification-only, and interactive owner-driven live Telegram smoke remains
-pending; replace the mock provider with production values and decide credentials/enablement before
-exposing real projects. `opencode.service` can run independently for isolation checks.
+[Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md)). The Gate G4 live smoke
+(2026-12-31) then verified the interactive owner-driven Telegram paths (context/models with the
+known cold-start `/models` warm-up, streaming drafts plus durable outbox final answers, `/cancel`,
+native draft Stop, permission Once/Deny, form option/Cancel, stale confirmation Discard, and the
+>24-hour offline gap notice), laptop sleep/wake recovery, and an honest `systemd-inhibit` denial
+under the hardened service user (no sleep lock held, hardening unchanged; see the
+[Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md)). The temporary stack was
+stopped after the smoke and the units remain **inactive and disabled at boot**. The mock provider
+and test credentials are verification-only; replace the mock provider with production values and
+decide credentials/enablement before exposing real projects. `opencode.service` can run
+independently for isolation checks.
 
 The systemd templates and daemon source add no new configuration fields in `ghost-link.toml`:
 notify and watchdog are driven only by systemd's standard `NOTIFY_SOCKET`, `WATCHDOG_USEC`, and
 `WATCHDOG_PID` environment variables, while lifecycle markers (`clean_shutdown`, `last_started_at`)
-live in SQLite `runtime_state` (schema v8, no migration from v8). On the target host, before Gate
-G4 sign-off, verify unit state and attempt a manual sleep-lock probe (the 2026-12-30 technical
-smoke checked notify/watchdog, crash/watchdog restarts, OpenCode reconnect, and graceful stop, but
-did not cover the interactive owner-driven Telegram smoke, laptop sleep/wake, or this probe):
+live in SQLite `runtime_state` (schema v8, no migration from v8). The target-host live checks were
+completed on 2026-12-31 (see the
+[Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md)); the following commands remain
+as repeat checks for unit state and the manual sleep-lock probe:
 
 ```bash
 systemctl show -p Type -p NotifyAccess -p WatchdogUSec -p Restart -p RestartUSec ghost-linkd.service
@@ -350,9 +365,14 @@ sudo -u ghostlink timeout 3 systemd-inhibit --what=sleep --who=GhostLink \
 
 The 2026-12-30 technical smoke verified `systemctl show -p MainPID -p NRestarts`, `kill -9`
 restart with one content-free outbox notice, watchdog timeout restart with notice, OpenCode
-restart SSE reconnect, and `systemctl stop` clean exit with no extra notice. Still pending and not
-claimed as verified: interactive owner-driven live Telegram smoke, laptop sleep/wake recovery, and
-the live `systemd-inhibit` probe under the hardened service user.
+restart SSE reconnect, and `systemctl stop` clean exit with no extra notice. The 2026-12-31 live
+smoke verified the interactive owner-driven Telegram paths, sleep/wake recovery (stable MainPIDs,
+`NRestarts=0`, no crash notice, `/status` intact after wake), and the live `systemd-inhibit` probe
+under the hardened service user: the request was honestly denied (`sleep inhibitor exited early;
+continuing without sleep lock exit_code=Some(1)`), no GhostLink inhibitor was held, and runs
+continued normally. Unit hardening was not weakened; whether to keep this honest denial or add a
+narrow polkit permission remains an open policy decision. See the
+[Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md).
 
 ## Verification on the target host (Gate G1)
 
@@ -521,7 +541,10 @@ from [`docs/security.md`](security.md) and the roadmap:
       the [Phase 3.4 live redeploy report](isolation/2026-12-29-live-redeploy-3.4.md). The Phase 4
       live redeploy (2026-12-30) updated the installed binary/units to main `03df7c2`, migrated
       state to schema v8, and passed the startup and non-interactive Gate G4 technical smoke; see
-      the [Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md).
+      the [Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md). The Gate G4
+      live smoke (2026-12-31) completed the interactive owner-driven Telegram smoke, sleep/wake
+      recovery, and live `systemd-inhibit` probe (honest denial with hardening unchanged); see the
+      [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md).
 - [x] Effective `/api/agent` baseline (10 baseline rules appended, 27 rules total) and 16/16 live
       tool calls repeated on the target host with the deployed config, including `*.env`/`*.env.*`,
       `git push`, `external_directory`, `execute`, and `opencode_api`; no `--auto`, no saved rules.
@@ -564,29 +587,54 @@ smoke passed (`Type=notify`/`READY`/watchdog, `kill -9` restart with one outbox 
 OpenCode restart SSE reconnect, watchdog timeout restart with notice, graceful stop with
 `clean_shutdown=1`; loopback-only listeners and unchanged permissions). The temporary stack was
 stopped afterwards and the units remain **disabled at boot**; see the
-[Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md). Gate G4 is not closed and
-interactive owner-driven live Telegram smoke of permissions/forms/context/models/streaming/outbox/
-recovery remains pending, including the documented OpenCode cold-start model-catalog warm-up (an
-empty `/models` catalog before any session activity).
+[Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md).
+
+Gate G4 live smoke (2026-12-31): the interactive owner-driven live Telegram smoke completed
+(`/status`, `/projects`/`/project`, `/new`, `/models` including the documented cold-start
+model-catalog warm-up, `/model`, `/sessions`, streaming drafts plus durable outbox final answers,
+`/cancel`, native draft Stop, permission Once/Deny, form option/Cancel, stale confirmation
+Discard, and >24-hour offline gap notice). Laptop sleep/wake recovery passed (unchanged MainPIDs,
+`NRestarts=0`, no crash notice, `/status` intact after wake). The live `systemd-inhibit` probe
+under the hardened service user was honestly denied (`sleep inhibitor exited early; continuing
+without sleep lock exit_code=Some(1)`, no inhibitor held); runs proceeded normally and unit
+hardening was not weakened. Cleanup restored `stale_message_secs = 300`, confirmed
+`clean_shutdown=1`, outbox 32 rows all `done`, `quick_check` ok, schema v8, unchanged permissions,
+temporary stack and mock stopped, listeners `4096`/`14099` closed, unrelated loopback `49374`
+untouched, and the owner's local Telegram TUI bridge active. See the
+[Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md). Not individually pressed live
+(Send anyway, reconciliation, outbox 429 retries) are covered by automated tests. No full
+production-readiness claim.
 
 Remaining production-readiness items (caveats, not open Phase 1 gates):
 
-- [ ] Run an interactive owner-driven live Telegram smoke of permission confirmations,
-      forms/questions, work context, models, streaming drafts, native Stop, durable
-      outbox/`retry_after`, stale confirmation/gap, and reconciliation (with a coordinated
-      Telegram window or separate test token); account for the cold-start `/models` warm-up
-      behavior.
-- [ ] Verify laptop sleep/wake recovery and live `systemd-inhibit` behavior under the hardened
-      `ghostlink` service user during an active run (must hold a sleep lock or fail honestly with
-      a sanitized log; do not weaken unit hardening to force it).
+- [x] Run an interactive owner-driven live Telegram smoke of permission confirmations,
+      forms/questions, work context, models, streaming drafts, native Stop, durable outbox,
+      stale confirmation/gap, and reconciliation paths (2026-12-31; Send anyway, reconciliation,
+      and outbox HTTP 429 retries were not pressed individually live and remain covered by
+      automated tests); the cold-start `/models` warm-up was observed. See the
+      [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md).
+- [x] Verify laptop sleep/wake recovery on the target host during the 2026-12-31 smoke (MainPIDs
+      unchanged, both units active/running, `NRestarts=0`, no crash notice, post-wake `/status`
+      intact).
+- [x] Run the live `systemd-inhibit` probe under the hardened `ghostlink` service user during
+      active runs (2026-12-31): the request was honestly denied (`exit_code=Some(1)`, no sleep lock
+      held, runs continued, hardening unchanged). Policy decision whether to keep this honest
+      denial or add a narrow polkit permission remains open.
 - [ ] Replace the test-only mock provider in `/etc/opencode/opencode.json` with a real trusted
       provider configuration while preserving the 10-rule permission baseline unchanged.
 - [ ] Decide whether to keep or rotate the test bot token and test credentials (never print or commit
       them).
 - [ ] Decide whether to enable `ghost-linkd.service` and `opencode.service` at boot; they are
-      currently disabled and no persistent daemon is running after the smoke.
+      currently inactive and disabled, and no persistent daemon is running after the smoke.
+- [ ] Write a runbook for "bot is silent" and laptop operations (watchdog/restart/offline
+      gap/inhibit).
 - [ ] Re-run the live smoke via Telegram with the real provider configuration and confirm secrets
       stay root-only with no secrets in docs or logs.
+- [ ] Optional cleanup: make `systemctl stop opencode.service` not leave
+      `ActiveState=failed`/`Result=exit-code`/`ExecMainStatus=143` until `reset-failed` (for
+      example `SuccessExitStatus=143`), without weakening hardening.
+- [ ] Decide whether to keep the honest `systemd-inhibit` denial or add a narrow polkit permission
+      for the hardened service user, without weakening unit hardening.
 
 See [Secrets](secrets.md), [Security model](security.md), and [Configuration](configuration.md) for
 the related contracts.

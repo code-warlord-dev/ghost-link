@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Gate G4 live smoke evidence report (2026-12-31, Issue #68): documented the target-host live
+  verification on the deployed `03df7c2` binary and schema v8 — exclusive owner-driven Telegram
+  smoke (`/status`, `/projects`/`/project`, `/new`, `/models` with the known cold-start warm-up,
+  `/model`, `/sessions`, streaming drafts plus durable outbox final answers, `/cancel`, native
+  draft Stop, permission Once/Deny, form option/Cancel, stale confirmation Discard, and >24-hour
+  offline gap notice), laptop sleep/wake recovery (unchanged MainPIDs, `NRestarts=0`, no crash
+  notice, post-wake `/status` intact), and a live `systemd-inhibit` probe that was honestly denied
+  under the hardened service user (`exit_code=Some(1)`, no sleep lock held, hardening unchanged).
+  Recorded cleanup (`clean_shutdown=1`, active runs 0, outbox 32 rows all `done`, `quick_check`
+  ok, schema v8, config `stale_message_secs=300` restored, unchanged permissions, temporary stack
+  and mock stopped, listeners closed, units inactive/disabled, local Telegram TUI bridge active)
+  in `docs/isolation/2026-12-31-gate-g4-smoke.md`. Also recorded limits (Send anyway,
+  reconciliation, and outbox HTTP 429 retries not pressed individually live) and remaining
+  production decisions (real trusted provider replacing the mock with the 10-rule baseline,
+  credentials/token rotation, unit enablement, bot-silence/laptop runbook, optional inhibit
+  policy, and optional `opencode.service` stop exit-code cleanup); not a full
+  production-readiness claim.
 - Emoji category headers for Telegram reports (2026-12-30, Issue #66): `scripts/telegram-report.py`
   now sends only text HTML `sendMessage` chunks and generates a header with an emoji category
   marker (`trace` 🔍, `status` 📊, `report` 📄 / `report.milestone` 🏁, `question` ❓, `warning` ⚠️,
@@ -657,6 +674,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     remain.
 
 ### Changed
+
+- Updated `README.md`, `docs/roadmap.md`, `docs/isolation.md`, `docs/configuration.md`,
+  `docs/architecture.md`, `STATE.md`, `NEXT.md`, and `CHANGELOG.md` to record completed Gate G4
+  live verification (2026-12-31): current status/state docs now point to the Gate G4 live smoke
+  report and list the remaining production-readiness decisions and optional follow-ups instead of
+  pending Gate G4 checks. Historical phase entries remain as history. No runtime, unit, asset, or
+  security-invariant changes.
 
 - Updated `README.md`, `docs/roadmap.md`, `docs/isolation.md`, `docs/configuration.md`, `STATE.md`,
   `NEXT.md`, and `CHANGELOG.md` for the 2026-12-30 Phase 4 live redeploy: current-state claims now
