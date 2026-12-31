@@ -66,7 +66,7 @@ Telegram servers ──Bot API over HTTPS──▶ ghost-linkd  [service OS user
 | **I10** | **Secrets are delivered by environment or systemd `LoadCredential=` and never stored in the repository or logs.** | `gitleaks`, secret scanning, log review, `docs/secrets.md` checklist. |
 | **I11** | **Logs contain identifiers and statuses only.** No message text, prompts, token values, or raw update payloads at default level. | Log-field review and redaction tests. |
 | **I12** | **Stale updates are not executed silently.** Admitted messages whose `message.date` is older than `timeouts.stale_message_secs` require a one-time TTL Send anyway / Discard confirmation showing the full original message (document before buttons when long); confirmed messages execute once through the normal fresh path, while expired/wrong-user/group/replayed callbacks never execute. After a successful poll following an offline gap strictly over 24 hours, the bot reports the gap once per incident through the durable outbox to allowlisted private chats; first start, <=24-hour gaps, and failed polls do not report. | Core freshness boundary and stale callback parser tests; store schema v9/stale-action tests; loopback mock tests for stale commands/plain text/long documents/failures/TTL/wrong user/expiry/reconcile/restart/duplicate updates, and gap first-start/boundaries/failed polls/outbox recipients/dedupe/restart/clock skew/stale-after-gap. |
-| **I13** | **Incoming media attachments (images and image albums) are untrusted, bounded input.** Only allowlisted private-chat messages may supply one photo or one JPEG/PNG/WebP image document, or a Telegram media-group album of 1–10 such image items (`media_group_id` bounded ASCII 1–128, ordered by `message_id` ascending with `update_id` fallback); metadata is validated and bounded, unsupported/non-image/malformed items (including any unsupported item in an album or >10 items) become typed refusal markers and cause an atomic polite refusal of the whole album, and no download happens before admission or before fresh/confirmed/queued dispatch. Album items are collected in memory with 750 ms idle debounce / 3 s maximum wait, flush at 10 items or before a same-chat non-album message, use a 1 s pending poll timeout, insert every item into `inbox` before offset acknowledgement, ignore duplicate `update_id` values, and never auto-dispatch or replay uncertain rows after crash/restart. Downloads use validated relative paths, disabled redirects, a 30 s timeout, a hard 10 MiB per-image streaming cap, a 30 MiB total decoded album cap, zero-byte rejection, and magic validation matching the declared MIME; unknown/mismatched/oversized content, download failures, and any album item failure refuse the whole album politely with no OpenCode call/run or automatic retry. Raw bytes and base64 exist only transiently in the loopback OpenCode request (never SQLite/logs/Debug); schema v9 stores only safe metadata JSON as a v2 list (`version:2`, `attachments` array) that also decodes legacy v9 single-image objects as one-item lists (no SQL migration; corrupt/unknown/base64/data-URL/over-limit metadata rejected), logs contain only identifiers/static kinds/statuses/MIME/counts/byte counts, and image/album captions never execute slash commands and bypass free-text form routing. | Core attachment/album bounds/magic/ordering/Debug tests; store schema v9 legacy+v2 list/round-trip/corrupt-metadata/Debug/DB scan tests; Telegram parser/getFile/download token-redaction/cap/path/group-id tests; OpenCode 10-file/order/rejection/redaction tests; daemon loopback end-to-end tests for album grouping across polls, debounce/max-wait/flush ordering, captions/fallback, >10/unsupported/oversized/mismatched/download-failure atomic refusals, strangers/groups, duplicate update IDs, stale Send anyway/Discard/expiry/failure, busy Queue/Interrupt/queued dispatch/failure, prompt failure no-retry, form bypass, logs/DB no leaks, and single-image regressions. Target-host live verification (2026-12-31, deployed main `4b5f4a1`/schema v9, Issue #33): real synthetic-caption JPEG photo through GhostLink bot with the OpenCode Go provider and durable outbox delivery, real permission Once flow, metadata-only SQLite (inbox metadata 1, pending/queued 0), 0 base64/data URLs in journal, and local TUI bridge images both directions (31 loopback tests); see the [image attachments live report](isolation/2026-12-31-image-attachments-live.md). Issue #93 albums are implemented in repository code/tests with schema v9 unchanged; host deployment/live verification remains a later operational step. |
+| **I13** | **Incoming media attachments (images, image albums, and single PDF documents) are untrusted, bounded input.** Only allowlisted private-chat messages may supply one photo or one JPEG/PNG/WebP image document, a Telegram media-group album of 1–10 such image items (`media_group_id` bounded ASCII 1–128, ordered by `message_id` ascending with `update_id` fallback), or one non-album `application/pdf` document (exact trimmed/case-normalized MIME, bounded `file_id`, optional sanitized filename, optional positive `file_size` up to 1 GiB metadata with >10 MiB retained for pre-download refusal). Metadata is validated and bounded; unsupported/non-image/non-PDF/malformed items, PDF in a media group, and >10-item albums become typed refusal markers and cause an atomic polite refusal of the whole album, and no download happens before admission or before fresh/confirmed/queued dispatch. Album items are collected in memory with 750 ms idle debounce / 3 s maximum wait, flush at 10 items or before a same-chat non-album message, use a 1 s pending poll timeout, insert every item into `inbox` before offset acknowledgement, ignore duplicate `update_id` values, and never auto-dispatch or replay uncertain rows after crash/restart. Downloads use validated relative paths, disabled redirects, a 30 s timeout, a hard 10 MiB per-image/PDF streaming cap, a 30 MiB total decoded album cap, zero-byte rejection, and magic validation matching the declared MIME/PDF `%PDF-` prefix; unknown/mismatched/oversized content, download failures, and any album item failure refuse politely with no OpenCode call/run or automatic retry. Validated PDF bytes are extracted locally with fixed binary `pdftotext`, fixed argv (`-q -enc UTF-8 -f 1 -l 101 <private-temp-file> -` bounded page probe), no shell, cleared environment plus minimal `PATH`, null stdin/stderr, a 10 s timeout with kill+reap, a 1 MiB raw stdout read cap, form-feed page splitting that keeps only the first 100 pages and detects an extra/empty 101st page, UTF-8-boundary 100,000-character output cap with a single fixed truncation marker, control stripping, empty/timeout/non-zero/missing-binary/I/O failure static refusals, and a unique service-private `0600` temporary file removed on every success/error/drop path. Raw PDF is never passed to OpenCode as files; validated images use only transient inline data URLs; PDF extracted text exists only transiently in the prompt text with a fixed delimiter section (never SQLite/logs/Debug). Schema remains v9 with no SQL migration (`attachment_json` backward-compatible v2 JSON list `version:2`, `attachments`, kinds `image`/`pdf`, legacy v9 single-image object decoded as one-item list; corrupt/unknown/base64/data-URL/over-limit/mixed-PDF metadata rejected). Logs contain only identifiers, static kinds/statuses, MIME types, counts, byte counts, character counts, and truncation flags — never `file_id`, filename, caption, extracted text, PDF/image bytes, base64, token, URL, or error descriptions; `Debug` redacts metadata/prompts. Image/album/PDF captions never execute slash commands and bypass free-text form routing; stale/busy/queued paths preserve only safe metadata plus caption and download/extract only at dispatch. | Core attachment/album/PDF bounds/magic/Debug tests; store schema v9 legacy+v2 list/PDF round-trip/corrupt-metadata/Debug/DB scan tests; Telegram parser/getFile/download token-redaction/cap/path/group-id tests; OpenCode 10-file/order/rejection/redaction tests; extractor unit tests for success, control stripping, character/raw-output truncation, 100-page/no-marker vs 101-page/empty-101st-page marker once, page separation, timeout/kill+reap, temp cleanup, missing binary, empty/whitespace, nonzero exit, and fixed no-shell argv (`-l 101` probe); daemon loopback end-to-end tests for album grouping across polls and PDF fresh/stale/busy/queued paths, captions/fallback, PDF delimiter/no-files prompts, >10/unsupported/oversized/mismatched/download-failure/extraction-failure atomic refusals, album-with-PDF refusal, strangers/groups, duplicate update IDs, stale Send anyway/Discard/expiry/failure, busy Queue/Interrupt/queued dispatch/failure, prompt failure no-retry, form bypass, logs/DB no leaks, image/album regressions, and single-image regressions. Target-host live verification (2026-12-31, deployed main `4b5f4a1`/schema v9, Issue #33): real synthetic-caption JPEG photo through GhostLink bot with the OpenCode Go provider and durable outbox delivery, real permission Once flow, metadata-only SQLite (inbox metadata 1, pending/queued 0), 0 base64/data URLs in journal, and local TUI bridge images both directions (31 loopback tests); see the [image attachments live report](isolation/2026-12-31-image-attachments-live.md). Issue #93 albums and Issue #94 PDF support are implemented in repository code/tests with schema v9 unchanged; target-host deployment/live verification remains a later operational step (including `poppler-utils` verification). |
 
 Additional limits:
 
@@ -292,61 +292,85 @@ Additional limits:
   accepted policy is to keep this honest denial (`exit_code=Some(1)`, no sleep lock, runs
   unaffected, unit hardening unchanged) rather than add a broad polkit exception; any future
   narrow polkit exception would require security review and live verification.
-- Incoming image attachments and albums (Issues #33/#93): only allowlisted private-chat messages are
-  parsed for attachments; strangers and groups are rejected silently before any parsing/action/
-  grouping/download/reply. The Telegram adapter accepts per item one `photo` (largest `PhotoSize`
-  selected deterministically) or one image `document` with MIME strictly `image/jpeg`, `image/png`,
-  or `image/webp`, optional caption (stored as existing message text), optional positive bounded
-  `file_size` (up to 1 GiB metadata; values over 10 MiB are retained only to refuse them without
-  download), bounded printable ASCII `file_id` without whitespace, and optional filename sanitized
-  to a safe basename and never used as a filesystem path. It parses `media_group_id` only when
-  1–128 ASCII alphanumeric/`_`/`-` bytes and `message_id` only when positive; malformed group ids
-  become `MessageAttachment::Unsupported` (atomic refusal). Non-image documents, stickers, video,
-  voice, audio, animations, other media, photo+document, and malformed/missing item metadata
+- Incoming media attachments and albums (Issues #33/#93/#94): only allowlisted private-chat
+  messages are parsed for attachments; strangers and groups are rejected silently before any
+  parsing/action/grouping/download/reply. The Telegram adapter accepts per item one `photo` (largest
+  `PhotoSize` selected deterministically), one image `document` with MIME strictly `image/jpeg`,
+  `image/png`, or `image/webp`, or one non-album `application/pdf` document (exact trimmed/
+  case-normalized MIME; any other document MIME/parameters/octet-stream/photo+document/malformed
+  metadata becomes `MessageAttachment::Unsupported`). Optional caption becomes existing message
+  text, optional positive bounded `file_size` (up to 1 GiB metadata; values over 10 MiB are
+  retained only to refuse them without download), bounded printable ASCII `file_id` without
+  whitespace, and optional filename sanitized to a safe basename and never used as a filesystem
+  path. `media_group_id` is parsed only when 1–128 ASCII alphanumeric/`_`/`-` bytes and `message_id`
+  only when positive; malformed group ids become `MessageAttachment::Unsupported` (atomic refusal).
+  A PDF document carrying a valid `media_group_id` is also `Unsupported` so the album is refused
+  atomically without download; albums remain image-only. Non-image/non-PDF documents, stickers,
+  video, voice, audio, animations, other media, photo+document, and malformed/missing item metadata
   become `MessageAttachment::Unsupported`; an album containing any unsupported item is refused
-  atomically, and oversized metadata or reported sizes over `MAX_IMAGE_ATTACHMENT_BYTES` (10 MiB)
-  or `MAX_ALBUM_BYTES` (30 MiB total) get static refusals without calling `getFile`. Albums are
-  bounded to `MAX_ALBUM_IMAGES = 10` items; any caption-less album uses
-  `Please analyze the attached images.` and albums with >10 items are refused atomically. Media
-  messages bypass form free-text routing and are prompts; slash captions never execute commands
-  (`command_parse` returns plain text for any attachment). Fresh media check existing-session busy
-  state first; stop-and-confirm (`stale_message`), busy Queue/Interrupt pending actions, and queued
-  prompts preserve only safe metadata lists and download only at dispatch. At dispatch `getFile`
-  and the Bot API file endpoint (`<base>/file/bot<token>/<relative path>`) are used with validated
-  relative `file_path` (bounded, no leading slash/`..`/control/whitespace/backslash/other bytes,
-  segments URL-encoded), disabled redirects, 30 s timeouts, per-image 10 MiB and total album 30 MiB
-  decoded streaming caps, and zero-byte rejection; token and `file_id` are scrubbed from errors and
-  never appear in `Debug`/logs. Downloads are atomic per album: all items are validated before one
+  atomically, and oversized metadata or reported sizes over `MAX_IMAGE_ATTACHMENT_BYTES` (10 MiB),
+  `MAX_PDF_ATTACHMENT_BYTES` (10 MiB), or `MAX_ALBUM_BYTES` (30 MiB total) get static refusals
+  without calling `getFile`. Albums are bounded to `MAX_ALBUM_IMAGES = 10` items; any caption-less
+  album uses `Please analyze the attached images.` and albums with >10 items are refused
+  atomically. Media messages bypass form free-text routing and are prompts; slash captions never
+  execute commands (`command_parse` returns plain text for any attachment). Fresh media check
+  existing-session busy state first; stop-and-confirm (`stale_message`), busy Queue/Interrupt
+  pending actions, and queued prompts preserve only safe metadata lists plus caption and download
+  only at dispatch. At dispatch `getFile` and the Bot API file endpoint
+  (`<base>/file/bot<token>/<relative path>`) are used with validated relative `file_path` (bounded,
+  no leading slash/`..`/control/whitespace/backslash/other bytes, segments URL-encoded), disabled
+  redirects, 30 s timeouts, per-image/PDF 10 MiB and total album 30 MiB decoded streaming caps, and
+  zero-byte rejection; token and `file_id` are scrubbed from errors and never appear in
+  `Debug`/logs. Downloads are atomic per media request: all items are validated before one
   transient OpenCode call; any failure produces a static refusal with no OpenCode call/run and no
-  retry. Downloaded bytes must be non-empty, at most 10 MiB per item / 30 MiB total, and match magic
-  `FF D8 FF` (JPEG), PNG signature, or `RIFF....WEBP` equal to the declared MIME; unknown or
-  mismatched bytes are refused. Validated bytes are sent only as a transient
-  `POST /api/session/{id}/prompt` `files` array: single images keep `name: image.<ext>`; albums use
-  ordered `name: image-1.<ext>`, `image-2.<ext>`, ... up to `MAX_PROMPT_FILES = 10` (same delivery/
-  resume semantics); the OpenCode adapter revalidates count/MIME/base64/magic/per-file size/safe
-  names before network, omits `files` when empty, scrubs prompt text/files/names from API errors,
-  and redacts `Debug`. Album captions are non-empty item captions joined in order with a blank line
-  or the plural fallback; captions are never stored beyond existing text fields or logged.
-  Download/validation failures and OpenCode prompt failures report static safe replies/notices,
-  mark runs failed cleanly where a run was created, release in-flight state, and never retry or
-  replay automatically. SQLite schema remains **v9** with no SQL migration: Issue #33 added nullable
-  `attachment_json` TEXT columns on `inbox`, `pending_actions`, and `queued_prompts` via stepwise
-  v8→v9 migration preserving all rows; Issue #93 writes a backward-compatible v2 JSON list
-  `{"version":2,"attachments":[{"kind":"image","file_id":...,"mime":...,"file_size":...,
-  "file_name":...}]}` and decodes legacy v9 single-image objects as one-item lists. Serialized
-  metadata contains only safe fields (never bytes, base64, data URLs, or extra caption copies
-  beyond existing text/`prompt_text` fields), is validated on read (corrupt/invalid/unknown kind/
-  MIME/overlong/over-count/out-of-bounds metadata or embedded base64/data-URL markers fail as
-  `InvalidData` without echoing content), and is redacted by `Debug`. Logs contain only chat/run/
-  session IDs, MIME, byte counts, static error kinds/statuses, and counts — never `file_id`,
-  filename, caption, base64, token, request URL, or error descriptions. Media messages are prompts
-  and are not routed to free-text form answers. Deployed and live-verified on the target host on
-  2026-12-31 (Issue #33): real synthetic-caption JPEG photo downloaded/validated and accepted by
-  OpenCode through the durable outbox, real permission Once flow, no base64/data URLs in journal,
-  metadata-only SQLite, and local TUI bridge images both directions (31 loopback tests). Issue #93
-  multi-image albums are implemented in repository code and tests with schema v9 unchanged and
-  have not yet been deployed to the target host; PDF and voice remain subsequent atomic PRs.
-  See the [image attachments live report](isolation/2026-12-31-image-attachments-live.md).
+  retry. Downloaded bytes must be non-empty, at most 10 MiB per image/PDF / 30 MiB total for an
+  album, and match magic `FF D8 FF` (JPEG), PNG signature, `RIFF....WEBP`, or the exact `%PDF-`
+  prefix equal to the declared MIME/kind; unknown or mismatched bytes are refused. Validated image
+  bytes are sent only as a transient `POST /api/session/{id}/prompt` `files` array: single images
+  keep `name: image.<ext>`; albums use ordered `name: image-1.<ext>`, `image-2.<ext>`, ... up to
+  `MAX_PROMPT_FILES = 10` (same delivery/resume semantics); the OpenCode adapter revalidates
+  count/MIME/base64/magic/per-file size/safe names before network, omits `files` when empty,
+  scrubs prompt text/files/names from API errors, and redacts `Debug`. PDF documents are never
+  sent as prompt `files`; validated bytes are written to a unique service-private temporary file
+  (mode `0600` in the environment temp dir) and extracted by fixed binary `pdftotext` with fixed
+  argv `-q -enc UTF-8 -f 1 -l 101 <temp_path> -` (bounded probe for the first 100 pages plus one
+  extra), no shell, cleared environment plus minimal `PATH=/usr/bin:/bin`, null stdin/stderr,
+  10 s timeout with kill+reap, 1 MiB raw stdout cap, and temp-file guard deletion on every
+  success/error/timeout/drop path. Raw stdout is split on poppler form-feed page separators
+  (`\x0c`, one per page including the last), the single trailing empty segment after the final
+  separator is discarded, more than 100 pages (including an empty 101st page) marks truncation,
+  only the first 100 pages are kept/joined, and page text is decoded lossily, stripped of
+  NUL/control characters except newline/tab, trimmed, and bounded to 100,000 Unicode scalar
+  values on UTF-8 boundaries with a fixed truncation marker appended once when a page/character/
+  output limit is reached; empty/whitespace output, non-zero exit, timeout, encrypted/
+  unreadable/corrupt input, I/O errors, and missing `pdftotext` produce a typed extraction failure
+  and static refusal with no OpenCode call/run or retry. PDF prompt text is the caption or static
+  fallback `Please analyze the attached PDF document.` followed by fixed delimiters
+  (`----- BEGIN EXTRACTED PDF TEXT -----` / `----- END EXTRACTED PDF TEXT -----`) around the
+  bounded transient text; no `files` entry is sent. Prompt/validation/OpenCode failures report
+  static safe replies/notices, mark runs failed cleanly where a run was created, release in-flight
+  state, and never retry or replay automatically. SQLite schema remains **v9** with no SQL
+  migration: Issue #33 added nullable `attachment_json` TEXT columns on `inbox`, `pending_actions`,
+  and `queued_prompts` via stepwise v8→v9 migration preserving all rows; Issues #93/#94 write a
+  backward-compatible v2 JSON list `{"version":2,"attachments":[{"kind":"image"|"pdf",
+  "file_id":...,"mime":...,"file_size":...,"file_name":...}]}` and decode legacy v9 single-image
+  objects as one-item lists. Serialized metadata contains only safe fields (never bytes, base64,
+  data URLs, extracted text, or extra caption copies beyond existing text/`prompt_text` fields), is
+  validated on read (corrupt/invalid/unknown kind/MIME/overlong/over-count/out-of-bounds/mixed-PDF
+  metadata or embedded base64/data-URL markers fail as `InvalidData` without echoing content), and
+  is redacted by `Debug`. Logs contain only chat/run/session IDs, static kinds/statuses, MIME,
+  byte counts, character counts, truncation flags, and counts — never `file_id`, filename, caption,
+  extracted text, base64, token, request URL, or error descriptions. Media messages are prompts
+  and are not routed to free-text form answers. The extractor is injectable in tests so CI does not
+  require `poppler-utils`; deployment must verify `pdftotext -v` is installed and executable under
+  service hardening (no automatic install; missing binary yields the static refusal).
+  Deployed and live-verified on the target host on 2026-12-31 (Issue #33): real synthetic-caption
+  JPEG photo downloaded/validated and accepted by OpenCode through the durable outbox, real
+  permission Once flow, no base64/data URLs in journal, metadata-only SQLite, and local TUI bridge
+  images both directions (31 loopback tests). Issue #93 multi-image albums and Issue #94 single PDF
+  documents are implemented in repository code and tests with schema v9 unchanged and have not yet
+  been deployed to the target host; voice remains a subsequent atomic PR. See the
+  [image attachments live report](isolation/2026-12-31-image-attachments-live.md).
 - Durable Telegram outbox (schema v7): only informational replies/notices and final agent
   answers are persisted in `outbox`; action-bearing busy/permission/form keyboards and documents,
   `editMessageReplyMarkup` cleanup, and backend actions stay synchronous/direct with no automatic
@@ -393,7 +417,7 @@ Additional limits:
 | Duplicate Telegram update or redelivery | I9; unique `update_id`; inbox status transitions | Telegram may redeliver on slow acknowledgement; duplicates are ignored. |
 | Crash or timeout while sending a prompt | I6; persist `dispatching`; reconcile with OpenCode; ask user | Reconciliation cannot always prove the prompt was not accepted; asking is the safe default. |
 | Stale update replayed or clicked after a long offline gap | I12 plus I7-style controls: strict `message.date` threshold before parsing/routing; full escaped content or document before buttons; one-time TTL `stale_message` action bound to from/chat/kind; `sa:`/`sd:` parser ≤64 bytes; confirm consumes before one-time fresh dispatch; discard has no backend effect; expired callbacks never execute; failures fail closed and notices are content-free | Stale keyboards may remain visible until clicked or reconcile if `editMessageReplyMarkup` fails, but consumed/expired actions still reject reuse; narrow crash windows around action creation/keyboard send or consume/dispatch are one-time safe and never duplicate execution. |
-| Malicious, oversized, malformed, or type-confused image attachment or album item from the owner (or stranger/group sending media) | I1/I2 admission before parsing/download; per-item validated metadata, bounded `media_group_id`, album collection limits 1–10 items / 30 MiB total with 750 ms idle / 3 s max wait and inbox-before-ack/no-replay; atomic refusal of unsupported/non-image/malformed items or over-limit albums; no `getFile`/download before admission or dispatch; validated relative paths, disabled redirects, 30 s timeout, hard 10 MiB per-item and 30 MiB total streaming caps, zero-byte rejection, magic/MIME match; no temp files; transient data URL only to loopback OpenCode; schema v9 metadata-only v2 list persistence with legacy decode and redacted `Debug`; static logs; captions bypass commands/forms; failures never auto-retry | Telegram still sees the bot's static refusal reply for admitted owner media; a compromised owner account can send arbitrary bytes within the per-item/total limits, which are treated as untrusted model input (OS/permission boundaries unchanged); metadata (`file_id`, sanitized filename) persists for pending/queued/historical actions and inbox rows even though bytes do not. |
+| Malicious, oversized, malformed, or type-confused image/PDF attachment or album item from the owner (or stranger/group sending media) | I1/I2 admission before parsing/download; per-item validated metadata, bounded `media_group_id`, album collection limits 1–10 items / 30 MiB total with 750 ms idle / 3 s max wait and inbox-before-ack/no-replay; atomic refusal of unsupported/non-image/malformed items, PDF-in-album, or over-limit albums; no `getFile`/download before admission or dispatch; validated relative paths, disabled redirects, 30 s timeout, hard 10 MiB per-item/PDF and 30 MiB total streaming caps, zero-byte rejection, magic/MIME/`%PDF-` match; no raw PDF/image pass-through as files; local PDF extraction only via fixed `pdftotext` argv/no shell/cleared env/10 s timeout with kill+reap, private `0600` temp file removed on every path, 1 MiB stdout cap, 100,000-char UTF-8 cap + marker, control stripping, static refusals on errors/empty output/missing binary; transient image data URL or delimiter-wrapped extracted text only to loopback OpenCode; schema v9 metadata-only v2 list persistence with legacy decode and redacted `Debug`; static logs; captions bypass commands/forms; failures never auto-retry | Telegram still sees the bot's static refusal reply for admitted owner media; a compromised owner account can send arbitrary bytes within the per-item/total limits, which are treated as untrusted model input (OS/permission boundaries unchanged); metadata (`file_id`, sanitized filename) persists for pending/queued/historical actions and inbox rows even though bytes/extracted text do not; PDF support requires `poppler-utils` verified under service hardening, otherwise PDF messages receive the static refusal. |
 | Laptop sleeps for hours and wakes | I12; check `message.date`; durable `runtime_state.last_poll_at`; report gaps over 24 hours once through the outbox to allowlisted private chats; reconcile active runs; best-effort `systemd-inhibit` sleep lock during active runs | Telegram retention may drop older updates; the gap is reported without claiming an exact count; stale messages that still arrive require confirmation. First successful poll after reconnect reports; failed polls do not update contact. Polkit may deny sleep inhibition under the hardened service (accepted honest-denial policy: no sleep lock, logged sanitized, never blocks runs, hardening unchanged). |
 | Forged/invalid systemd notify environment, watchdog timeout, or notification failure | Optional env vars parsed strictly (`NOTIFY_SOCKET` path/abstract, positive decimal `WATCHDOG_USEC`, matching `WATCHDOG_PID`); 4 KiB message cap; static one-time sanitized warnings; no raw values/payloads logged; notify failures never fail daemon/runs; watchdog only triggers systemd restart, never bypasses ingress/authorization/confirmation checks; unit hardening preserved | A local process able to write the unit's notify socket already controls the service boundary; watchdog/SIGTERM cause restart or shutdown and startup reconciliation re-establishes truth from SQLite/OpenCode without replaying prompts. |
 | Sleep-inhibitor child leaks environment, hangs, or is denied by polkit | Child spawned with cleared environment and minimal `PATH`, piped stdin, `/dev/null` stdout/stderr; monitor is best-effort; failures/early exits logged once with static kind/exit status; bounded release grace, kill+reap on shutdown/drop; no run/final-delivery dependency; accepted honest-denial policy (no broad polkit exception; future narrow change needs security review/live verification) | Without polkit permission or `systemd-inhibit`, no sleep lock is held; laptop sleep is still handled by reconnect/reconciliation, stale confirmation, and >24h gap reporting. |
@@ -534,6 +558,9 @@ Before connecting a production bot to real projects:
       permission Once flow, metadata-only SQLite, 0 base64/data URLs in the journal, and the
       owner's local TUI bridge images both directions; see the
       [image attachments live report](isolation/2026-12-31-image-attachments-live.md).
+- [ ] Before enabling/deploying PDF support, verify `poppler-utils` is installed and `pdftotext -v`
+      runs under the hardened `ghostlink` service user (`sudo -u ghostlink pdftotext -v`); no
+      automatic install is performed, and a missing binary yields the static PDF extraction refusal.
 - [ ] Logs were sampled and contain no message text, prompts, tokens, or real user IDs beyond what is
       operationally required.
 - [ ] OpenCode version is pinned and contract tests pass.

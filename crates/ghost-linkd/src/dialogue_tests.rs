@@ -10,8 +10,8 @@ use base64::engine::general_purpose::STANDARD;
 use ghost_link_core::{
     AcceptedCallback, AcceptedUpdate, Admission, CallbackAction, CallbackAdmission,
     CallbackQueryUpdate, ChatKind, ImageAttachment, ImageMime, MAX_IMAGE_ATTACHMENT_BYTES,
-    MediaAttachment, MessageAttachment, MessageUpdate, Redacted, RunStatus, admit_callback,
-    admit_update,
+    MAX_PDF_ATTACHMENT_BYTES, MediaAttachment, MessageAttachment, MessageUpdate, PDF_MIME,
+    PdfAttachment, Redacted, RunStatus, admit_callback, admit_update,
 };
 use ghost_link_opencode::{OpencodeClient, ServerEvent};
 use ghost_link_store::{
@@ -49,18 +49,20 @@ use crate::dialogue::{
     MODEL_WRONG_PROJECT_REPLY, MODELS_ERROR_REPLY, MODELS_HEADER_PREFIX,
     NEW_BLOCKED_ACTIVE_RUN_REPLY, NEW_SESSION_FAILED_REPLY, NEW_SESSION_REPLY, NO_MODELS_PREFIX,
     NO_PROJECTS_REPLY, NO_SESSIONS_PREFIX, ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY,
-    ONLY_TEXT_SUPPORTED_REPLY, PERMISSION_ALWAYS_BUTTON_TEXT,
-    PERMISSION_CONFIRM_ALWAYS_BUTTON_TEXT, PERMISSION_CONFIRM_DENY_BUTTON_TEXT,
-    PERMISSION_DENY_BUTTON_TEXT, PERMISSION_EXPIRED_NOTICE, PERMISSION_ONCE_BUTTON_TEXT,
-    PERMISSION_REQUEST_DELIVERY_FAILED_DENIED_NOTICE, PERMISSION_REQUEST_DOCUMENT_CAPTION,
-    PERMISSION_REQUEST_DOCUMENT_FAILED_DENIED_NOTICE, PERMISSION_REQUEST_DOCUMENT_PREFIX,
-    PERMISSION_REQUEST_DOCUMENT_PROMPT, PERMISSION_RULE_DOCUMENT_CAPTION,
-    PERMISSION_RULE_DOCUMENT_FAILED_DENIED_NOTICE, PERMISSION_RULE_DOCUMENT_PREFIX,
-    PERMISSION_RULE_DOCUMENT_PROMPT, PROJECT_ALREADY_SELECTED_PREFIX,
-    PROJECT_BLOCKED_ACTIVE_RUN_REPLY, PROJECT_INVALID_ARGUMENT_REPLY, PROJECT_SELECTED_PREFIX,
-    PROJECT_UNKNOWN_REPLY, PROJECT_USAGE_REPLY, PROJECTS_HEADER, PROMPT_FAILED_REPLY,
-    PROMPT_SESSION_FAILED_REPLY, QUEUE_BUTTON_TEXT, RESPONSE_DOCUMENT_CAPTION,
-    RESPONSE_DOCUMENT_FILENAME, RESUME_ACTIVE_CHECK_FAILED_REPLY, RESUME_BLOCKED_ACTIVE_RUN_REPLY,
+    ONLY_TEXT_SUPPORTED_REPLY, PDF_DOWNLOAD_FAILED_REPLY, PDF_EXTRACTION_FAILED_REPLY,
+    PDF_INVALID_REPLY, PDF_PROMPT_FALLBACK_TEXT, PDF_TEXT_BEGIN_DELIMITER, PDF_TEXT_END_DELIMITER,
+    PDF_TOO_LARGE_REPLY, PERMISSION_ALWAYS_BUTTON_TEXT, PERMISSION_CONFIRM_ALWAYS_BUTTON_TEXT,
+    PERMISSION_CONFIRM_DENY_BUTTON_TEXT, PERMISSION_DENY_BUTTON_TEXT, PERMISSION_EXPIRED_NOTICE,
+    PERMISSION_ONCE_BUTTON_TEXT, PERMISSION_REQUEST_DELIVERY_FAILED_DENIED_NOTICE,
+    PERMISSION_REQUEST_DOCUMENT_CAPTION, PERMISSION_REQUEST_DOCUMENT_FAILED_DENIED_NOTICE,
+    PERMISSION_REQUEST_DOCUMENT_PREFIX, PERMISSION_REQUEST_DOCUMENT_PROMPT,
+    PERMISSION_RULE_DOCUMENT_CAPTION, PERMISSION_RULE_DOCUMENT_FAILED_DENIED_NOTICE,
+    PERMISSION_RULE_DOCUMENT_PREFIX, PERMISSION_RULE_DOCUMENT_PROMPT,
+    PROJECT_ALREADY_SELECTED_PREFIX, PROJECT_BLOCKED_ACTIVE_RUN_REPLY,
+    PROJECT_INVALID_ARGUMENT_REPLY, PROJECT_SELECTED_PREFIX, PROJECT_UNKNOWN_REPLY,
+    PROJECT_USAGE_REPLY, PROJECTS_HEADER, PROMPT_FAILED_REPLY, PROMPT_SESSION_FAILED_REPLY,
+    QUEUE_BUTTON_TEXT, RESPONSE_DOCUMENT_CAPTION, RESPONSE_DOCUMENT_FILENAME,
+    RESUME_ACTIVE_CHECK_FAILED_REPLY, RESUME_BLOCKED_ACTIVE_RUN_REPLY,
     RESUME_INVALID_ARGUMENT_REPLY, RESUME_SESSION_ACTIVE_REPLY, RESUME_SESSION_FAILED_REPLY,
     RESUME_SESSION_NOT_FOUND_REPLY, RESUME_USAGE_REPLY, RESUME_WRONG_PROJECT_REPLY,
     RESUMED_SESSION_PREFIX, RUN_ABORTED_NOTICE, RUN_ENDED_WITHOUT_FINAL_ANSWER_NOTICE,
@@ -69,13 +71,15 @@ use crate::dialogue::{
     STALE_MESSAGE_DELIVERY_FAILED_DISCARDED_NOTICE, STALE_MESSAGE_DISCARD_BUTTON_TEXT,
     STALE_MESSAGE_DOCUMENT_CAPTION, STALE_MESSAGE_DOCUMENT_FAILED_DISCARDED_NOTICE,
     STALE_MESSAGE_DOCUMENT_PREFIX, STALE_MESSAGE_DOCUMENT_PROMPT, STALE_MESSAGE_EXPIRED_NOTICE,
-    STALE_MESSAGE_SEND_BUTTON_TEXT, START_REPLY, STOP_FAILED_NOTICE, UNEXPECTED_ARGUMENTS_REPLY,
-    UNKNOWN_COMMAND_REPLY, VARIANT_INVALID_ARGUMENT_REPLY, VARIANT_MODEL_UNAVAILABLE_REPLY,
-    VARIANT_NO_MODEL_REPLY, VARIANT_NONE_AVAILABLE_REPLY, VARIANT_SELECTED_PREFIX,
-    VARIANT_SET_FAILED_REPLY, VARIANT_UNKNOWN_PREFIX, VARIANT_UNKNOWN_SUFFIX, VARIANT_USAGE_REPLY,
-    classify_turn, lock_store, split_message,
+    STALE_MESSAGE_SEND_BUTTON_TEXT, STALE_PDF_METADATA_PREFIX, STALE_PDF_PLACEHOLDER, START_REPLY,
+    STOP_FAILED_NOTICE, UNEXPECTED_ARGUMENTS_REPLY, UNKNOWN_COMMAND_REPLY,
+    VARIANT_INVALID_ARGUMENT_REPLY, VARIANT_MODEL_UNAVAILABLE_REPLY, VARIANT_NO_MODEL_REPLY,
+    VARIANT_NONE_AVAILABLE_REPLY, VARIANT_SELECTED_PREFIX, VARIANT_SET_FAILED_REPLY,
+    VARIANT_UNKNOWN_PREFIX, VARIANT_UNKNOWN_SUFFIX, VARIANT_USAGE_REPLY, classify_turn, lock_store,
+    split_message,
 };
 use crate::format::{DOCUMENT_THRESHOLD_UTF16_UNITS, TELEGRAM_SAFE_MESSAGE_UTF16_UNITS, utf16_len};
+use crate::pdf::{FakePdfExtractor, PdfExtractError, PdfExtractor};
 use crate::test_support::{
     LogCapture, MockOpencode, MockTelegram, TEST_OPENCODE_PASSWORD, TEST_TELEGRAM_TOKEN, TestClock,
     drain_outbox, drain_outbox_at, success_messages_for_prompt, unix_now_secs, wait_for,
@@ -160,6 +164,7 @@ impl DialogueRig {
                 projects,
                 ttl_secs,
             )
+            .with_pdf_extractor(Arc::new(FakePdfExtractor::success("Extracted PDF text.")))
             .with_streaming_throttle(draft_throttle),
         );
         Self {
@@ -168,6 +173,66 @@ impl DialogueRig {
             store,
             dialogue,
         }
+    }
+
+    async fn with_pdf_extractor_and_stale_clock(
+        pdf_extractor: Arc<dyn PdfExtractor>,
+        ttl_secs: u64,
+        stale_secs: u64,
+        clock: TestClock,
+    ) -> Self {
+        Self::with_pdf_extractor_stale_clock_projects(
+            pdf_extractor,
+            default_projects(),
+            ttl_secs,
+            stale_secs,
+            clock,
+            Duration::from_millis(5),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn with_pdf_extractor_stale_clock_projects(
+        pdf_extractor: Arc<dyn PdfExtractor>,
+        projects: BTreeMap<String, PathBuf>,
+        ttl_secs: u64,
+        stale_secs: u64,
+        clock: TestClock,
+        draft_throttle: Duration,
+    ) -> Self {
+        let telegram = MockTelegram::start().await;
+        let opencode = MockOpencode::start().await;
+        let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
+        let dialogue = Arc::new(
+            Dialogue::new(
+                Arc::new(telegram.client()),
+                Arc::new(opencode.client()),
+                Arc::clone(&store),
+                projects,
+                ttl_secs,
+            )
+            .with_pdf_extractor(pdf_extractor)
+            .with_stale_message_secs(stale_secs)
+            .with_clock(clock.reader())
+            .with_streaming_throttle(draft_throttle),
+        );
+        Self {
+            telegram,
+            opencode,
+            store,
+            dialogue,
+        }
+    }
+
+    async fn with_pdf_extractor(pdf_extractor: Arc<dyn PdfExtractor>) -> Self {
+        Self::with_pdf_extractor_and_stale_clock(
+            pdf_extractor,
+            300,
+            300,
+            TestClock::new(unix_now_secs()),
+        )
+        .await
     }
 
     async fn with_stale_clock(ttl_secs: u64, stale_secs: u64, clock: TestClock) -> Self {
@@ -201,6 +266,7 @@ impl DialogueRig {
             )
             .with_stale_message_secs(stale_secs)
             .with_clock(clock.reader())
+            .with_pdf_extractor(Arc::new(FakePdfExtractor::success("Extracted PDF text.")))
             .with_streaming_throttle(draft_throttle),
         );
         Self {
@@ -10940,6 +11006,73 @@ fn accepted_image(
     accepted_image_dated(update_id, text, attachment, unix_now_secs())
 }
 
+fn pdf_bytes() -> Vec<u8> {
+    b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n".to_vec()
+}
+
+fn pdf_attachment_for(
+    file_id: &str,
+    file_size: Option<u64>,
+    file_name: Option<&str>,
+) -> PdfAttachment {
+    PdfAttachment {
+        file_id: file_id.to_owned(),
+        file_size,
+        file_name: file_name.map(str::to_owned),
+    }
+}
+
+fn accepted_pdf_dated(
+    update_id: i64,
+    text: Option<&str>,
+    attachment: &PdfAttachment,
+    message_date: i64,
+) -> AcceptedUpdate {
+    let update = MessageUpdate {
+        update_id,
+        message_id: None,
+        media_group_id: None,
+        from_id: Some(OWNER_ID),
+        chat_id: CHAT_ID,
+        chat_kind: ChatKind::Private,
+        text: text.map(str::to_owned),
+        message_date,
+        attachment: Some(MessageAttachment::Pdf(attachment.clone())),
+    };
+    match admit_update(&update, &[OWNER_ID, OTHER_CHAT_ID as u64]) {
+        Admission::Accepted(accepted) => accepted,
+        Admission::Rejected(reason) => panic!("pdf update must be accepted: {reason}"),
+    }
+}
+
+fn accepted_pdf(update_id: i64, text: Option<&str>, attachment: &PdfAttachment) -> AcceptedUpdate {
+    accepted_pdf_dated(update_id, text, attachment, unix_now_secs())
+}
+
+fn assert_pdf_prompt_request(
+    request: &crate::test_support::MockRequest,
+    session_id: &str,
+    base_text: &str,
+    extracted_text: &str,
+) {
+    assert_eq!(request.target, format!("/api/session/{session_id}/prompt"));
+    let body = request.json();
+    let expected = format!(
+        "{base_text}\n\n{PDF_TEXT_BEGIN_DELIMITER}\n{extracted_text}\n{PDF_TEXT_END_DELIMITER}"
+    );
+    assert_eq!(body["text"], json!(expected));
+    assert_eq!(body["delivery"], json!("queue"));
+    assert_eq!(body["resume"], json!(true));
+    assert!(body["id"].as_str().is_some_and(|id| id.starts_with("msg_")));
+    assert!(
+        body.get("files").is_none(),
+        "PDF prompts must never include files: {body}"
+    );
+    let text = body["text"].as_str().expect("text");
+    assert!(!text.contains("data:application/pdf"), "{text}");
+    assert!(!text.contains("base64,"), "{text}");
+}
+
 fn accepted_unsupported_dated(
     update_id: i64,
     text: Option<&str>,
@@ -12796,4 +12929,968 @@ async fn stale_album_with_unknown_sizes_confirms_then_downloaded_total_cap_refus
     assert_eq!(rig.telegram.file_download_requests().len(), 4);
     assert!(rig.opencode.prompt_requests().is_empty());
     assert!(rig.active_runs().is_empty());
+}
+
+#[tokio::test]
+async fn fresh_pdf_with_caption_and_without_caption_sends_one_text_only_prompt() {
+    // With a slash-looking caption.
+    let capture = LogCapture::start();
+    let extracted = "Extracted PDF line one\nExtracted PDF line two";
+    let rig = DialogueRig::with_pdf_extractor(Arc::new(FakePdfExtractor::success(extracted))).await;
+    let bytes = pdf_bytes();
+    let file_id = "SECRET_PDF_FILE_ID";
+    let filename = "private-report.pdf";
+    let attachment = pdf_attachment_for(file_id, Some(bytes.len() as u64), Some(filename));
+    rig.telegram
+        .set_image_file(file_id, "documents/secret.pdf.bin", bytes.clone());
+    let caption = "/new SECRET_PDF_CAPTION analyze this";
+    dispatch_accepted(&rig, &accepted_pdf(200, Some(caption), &attachment)).await;
+
+    let get_file = rig.telegram.get_file_requests();
+    assert_eq!(get_file.len(), 1);
+    assert_eq!(get_file[0].json(), json!({ "file_id": file_id }));
+    let downloads = rig.telegram.file_download_requests();
+    assert_eq!(downloads.len(), 1);
+    assert_eq!(
+        downloads[0].target,
+        "/file/bottest-token/documents/secret.pdf.bin"
+    );
+    assert_eq!(rig.opencode.session_create_requests().len(), 1);
+    let session_id = rig.session().expect("session");
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_pdf_prompt_request(&prompts[0], &session_id, caption, extracted);
+    assert_eq!(rig.active_runs().len(), 1);
+    assert!(
+        rig.telegram.sent_texts().is_empty(),
+        "slash caption must not run as a command"
+    );
+    let logs = capture.contents();
+    assert!(
+        logs.contains("pdf attachment downloaded and validated"),
+        "{logs}"
+    );
+    assert!(logs.contains("pdf prompt accepted by OpenCode"), "{logs}");
+    assert!(logs.contains("truncated=false"), "{logs}");
+    assert!(logs.contains(&format!("bytes={}", bytes.len())), "{logs}");
+    for secret in [
+        file_id,
+        filename,
+        caption,
+        extracted,
+        STANDARD.encode(&bytes).as_str(),
+        "data:application/pdf",
+        TEST_TELEGRAM_TOKEN,
+    ] {
+        assert!(!logs.contains(secret), "log leaked {secret}: {logs}");
+    }
+
+    // Captionless PDF uses the fixed fallback and never adds files.
+    let rig = DialogueRig::new().await;
+    let bytes = pdf_bytes();
+    let attachment = pdf_attachment_for("captionless-pdf", Some(bytes.len() as u64), None);
+    rig.telegram
+        .set_image_file("captionless-pdf", "documents/captionless.pdf", bytes);
+    dispatch_accepted(&rig, &accepted_pdf(201, None, &attachment)).await;
+    let session_id = rig.session().expect("session");
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_pdf_prompt_request(
+        &prompts[0],
+        &session_id,
+        PDF_PROMPT_FALLBACK_TEXT,
+        "Extracted PDF text.",
+    );
+    assert!(rig.telegram.sent_texts().is_empty());
+    assert_eq!(rig.active_runs().len(), 1);
+}
+
+#[tokio::test]
+async fn fresh_truncated_pdf_keeps_marker_and_logs_truncated_flag() {
+    let capture = LogCapture::start();
+    let truncated_text = "Bounded extracted body\n\n[... PDF text truncated ...]";
+    let rig = DialogueRig::with_pdf_extractor(Arc::new(FakePdfExtractor::success_truncated(
+        truncated_text,
+    )))
+    .await;
+    let bytes = pdf_bytes();
+    let attachment = pdf_attachment_for("truncated-pdf", Some(bytes.len() as u64), None);
+    rig.telegram
+        .set_image_file("truncated-pdf", "documents/truncated.pdf", bytes);
+    dispatch_accepted(&rig, &accepted_pdf(202, Some("truncated pdf"), &attachment)).await;
+    let session_id = rig.session().expect("session");
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_pdf_prompt_request(&prompts[0], &session_id, "truncated pdf", truncated_text);
+    let logs = capture.contents();
+    assert!(logs.contains("truncated=true"), "{logs}");
+    assert!(logs.contains("chars="), "{logs}");
+    assert!(!logs.contains(truncated_text), "{logs}");
+}
+
+#[tokio::test]
+async fn pdf_oversized_or_invalid_metadata_is_refused_without_download() {
+    let bytes = pdf_bytes();
+    let oversized = pdf_attachment_for(
+        "oversized-pdf",
+        Some(MAX_PDF_ATTACHMENT_BYTES + 1),
+        Some("secret.pdf"),
+    );
+    let rig = DialogueRig::new().await;
+    rig.telegram
+        .set_image_file("oversized-pdf", "documents/secret.pdf", bytes.clone());
+    dispatch_accepted(&rig, &accepted_pdf(203, Some("too big"), &oversized)).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![PDF_TOO_LARGE_REPLY.to_owned()]
+    );
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.requests().is_empty());
+    assert_eq!(rig.session(), None);
+    assert!(rig.active_runs().is_empty());
+
+    // getFile-reported oversize also refuses before downloading.
+    let attachment = pdf_attachment_for("reported-big-pdf", Some(bytes.len() as u64), None);
+    let rig = DialogueRig::new().await;
+    rig.telegram.set_get_file_result(
+        "reported-big-pdf",
+        json!({
+            "file_path": "documents/reported_big.pdf",
+            "file_size": MAX_PDF_ATTACHMENT_BYTES + 1
+        }),
+    );
+    rig.telegram
+        .set_file_download("documents/reported_big.pdf", bytes);
+    dispatch_accepted(
+        &rig,
+        &accepted_pdf(204, Some("reported too big"), &attachment),
+    )
+    .await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![PDF_TOO_LARGE_REPLY.to_owned()]
+    );
+    assert_eq!(rig.telegram.get_file_requests().len(), 1);
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.prompt_requests().is_empty());
+    assert_eq!(rig.session(), None);
+
+    // Malformed stored PDF metadata is refused without getFile/download.
+    let invalid = pdf_attachment_for("bad id with space", Some(10), None);
+    let rig = DialogueRig::new().await;
+    dispatch_accepted(&rig, &accepted_pdf(205, Some("invalid metadata"), &invalid)).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY.to_owned()]
+    );
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.requests().is_empty());
+    assert_eq!(rig.session(), None);
+}
+
+#[tokio::test]
+async fn pdf_download_and_magic_failures_refuse_statically_without_prompt_or_retry() {
+    let bytes = pdf_bytes();
+    let attachment = pdf_attachment_for("pdf-bad-download", Some(bytes.len() as u64), None);
+
+    // getFile failure scrubs API errors and never downloads.
+    let rig = DialogueRig::new().await;
+    rig.telegram
+        .fail_next_get_file(500, "internal test-token secret-pdf-file-id failure");
+    dispatch_accepted(&rig, &accepted_pdf(210, Some("getFile fails"), &attachment)).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![PDF_DOWNLOAD_FAILED_REPLY.to_owned()]
+    );
+    assert_eq!(rig.telegram.get_file_requests().len(), 1);
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.requests().is_empty());
+    assert_eq!(rig.session(), None);
+
+    // HTTP download failure and empty body.
+    for (index, case) in ["http", "empty"].into_iter().enumerate() {
+        let rig = DialogueRig::new().await;
+        let path = format!("documents/download_fail_{index}.pdf");
+        rig.telegram
+            .set_get_file_result("pdf-bad-download", json!({ "file_path": path }));
+        if case == "http" {
+            rig.telegram.fail_next_download(404);
+        } else {
+            rig.telegram.set_file_download(&path, Vec::new());
+        }
+        dispatch_accepted(
+            &rig,
+            &accepted_pdf(211 + index as i64, Some("download fails"), &attachment),
+        )
+        .await;
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![PDF_DOWNLOAD_FAILED_REPLY.to_owned()],
+            "case {case}"
+        );
+        assert_eq!(rig.telegram.get_file_requests().len(), 1);
+        assert_eq!(rig.telegram.file_download_requests().len(), 1);
+        assert!(rig.opencode.prompt_requests().is_empty());
+        assert_eq!(rig.session(), None);
+    }
+
+    // Non-magic, truncated, and leading-whitespace payloads fail validation.
+    for (index, downloaded) in [
+        b"GIF89a-not-a-pdf".to_vec(),
+        b"%PDF".to_vec(),
+        b" %PDF-1.4\n".to_vec(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rig = DialogueRig::new().await;
+        let path = format!("documents/mismatch_{index}.pdf");
+        rig.telegram
+            .set_get_file_result("pdf-bad-download", json!({ "file_path": path }));
+        rig.telegram.set_file_download(&path, downloaded);
+        dispatch_accepted(
+            &rig,
+            &accepted_pdf(220 + index as i64, Some("bad magic"), &attachment),
+        )
+        .await;
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![PDF_INVALID_REPLY.to_owned()],
+            "case {index}"
+        );
+        assert_eq!(rig.telegram.get_file_requests().len(), 1);
+        assert_eq!(rig.telegram.file_download_requests().len(), 1);
+        assert!(rig.opencode.prompt_requests().is_empty());
+        assert!(rig.active_runs().is_empty());
+        assert_eq!(rig.session(), None);
+    }
+}
+
+#[tokio::test]
+async fn pdf_extraction_failures_refuse_statically_without_prompt_run_or_retry() {
+    for error in [
+        PdfExtractError::Timeout,
+        PdfExtractError::MissingBinary,
+        PdfExtractError::NonZeroExit,
+        PdfExtractError::EmptyOutput,
+        PdfExtractError::Io,
+        PdfExtractError::InvalidInput,
+        PdfExtractError::TempFile,
+    ] {
+        let rig = DialogueRig::with_pdf_extractor(Arc::new(FakePdfExtractor::failure(error))).await;
+        let bytes = pdf_bytes();
+        let attachment = pdf_attachment_for("pdf-extract-fail", Some(bytes.len() as u64), None);
+        rig.telegram
+            .set_image_file("pdf-extract-fail", "documents/extract_fail.pdf", bytes);
+        let capture = LogCapture::start();
+        dispatch_accepted(
+            &rig,
+            &accepted_pdf(230, Some("secret caption"), &attachment),
+        )
+        .await;
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![PDF_EXTRACTION_FAILED_REPLY.to_owned()],
+            "error {error:?}"
+        );
+        assert_eq!(rig.telegram.get_file_requests().len(), 1);
+        assert_eq!(rig.telegram.file_download_requests().len(), 1);
+        assert!(rig.opencode.prompt_requests().is_empty());
+        assert!(rig.opencode.session_create_requests().is_empty());
+        assert!(rig.active_runs().is_empty());
+        assert_eq!(rig.session(), None);
+        let logs = capture.contents();
+        assert!(logs.contains("pdf text extraction failed"), "{logs}");
+        assert!(logs.contains(error.kind()), "{logs}");
+        for secret in [
+            "pdf-extract-fail",
+            "secret caption",
+            "base64",
+            "data:application/pdf",
+            TEST_TELEGRAM_TOKEN,
+        ] {
+            assert!(!logs.contains(secret), "log leaked {secret}: {logs}");
+        }
+    }
+
+    // A success-shaped extractor result with only whitespace is still refused.
+    let rig = DialogueRig::with_pdf_extractor(Arc::new(FakePdfExtractor::success(" \n\t "))).await;
+    let bytes = pdf_bytes();
+    let attachment = pdf_attachment_for("pdf-empty-text", Some(bytes.len() as u64), None);
+    rig.telegram
+        .set_image_file("pdf-empty-text", "documents/empty_text.pdf", bytes);
+    dispatch_accepted(&rig, &accepted_pdf(231, Some("empty text"), &attachment)).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![PDF_EXTRACTION_FAILED_REPLY.to_owned()]
+    );
+    assert!(rig.opencode.prompt_requests().is_empty());
+    assert!(rig.active_runs().is_empty());
+    assert_eq!(rig.session(), None);
+}
+
+#[tokio::test]
+async fn pdf_prompt_failure_marks_run_failed_without_retry_and_redacts_logs() {
+    let capture = LogCapture::start();
+    let rig = DialogueRig::new().await;
+    let bytes = pdf_bytes();
+    let extracted = "Extracted PDF text.";
+    let attachment = pdf_attachment_for(
+        "pdf-prompt-fail",
+        Some(bytes.len() as u64),
+        Some("secret-prompt-fail.pdf"),
+    );
+    rig.telegram
+        .set_image_file("pdf-prompt-fail", "documents/prompt_fail.pdf", bytes);
+    rig.opencode.fail_prompt(500);
+    dispatch_accepted(
+        &rig,
+        &accepted_pdf(232, Some("secret prompt caption"), &attachment),
+    )
+    .await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![PROMPT_FAILED_REPLY.to_owned()]
+    );
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert_eq!(rig.telegram.get_file_requests().len(), 1);
+    assert_eq!(rig.telegram.file_download_requests().len(), 1);
+    assert!(rig.active_runs().is_empty());
+    assert_eq!(rig.run(1).status, RunStatus::Failed);
+    // Reconcile never replays the failed prompt.
+    rig.dialogue.reconcile().await.expect("reconcile");
+    rig.drain_outbox().await;
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert_eq!(rig.telegram.file_download_requests().len(), 1);
+    let logs = capture.contents();
+    assert!(
+        logs.contains("OpenCode pdf prompt failed; run will not be retried automatically"),
+        "{logs}"
+    );
+    for secret in [
+        "pdf-prompt-fail",
+        "secret-prompt-fail.pdf",
+        "secret prompt caption",
+        extracted,
+        STANDARD.encode(pdf_bytes()).as_str(),
+        TEST_TELEGRAM_TOKEN,
+    ] {
+        assert!(!logs.contains(secret), "log leaked {secret}: {logs}");
+    }
+}
+
+#[tokio::test]
+async fn stale_pdf_confirm_shows_caption_metadata_and_sends_once() {
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let rig = DialogueRig::with_stale_clock(300, 300, clock).await;
+    let bytes = pdf_bytes();
+    let extracted = "Extracted PDF text.";
+    let attachment = pdf_attachment_for(
+        "stale-pdf-secret-id",
+        Some(bytes.len() as u64),
+        Some("stale-secret.pdf"),
+    );
+    rig.telegram
+        .set_image_file("stale-pdf-secret-id", "documents/stale.pdf", bytes);
+    let caption = "stale <pdf> caption & /new";
+    dispatch_accepted(
+        &rig,
+        &accepted_pdf_dated(240, Some(caption), &attachment, base - 1_000),
+    )
+    .await;
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.requests().is_empty());
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 1);
+    assert_eq!(keyboards[0]["parse_mode"], json!("HTML"));
+    let html = keyboards[0]["text"].as_str().expect("confirmation html");
+    assert!(
+        html.contains("stale &lt;pdf&gt; caption &amp; /new"),
+        "{html}"
+    );
+    assert!(
+        html.contains(&format!(
+            "{STALE_PDF_METADATA_PREFIX}{}",
+            attachment.metadata_summary()
+        )),
+        "{html}"
+    );
+    assert!(html.contains(PDF_MIME), "{html}");
+    assert!(!html.contains("stale-pdf-secret-id"), "{html}");
+    assert!(!html.contains("stale-secret.pdf"), "{html}");
+    assert_balanced_telegram_html(html);
+    let key = stale_key(&keyboards[0]["reply_markup"]);
+    let pending = permission_pending(&rig, &key);
+    assert_eq!(pending.kind, PENDING_ACTION_KIND_STALE_MESSAGE);
+    assert_eq!(pending.prompt_text, caption);
+    assert_eq!(
+        pending.attachments,
+        vec![MediaAttachment::Pdf(attachment.clone())]
+    );
+    let debug = format!("{pending:?}");
+    for secret in ["stale-pdf-secret-id", "stale-secret.pdf", caption] {
+        assert!(!debug.contains(secret), "Debug leaked {secret}: {debug}");
+    }
+
+    let confirm = accepted_callback(CallbackAction::StaleMessageConfirm, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm stale pdf");
+    rig.drain_outbox().await;
+    assert_eq!(rig.opencode.session_create_requests().len(), 1);
+    assert_eq!(rig.telegram.get_file_requests().len(), 1);
+    assert_eq!(rig.telegram.file_download_requests().len(), 1);
+    let session_id = rig.session().expect("session");
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_pdf_prompt_request(&prompts[0], &session_id, caption, extracted);
+    assert_eq!(rig.active_runs().len(), 1);
+
+    // Replayed confirm never downloads or prompts a second time.
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("replayed confirm");
+    assert_eq!(rig.telegram.file_download_requests().len(), 1);
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn stale_captionless_pdf_placeholder_long_document_discard_and_expiry_never_download() {
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let rig = DialogueRig::with_stale_clock(300, 300, clock.clone()).await;
+    let bytes = pdf_bytes();
+    let attachment = pdf_attachment_for("stale-cap-pdf", Some(bytes.len() as u64), None);
+
+    // Captionless placeholder + metadata without file id.
+    dispatch_accepted(
+        &rig,
+        &accepted_pdf_dated(241, None, &attachment, base - 1_000),
+    )
+    .await;
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let html = rig.telegram.keyboard_messages()[0]["text"]
+        .as_str()
+        .expect("html")
+        .to_owned();
+    assert!(html.contains(STALE_PDF_PLACEHOLDER), "{html}");
+    assert!(
+        html.contains(&format!(
+            "{STALE_PDF_METADATA_PREFIX}application/pdf ({} bytes)",
+            bytes.len()
+        )),
+        "{html}"
+    );
+    assert!(!html.contains("stale-cap-pdf"), "{html}");
+    let key = stale_key(&keyboard);
+    assert_eq!(permission_pending(&rig, &key).prompt_text, "");
+    let discard = accepted_callback(CallbackAction::StaleMessageDiscard, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&discard)
+        .await
+        .expect("discard stale pdf");
+    rig.drain_outbox().await;
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.requests().is_empty());
+
+    // Long captions send a full document before the buttons and never download.
+    clock.set(base);
+    let long_caption = "L<&>".repeat(1_200);
+    dispatch_accepted(
+        &rig,
+        &accepted_pdf_dated(242, Some(&long_caption), &attachment, base - 1_000),
+    )
+    .await;
+    let documents = rig.telegram.sent_documents();
+    assert_eq!(documents.len(), 1);
+    assert!(
+        documents[0]
+            .filename
+            .starts_with(STALE_MESSAGE_DOCUMENT_PREFIX)
+    );
+    let expected_document = format!(
+        "{long_caption}\n\n{STALE_PDF_METADATA_PREFIX}{}\n",
+        attachment.metadata_summary()
+    );
+    assert_eq!(documents[0].bytes, expected_document.as_bytes());
+    assert_eq!(
+        documents[0].caption.as_deref(),
+        Some(STALE_MESSAGE_DOCUMENT_CAPTION)
+    );
+    assert!(!documents[0].filename.contains("stale-cap-pdf"));
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(
+        keyboards.last().expect("keyboard")["text"],
+        json!(STALE_MESSAGE_DOCUMENT_PROMPT)
+    );
+    let long_key = stale_key(&keyboards.last().expect("keyboard")["reply_markup"]);
+    let requests = rig.telegram.requests();
+    let document_index = requests
+        .iter()
+        .rposition(|request| request.path() == "/bottest-token/sendDocument")
+        .expect("document request");
+    let keyboard_index = requests
+        .iter()
+        .rposition(|request| {
+            request.path() == "/bottest-token/sendMessage"
+                && request.json().get("reply_markup").is_some()
+        })
+        .expect("keyboard request");
+    assert!(document_index < keyboard_index);
+    let discard = accepted_callback(
+        CallbackAction::StaleMessageDiscard,
+        &long_key,
+        OWNER_ID,
+        CHAT_ID,
+    );
+    rig.dialogue
+        .handle_callback(&discard)
+        .await
+        .expect("discard long stale pdf");
+    rig.drain_outbox().await;
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.requests().is_empty());
+
+    // Expired stale PDF callbacks and reconciliation never download or execute.
+    clock.set(base + 500);
+    dispatch_accepted(
+        &rig,
+        &accepted_pdf_dated(243, Some("expiring pdf"), &attachment, base + 500 - 1_000),
+    )
+    .await;
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let expired_key = stale_key(&keyboard);
+    let message_id = permission_pending(&rig, &expired_key)
+        .message_id
+        .expect("message id");
+    clock.set(base + 800);
+    let expired_confirm = accepted_callback(
+        CallbackAction::StaleMessageConfirm,
+        &expired_key,
+        OWNER_ID,
+        CHAT_ID,
+    );
+    rig.dialogue
+        .handle_callback(&expired_confirm)
+        .await
+        .expect("expired confirm");
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+    rig.dialogue.reconcile().await.expect("reconcile expiry");
+    rig.drain_outbox().await;
+    assert_eq!(
+        permission_pending(&rig, &expired_key).consumed_at,
+        Some(base + 800)
+    );
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_id).await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == STALE_MESSAGE_EXPIRED_NOTICE)
+    );
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.requests().is_empty());
+}
+
+#[tokio::test]
+async fn stale_pdf_oversized_invalid_and_confirmed_failure_refuse_safely() {
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let oversized = pdf_attachment_for(
+        "stale-pdf-oversized",
+        Some(MAX_PDF_ATTACHMENT_BYTES + 1),
+        Some("secret.pdf"),
+    );
+    let rig = DialogueRig::with_stale_clock(300, 300, clock.clone()).await;
+    dispatch_accepted(
+        &rig,
+        &accepted_pdf_dated(250, Some("stale too big"), &oversized, base - 1_000),
+    )
+    .await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![PDF_TOO_LARGE_REPLY.to_owned()]
+    );
+    assert!(rig.telegram.keyboard_messages().is_empty());
+    assert!(
+        lock_store(&rig.store)
+            .list_unconsumed_stale_message_actions()
+            .expect("stale actions")
+            .is_empty()
+    );
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.requests().is_empty());
+
+    let invalid = pdf_attachment_for("bad id", Some(10), None);
+    let rig = DialogueRig::with_stale_clock(300, 300, clock.clone()).await;
+    dispatch_accepted(
+        &rig,
+        &accepted_pdf_dated(251, Some("stale invalid"), &invalid, base - 1_000),
+    )
+    .await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY.to_owned()]
+    );
+    assert!(rig.telegram.keyboard_messages().is_empty());
+    assert!(
+        lock_store(&rig.store)
+            .list_unconsumed_stale_message_actions()
+            .expect("stale actions")
+            .is_empty()
+    );
+    assert!(rig.telegram.get_file_requests().is_empty());
+
+    // Confirmed stale PDF whose download fails gets a static refusal, no run.
+    let rig = DialogueRig::with_stale_clock(300, 300, clock).await;
+    let bytes = pdf_bytes();
+    let attachment = pdf_attachment_for("stale-fail-pdf", Some(bytes.len() as u64), None);
+    rig.telegram
+        .set_image_file("stale-fail-pdf", "documents/stale_fail.pdf", bytes);
+    dispatch_accepted(
+        &rig,
+        &accepted_pdf_dated(252, Some("stale fails"), &attachment, base - 1_000),
+    )
+    .await;
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let key = stale_key(&keyboard);
+    rig.telegram
+        .fail_next_get_file(500, "internal test-token failure");
+    let confirm = accepted_callback(CallbackAction::StaleMessageConfirm, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm failing stale pdf");
+    rig.drain_outbox().await;
+    assert_eq!(rig.telegram.get_file_requests().len(), 1);
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.prompt_requests().is_empty());
+    assert!(rig.active_runs().is_empty());
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == PDF_DOWNLOAD_FAILED_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn busy_pdf_queue_and_interrupt_preserve_metadata_and_dispatch_once() {
+    // Queue path.
+    let rig = DialogueRig::new().await;
+    rig.handle(260, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let first_prompt_id = rig.run(1).prompt_message_id.expect("first prompt id");
+    let bytes = pdf_bytes();
+    let attachment = pdf_attachment_for(
+        "busy-pdf-secret",
+        Some(bytes.len() as u64),
+        Some("busy-secret.pdf"),
+    );
+    rig.telegram
+        .set_image_file("busy-pdf-secret", "documents/busy.pdf", bytes);
+    let caption = "busy pdf caption /new";
+    dispatch_accepted(&rig, &accepted_pdf(261, Some(caption), &attachment)).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![BUSY_SESSION_REPLY.to_owned()]
+    );
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    let keyboard = rig.telegram.last_reply_markup().expect("busy keyboard");
+    let queue_data = button_data(&keyboard, QUEUE_BUTTON_TEXT);
+    let key = queue_data
+        .strip_prefix("q:")
+        .expect("queue key prefix")
+        .to_owned();
+    let pending = permission_pending(&rig, &key);
+    assert_eq!(
+        pending.attachments,
+        vec![MediaAttachment::Pdf(attachment.clone())]
+    );
+    assert_eq!(pending.prompt_text, caption);
+    let debug = format!("{pending:?}");
+    for secret in ["busy-pdf-secret", "busy-secret.pdf", caption] {
+        assert!(!debug.contains(secret), "Debug leaked {secret}: {debug}");
+    }
+
+    let queue_callback = accepted_callback(CallbackAction::Queue, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&queue_callback)
+        .await
+        .expect("queue pdf callback");
+    rig.drain_outbox().await;
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    let queued = lock_store(&rig.store)
+        .list_queued_prompts(&session_id)
+        .expect("queued");
+    assert_eq!(queued.len(), 1);
+    assert_eq!(
+        queued[0].attachments,
+        vec![MediaAttachment::Pdf(attachment.clone())]
+    );
+    assert_eq!(queued[0].prompt_text, caption);
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+
+    rig.opencode
+        .set_messages(&session_id, success_messages_for_prompt(&first_prompt_id));
+    rig.dialogue
+        .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
+        .await
+        .expect("success event");
+    rig.drain_outbox().await;
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    assert_eq!(rig.telegram.get_file_requests().len(), 1);
+    assert_eq!(rig.telegram.file_download_requests().len(), 1);
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(
+        prompts[1].json()["id"],
+        json!(queued[0].prompt_message_id.clone())
+    );
+    assert_pdf_prompt_request(&prompts[1], &session_id, caption, "Extracted PDF text.");
+    let active = rig.active_runs();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, 2);
+    assert_eq!(
+        lock_store(&rig.store)
+            .queued_prompt_count(&session_id)
+            .expect("count"),
+        0
+    );
+
+    // Interrupt-and-send path preserves metadata until dispatch.
+    let rig = DialogueRig::new().await;
+    rig.handle(262, Some("slow first")).await;
+    let session_id = rig.session().expect("session");
+    let bytes = pdf_bytes();
+    let attachment = pdf_attachment_for("busy-interrupt-pdf", Some(bytes.len() as u64), None);
+    rig.telegram
+        .set_image_file("busy-interrupt-pdf", "documents/interrupt.pdf", bytes);
+    dispatch_accepted(&rig, &accepted_pdf(263, Some("urgent pdf"), &attachment)).await;
+    let keyboard = rig.telegram.last_reply_markup().expect("busy keyboard");
+    let interrupt_data = button_data(&keyboard, INTERRUPT_BUTTON_TEXT);
+    let key = interrupt_data
+        .strip_prefix("x:")
+        .expect("interrupt key prefix")
+        .to_owned();
+    let interrupt = accepted_callback(CallbackAction::InterruptAndSend, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&interrupt)
+        .await
+        .expect("interrupt pdf callback");
+    rig.drain_outbox().await;
+    assert_eq!(rig.opencode.interrupt_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_INTERRUPTING_REPLY)
+    );
+    assert!(rig.telegram.get_file_requests().is_empty());
+    let queued = lock_store(&rig.store)
+        .list_queued_prompts(&session_id)
+        .expect("queued");
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].priority, 1);
+    assert_eq!(
+        queued[0].attachments,
+        vec![MediaAttachment::Pdf(attachment)]
+    );
+    rig.dialogue
+        .handle_server_event(&execution_event(
+            "session.execution.interrupted",
+            &session_id,
+        ))
+        .await
+        .expect("interrupted event");
+    rig.drain_outbox().await;
+    assert_eq!(rig.run(1).status, RunStatus::Aborted);
+    assert_eq!(rig.telegram.get_file_requests().len(), 1);
+    assert_eq!(rig.telegram.file_download_requests().len(), 1);
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 2);
+    assert_pdf_prompt_request(
+        &prompts[1],
+        &session_id,
+        "urgent pdf",
+        "Extracted PDF text.",
+    );
+    let active = rig.active_runs();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, 2);
+}
+
+#[tokio::test]
+async fn queued_pdf_preparation_failure_fails_run_notifies_and_never_retries() {
+    for (case_index, bad_download) in [true, false].into_iter().enumerate() {
+        let rig = if bad_download {
+            DialogueRig::new().await
+        } else {
+            DialogueRig::with_pdf_extractor(Arc::new(FakePdfExtractor::failure(
+                PdfExtractError::Timeout,
+            )))
+            .await
+        };
+        rig.handle(270 + case_index as i64, Some("first")).await;
+        let session_id = rig.session().expect("session");
+        let first_prompt_id = rig.run(1).prompt_message_id.expect("first prompt id");
+        let bytes = pdf_bytes();
+        let attachment = pdf_attachment_for(
+            if bad_download {
+                "queued-bad-pdf"
+            } else {
+                "queued-timeout-pdf"
+            },
+            Some(bytes.len() as u64),
+            None,
+        );
+        if bad_download {
+            rig.telegram.set_image_file(
+                "queued-bad-pdf",
+                "documents/queued_bad.pdf",
+                b"not-a-pdf".to_vec(),
+            );
+        } else {
+            rig.telegram.set_image_file(
+                "queued-timeout-pdf",
+                "documents/queued_timeout.pdf",
+                bytes,
+            );
+        }
+        dispatch_accepted(
+            &rig,
+            &accepted_pdf(280 + case_index as i64, Some("queued pdf"), &attachment),
+        )
+        .await;
+        let keyboard = rig.telegram.last_reply_markup().expect("busy keyboard");
+        let queue_data = button_data(&keyboard, QUEUE_BUTTON_TEXT);
+        let key = queue_data
+            .strip_prefix("q:")
+            .expect("queue prefix")
+            .to_owned();
+        let queue_callback = accepted_callback(CallbackAction::Queue, &key, OWNER_ID, CHAT_ID);
+        rig.dialogue
+            .handle_callback(&queue_callback)
+            .await
+            .expect("queue pdf");
+        assert!(rig.telegram.get_file_requests().is_empty());
+        assert_eq!(rig.opencode.prompt_requests().len(), 1);
+
+        rig.opencode
+            .set_messages(&session_id, success_messages_for_prompt(&first_prompt_id));
+        rig.dialogue
+            .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
+            .await
+            .expect("success event");
+        rig.drain_outbox().await;
+        assert_eq!(rig.run(1).status, RunStatus::Done);
+        assert_eq!(rig.run(2).status, RunStatus::Failed);
+        assert!(rig.active_runs().is_empty());
+        assert_eq!(rig.opencode.prompt_requests().len(), 1);
+        assert_eq!(rig.telegram.get_file_requests().len(), 1);
+        assert_eq!(rig.telegram.file_download_requests().len(), 1);
+        let expected = if bad_download {
+            PDF_INVALID_REPLY
+        } else {
+            PDF_EXTRACTION_FAILED_REPLY
+        };
+        assert!(
+            rig.telegram
+                .sent_texts()
+                .iter()
+                .any(|text| text == expected),
+            "case {case_index}: {:?}",
+            rig.telegram.sent_texts()
+        );
+        assert!(
+            lock_store(&rig.store)
+                .list_queued_prompts(&session_id)
+                .expect("queued")
+                .is_empty()
+        );
+
+        // In-flight was released; the next text message starts a new run and
+        // no automatic retry of the failed PDF occurs.
+        rig.handle(290 + case_index as i64, Some("after failed queued pdf"))
+            .await;
+        assert_eq!(rig.opencode.prompt_requests().len(), 2);
+        assert_eq!(rig.active_runs().len(), 1);
+        assert_eq!(rig.telegram.get_file_requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn pdf_messages_bypass_form_text_routing_and_slash_captions() {
+    let rig = DialogueRig::new().await;
+    rig.handle(300, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let fields = json!([form_field(
+        "q0",
+        "Describe",
+        Some("Type anything"),
+        json!([]),
+        true
+    )]);
+    rig.dialogue
+        .handle_server_event(&form_created_event(
+            "frm_pdf_bypass",
+            &session_id,
+            "Form waiting",
+            fields,
+        ))
+        .await
+        .expect("form created");
+    let bytes = pdf_bytes();
+    let attachment = pdf_attachment_for("form-bypass-pdf", Some(bytes.len() as u64), None);
+    rig.telegram
+        .set_image_file("form-bypass-pdf", "documents/form_bypass.pdf", bytes);
+    dispatch_accepted(
+        &rig,
+        &accepted_pdf(301, Some("/new caption not a form answer"), &attachment),
+    )
+    .await;
+    assert!(rig.opencode.form_reply_requests().is_empty());
+    assert!(rig.opencode.form_cancel_requests().is_empty());
+    let form = form_pending(&rig, "frm_pdf_bypass");
+    assert_eq!(form.status, FormStatus::Active);
+    assert_eq!(form.current_field, 0);
+    assert!(form.answers.is_empty());
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    let keyboard = rig.telegram.last_reply_markup().expect("busy keyboard");
+    let key = button_data(&keyboard, QUEUE_BUTTON_TEXT)
+        .strip_prefix("q:")
+        .expect("queue prefix")
+        .to_owned();
+    let pending = permission_pending(&rig, &key);
+    assert_eq!(pending.kind, PENDING_ACTION_KIND_BUSY_CHOICE);
+    assert_eq!(pending.attachments, vec![MediaAttachment::Pdf(attachment)]);
+    assert_eq!(pending.prompt_text, "/new caption not a form answer");
 }

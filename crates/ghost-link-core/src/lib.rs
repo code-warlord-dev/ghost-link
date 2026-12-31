@@ -13,12 +13,15 @@ pub mod redact;
 pub mod run;
 
 pub use attachment::{
-    AlbumValidationError, Attachment, ImageAttachment, ImageMime, MAX_ALBUM_BYTES,
-    MAX_ALBUM_IMAGES, MAX_ATTACHMENT_FILE_ID_BYTES, MAX_ATTACHMENT_FILE_NAME_BYTES,
-    MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGE_REPORTED_FILE_SIZE, MAX_MEDIA_GROUP_ID_BYTES,
-    MediaAttachment, MessageAttachment, contains_inline_payload_marker,
+    AlbumValidationError, Attachment, AttachmentValidationError, ImageAttachment, ImageMime,
+    MAX_ALBUM_BYTES, MAX_ALBUM_IMAGES, MAX_ATTACHMENT_FILE_ID_BYTES,
+    MAX_ATTACHMENT_FILE_NAME_BYTES, MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGE_REPORTED_FILE_SIZE,
+    MAX_MEDIA_GROUP_ID_BYTES, MAX_PDF_ATTACHMENT_BYTES, MAX_PDF_PAGES, MAX_PDF_REPORTED_FILE_SIZE,
+    MAX_PDF_TEXT_CHARS, MediaAttachment, MessageAttachment, PDF_EXTRACT_TIMEOUT_SECS, PDF_MAGIC,
+    PDF_MIME, PdfAttachment, contains_inline_payload_marker, has_pdf_magic,
     is_safe_attachment_file_name, is_valid_media_group_id, is_valid_telegram_file_id,
-    sanitize_attachment_file_name, validate_album_images,
+    sanitize_attachment_file_name, validate_album_images, validate_attachment,
+    validate_pdf_attachment,
 };
 pub use ingress::{
     AcceptedCallback, AcceptedStoppedGeneration, AcceptedUpdate, Admission,

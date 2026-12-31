@@ -678,11 +678,12 @@ mod tests {
         CALLBACK_STALE_CONFIRMED_REPLY, CALLBACK_STALE_DISCARDED_REPLY, CALLBACK_UNAVAILABLE_REPLY,
         CANCEL_FAILED_REPLY, CANCEL_NO_ACTIVE_REPLY, CANCEL_REQUESTED_REPLY, Dialogue,
         IMAGE_DOWNLOAD_FAILED_REPLY, IMAGE_INVALID_REPLY, IMAGE_PROMPT_FALLBACK_TEXT,
-        IMAGE_TOO_LARGE_REPLY, ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY, PROMPT_FAILED_REPLY,
-        RUN_ABORTED_NOTICE, STALE_MESSAGE_DELIVERY_FAILED_DISCARDED_NOTICE,
-        STALE_MESSAGE_DISCARD_BUTTON_TEXT, STALE_MESSAGE_SEND_BUTTON_TEXT, START_REPLY,
-        STOP_FAILED_NOTICE,
+        IMAGE_TOO_LARGE_REPLY, ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY, PDF_TEXT_BEGIN_DELIMITER,
+        PDF_TEXT_END_DELIMITER, PROMPT_FAILED_REPLY, RUN_ABORTED_NOTICE,
+        STALE_MESSAGE_DELIVERY_FAILED_DISCARDED_NOTICE, STALE_MESSAGE_DISCARD_BUTTON_TEXT,
+        STALE_MESSAGE_SEND_BUTTON_TEXT, START_REPLY, STOP_FAILED_NOTICE,
     };
+    use crate::pdf::{FakePdfExtractor, PdfExtractor};
     use crate::test_support::{
         LogCapture, MockOpencode, MockTelegram, TEST_TELEGRAM_TOKEN, TestClock, drain_outbox,
         success_messages_for_prompt, unix_now_secs, wait_for,
@@ -714,6 +715,19 @@ mod tests {
         }
 
         async fn with_clock(allowed: Vec<u64>, clock: TestClock) -> Self {
+            Self::with_clock_and_pdf_extractor(
+                allowed,
+                clock,
+                Arc::new(FakePdfExtractor::success("Extracted PDF text.")),
+            )
+            .await
+        }
+
+        async fn with_clock_and_pdf_extractor(
+            allowed: Vec<u64>,
+            clock: TestClock,
+            pdf_extractor: Arc<dyn PdfExtractor>,
+        ) -> Self {
             let telegram = MockTelegram::start().await;
             let opencode = MockOpencode::start().await;
             let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
@@ -727,6 +741,7 @@ mod tests {
                     BTreeMap::from([("ghostlink".to_owned(), PathBuf::from(PROJECT_DIR))]),
                     300,
                 )
+                .with_pdf_extractor(pdf_extractor)
                 .with_clock(clock.reader())
                 .with_streaming_throttle(Duration::from_millis(10)),
             );
@@ -4164,17 +4179,17 @@ mod tests {
             ),
             unix_now_secs(),
         );
-        let pdf = image_message_update(
+        let unsupported_document = image_message_update(
             131,
             OWNER_ID,
             CHAT_ID,
             "private",
-            Some("pdf caption"),
+            Some("doc caption"),
             document_payload(
-                "pdf-file-id",
-                "application/pdf",
+                "doc-file-id",
+                "application/msword",
                 Some(100),
-                Some("file.pdf"),
+                Some("file.doc"),
             ),
             unix_now_secs(),
         );
@@ -4187,7 +4202,8 @@ mod tests {
             json!({ "sticker": { "file_id": "sticker-file-id" } }),
             unix_now_secs(),
         );
-        rig.telegram.push_updates(json!([oversized, pdf, sticker]));
+        rig.telegram
+            .push_updates(json!([oversized, unsupported_document, sticker]));
         let report = rig.poll_once().await.expect("refusal poll");
         assert_eq!(report.fetched, 3);
         assert_eq!(report.inserted, 3);
@@ -5358,5 +5374,214 @@ mod tests {
         assert!(rig.telegram.file_download_requests().is_empty());
         assert!(rig.opencode.requests().is_empty());
         assert!(rig.active_runs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fresh_pdf_via_poller_extracts_once_persists_metadata_and_redacts_logs() {
+        let capture = LogCapture::start();
+        let clock = TestClock::new(unix_now_secs());
+        let extracted = "Poller extracted PDF line";
+        let mut rig = TestRig::with_clock_and_pdf_extractor(
+            vec![OWNER_ID],
+            clock,
+            Arc::new(FakePdfExtractor::success(extracted)),
+        )
+        .await;
+        let bytes = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n".to_vec();
+        let file_id = "SECRET_POLL_PDF_ID";
+        let filename = "secret-poller-report.pdf";
+        let caption = "/new SECRET_POLL_PDF_CAPTION analyze";
+        rig.telegram
+            .set_image_file(file_id, "documents/secret_poller.pdf", bytes.clone());
+        let update = image_message_update(
+            401,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some(caption),
+            document_payload(
+                file_id,
+                "application/pdf",
+                Some(bytes.len() as u64),
+                Some(filename),
+            ),
+            unix_now_secs(),
+        );
+        rig.telegram.push_updates(json!([update]));
+        let report = rig.poll_once().await.expect("pdf poll");
+        assert_eq!(report.fetched, 1);
+        assert_eq!(report.inserted, 1);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.rejected, 0);
+
+        let row = rig.row(401);
+        assert_eq!(row.status, InboxStatus::Done);
+        assert_eq!(row.text.as_deref(), Some(caption));
+        assert_eq!(
+            row.attachments,
+            vec![MediaAttachment::Pdf(ghost_link_core::PdfAttachment {
+                file_id: file_id.to_owned(),
+                file_size: Some(bytes.len() as u64),
+                file_name: Some(filename.to_owned()),
+            })]
+        );
+        let row_debug = format!("{row:?}");
+        for secret in [
+            file_id,
+            filename,
+            caption,
+            extracted,
+            STANDARD.encode(&bytes).as_str(),
+        ] {
+            assert!(!row_debug.contains(secret), "row Debug leaked {secret}");
+        }
+        let get_file = rig.telegram.get_file_requests();
+        assert_eq!(get_file.len(), 1);
+        assert_eq!(get_file[0].json(), json!({ "file_id": file_id }));
+        let downloads = rig.telegram.file_download_requests();
+        assert_eq!(downloads.len(), 1);
+        assert_eq!(
+            downloads[0].target,
+            "/file/bottest-token/documents/secret_poller.pdf"
+        );
+        assert_eq!(rig.opencode.session_create_requests().len(), 1);
+        let session_id = rig.session_id();
+        let prompts = rig.opencode.prompt_requests();
+        assert_eq!(prompts.len(), 1);
+        let body = prompts[0].json();
+        let expected_text = format!(
+            "{caption}\n\n{PDF_TEXT_BEGIN_DELIMITER}\n{extracted}\n{PDF_TEXT_END_DELIMITER}"
+        );
+        assert_eq!(body["text"], json!(expected_text));
+        assert!(body.get("files").is_none(), "{body}");
+        assert_eq!(
+            prompts[0].target,
+            format!("/api/session/{session_id}/prompt")
+        );
+        assert_eq!(rig.active_runs().len(), 1);
+        assert!(rig.telegram.sent_texts().is_empty());
+
+        let logs = capture.contents();
+        assert!(
+            logs.contains("pdf attachment downloaded and validated"),
+            "{logs}"
+        );
+        assert!(logs.contains("pdf prompt accepted by OpenCode"), "{logs}");
+        assert!(logs.contains("truncated=false"), "{logs}");
+        for secret in [
+            file_id,
+            filename,
+            caption,
+            extracted,
+            STANDARD.encode(&bytes).as_str(),
+            "data:application/pdf",
+            TEST_TELEGRAM_TOKEN,
+        ] {
+            assert!(!logs.contains(secret), "log leaked {secret}: {logs}");
+        }
+
+        // Further polls never replay the PDF prompt or download.
+        rig.telegram.push_updates(json!([]));
+        rig.poll_once().await.expect("idle poll");
+        assert_eq!(rig.opencode.prompt_requests().len(), 1);
+        assert_eq!(rig.telegram.get_file_requests().len(), 1);
+        assert_eq!(rig.telegram.file_download_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stranger_and_group_pdf_updates_are_silent_and_never_download() {
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let bytes = b"%PDF-1.4\n".to_vec();
+        let stranger = image_message_update(
+            410,
+            STRANGER_ID,
+            STRANGER_CHAT_ID,
+            "private",
+            Some("stranger pdf"),
+            document_payload(
+                "stranger-pdf-id",
+                "application/pdf",
+                Some(bytes.len() as u64),
+                Some("stranger.pdf"),
+            ),
+            unix_now_secs(),
+        );
+        let group = image_message_update(
+            411,
+            OWNER_ID,
+            GROUP_CHAT_ID,
+            "group",
+            Some("group pdf"),
+            document_payload(
+                "group-pdf-id",
+                "application/pdf",
+                Some(bytes.len() as u64),
+                Some("group.pdf"),
+            ),
+            unix_now_secs(),
+        );
+        rig.telegram.push_updates(json!([stranger, group]));
+        let report = rig.poll_once().await.expect("stranger/group pdf poll");
+        assert_eq!(report.fetched, 2);
+        assert_eq!(report.rejected, 2);
+        assert_eq!(report.inserted, 0);
+        assert_eq!(report.dispatched, 0);
+        assert!(rig.rows().is_empty());
+        assert!(rig.telegram.get_file_requests().is_empty());
+        assert!(rig.telegram.file_download_requests().is_empty());
+        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.opencode.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn album_containing_pdf_is_refused_atomically_without_download() {
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let bytes = image_bytes_for(ImageMime::Png);
+        let good = album_update(
+            420,
+            1,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            "group-pdf-only",
+            Some("mixed album"),
+            photo_payload("good-photo-id", 100, 100, Some(bytes.len() as u64)),
+            unix_now_secs(),
+        );
+        let pdf = album_update(
+            421,
+            2,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            "group-pdf-only",
+            None,
+            document_payload(
+                "album-pdf-id",
+                "application/pdf",
+                Some(100),
+                Some("album.pdf"),
+            ),
+            unix_now_secs(),
+        );
+        rig.telegram.push_updates(json!([good, pdf]));
+        let collect = rig.poll_once().await.expect("collect album with pdf");
+        assert_eq!(collect.inserted, 2);
+        assert_eq!(collect.dispatched, 0);
+        advance_album_idle(&rig);
+        rig.telegram.push_updates(json!([]));
+        let flushed = rig.poll_once().await.expect("flush album with pdf");
+        assert_eq!(flushed.dispatched, 2);
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY.to_owned()]
+        );
+        assert!(rig.telegram.get_file_requests().is_empty());
+        assert!(rig.telegram.file_download_requests().is_empty());
+        assert!(rig.opencode.requests().is_empty());
+        assert!(rig.active_runs().is_empty());
+        assert_eq!(rig.row(420).status, InboxStatus::Done);
+        assert_eq!(rig.row(421).status, InboxStatus::Done);
+        assert!(rig.row(421).attachments.is_empty());
     }
 }

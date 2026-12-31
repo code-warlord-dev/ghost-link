@@ -144,14 +144,16 @@
 > OpenCode Go model reply delivered through the durable outbox, and a real `shell` permission
 > request approved Once; logs and SQLite contain no base64/data URLs (metadata only). Final state:
 > `opencode.service` enabled and active, `ghost-linkd.service` disabled and inactive (hybrid
-> manual), local bridge active, schema v9. Limits: one image per Telegram message, up to 10 MiB,
-> JPEG/PNG/WebP only; albums are not grouped, no voice/PDF/other documents, and bot reports remain
-> text/emoji (no outbound bot images). See the
+> manual), local bridge active, schema v9. Limits at that deployment (before Issues #93/#94):
+> one image per Telegram message, up to 10 MiB, JPEG/PNG/WebP only; albums were not grouped, no
+> voice/PDF/other documents, and bot reports remain text/emoji (no outbound bot images). See the
 > [image attachments live report](docs/isolation/2026-12-31-image-attachments-live.md). Issue
-> #93 adds bounded multi-image album support in repository code/tests (up to 10 images / 30 MiB
-> total, schema v9 unchanged with v2 metadata list; not yet deployed to the target host); PDF and
-> voice remain the next atomic Issues/PRs. Optional Phase 5 Cloudflare heartbeat remains
-> optional/not implemented. The earlier 2026-12-31 live smoke did not
+> #93 adds bounded multi-image album support and Issue #94 adds single PDF document support in
+> repository code/tests (up to 10 images / 30 MiB total; single `application/pdf` up to 10 MiB
+> with `%PDF-` magic and bounded local `pdftotext` extraction; schema v9 unchanged with v2
+> metadata list; neither #93 nor #94 is deployed/live-verified on the target host yet, and PDF
+> requires verified `poppler-utils`). Voice remains the next atomic Issue/PR. Optional Phase 5
+> Cloudflare heartbeat remains optional/not implemented. The earlier 2026-12-31 live smoke did not
 > press Send anyway, reconciliation, or outbox HTTP 429 retries individually (covered by automated
 > tests). No full production-readiness claim. Phase 3.4 (work context
 > and models) is complete, Phase 4.1 (throttled ephemeral streaming drafts with short tool lines)
@@ -247,7 +249,8 @@ operations): `/start`, `/help`,
 `/projects`, `/project <name>`, `/new`,
 `/sessions`, `/resume <session-id>`, `/models`, `/model <provider/model[#variant]>`,
 `/variant <name>`, `/status`, `/cancel`
-(`/stop` alias), any text prompt or one image attachment, busy-session Queue / Interrupt and send
+(`/stop` alias), any text prompt, one image attachment, a bounded image album, or one PDF
+document, busy-session Queue / Interrupt and send
 inline buttons, permission confirmations (Once / Always / Deny with Always-rule preview), form
 questions (option buttons, free-text answers, multi-field forms, Cancel), trusted
 project/session/model/variant context, and stale message confirmation. Commands accept only
@@ -293,12 +296,13 @@ interactive live Telegram verification of these paths also completed on 2026-12-
 | `/status` | Show backend health, current project name, current session, session model (`provider/model[#variant]`, `none`, or `unavailable`), active run, and pending confirmation/form counts. |
 | `/cancel` (`/stop`) | Interrupt the active run and clear queued prompts for the session. |
 | Any text | Send a prompt to the agent (busy sessions offer Queue or Interrupt and send) or answer a free-text form question while one awaits text. Stale messages (older than `timeouts.stale_message_secs`) require Send anyway / Discard first. |
-| Any image or album | Send one photo or JPEG/PNG/WebP image document (up to 10 MiB) with an optional caption (default `Please analyze the attached image.` if omitted), or a Telegram media-group album of up to 10 such images (10 MiB each, 30 MiB total; captions combined in order or default `Please analyze the attached images.`). Media messages bypass form text routing; busy sessions offer Queue or Interrupt and send with attachment metadata preserved; stale media require Send anyway / Discard first. Unsupported media, albums over 10 items, and oversized/invalid images get a polite static refusal. |
+| Any image, album, or PDF | Send one photo or JPEG/PNG/WebP image document (up to 10 MiB) with an optional caption (default `Please analyze the attached image.` if omitted), a Telegram media-group album of up to 10 such images (10 MiB each, 30 MiB total; captions combined in order or default `Please analyze the attached images.`), or one non-album `application/pdf` document (up to 10 MiB; caption or default `Please analyze the attached PDF document.` plus transient locally extracted text in a fixed delimiter section; no raw PDF `files`). Media messages bypass form text routing; busy sessions offer Queue or Interrupt and send with attachment metadata preserved; stale media require Send anyway / Discard first. Unsupported media (including PDF in albums and voice), albums over 10 items, oversized/invalid media, and PDFs with failed download/magic/extraction get a polite static refusal with no automatic retry. |
 | Inline buttons | Queue / Interrupt and send for busy sessions; permission Once / Always / Deny with Always-rule preview; form option buttons and Cancel; Send anyway / Discard for stale messages; Telegram's native draft Stop button for active streaming drafts (same interrupt/queue-clear semantics, only from the allowlisted private chat). |
 
-## Image attachments
+## Image attachments, albums, and PDF documents
 
-Incoming image attachments and albums are supported for allowlisted owners in private chats only.
+Incoming image attachments, albums, and single PDF documents are supported for allowlisted owners
+in private chats only.
 A message may carry one photo or one image document with MIME `image/jpeg`, `image/png`, or
 `image/webp` and an optional caption. Telegram media-group albums (`media_group_id`, 1–10 such
 image items, up to 10 MiB each and 30 MiB decoded total) are collected in memory across adjacent
@@ -336,7 +340,37 @@ plus per-item MIME/size metadata, with the full content as a document before but
 and re-download only at confirmed dispatch; busy Queue / Interrupt pending actions and queued
 prompts preserve metadata and download at dispatch time, with safe failure notices and no
 automatic prompt replay. Issue #93 albums are implemented and mock-tested in repository code with
-schema v9 unchanged; they have not yet been deployed to the target host.
+schema v9 unchanged; Issue #94 PDF support is likewise repository-tested only; neither has been
+deployed to the target host yet.
+
+Single PDF documents (Issue #94, implemented in repository code/tests; not yet deployed or
+live-verified) follow the same admission/metadata-only persistence rules. Only non-album
+`message.document` messages with exact trimmed/case-normalized MIME `application/pdf` are
+accepted; PDF inside a media group is refused atomically with the album. Metadata is bounded
+(`file_id`, optional sanitized filename, optional `file_size` up to 1 GiB with >10 MiB retained
+for pre-download refusal). At fresh/confirmed/queued dispatch the daemon downloads with the same
+validated relative path/disabled redirects/30 s timeout/zero-byte rejection/10 MiB streaming cap,
+requires the `%PDF-` magic prefix, writes bytes to a unique service-private `0600` temp file
+removed on every path, and extracts locally with fixed `pdftotext` argv
+(`-q -enc UTF-8 -f 1 -l 101 <temp> -` bounded page probe, no shell, cleared env plus minimal
+`PATH`, null stdin/stderr, 10 s timeout kill+reap), splitting form-feed page separators to keep
+only the first 100 pages and mark an extra 101st page as truncated, a 1 MiB stdout cap, and a
+100,000-character UTF-8-boundary cap with a fixed truncation marker appended once. Controls except newline/tab are stripped; empty/whitespace,
+timeout, non-zero, unreadable/encrypted, I/O, or missing-binary results give a static refusal with
+no OpenCode call/run/retry. The prompt text is the caption (or `Please analyze the attached PDF
+document.`) plus fixed `----- BEGIN EXTRACTED PDF TEXT -----` / `----- END EXTRACTED PDF TEXT -----`
+delimiters around the transient extracted text; no `files` are sent and extracted text is never
+stored in SQLite/logs/`Debug`. Stale PDF confirmations show the full caption (or `(PDF document)`)
+and `PDF: application/pdf (<size> bytes)` metadata without file_id/filename, with long content as a
+document before buttons; Discard/expiry never download, Send anyway extracts once. Busy
+Queue/Interrupt and queued prompts keep only safe metadata and caption and extract once at
+dispatch, with static failure notices and no retry. Schema v9 `attachment_json` v2 lists carry
+kind `pdf` metadata alongside images (legacy single-image decoding preserved). `poppler-utils`
+(`pdftotext`) must be installed and verified under service hardening on the deployment host (`sudo
+-u ghostlink pdftotext -v`); GhostLink never installs packages automatically and a missing binary
+yields the static extraction refusal. Static PDF refusals cover too large (10 MiB), download
+failure, invalid/mismatched magic, and extraction failure/empty text without filenames or raw
+errors.
 
 On 2026-12-31 the daemon was deployed to the target host from main `4b5f4a1` (schema v9,
 v8→v9 migration preserving rows) and the real-provider photo live test passed end-to-end through
@@ -345,9 +379,11 @@ TUI bridge (outside this repository) was also updated and live-verified for imag
 directions: Telegram photos/image documents up to 10 MiB forward to the TUI/OpenCode, and up to
 4 TUI images per message forward to Telegram via `sendPhoto` with escaped caption and italic
 signature; no echo or content logging. At that deployment the bot supported one image per
-Telegram message (10 MiB maximum, JPEG/PNG/WebP only); no voice/PDF/other document support, and
-GhostLink bot reports remain text/emoji only (no outbound bot image attachments). See the
-[image attachments live report](docs/isolation/2026-12-31-image-attachments-live.md).
+Telegram message (10 MiB maximum, JPEG/PNG/WebP only); Issues #93 albums and #94 PDF support are
+implemented in repository code/tests with schema v9 unchanged but are not yet deployed/live-
+verified on the target host; voice/other document support, PDF-in-albums, raw PDF pass-through,
+and outbound bot media remain unsupported, and GhostLink bot reports remain text/emoji only. See
+the [image attachments live report](docs/isolation/2026-12-31-image-attachments-live.md).
 
 ## Read-only health check
 

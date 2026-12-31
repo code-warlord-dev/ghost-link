@@ -31,8 +31,9 @@ single-instance lock, opens and migrates the SQLite store (schema v9), loads the
 and OpenCode password, calls `deleteWebhook` and `setMyCommands`, records lifecycle markers, starts
 the durable outbox worker and best-effort sleep inhibitor monitor, and runs Telegram long polling
 alongside an OpenCode SSE subscription with reconnect and reconciliation. Commands, text, image,
-and multi-image album prompts (photos and JPEG/PNG/WebP image documents, optional captions),
-streaming drafts, native
+multi-image album, and single PDF document prompts (photos and JPEG/PNG/WebP image documents;
+single `application/pdf` with bounded local `pdftotext` extraction; optional captions), streaming
+drafts, native
 draft Stop, permissions/forms, trusted projects/sessions/models/variants, durable outbox delivery,
 stale-update confirmation, gap reporting, and open-confirmation reconciliation are implemented and
 mock-tested (see [Roadmap](roadmap.md)). The OpenCode backend is not required to be
@@ -132,7 +133,7 @@ instead of being silently ignored.
 - The offline gap report threshold is fixed at 24 hours (86,400 seconds) and is reported once on
   the first successful poll after a longer gap.
 
-### Incoming image attachment and album limits
+### Incoming media attachment limits (images, albums, PDF)
 
 These limits are fixed safety constants, not TOML settings (changing them requires a code change
 and review):
@@ -143,10 +144,10 @@ and review):
   adjacent polls in memory by `(chat_id, media_group_id)` with a **750 ms idle debounce** from the
   latest item and a **3 s absolute maximum** from the first item; albums flush at 10 items or
   before a same-chat non-album message, ordered by `message_id` ascending (`update_id` fallback).
-  While albums are pending `getUpdates` uses a 1 s timeout. Any unsupported/non-image/malformed
-  item, or an album over 10 items, gets an atomic static refusal; other media (non-image
-  documents, stickers, video, voice, audio, animation, etc.) and malformed metadata receive a
-  polite static refusal.
+  While albums are pending `getUpdates` uses a 1 s timeout. Any unsupported/non-image/non-PDF
+  item, PDF in a media group, malformed item, or album over 10 items gets an atomic static
+  refusal; other media (non-image/non-PDF documents, stickers, video, voice, audio, animation,
+  etc.) and malformed metadata receive a polite static refusal. Albums remain image-only.
 - Per-image maximum is 10 MiB (`MAX_IMAGE_ATTACHMENT_BYTES`); album maximum is 10 images
   (`MAX_ALBUM_IMAGES`) and 30 MiB decoded total (`MAX_ALBUM_BYTES`). Telegram-reported `file_size`
   metadata above the per-item/total limits is refused without downloading, and
@@ -163,15 +164,46 @@ and review):
   `files` array (maximum `MAX_PROMPT_FILES = 10`) of base64 data URLs (`data:<mime>;base64,...`):
   single image name `image.<ext>`, album names `image-1.<ext>`, `image-2.<ext>`, ... in order; no
   temporary files are written.
+- PDF documents (Issue #94): only single non-album `message.document` updates with exact trimmed/
+  case-normalized MIME `application/pdf` are accepted. `MAX_PDF_ATTACHMENT_BYTES = 10 MiB` decoded,
+  `MAX_PDF_PAGES = 100`, `MAX_PDF_TEXT_CHARS = 100_000`, and `PDF_EXTRACT_TIMEOUT_SECS = 10` are
+  fixed constants. Metadata `file_size` up to 1 GiB is accepted for pre-download refusal (>10 MiB
+  is refused without downloading). At dispatch the daemon reuses the bounded `getFile`/file
+  endpoint download (validated relative path, disabled redirects, 30 s timeout, zero-byte
+  rejection, 10 MiB cap), requires the `%PDF-` magic prefix, then writes validated bytes to a
+  unique service-private temporary file (mode `0600`, removed on every path) and runs fixed
+  `pdftotext -q -enc UTF-8 -f 1 -l 101 <temp> -` with no shell, cleared environment plus minimal
+  `PATH`, null stdin/stderr, and a 10 s kill+reap timeout. The `-l 101` limit is a bounded page
+  probe for the first 100 pages plus one extra: poppler emits one form-feed (`\x0c`) separator
+  per page including the last, so stdout is split on form feeds, the single trailing empty
+  segment after the final separator is dropped, only the first 100 pages are kept/joined, and a
+  detected 101st page (even empty) marks truncation. Output is stripped of control characters
+  (except newline/tab), trimmed, capped at 100,000 Unicode scalar values (raw stdout read cap
+  1 MiB) with a fixed truncation marker appended once when a page/character/output cap is
+  reached. Empty/whitespace output,
+  timeout, non-zero exit, encrypted/unreadable/corrupt input, or missing `pdftotext` produce the
+  static refusal `Could not extract readable text from the PDF document. It was not sent to
+  OpenCode.` with no OpenCode call/run/retry. Caption (or fallback `Please analyze the attached
+  PDF document.`) plus the fixed delimiter section (`----- BEGIN EXTRACTED PDF TEXT -----` /
+  `----- END EXTRACTED PDF TEXT -----`) is sent as one text-only prompt with no `files` entry.
+  PDF text is transient and never stored in SQLite/logs/`Debug`. Oversized metadata/downloads,
+  download failures, and invalid/mismatched magic get static refusals (`The PDF document is too
+  large. The maximum size is 10 MiB.`, `Could not download the PDF document from Telegram. It was
+  not sent to OpenCode.`, `The PDF document could not be verified as a valid PDF file. It was not
+  sent to OpenCode.`). `poppler-utils` (`pdftotext`) is a runtime deployment dependency verified
+  under service hardening (`pdftotext -v`); it is not installed automatically and a missing binary
+  yields the static extraction refusal.
 - Only safe attachment metadata lists are persisted in SQLite schema v9 (`attachment_json` v2 list
-  with `version:2` and `attachments` array, backward-compatible with legacy single-image object
-  decoding; no SQL migration): `kind`, `file_id`, MIME, optional size, optional sanitized
-  filename. Bytes/base64, logs, and `Debug` never contain file IDs, filenames, captions, payloads,
-  or tokens beyond existing prompt text fields.
-- Current scope limits: JPEG/PNG/WebP images only; albums up to 10 images / 30 MiB total; no
-  voice, PDF, or other document types; GhostLink bot reports remain text/emoji only (no outbound
-  bot image attachments). The owner's local TUI bridge outside this repository also forwards up to
-  4 images per message to Telegram, but the daemon bot path handles single images and albums.
+  with `version:2` and `attachments` array, kinds `image` and `pdf`, backward-compatible with
+  legacy single-image object decoding; no SQL migration): `kind`, `file_id`, MIME, optional size,
+  optional sanitized filename. Bytes/base64/extracted text, logs, and `Debug` never contain file
+  IDs, filenames, captions, payloads, or tokens beyond existing prompt text fields.
+- Current scope limits: JPEG/PNG/WebP images and image-only albums up to 10 images / 30 MiB total,
+  plus single PDF documents up to 10 MiB / first 100 pages / 100,000 extracted chars; no voice,
+  PDF-in-albums, raw PDF pass-through, OCR, or other document types; GhostLink bot reports remain
+  text/emoji only (no outbound bot media attachments). The owner's local TUI bridge outside this
+  repository also forwards up to 4 images per message to Telegram, but the daemon bot path handles
+  single images, albums, and PDFs (local bridge PDF parity remains a later operational follow-up).
 
 ## Laptop/systemd operations
 
@@ -199,9 +231,11 @@ and standard systemd-provided environment variables read only by the daemon runt
   verification. Verify manually on the target host before relying on it.
 - `runtime_state` (schema v8) adds only numeric `clean_shutdown` and `last_started_at` keys;
   schema v9 adds only nullable `attachment_json` metadata columns on `inbox`, `pending_actions`,
-  and `queued_prompts` (stepwise v8→v9 migration preserves all rows; no bytes/base64). Issue #93
-  albums reuse the same schema v9 columns with a v2 metadata list and legacy object decoding; no
-  SQL migration or configuration change is required.
+  and `queued_prompts` (stepwise v8→v9 migration preserves all rows; no bytes/base64). Issues #93
+  albums and #94 PDF documents reuse the same schema v9 columns with a v2 metadata list and legacy
+  object decoding; no SQL migration or configuration change is required. PDF support requires
+  `poppler-utils` (`pdftotext`) on the runtime host verified under service hardening; deploy and
+  live-verify before relying on it (not yet deployed for #93/#94).
 
 `opencode.service` remains `Type=simple` with `Restart=on-failure`/`RestartSec=5` and no
 `WatchdogSec` because OpenCode 2.7.0 does not implement `sd_notify`. The repository template
@@ -260,10 +294,12 @@ prompt (downloaded/validated, answered through the durable outbox) and a real `s
 Once flow; SQLite keeps metadata only and logs contain no base64/data URLs. Final state:
 `opencode.service` enabled and active, `ghost-linkd.service` disabled and inactive (hybrid
 manual), local bridge active, schema v9. `ghost-linkd` remains manual by hybrid design. Limits:
-one image per Telegram message up to 10 MiB, JPEG/PNG/WebP only, no album grouping, no
-voice/PDF/other documents, and bot reports remain text/emoji only. Optional Phase 5 Cloudflare
-heartbeat remains optional and not implemented; no mandatory image work is pending. No full
-production-readiness claim. A newly configured project path can return 0 models from `/api/model`
+deployed host supports one image per Telegram message up to 10 MiB, JPEG/PNG/WebP only.
+Issues #93 multi-image albums and #94 single PDF documents (with `poppler-utils` local extraction)
+are implemented in repository code/tests on the same schema v9 and have not been deployed or
+live-verified on the target host yet; voice/other documents, raw PDF pass-through, and outbound
+bot media remain unsupported, and bot reports remain text/emoji only. Optional Phase 5 Cloudflare
+heartbeat remains optional and not implemented. No full production-readiness claim. A newly configured project path can return 0 models from `/api/model`
 until the first session/provider warm-up; see the
 [production configuration report](isolation/2026-12-31-production-configuration.md), the
 [final production validation report](isolation/2026-12-31-production-validation.md), the

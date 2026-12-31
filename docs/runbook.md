@@ -32,10 +32,14 @@ stop `inactive`/`Result=success`/`ExecMainStatus=143` without `reset-failed`, st
 `ghost-linkd` stays manual by hybrid design. Images support one photo or JPEG/PNG/WebP document
 up to 10 MiB per Telegram message, and Issue #93 adds bounded multi-image album support in
 repository code (up to 10 images / 30 MiB total; schema v9 unchanged with v2 metadata list;
-not yet deployed to the target host); voice, PDF, and other documents are not supported, and bot
-reports remain text/emoji only. The local bridge also forwards up to 4 images per message to
-Telegram. No mandatory image-album work remains in the repository after Issue #93; PDF/voice are
-next, and optional Phase 5 Cloudflare heartbeat remains optional and not implemented. This document is operational guidance, not a production-readiness claim. See
+not yet deployed to the target host). Issue #94 adds single PDF document support in repository
+code/tests (up to 10 MiB, `%PDF-` magic, local bounded `pdftotext` first 100 pages/100,000 chars/
+10 s timeout, schema v9 unchanged; not yet deployed or live-verified on the target host) and
+requires `poppler-utils` to be verified on the deployment host before use. Voice, PDF-in-albums,
+raw PDF pass-through, and other documents are not supported, and bot reports remain text/emoji
+only. The local bridge also forwards up to 4 images per message to Telegram (PDF parity is a later
+operational follow-up). Voice is the next atomic media PR; optional Phase 5 Cloudflare heartbeat
+remains optional and not implemented. This document is operational guidance, not a production-readiness claim. See
 [Isolation and sandbox](isolation.md), the
 [production configuration report](isolation/2026-12-31-production-configuration.md), the
 [final production validation report](isolation/2026-12-31-production-validation.md), the
@@ -82,7 +86,7 @@ increment `NRestarts`. See
 journalctl -u ghost-linkd.service -u opencode.service --since "1 hour ago" --no-pager
 
 journalctl -u ghost-linkd.service --since "1 hour ago" --no-pager \
-  | grep -E 'daemon ready|polling iteration failed|waiting to reconnect OpenCode event stream|restart notice|outbox|sleep inhibitor|stale message|image attachment|image getFile|image download|offline gap|clean shutdown'
+  | grep -E 'daemon ready|polling iteration failed|waiting to reconnect OpenCode event stream|restart notice|outbox|sleep inhibitor|stale message|image attachment|image getFile|image download|pdf attachment|pdf getFile|pdf download|pdf text extraction|pdf prompt|offline gap|clean shutdown'
 ```
 
 If journal access is denied, run locally as root/admin. Logs follow the redacted logging policy, but
@@ -376,19 +380,84 @@ documents JPEG/PNG/WebP up to 10 MiB with caption/fallback, magic/limit checks, 
 `files` data URL to the local OpenCode TUI with no echo back; TUI→Telegram sends up to 4 images
 per message (10 MiB each) via `sendPhoto` with an HTML-escaped caption plus an italic signature
 line and no echo. Both paths log no content or secrets (31 loopback bridge tests: 16 forward, 15
-reverse). Current limits: the bot daemon supports single images and bounded albums (1–10 images,
-10 MiB each / 30 MiB total); only JPEG/PNG/WebP are accepted; no voice, PDF, or other document
-types; GhostLink bot reports remain text/emoji only (no outbound bot image attachments). Issue #93
-albums are mock-tested in repository code and have not yet been deployed/live-verified on the
-target host.
+reverse). Current repository limits: the bot daemon supports single images, bounded albums (1–10
+images, 10 MiB each / 30 MiB total), and single PDF documents (10 MiB; bounded local `pdftotext`
+with `poppler-utils` required and verified separately below); JPEG/PNG/WebP and PDF only, no voice
+or other document types; GhostLink bot reports remain text/emoji only (no outbound bot media
+attachments). Issue #93 albums and Issue #94 PDF documents are mock-tested in repository code and
+have not yet been deployed/live-verified on the target host; the owner's local TUI bridge also
+still has no PDF parity.
 
-Expected non-failure refusals: `Only text and images (JPEG, PNG, WebP) are supported.` for
-non-image documents, stickers, video, voice, audio, animations, malformed metadata, or an album
-containing such an item; `Image is too large. The maximum size is 10 MiB.` for a single oversized
-image; `The album is too large. Each image must be at most 10 MiB and the total at most 30 MiB.`
-for album size limits; `An album can contain at most 10 images.` for over-limit albums; safe static
-notices for `getFile`/download failures or unknown/mismatched image bytes. These paths never call
-OpenCode and are never retried automatically; the owner can resend valid images/text manually.
+Expected non-failure refusals: `Only text, images (JPEG, PNG, WebP), and PDF documents are
+supported.` for unsupported/non-image/non-PDF documents, stickers, video, voice, audio,
+animations, PDF in an album, malformed metadata, or an album containing such an item; `Image is
+too large. The maximum size is 10 MiB.` for a single oversized image; `The PDF document is too
+large. The maximum size is 10 MiB.` for an oversized PDF metadata report/download; `The album is
+too large. Each image must be at most 10 MiB and the total at most 30 MiB.` for album size limits;
+`An album can contain at most 10 images.` for over-limit albums; the static PDF download/magic/
+extraction refusals above; safe static notices for `getFile`/download failures or unknown/
+mismatched image bytes. These paths never call OpenCode and are never retried automatically; the
+owner can resend valid media/text manually.
+
+### Incoming PDF documents, limits, refusals, and `poppler-utils` verification
+
+Issue #94 adds single non-album `application/pdf` documents for allowlisted private chats (in
+repository code/tests; not yet deployed/live-verified on the target host). A PDF message up to
+10 MiB with an optional caption becomes one no-retry text-only OpenCode prompt; raw PDF bytes are
+never sent as prompt `files`. PDF inside a media group (album) is refused atomically together
+with the album and never downloaded. The adapter validates exact trimmed/case-normalized MIME,
+bounded metadata, optional sanitized filename, and accepts Telegram-reported sizes up to 1 GiB
+metadata only to refuse >10 MiB before download. At fresh/confirmed stale/queued dispatch the
+daemon reuses the validated `getFile`/Bot API file endpoint download (disabled redirects, 30 s
+timeout, zero-byte rejection, hard 10 MiB streaming cap), requires the `%PDF-` magic prefix, and
+writes validated bytes to a unique service-private temporary file (mode `0600`, removed on every
+success/error/timeout/drop path). It then runs fixed `pdftotext` with fixed argv
+`-q -enc UTF-8 -f 1 -l 101 <temp_path> -`, no shell, cleared environment plus minimal
+`PATH=/usr/bin:/bin`, null stdin/stderr, and a 10 s timeout with kill+reap. The `-l 101` bound is
+a bounded page probe for the first 100 pages plus one extra: poppler emits one form-feed
+(`\x0c`) separator per page including the last, so stdout is split on form feeds, the single
+trailing empty segment after the final separator is dropped, only the first 100 pages are joined
+and kept, and an extra 101st page (including an empty page) marks truncation. Stdout is capped at
+a 1 MiB raw read and 100,000 Unicode characters (UTF-8 boundary) with a fixed truncation marker
+appended once; NUL/control characters except newline/tab are dropped, text is trimmed, and
+empty/whitespace output fails. Extracted text is transient: the prompt text is the caption (or `Please analyze the
+attached PDF document.`) followed by fixed `----- BEGIN EXTRACTED PDF TEXT -----` /
+`----- END EXTRACTED PDF TEXT -----` delimiters. Extracted text, PDF bytes/base64, `file_id`,
+filename, and caption never appear in logs/`Debug`; SQLite schema remains v9 storing only safe
+metadata (v2 `attachment_json` list, kind `pdf`) plus existing caption text columns. Stale PDFs
+show the full caption (or `(PDF document)`) and `PDF: application/pdf (<size> bytes)` metadata
+without file_id/filename, with document-before-buttons for long content; Discard/expiry never
+download, Send anyway downloads/extracts once. Busy Queue/Interrupt and queued prompts keep only
+metadata+caption and extract once at dispatch; failures get static refusals/notices with no
+automatic retry. Unsupported media refusal text is `Only text, images (JPEG, PNG, WebP), and PDF
+documents are supported.` (voice remains unsupported).
+
+Static PDF refusals (no OpenCode call/run/retry): `The PDF document is too large. The maximum
+size is 10 MiB.`, `Could not download the PDF document from Telegram. It was not sent to
+OpenCode.`, `The PDF document could not be verified as a valid PDF file. It was not sent to
+OpenCode.`, and `Could not extract readable text from the PDF document. It was not sent to
+OpenCode.` (empty/whitespace, timeout, encrypted/unreadable/corrupt, non-zero exit, I/O error, or
+missing binary). These paths never include filenames or raw errors.
+
+**Deployment prerequisite (`poppler-utils`)**: PDF support requires `pdftotext` from
+`poppler-utils` on the runtime host; GhostLink does not install packages automatically. Before
+enabling/deploying PDF support, verify on the target host under the hardened service identity:
+
+```bash
+command -v pdftotext
+pdftotext -v
+sudo -u ghostlink pdftotext -v
+# If the service user cannot execute/read the binary (for example due to hardening), verify the
+# installed package/path and unit sandboxing without weakening hardening; do not auto-install.
+```
+
+`pdftotext -v` prints version information to stderr (sanitized/static verification only; do not
+paste raw environment/paths into chat or issues). If `pdftotext` is missing or not executable
+under the service user, PDF messages receive the static extraction refusal with no OpenCode call
+and no retry; fix the dependency under normal change control and re-verify. No host/package or
+unit configuration was changed by Issue #94, and PDF has not been live-verified on the target
+host yet. The locked-down temp handling relies on the service's private temp directory and
+`0600` mode; temp files are removed on every path.
 
 ### Pending permissions and forms can block a run
 

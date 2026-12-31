@@ -15,7 +15,8 @@
 //! Content in the outbox is stored at rest only while pending/in-flight and is
 //! scrubbed when an item reaches a terminal state. Attachment columns store
 //! only safe metadata (kind, file_id, MIME, size, sanitized filename); raw
-//! image bytes, base64 payloads, and captions are never stored in them.
+//! image/PDF bytes, extracted text, base64 payloads, and captions are never
+//! stored in them.
 //! The store is synchronous and opens database files with
 //! restrictive `0600` permissions on Unix; the daemon creates the parent state
 //! directory with mode `0700`.
@@ -29,7 +30,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ghost_link_core::{
     AcceptedUpdate, ImageAttachment, ImageMime, MAX_ALBUM_BYTES, MAX_ALBUM_IMAGES,
-    MAX_IMAGE_REPORTED_FILE_SIZE, MediaAttachment, RunStatus,
+    MAX_IMAGE_REPORTED_FILE_SIZE, MediaAttachment, PDF_MIME, PdfAttachment, RunStatus,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -261,19 +262,36 @@ fn encode_attachments(attachments: &[MediaAttachment]) -> Result<Option<String>,
             "too many attachment metadata items",
         ));
     }
+    let pdf_count = attachments
+        .iter()
+        .filter(|attachment| matches!(attachment, MediaAttachment::Pdf(_)))
+        .count();
+    if pdf_count > 0 && attachments.len() != 1 {
+        return Err(StoreError::InvalidInput(
+            "PDF attachments are single-item only",
+        ));
+    }
     let mut stored = Vec::with_capacity(attachments.len());
     for attachment in attachments {
         if !attachment.is_valid() {
             return Err(StoreError::InvalidInput("invalid attachment metadata"));
         }
-        let attachment = attachment.as_image();
-        stored.push(StoredAttachment {
-            kind: "image".to_owned(),
-            file_id: attachment.file_id.clone(),
-            mime: attachment.mime.as_str().to_owned(),
-            file_size: attachment.file_size,
-            file_name: attachment.file_name.clone(),
-        });
+        match attachment {
+            MediaAttachment::Image(image) => stored.push(StoredAttachment {
+                kind: "image".to_owned(),
+                file_id: image.file_id.clone(),
+                mime: image.mime.as_str().to_owned(),
+                file_size: image.file_size,
+                file_name: image.file_name.clone(),
+            }),
+            MediaAttachment::Pdf(pdf) => stored.push(StoredAttachment {
+                kind: "pdf".to_owned(),
+                file_id: pdf.file_id.clone(),
+                mime: PDF_MIME.to_owned(),
+                file_size: pdf.file_size,
+                file_name: pdf.file_name.clone(),
+            }),
+        }
     }
     if attachments.len() > 1 {
         let mut total_reported: u64 = 0;
@@ -297,27 +315,43 @@ fn encode_attachments(attachments: &[MediaAttachment]) -> Result<Option<String>,
 }
 
 fn decode_stored_attachment(stored: StoredAttachment) -> Result<MediaAttachment, StoreError> {
-    if stored.kind != "image" {
-        return Err(StoreError::InvalidData("unsupported attachment kind"));
+    match stored.kind.as_str() {
+        "image" => {
+            let mime = ImageMime::parse(&stored.mime)
+                .ok_or(StoreError::InvalidData("invalid attachment MIME type"))?;
+            let attachment = ImageAttachment {
+                file_id: stored.file_id,
+                mime,
+                file_size: stored.file_size,
+                file_name: stored.file_name,
+            };
+            if !attachment.is_valid() {
+                return Err(StoreError::InvalidData("invalid attachment metadata"));
+            }
+            if attachment
+                .file_size
+                .is_some_and(|size| size > MAX_IMAGE_REPORTED_FILE_SIZE)
+            {
+                return Err(StoreError::InvalidData("invalid attachment metadata"));
+            }
+            Ok(MediaAttachment::Image(attachment))
+        }
+        "pdf" => {
+            if stored.mime != PDF_MIME {
+                return Err(StoreError::InvalidData("invalid attachment MIME type"));
+            }
+            let attachment = PdfAttachment {
+                file_id: stored.file_id,
+                file_size: stored.file_size,
+                file_name: stored.file_name,
+            };
+            if !attachment.is_valid() {
+                return Err(StoreError::InvalidData("invalid attachment metadata"));
+            }
+            Ok(MediaAttachment::Pdf(attachment))
+        }
+        _ => Err(StoreError::InvalidData("unsupported attachment kind")),
     }
-    let mime = ImageMime::parse(&stored.mime)
-        .ok_or(StoreError::InvalidData("invalid attachment MIME type"))?;
-    let attachment = ImageAttachment {
-        file_id: stored.file_id,
-        mime,
-        file_size: stored.file_size,
-        file_name: stored.file_name,
-    };
-    if !attachment.is_valid() {
-        return Err(StoreError::InvalidData("invalid attachment metadata"));
-    }
-    if attachment
-        .file_size
-        .is_some_and(|size| size > MAX_IMAGE_REPORTED_FILE_SIZE)
-    {
-        return Err(StoreError::InvalidData("invalid attachment metadata"));
-    }
-    Ok(MediaAttachment::Image(attachment))
 }
 
 fn decode_attachments(raw: Option<String>) -> Result<Vec<MediaAttachment>, StoreError> {
@@ -350,6 +384,12 @@ fn decode_attachments(raw: Option<String>) -> Result<Vec<MediaAttachment>, Store
             attachments.push(decode_stored_attachment(stored)?);
         }
         if attachments.len() > 1 {
+            if attachments
+                .iter()
+                .any(|attachment| matches!(attachment, MediaAttachment::Pdf(_)))
+            {
+                return Err(StoreError::InvalidData("invalid attachment metadata"));
+            }
             let mut total_reported: u64 = 0;
             for attachment in &attachments {
                 total_reported = total_reported
