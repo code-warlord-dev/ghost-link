@@ -14,9 +14,9 @@
 //! stepwise in-place migrations that preserve existing rows.
 //! Content in the outbox is stored at rest only while pending/in-flight and is
 //! scrubbed when an item reaches a terminal state. Attachment columns store
-//! only safe metadata (kind, file_id, MIME, size, sanitized filename); raw
-//! image/PDF bytes, extracted text, base64 payloads, and captions are never
-//! stored in them.
+//! only safe metadata (kind, file_id, MIME, size, duration for voice, sanitized
+//! filename); raw image/PDF/audio bytes, extracted text, transcripts, base64
+//! payloads, and captions are never stored in them.
 //! The store is synchronous and opens database files with
 //! restrictive `0600` permissions on Unix; the daemon creates the parent state
 //! directory with mode `0700`.
@@ -30,7 +30,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ghost_link_core::{
     AcceptedUpdate, ImageAttachment, ImageMime, MAX_ALBUM_BYTES, MAX_ALBUM_IMAGES,
-    MAX_IMAGE_REPORTED_FILE_SIZE, MediaAttachment, PDF_MIME, PdfAttachment, RunStatus,
+    MAX_IMAGE_REPORTED_FILE_SIZE, MediaAttachment, PDF_MIME, PdfAttachment, RunStatus, VOICE_MIME,
+    VoiceAttachment,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -234,7 +235,7 @@ ALTER TABLE queued_prompts ADD COLUMN attachment_json TEXT NULL;
 const ATTACHMENT_JSON_VERSION: u32 = 2;
 const MAX_ATTACHMENT_JSON_BYTES: usize = 64 * 1024;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredAttachment {
     kind: String,
@@ -244,6 +245,56 @@ struct StoredAttachment {
     file_size: Option<u64>,
     #[serde(default)]
     file_name: Option<String>,
+    #[serde(default)]
+    duration_secs: Option<u32>,
+}
+
+impl Serialize for StoredAttachment {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        if self.kind == "voice" {
+            let Some(duration_secs) = self.duration_secs else {
+                return Err(serde::ser::Error::custom(
+                    "voice attachment metadata requires duration_secs",
+                ));
+            };
+            #[derive(Serialize)]
+            struct Voice<'a> {
+                kind: &'a str,
+                file_id: &'a str,
+                mime: &'a str,
+                file_size: Option<u64>,
+                duration_secs: u32,
+            }
+            Voice {
+                kind: &self.kind,
+                file_id: &self.file_id,
+                mime: &self.mime,
+                file_size: self.file_size,
+                duration_secs,
+            }
+            .serialize(serializer)
+        } else {
+            #[derive(Serialize)]
+            struct ImageOrPdf<'a> {
+                kind: &'a str,
+                file_id: &'a str,
+                mime: &'a str,
+                file_size: Option<u64>,
+                file_name: &'a Option<String>,
+            }
+            ImageOrPdf {
+                kind: &self.kind,
+                file_id: &self.file_id,
+                mime: &self.mime,
+                file_size: self.file_size,
+                file_name: &self.file_name,
+            }
+            .serialize(serializer)
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -262,13 +313,18 @@ fn encode_attachments(attachments: &[MediaAttachment]) -> Result<Option<String>,
             "too many attachment metadata items",
         ));
     }
-    let pdf_count = attachments
+    let single_only_count = attachments
         .iter()
-        .filter(|attachment| matches!(attachment, MediaAttachment::Pdf(_)))
+        .filter(|attachment| {
+            matches!(
+                attachment,
+                MediaAttachment::Pdf(_) | MediaAttachment::Voice(_)
+            )
+        })
         .count();
-    if pdf_count > 0 && attachments.len() != 1 {
+    if single_only_count > 0 && attachments.len() != 1 {
         return Err(StoreError::InvalidInput(
-            "PDF attachments are single-item only",
+            "PDF and voice attachments are single-item only",
         ));
     }
     let mut stored = Vec::with_capacity(attachments.len());
@@ -283,6 +339,7 @@ fn encode_attachments(attachments: &[MediaAttachment]) -> Result<Option<String>,
                 mime: image.mime.as_str().to_owned(),
                 file_size: image.file_size,
                 file_name: image.file_name.clone(),
+                duration_secs: None,
             }),
             MediaAttachment::Pdf(pdf) => stored.push(StoredAttachment {
                 kind: "pdf".to_owned(),
@@ -290,6 +347,15 @@ fn encode_attachments(attachments: &[MediaAttachment]) -> Result<Option<String>,
                 mime: PDF_MIME.to_owned(),
                 file_size: pdf.file_size,
                 file_name: pdf.file_name.clone(),
+                duration_secs: None,
+            }),
+            MediaAttachment::Voice(voice) => stored.push(StoredAttachment {
+                kind: "voice".to_owned(),
+                file_id: voice.file_id.clone(),
+                mime: VOICE_MIME.to_owned(),
+                file_size: voice.file_size,
+                file_name: None,
+                duration_secs: Some(voice.duration_secs),
             }),
         }
     }
@@ -317,6 +383,9 @@ fn encode_attachments(attachments: &[MediaAttachment]) -> Result<Option<String>,
 fn decode_stored_attachment(stored: StoredAttachment) -> Result<MediaAttachment, StoreError> {
     match stored.kind.as_str() {
         "image" => {
+            if stored.duration_secs.is_some() {
+                return Err(StoreError::InvalidData("invalid attachment metadata"));
+            }
             let mime = ImageMime::parse(&stored.mime)
                 .ok_or(StoreError::InvalidData("invalid attachment MIME type"))?;
             let attachment = ImageAttachment {
@@ -337,8 +406,8 @@ fn decode_stored_attachment(stored: StoredAttachment) -> Result<MediaAttachment,
             Ok(MediaAttachment::Image(attachment))
         }
         "pdf" => {
-            if stored.mime != PDF_MIME {
-                return Err(StoreError::InvalidData("invalid attachment MIME type"));
+            if stored.mime != PDF_MIME || stored.duration_secs.is_some() {
+                return Err(StoreError::InvalidData("invalid attachment metadata"));
             }
             let attachment = PdfAttachment {
                 file_id: stored.file_id,
@@ -349,6 +418,23 @@ fn decode_stored_attachment(stored: StoredAttachment) -> Result<MediaAttachment,
                 return Err(StoreError::InvalidData("invalid attachment metadata"));
             }
             Ok(MediaAttachment::Pdf(attachment))
+        }
+        "voice" => {
+            if stored.mime != VOICE_MIME || stored.file_name.is_some() {
+                return Err(StoreError::InvalidData("invalid attachment metadata"));
+            }
+            let Some(duration_secs) = stored.duration_secs else {
+                return Err(StoreError::InvalidData("invalid attachment metadata"));
+            };
+            let attachment = VoiceAttachment {
+                file_id: stored.file_id,
+                file_size: stored.file_size,
+                duration_secs,
+            };
+            if !attachment.is_valid() {
+                return Err(StoreError::InvalidData("invalid attachment metadata"));
+            }
+            Ok(MediaAttachment::Voice(attachment))
         }
         _ => Err(StoreError::InvalidData("unsupported attachment kind")),
     }
@@ -384,10 +470,12 @@ fn decode_attachments(raw: Option<String>) -> Result<Vec<MediaAttachment>, Store
             attachments.push(decode_stored_attachment(stored)?);
         }
         if attachments.len() > 1 {
-            if attachments
-                .iter()
-                .any(|attachment| matches!(attachment, MediaAttachment::Pdf(_)))
-            {
+            if attachments.iter().any(|attachment| {
+                matches!(
+                    attachment,
+                    MediaAttachment::Pdf(_) | MediaAttachment::Voice(_)
+                )
+            }) {
                 return Err(StoreError::InvalidData("invalid attachment metadata"));
             }
             let mut total_reported: u64 = 0;

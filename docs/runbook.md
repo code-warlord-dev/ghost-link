@@ -35,11 +35,18 @@ repository code (up to 10 images / 30 MiB total; schema v9 unchanged with v2 met
 not yet deployed to the target host). Issue #94 adds single PDF document support in repository
 code/tests (up to 10 MiB, `%PDF-` magic, local bounded `pdftotext` first 100 pages/100,000 chars/
 10 s timeout, schema v9 unchanged; not yet deployed or live-verified on the target host) and
-requires `poppler-utils` to be verified on the deployment host before use. Voice, PDF-in-albums,
-raw PDF pass-through, and other documents are not supported, and bot reports remain text/emoji
-only. The local bridge also forwards up to 4 images per message to Telegram (PDF parity is a later
-operational follow-up). Voice is the next atomic media PR; optional Phase 5 Cloudflare heartbeat
-remains optional and not implemented. This document is operational guidance, not a production-readiness claim. See
+Issue #95 adds opt-in Telegram voice messages in repository code/tests (only single non-album
+`message.voice` Ogg/Opus messages up to 10 MiB and 1–300 seconds; transcription requires explicit
+`[voice] transcription_model`, location-scoped catalog validation of an enabled audio-capable
+chat/transcription model, and a single-attempt experimental OpenCode transcription call; the
+trimmed ≤20,000-character transcript is transient prompt text only, never stored/logged/`Debug`
+and never executes slash commands/forms; schema v9 unchanged). Voice is **disabled by default**,
+has not been deployed or live-verified on the target host, and production must stay disabled
+until the owner configures an audio-capable model and completes the live-verification gate below.
+`audio` music files, PDF/voice in albums, raw PDF pass-through, local STT, and other documents are
+not supported, and bot reports remain text/emoji only. The local bridge also forwards up to 4
+images per message to Telegram (PDF/voice parity is a later operational follow-up). Optional
+Phase 5 Cloudflare heartbeat remains optional and not implemented. This document is operational guidance, not a production-readiness claim. See
 [Isolation and sandbox](isolation.md), the
 [production configuration report](isolation/2026-12-31-production-configuration.md), the
 [final production validation report](isolation/2026-12-31-production-validation.md), the
@@ -86,7 +93,7 @@ increment `NRestarts`. See
 journalctl -u ghost-linkd.service -u opencode.service --since "1 hour ago" --no-pager
 
 journalctl -u ghost-linkd.service --since "1 hour ago" --no-pager \
-  | grep -E 'daemon ready|polling iteration failed|waiting to reconnect OpenCode event stream|restart notice|outbox|sleep inhibitor|stale message|image attachment|image getFile|image download|pdf attachment|pdf getFile|pdf download|pdf text extraction|pdf prompt|offline gap|clean shutdown'
+  | grep -E 'daemon ready|polling iteration failed|waiting to reconnect OpenCode event stream|restart notice|outbox|sleep inhibitor|stale message|image attachment|image getFile|image download|pdf attachment|pdf getFile|pdf download|pdf text extraction|pdf prompt|voice attachment|voice getFile|voice download|voice message transcribed|voice prompt|queued voice|offline gap|clean shutdown'
 ```
 
 If journal access is denied, run locally as root/admin. Logs follow the redacted logging policy, but
@@ -381,16 +388,22 @@ documents JPEG/PNG/WebP up to 10 MiB with caption/fallback, magic/limit checks, 
 per message (10 MiB each) via `sendPhoto` with an HTML-escaped caption plus an italic signature
 line and no echo. Both paths log no content or secrets (31 loopback bridge tests: 16 forward, 15
 reverse). Current repository limits: the bot daemon supports single images, bounded albums (1–10
-images, 10 MiB each / 30 MiB total), and single PDF documents (10 MiB; bounded local `pdftotext`
-with `poppler-utils` required and verified separately below); JPEG/PNG/WebP and PDF only, no voice
-or other document types; GhostLink bot reports remain text/emoji only (no outbound bot media
-attachments). Issue #93 albums and Issue #94 PDF documents are mock-tested in repository code and
-have not yet been deployed/live-verified on the target host; the owner's local TUI bridge also
-still has no PDF parity.
+images, 10 MiB each / 30 MiB total), single PDF documents (10 MiB; bounded local `pdftotext` with
+`poppler-utils` required and verified separately below), and opt-in single voice messages (10 MiB,
+1–300 s Ogg/Opus with explicit `[voice] transcription_model`; disabled by default and requiring
+the live-verification gate below); JPEG/PNG/WebP, PDF, and opt-in voice only, no `audio` music
+files or other document types; GhostLink bot reports remain text/emoji only (no outbound bot
+media attachments). Issues #93 albums, #94 PDF documents, and #95 voice messages are mock-tested
+in repository code and have not yet been deployed/live-verified on the target host; the owner's
+local TUI bridge also still has no PDF or voice parity.
 
-Expected non-failure refusals: `Only text, images (JPEG, PNG, WebP), and PDF documents are
-supported.` for unsupported/non-image/non-PDF documents, stickers, video, voice, audio,
-animations, PDF in an album, malformed metadata, or an album containing such an item; `Image is
+Expected non-failure refusals: `Only text, images (JPEG, PNG, WebP), PDF documents, and voice
+messages are supported.` for unsupported/non-image/non-PDF/non-voice documents, stickers, video,
+`audio` music files, animations, PDF or voice in an album, malformed metadata, or an album
+containing such an item; `Voice messages are not enabled.` for any voice message without
+`[voice] transcription_model` (checked before download/busy/pending); `Voice transcription is not
+available right now.` when the configured model is missing/disabled/non-audio/wrong-type or the
+location-scoped catalog fails; `Image is
 too large. The maximum size is 10 MiB.` for a single oversized image; `The PDF document is too
 large. The maximum size is 10 MiB.` for an oversized PDF metadata report/download; `The album is
 too large. Each image must be at most 10 MiB and the total at most 30 MiB.` for album size limits;
@@ -429,8 +442,9 @@ show the full caption (or `(PDF document)`) and `PDF: application/pdf (<size> by
 without file_id/filename, with document-before-buttons for long content; Discard/expiry never
 download, Send anyway downloads/extracts once. Busy Queue/Interrupt and queued prompts keep only
 metadata+caption and extract once at dispatch; failures get static refusals/notices with no
-automatic retry. Unsupported media refusal text is `Only text, images (JPEG, PNG, WebP), and PDF
-documents are supported.` (voice remains unsupported).
+automatic retry. Unsupported media refusal text is `Only text, images (JPEG, PNG, WebP), PDF
+documents, and voice messages are supported.` (`audio` music files and all other media remain
+unsupported; voice without opt-in gets the specific `Voice messages are not enabled.` refusal).
 
 Static PDF refusals (no OpenCode call/run/retry): `The PDF document is too large. The maximum
 size is 10 MiB.`, `Could not download the PDF document from Telegram. It was not sent to
@@ -458,6 +472,83 @@ and no retry; fix the dependency under normal change control and re-verify. No h
 unit configuration was changed by Issue #94, and PDF has not been live-verified on the target
 host yet. The locked-down temp handling relies on the service's private temp directory and
 `0600` mode; temp files are removed on every path.
+
+### Incoming voice messages, opt-in enablement, refusals, and live-verification gate
+
+Issue #95 adds opt-in Telegram voice messages for allowlisted private chats (in repository
+code/tests; not yet deployed/live-verified on the target host). Voice is **disabled by default**:
+when `[voice] transcription_model` is absent or empty, every fresh, stale, busy, or queued voice
+message receives the static refusal `Voice messages are not enabled.` with no `getFile`, download,
+catalog query, transcription, prompt, run, or retry (checked before metadata/busy work too). Only
+single non-album `message.voice` messages are accepted; `audio` music files, stickers, video,
+combined media keys, and voice inside albums remain unsupported. Metadata requires a bounded
+`file_id`, duration 1–300 s, optional `mime_type` absent or `audio/ogg`, and optional positive
+size up to 1 GiB metadata (>10 MiB retained to refuse before download); no filename is stored.
+Download runs only at fresh/confirmed-stale/queued dispatch with the existing validated relative
+path, disabled redirects, 30 s timeout, zero-byte rejection, hard 10 MiB streaming cap, and
+token/`file_id` scrubbing; bytes must match Ogg/Opus magic (`OggS` at start and `OpusHead` within
+the first 64 bytes). Mismatches, oversized files, and download failures get static refusals with no
+transcription/prompt/run/retry.
+
+**Enablement steps (after review/merge and explicit owner approval; not performed by Issue #95):**
+
+1. Confirm the intended project-scoped catalog contains an enabled audio-capable model. The
+   production catalog already lists some audio-capable chat models; `opencode-go/mimo-v2.6-flash`
+   is **only an example to verify**, not a default or enabled setting. Query the catalog locally
+   with the configured OpenCode credentials without printing secrets (the location is the exact
+   trusted project path):
+
+   ```bash
+   # Example read-only check; run locally, never paste credentials or raw catalog dumps.
+   read -r -s OPENCODE_PASSWORD < <(sudo cat /etc/ghostlink/credentials/opencode_password)
+   curl -sS --user "opencode:${OPENCODE_PASSWORD}" \
+     'http://127.0.0.1:4096/api/model?location%5Bdirectory%5D=%2Fpath%2Fto%2Ftrusted-project&types=chat' \
+     | jq '.data[] | select(.type == "chat" or .type == "transcription")
+            | select((.capabilities.input // []) | index("audio"))
+            | {providerID, modelID, enabled, type}'
+   unset OPENCODE_PASSWORD
+   ```
+
+   If a fresh project path returns 0 models, warm OpenCode with a normal session/provider call
+   first (cold-start behavior is documented above).
+2. Choose an exact enabled `provider/model` from that output and edit the root-only production
+   configuration `/etc/ghostlink/ghost-link.toml` under normal change control with a root-only
+   backup: add `[voice]` and `transcription_model = "<provider>/<model>"` (strict plain
+   `provider/model`, no `#variant`, whitespace, URL, or path syntax). Keep the config file
+   root-only/service-readable per existing ACLs.
+3. Run `ghost-linkd --config /etc/ghostlink/ghost-link.toml --check-config` as the `ghostlink`
+   service user and verify exit 0 plus safe summary showing `voice_enabled=true` without the model
+   value; `--check-config` is side-effect free.
+4. **Live-verification gate (mandatory before enabling production voice):** with a synthetic
+   Ogg/Opus voice sample (no personal audio) verify through a test/staging or controlled bot
+   session that (a) the location-scoped catalog validation accepts the configured audio-capable
+   model, (b) the experimental `POST /api/experimental/generate/transcription` endpoint returns a
+   trimmed non-empty transcript and real model behavior works, (c) the transcript reaches OpenCode
+   as a single text-only prompt with no `files` and no slash-command/form execution, and (d) logs
+   and SQLite (`attachment_json` metadata only) contain no transcript, audio, base64, `file_id`
+   in logs/`Debug`, or token, with zero base64/data-URL patterns. If any step fails, revert
+   `[voice]` to disabled/remove it and keep the static refusal behavior; do not add a local
+   STT/Whisper bridge.
+5. Only after the live gate passes may production voice be enabled. Never enable it by default in
+   the example config or docs; production target host remains on the old deployed release until
+   the planned deploy.
+
+Safety/refusals: transcription uses only the experimental endpoint single-attempt (60 s timeout,
+no retry) with locally validated model/Ogg bytes, transient base64 in memory/loopback request,
+error scrubbing (password/base URL/model/base64/data URI/filename/URI tokens), and redacted
+`Debug`; no request body or transcript is logged. A valid transcript becomes transient prompt text
+as-is, is never stored in SQLite/logs/`Debug`, and never executes commands/forms even if it begins
+with `/`. Static voice refusals (no OpenCode prompt/run/retry): `Voice messages are not enabled.`,
+`Voice transcription is not available right now.`, `The voice message is too large. The maximum
+size is 10 MiB.`, `Could not download the voice message from Telegram. It was not sent to
+OpenCode.`, `The voice message could not be verified as a valid Ogg/Opus audio file. It was not
+sent to OpenCode.`, and `Could not transcribe the voice message. It was not sent to OpenCode.`
+Stale voice confirmations show `(voice message)` (or caption) plus `audio/ogg`, duration, and size
+metadata without `file_id`/filename, document-before-buttons for long content, Send anyway
+transcribes once, Discard/expiry never download/transcribe. Busy Queue/Interrupt and queued voice
+store only metadata (no transcript) and transcribe once at dispatch; failures mark the run failed
+with a static notice and never requeue/retry. No local STT engine, no host/deploy/config changes
+by Issue #95, and production voice remains disabled until the owner performs the gate above.
 
 ### Pending permissions and forms can block a run
 
@@ -743,9 +834,11 @@ image attachments are complete, no mandatory implementation work is pending):
 - keep `ghost-linkd.service` disabled/manual under the hybrid decision unless a new ownership
   decision is made, and maintain periodic hybrid health/post-change verification;
 - Issue #33 (image attachments) is complete and live-verified on `4b5f4a1`/schema v9 in the local
-  TUI bridge (both directions) and GhostLink bot; any future feature (for example voice or
-  multi-image albums) needs a new Issue/ADR and security review without scope creep; optional
-  Phase 5 Cloudflare heartbeat remains optional and not implemented.
+  TUI bridge (both directions) and GhostLink bot; Issues #93 albums, #94 PDF, and #95 opt-in voice
+  are implemented/tested in repository code pending merge, local bridge parity, deploy, and live
+  verification (including `poppler-utils` and explicit voice opt-in/live gate); any future feature
+  needs a new Issue/ADR and security review without scope creep; optional Phase 5 Cloudflare
+  heartbeat remains optional and not implemented.
 
 No full production-readiness claim is made; the remaining follow-ups above stay open. See [Isolation](isolation.md), [Secrets](secrets.md), the
 [production configuration report](isolation/2026-12-31-production-configuration.md), the
@@ -762,10 +855,10 @@ No full production-readiness claim is made; the remaining follow-ups above stay 
 - **No `--auto`, no bypass:** never add `--auto` to OpenCode, disable or edit the permission
   baseline, approve requests outside the Telegram one-time TTL flow, answer forms directly, or
   weaken OS users, filesystem permissions/ACLs, or systemd hardening.
-- **No automatic replay:** prompts, image downloads/validation failures, and failed runs are never
-  replayed automatically. Stale messages and stale images require one-time Send anyway/Discard
-  confirmation; after expiry or failure the user must resend explicitly. Confirmations are
-  one-time and TTL-limited.
+- **No automatic replay:** prompts, image/PDF/voice downloads, validation/magic/extraction/
+  transcription failures, and failed runs are never replayed automatically. Stale messages and
+  stale media require one-time Send anyway/Discard confirmation; after expiry or failure the user
+  must resend explicitly. Confirmations are one-time and TTL-limited.
 - **Safe maintenance:** do not edit `/etc/ghostlink` or installed systemd units without a root-only
   backup and verification (`--check-config`, `systemd-analyze verify`, `systemctl daemon-reload`),
   and never remove `LoadCredential=` or hardening lines. Keep one `ghost-linkd` instance per state

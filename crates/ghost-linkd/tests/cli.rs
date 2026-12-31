@@ -289,3 +289,65 @@ fn non_check_run_fails_cleanly_without_opencode_password() {
     assert!(state_dir.join("ghost-link.db").is_file());
     assert!(state_dir.join("ghost-link.lock").is_file());
 }
+
+#[test]
+fn check_config_validates_voice_model_and_logs_only_enabled_state() {
+    let project_dir = tempdir().expect("create project tempdir");
+    let project = project_dir.path().display().to_string();
+    let config_dir = tempdir().expect("create config tempdir");
+    let config_path = config_dir.path().join("ghost-link.toml");
+    let valid = format!(
+        r#"
+[telegram]
+allowed_user_ids = [123456789]
+
+[opencode]
+url = "http://127.0.0.1:4096"
+
+[projects]
+ghostlink = "{project}"
+
+[voice]
+transcription_model = "opencode-go/mimo-v2.6-flash"
+"#
+    );
+    fs::write(&config_path, valid).expect("write valid voice config");
+    let output = run_cli(&[
+        "--config",
+        config_path.to_str().expect("config path is UTF-8"),
+        "--check-config",
+    ]);
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("voice_enabled=true"), "{stderr}");
+    assert!(!stderr.contains("mimo-v2.6-flash"), "{stderr}");
+    assert!(!stderr.contains("opencode-go"), "{stderr}");
+    assert!(!stderr.contains(&project), "{stderr}");
+
+    let invalid = format!(
+        r#"
+[telegram]
+allowed_user_ids = [123456789]
+
+[opencode]
+url = "http://127.0.0.1:4096"
+
+[projects]
+ghostlink = "{project}"
+
+[voice]
+transcription_model = "provider/model#variant"
+"#
+    );
+    fs::write(&config_path, invalid).expect("write invalid voice config");
+    let output = run_cli(&[
+        "--config",
+        config_path.to_str().expect("config path is UTF-8"),
+        "--check-config",
+    ]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("failed to load configuration"), "{stderr}");
+    assert!(stderr.contains("voice.transcription_model"), "{stderr}");
+    assert!(!stderr.contains("provider/model#variant"), "{stderr}");
+}

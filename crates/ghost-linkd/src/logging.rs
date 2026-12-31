@@ -54,6 +54,7 @@ pub fn log_loaded_config(config: &Config) {
         http_request_secs = config.timeouts.http_request_secs,
         confirmation_ttl_secs = config.timeouts.confirmation_ttl_secs,
         stale_message_secs = config.timeouts.stale_message_secs,
+        voice_enabled = config.voice.transcription_model.is_some(),
         "configuration loaded"
     );
 }
@@ -152,6 +153,33 @@ stale_message_secs = 180
         assert!(!output.contains("ghostlink"), "{output}");
         assert!(!output.contains("987654321"), "{output}");
         assert!(!output.contains("http://"), "{output}");
+        assert!(output.contains("voice_enabled=false"), "{output}");
+    }
+
+    #[test]
+    fn loaded_config_summary_logs_voice_enabled_without_model_value() {
+        let dir = tempdir().expect("create tempdir");
+        let project_path = dir.path().display().to_string();
+        let input = format!(
+            r#"
+[telegram]
+allowed_user_ids = [987654321]
+
+[opencode]
+url = "http://127.0.0.1:4096"
+
+[projects]
+ghostlink = "{project_path}"
+
+[voice]
+transcription_model = "opencode-go/example-voice-model"
+"#
+        );
+        let config = Config::from_toml_str(&input).expect("valid config");
+        let output = capture_logs(|| log_loaded_config(&config));
+        assert!(output.contains("voice_enabled=true"), "{output}");
+        assert!(!output.contains("example-voice-model"), "{output}");
+        assert!(!output.contains("opencode-go"), "{output}");
     }
 
     #[test]

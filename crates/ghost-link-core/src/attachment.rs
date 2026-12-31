@@ -31,6 +31,26 @@ pub const MAX_PDF_TEXT_CHARS: usize = 100_000;
 pub const PDF_EXTRACT_TIMEOUT_SECS: u64 = 10;
 /// Leading magic bytes of a PDF document.
 pub const PDF_MAGIC: &[u8] = b"%PDF-";
+/// Fixed MIME type accepted for incoming Telegram voice messages.
+pub const VOICE_MIME: &str = "audio/ogg";
+/// Maximum accepted size of one downloaded voice message (10 MiB).
+pub const MAX_VOICE_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+/// Upper bound for a Telegram-reported voice `file_size` metadata value (1 GiB).
+///
+/// Values between [`MAX_VOICE_ATTACHMENT_BYTES`] and this bound are retained
+/// so the daemon can refuse them as oversized without downloading; larger
+/// values are treated as malformed metadata.
+pub const MAX_VOICE_REPORTED_FILE_SIZE: u64 = 1024 * 1024 * 1024;
+/// Maximum accepted Telegram voice duration in seconds (5 minutes).
+pub const MAX_VOICE_DURATION_SECS: u32 = 300;
+/// Maximum number of characters accepted in one transient voice transcript.
+pub const MAX_TRANSCRIPT_CHARS: usize = 20_000;
+/// Leading Ogg container magic bytes.
+pub const OGG_MAGIC: &[u8] = b"OggS";
+/// Opus identification header signature expected inside the first 64 bytes.
+pub const OPUS_HEAD_MAGIC: &[u8] = b"OpusHead";
+/// Number of leading bytes searched for [`OPUS_HEAD_MAGIC`].
+pub const OPUS_HEAD_SEARCH_BYTES: usize = 64;
 /// Maximum number of images accepted in one Telegram media-group album.
 pub const MAX_ALBUM_IMAGES: usize = 10;
 /// Maximum total decoded byte size of one image album (30 MiB).
@@ -123,6 +143,20 @@ impl ImageMime {
 /// Returns whether `bytes` start with the PDF magic signature (`%PDF-`).
 pub fn has_pdf_magic(bytes: &[u8]) -> bool {
     bytes.starts_with(PDF_MAGIC)
+}
+
+/// Returns whether `bytes` look like an Ogg/Opus stream.
+///
+/// The payload must start with `OggS` and contain the complete `OpusHead`
+/// identification header within the first [`OPUS_HEAD_SEARCH_BYTES`] bytes.
+pub fn has_ogg_opus_magic(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(OGG_MAGIC) {
+        return false;
+    }
+    let header = &bytes[..bytes.len().min(OPUS_HEAD_SEARCH_BYTES)];
+    header
+        .windows(OPUS_HEAD_MAGIC.len())
+        .any(|window| window == OPUS_HEAD_MAGIC)
 }
 
 /// Safe metadata for one incoming image attachment.
@@ -242,6 +276,67 @@ impl fmt::Debug for PdfAttachment {
     }
 }
 
+/// Safe metadata for one incoming Telegram voice message.
+///
+/// The MIME type is fixed to `audio/ogg`; there is no filename. The manual
+/// [`fmt::Debug`] implementation redacts `file_id`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct VoiceAttachment {
+    /// Telegram `file_id` used with `getFile`; never logged.
+    pub file_id: String,
+    /// Optional Telegram-reported file size in bytes.
+    pub file_size: Option<u64>,
+    /// Telegram-reported voice duration in seconds (1–300).
+    pub duration_secs: u32,
+}
+
+impl VoiceAttachment {
+    /// Fixed MIME type for voice messages.
+    pub const fn mime(&self) -> &'static str {
+        VOICE_MIME
+    }
+
+    /// Returns whether the metadata fields satisfy all voice bounds.
+    pub fn is_valid(&self) -> bool {
+        is_valid_telegram_file_id(&self.file_id)
+            && !contains_inline_payload_marker(&self.file_id)
+            && self
+                .file_size
+                .is_none_or(|size| size > 0 && size <= MAX_VOICE_REPORTED_FILE_SIZE)
+            && (1..=MAX_VOICE_DURATION_SECS).contains(&self.duration_secs)
+    }
+
+    /// Returns whether Telegram metadata already reports an oversized voice.
+    pub fn is_oversized(&self) -> bool {
+        self.file_size
+            .is_some_and(|size| size > MAX_VOICE_ATTACHMENT_BYTES)
+    }
+
+    /// Safe human-readable metadata summary without `file_id`.
+    pub fn metadata_summary(&self) -> String {
+        match self.file_size {
+            Some(size) => format!("{VOICE_MIME}, {}s ({size} bytes)", self.duration_secs),
+            None => format!("{VOICE_MIME}, {}s (size unknown)", self.duration_secs),
+        }
+    }
+
+    /// Returns whether downloaded bytes satisfy the Ogg/Opus magic check.
+    pub fn matches_magic(bytes: &[u8]) -> bool {
+        has_ogg_opus_magic(bytes)
+    }
+}
+
+impl fmt::Debug for VoiceAttachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VoiceAttachment")
+            .field("file_id", &"[REDACTED]")
+            .field("mime", &VOICE_MIME)
+            .field("file_size", &self.file_size)
+            .field("duration_secs", &self.duration_secs)
+            .finish()
+    }
+}
+
 /// Validation failure for one media attachment metadata item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachmentValidationError {
@@ -264,17 +359,32 @@ pub fn validate_pdf_attachment(
     }
 }
 
+/// Validates voice attachment metadata against field, duration, and size bounds.
+pub fn validate_voice_attachment(
+    attachment: &VoiceAttachment,
+) -> Result<(), AttachmentValidationError> {
+    if !attachment.is_valid() {
+        Err(AttachmentValidationError::Invalid)
+    } else if attachment.is_oversized() {
+        Err(AttachmentValidationError::TooLarge)
+    } else {
+        Ok(())
+    }
+}
+
 /// One stored media attachment metadata item.
 ///
-/// Images and PDF documents are supported without changing the schema v9
-/// `attachment_json` column shape. The manual [`fmt::Debug`] implementation
-/// delegates to the redacted item formatting.
+/// Images, PDF documents, and voice messages are supported without changing
+/// the schema v9 `attachment_json` column shape. The manual [`fmt::Debug`]
+/// implementation delegates to the redacted item formatting.
 #[derive(Clone, PartialEq, Eq)]
 pub enum MediaAttachment {
     /// A supported image item.
     Image(ImageAttachment),
     /// A supported single PDF document item.
     Pdf(PdfAttachment),
+    /// A supported single voice message item.
+    Voice(VoiceAttachment),
 }
 
 /// Backwards-friendly alias for one media attachment metadata item.
@@ -291,16 +401,23 @@ impl MediaAttachment {
         Self::Pdf(attachment)
     }
 
+    /// Builds a voice metadata item.
+    pub fn voice(attachment: VoiceAttachment) -> Self {
+        Self::Voice(attachment)
+    }
+
     /// Returns the image metadata when this item is an image.
     ///
     /// # Panics
     ///
-    /// Panics when this item is a PDF document. Use [`Self::as_image_opt`] when
+    /// Panics when this item is not an image. Use [`Self::as_image_opt`] when
     /// the item kind is not known in advance.
     pub fn as_image(&self) -> &ImageAttachment {
         match self {
             Self::Image(attachment) => attachment,
-            Self::Pdf(_) => panic!("media attachment is a PDF document, not an image"),
+            Self::Pdf(_) | Self::Voice(_) => {
+                panic!("media attachment is not an image")
+            }
         }
     }
 
@@ -308,7 +425,7 @@ impl MediaAttachment {
     pub fn as_image_opt(&self) -> Option<&ImageAttachment> {
         match self {
             Self::Image(attachment) => Some(attachment),
-            Self::Pdf(_) => None,
+            Self::Pdf(_) | Self::Voice(_) => None,
         }
     }
 
@@ -316,7 +433,15 @@ impl MediaAttachment {
     pub fn as_pdf(&self) -> Option<&PdfAttachment> {
         match self {
             Self::Pdf(attachment) => Some(attachment),
-            Self::Image(_) => None,
+            Self::Image(_) | Self::Voice(_) => None,
+        }
+    }
+
+    /// Returns the voice metadata when this item is a voice message.
+    pub fn as_voice(&self) -> Option<&VoiceAttachment> {
+        match self {
+            Self::Voice(attachment) => Some(attachment),
+            Self::Image(_) | Self::Pdf(_) => None,
         }
     }
 
@@ -324,11 +449,13 @@ impl MediaAttachment {
     ///
     /// # Panics
     ///
-    /// Panics when this item is a PDF document.
+    /// Panics when this item is not an image.
     pub fn into_image(self) -> ImageAttachment {
         match self {
             Self::Image(attachment) => attachment,
-            Self::Pdf(_) => panic!("media attachment is a PDF document, not an image"),
+            Self::Pdf(_) | Self::Voice(_) => {
+                panic!("media attachment is not an image")
+            }
         }
     }
 
@@ -337,6 +464,7 @@ impl MediaAttachment {
         match self {
             Self::Image(attachment) => attachment.is_valid(),
             Self::Pdf(attachment) => attachment.is_valid(),
+            Self::Voice(attachment) => attachment.is_valid(),
         }
     }
 
@@ -345,6 +473,7 @@ impl MediaAttachment {
         match self {
             Self::Image(attachment) => attachment.is_oversized(),
             Self::Pdf(attachment) => attachment.is_oversized(),
+            Self::Voice(attachment) => attachment.is_oversized(),
         }
     }
 
@@ -353,6 +482,7 @@ impl MediaAttachment {
         match self {
             Self::Image(attachment) => attachment.metadata_summary(),
             Self::Pdf(attachment) => attachment.metadata_summary(),
+            Self::Voice(attachment) => attachment.metadata_summary(),
         }
     }
 
@@ -361,6 +491,7 @@ impl MediaAttachment {
         match self {
             Self::Image(_) => "image",
             Self::Pdf(_) => "pdf",
+            Self::Voice(_) => "voice",
         }
     }
 }
@@ -370,6 +501,7 @@ impl fmt::Debug for MediaAttachment {
         match self {
             Self::Image(attachment) => f.debug_tuple("Image").field(attachment).finish(),
             Self::Pdf(attachment) => f.debug_tuple("Pdf").field(attachment).finish(),
+            Self::Voice(attachment) => f.debug_tuple("Voice").field(attachment).finish(),
         }
     }
 }
@@ -433,16 +565,19 @@ pub fn validate_album_images(images: &[ImageAttachment]) -> Result<(), AlbumVali
 
 /// Attachment state carried by an admitted Telegram message.
 ///
-/// `Unsupported` is a typed marker for non-image/non-PDF documents, stickers,
-/// video, voice, audio, animations, PDF items inside media groups, and missing
-/// or invalid attachment metadata. It carries no content and lets the dialogue
-/// send a polite static refusal after admission without downloading anything.
+/// `Unsupported` is a typed marker for non-image/non-PDF/non-voice documents,
+/// stickers, video, audio, animations, voice/PDF items inside media groups, and
+/// missing or invalid attachment metadata. It carries no content and lets the
+/// dialogue send a polite static refusal after admission without downloading
+/// anything.
 #[derive(Clone, PartialEq, Eq)]
 pub enum MessageAttachment {
     /// A supported single image attachment with validated metadata.
     Image(ImageAttachment),
     /// A supported single PDF document attachment with validated metadata.
     Pdf(PdfAttachment),
+    /// A supported single voice message with validated metadata.
+    Voice(VoiceAttachment),
     /// A supported image album in deterministic order.
     ///
     /// Callers must enforce [`MAX_ALBUM_IMAGES`]; the daemon constructs an
@@ -456,12 +591,13 @@ pub enum MessageAttachment {
 impl MessageAttachment {
     /// Returns the supported image metadata list for an image or album.
     ///
-    /// Returns `None` for [`Self::Pdf`] and [`Self::Unsupported`].
+    /// Returns `None` for [`Self::Pdf`], [`Self::Voice`], and
+    /// [`Self::Unsupported`].
     pub fn images(&self) -> Option<&[ImageAttachment]> {
         match self {
             Self::Image(attachment) => Some(std::slice::from_ref(attachment)),
             Self::Album(attachments) => Some(attachments),
-            Self::Pdf(_) | Self::Unsupported => None,
+            Self::Pdf(_) | Self::Voice(_) | Self::Unsupported => None,
         }
     }
 
@@ -478,6 +614,19 @@ impl MessageAttachment {
         self.pdf()
     }
 
+    /// Returns the supported single voice message metadata, when present.
+    pub fn voice(&self) -> Option<&VoiceAttachment> {
+        match self {
+            Self::Voice(attachment) => Some(attachment),
+            _ => None,
+        }
+    }
+
+    /// Alias for [`Self::voice`] matching the `AcceptedUpdate` accessor name.
+    pub fn voice_attachment(&self) -> Option<&VoiceAttachment> {
+        self.voice()
+    }
+
     /// Returns whether this marker is unsupported media.
     pub fn is_unsupported(&self) -> bool {
         matches!(self, Self::Unsupported)
@@ -489,6 +638,7 @@ impl fmt::Debug for MessageAttachment {
         match self {
             Self::Image(attachment) => f.debug_tuple("Image").field(attachment).finish(),
             Self::Pdf(attachment) => f.debug_tuple("Pdf").field(attachment).finish(),
+            Self::Voice(attachment) => f.debug_tuple("Voice").field(attachment).finish(),
             Self::Album(attachments) => f.debug_tuple("Album").field(attachments).finish(),
             Self::Unsupported => f.write_str("Unsupported"),
         }
@@ -896,5 +1046,147 @@ mod tests {
         invalid[0].file_id = "valid".to_owned();
         assert_eq!(validate_album_images(&invalid), Ok(()));
         assert_eq!(MAX_ALBUM_BYTES, 30 * 1024 * 1024);
+    }
+
+    fn voice(file_id: &str, duration_secs: u32, file_size: Option<u64>) -> VoiceAttachment {
+        VoiceAttachment {
+            file_id: file_id.to_owned(),
+            file_size,
+            duration_secs,
+        }
+    }
+
+    fn ogg_opus_bytes() -> Vec<u8> {
+        let mut bytes = b"OggS".to_vec();
+        bytes.extend_from_slice(&[0u8; 24]);
+        bytes.extend_from_slice(b"OpusHead");
+        bytes.extend_from_slice(&[0u8; 16]);
+        bytes
+    }
+
+    #[test]
+    fn voice_magic_accepts_ogg_opus_and_rejects_mismatches() {
+        let valid = ogg_opus_bytes();
+        assert!(has_ogg_opus_magic(&valid));
+        assert!(VoiceAttachment::matches_magic(&valid));
+        assert!(!has_ogg_opus_magic(b""));
+        assert!(!has_ogg_opus_magic(b"OggS"));
+        assert!(!has_ogg_opus_magic(b"OggS0123456789012345678901"));
+        assert!(!has_ogg_opus_magic(
+            b"NotOggS-0123456789012345678901OpusHead"
+        ));
+        assert!(!has_ogg_opus_magic(b"OggSOpusHea"));
+        // OpusHead must fit completely within the first 64 bytes.
+        let mut boundary = b"OggS".to_vec();
+        boundary.resize(57, b'x');
+        boundary.extend_from_slice(b"OpusHead");
+        assert!(!has_ogg_opus_magic(&boundary));
+        let mut fits = b"OggS".to_vec();
+        fits.resize(56, b'x');
+        fits.extend_from_slice(b"OpusHead");
+        assert!(has_ogg_opus_magic(&fits));
+    }
+
+    #[test]
+    fn voice_metadata_validation_bounds_duration_size_and_redacts_debug() {
+        let valid = voice("voice-secret-file-id", 12, Some(2048));
+        assert!(valid.is_valid());
+        assert!(!valid.is_oversized());
+        assert_eq!(valid.mime(), VOICE_MIME);
+        assert_eq!(valid.metadata_summary(), "audio/ogg, 12s (2048 bytes)");
+        assert_eq!(validate_voice_attachment(&valid), Ok(()));
+        let debug = format!("{valid:?}");
+        assert!(!debug.contains("voice-secret-file-id"), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+        assert!(debug.contains("audio/ogg"), "{debug}");
+        assert!(debug.contains("12"), "{debug}");
+
+        let unknown = voice("file-id", 1, None);
+        assert!(unknown.is_valid());
+        assert_eq!(unknown.metadata_summary(), "audio/ogg, 1s (size unknown)");
+        let max_duration = voice("file-id", MAX_VOICE_DURATION_SECS, None);
+        assert!(max_duration.is_valid());
+        assert!(validate_voice_attachment(&max_duration).is_ok());
+
+        for duration in [0, MAX_VOICE_DURATION_SECS + 1, u32::MAX] {
+            let bad = voice("file-id", duration, None);
+            assert!(!bad.is_valid(), "duration {duration}");
+            assert_eq!(
+                validate_voice_attachment(&bad),
+                Err(AttachmentValidationError::Invalid)
+            );
+        }
+        for size in [0, MAX_VOICE_REPORTED_FILE_SIZE + 1] {
+            let bad = voice("file-id", 10, Some(size));
+            assert!(!bad.is_valid(), "size {size}");
+            assert_eq!(
+                validate_voice_attachment(&bad),
+                Err(AttachmentValidationError::Invalid)
+            );
+        }
+        let oversized = voice("file-id", 10, Some(MAX_VOICE_ATTACHMENT_BYTES + 1));
+        assert!(oversized.is_valid());
+        assert!(oversized.is_oversized());
+        assert_eq!(
+            validate_voice_attachment(&oversized),
+            Err(AttachmentValidationError::TooLarge)
+        );
+
+        let mut bad_id = valid.clone();
+        bad_id.file_id = "data:audio/ogg;base64,AAAA".to_owned();
+        assert!(!bad_id.is_valid());
+        let mut bad_space = valid.clone();
+        bad_space.file_id = "bad id".to_owned();
+        assert!(!bad_space.is_valid());
+
+        let media = MediaAttachment::voice(voice("media-voice-secret", 30, Some(4096)));
+        assert!(media.is_valid());
+        assert_eq!(media.kind(), "voice");
+        assert!(media.as_image_opt().is_none());
+        assert!(media.as_pdf().is_none());
+        assert_eq!(
+            media.as_voice().expect("voice metadata").file_id,
+            "media-voice-secret"
+        );
+        assert_eq!(validate_attachment(&media), Ok(()));
+        let debug = format!("{media:?}");
+        assert!(!debug.contains("media-voice-secret"), "{debug}");
+        assert_eq!(media.metadata_summary(), "audio/ogg, 30s (4096 bytes)");
+
+        let message = MessageAttachment::Voice(voice("message-voice-secret", 5, None));
+        assert_eq!(message.images(), None);
+        assert_eq!(
+            message.voice().expect("voice attachment").file_id,
+            "message-voice-secret"
+        );
+        assert_eq!(
+            message
+                .voice_attachment()
+                .expect("voice attachment alias")
+                .duration_secs,
+            5
+        );
+        assert!(!message.is_unsupported());
+        let debug = format!("{message:?}");
+        assert!(!debug.contains("message-voice-secret"), "{debug}");
+        assert_eq!(
+            validate_attachment(&MediaAttachment::Voice(voice(
+                "valid",
+                MAX_VOICE_DURATION_SECS + 1,
+                None
+            ))),
+            Err(AttachmentValidationError::Invalid)
+        );
+        assert_eq!(
+            validate_attachment(&MediaAttachment::Voice(voice(
+                "valid",
+                10,
+                Some(MAX_VOICE_ATTACHMENT_BYTES + 1)
+            ))),
+            Err(AttachmentValidationError::TooLarge)
+        );
+        assert_eq!(VOICE_MIME, "audio/ogg");
+        assert_eq!(MAX_VOICE_ATTACHMENT_BYTES, 10 * 1024 * 1024);
+        assert_eq!(MAX_TRANSCRIPT_CHARS, 20_000);
     }
 }

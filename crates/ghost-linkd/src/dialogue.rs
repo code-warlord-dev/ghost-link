@@ -25,9 +25,10 @@ use ghost_link_core::{
     AcceptedCallback, AcceptedUpdate, Admission, AlbumValidationError, CallbackAction, ChatKind,
     Command, CommandError, CommandKind, CommandParse, DEFAULT_MODEL_VARIANT, ImageAttachment,
     ImageMime, MAX_ALBUM_BYTES, MAX_ALBUM_IMAGES, MAX_IMAGE_ATTACHMENT_BYTES,
-    MAX_PDF_ATTACHMENT_BYTES, MediaAttachment, MessageAttachment, MessageUpdate, PDF_MIME,
-    PdfAttachment, PermissionDecisionChoice, RunStatus, admit_update, is_message_stale,
-    is_valid_model_id, is_valid_model_provider_id, is_valid_model_variant, is_valid_session_id,
+    MAX_PDF_ATTACHMENT_BYTES, MAX_TRANSCRIPT_CHARS, MAX_VOICE_ATTACHMENT_BYTES, MediaAttachment,
+    MessageAttachment, MessageUpdate, PDF_MIME, PdfAttachment, PermissionDecisionChoice, RunStatus,
+    VOICE_MIME, VoiceAttachment, admit_update, is_message_stale, is_valid_model_id,
+    is_valid_model_provider_id, is_valid_model_variant, is_valid_session_id, split_model_arg,
     split_model_reference, validate_album_images,
 };
 use ghost_link_opencode::{
@@ -359,7 +360,7 @@ pub const UNEXPECTED_ARGUMENTS_REPLY: &str =
 /// Static greeting for `/start`.
 pub const START_REPLY: &str = "GhostLink is running. Use /help to see available commands.";
 /// Static help text for `/help`.
-pub const HELP_REPLY: &str = "/start — show greeting\n/help — show this help\n/projects — list trusted projects\n/project <name> — select a trusted project\n/new — start a new OpenCode session in the current project\n/sessions — list sessions in the current project\n/resume <session-id> — resume a session from the current project\n/models — list available chat models for the current project\n/model <provider/model[#variant]> — set the model and optional variant for the current session\n/variant <name> — select a variant for the current model (default resets)\n/status — show GhostLink status\n/cancel — interrupt the active run (/stop alias)\nSend any text, a JPEG/PNG/WebP image or bounded image album (up to 10 MiB per image, 30 MiB total), or a single PDF document (up to 10 MiB; caption becomes the prompt) to prompt the current session. Media messages do not answer form questions; send text for free-text form answers or use option buttons or Cancel on form questions.";
+pub const HELP_REPLY: &str = "/start — show greeting\n/help — show this help\n/projects — list trusted projects\n/project <name> — select a trusted project\n/new — start a new OpenCode session in the current project\n/sessions — list sessions in the current project\n/resume <session-id> — resume a session from the current project\n/models — list available chat models for the current project\n/model <provider/model[#variant]> — set the model and optional variant for the current session\n/variant <name> — select a variant for the current model (default resets)\n/status — show GhostLink status\n/cancel — interrupt the active run (/stop alias)\nSend any text, a JPEG/PNG/WebP image or bounded image album (up to 10 MiB per image, 30 MiB total), a single PDF document (up to 10 MiB; caption becomes the prompt), or a voice message (Ogg/Opus, up to 10 MiB, 1-300 seconds; requires opt-in transcription) to prompt the current session. Media messages do not answer form questions; send text for free-text form answers or use option buttons or Cancel on form questions.";
 /// Confirmation after `/new` creates and stores a session.
 pub const NEW_SESSION_REPLY: &str = "New OpenCode session created.";
 /// Reply when `/new` is requested while the current session has an active run.
@@ -406,7 +407,22 @@ pub const STOP_FAILED_NOTICE: &str =
 pub const ONLY_TEXT_SUPPORTED_REPLY: &str = "Only text prompts are supported.";
 /// Static refusal for unsupported or malformed media attachments.
 pub const ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY: &str =
-    "Only text, images (JPEG, PNG, WebP), and PDF documents are supported.";
+    "Only text, images (JPEG, PNG, WebP), PDF documents, and voice messages are supported.";
+/// Static refusal when voice messages are used without configured transcription.
+pub const VOICE_NOT_ENABLED_REPLY: &str = "Voice messages are not enabled.";
+/// Static refusal when the configured transcription model is unavailable.
+pub const VOICE_NOT_AVAILABLE_REPLY: &str = "Voice transcription is not available right now.";
+/// Static refusal when a voice message exceeds the size limit.
+pub const VOICE_TOO_LARGE_REPLY: &str =
+    "The voice message is too large. The maximum size is 10 MiB.";
+/// Static notice when Telegram's voice file lookup or download fails.
+pub const VOICE_DOWNLOAD_FAILED_REPLY: &str =
+    "Could not download the voice message from Telegram. It was not sent to OpenCode.";
+/// Static refusal when downloaded voice bytes fail Ogg/Opus magic validation.
+pub const VOICE_INVALID_REPLY: &str = "The voice message could not be verified as a valid Ogg/Opus audio file. It was not sent to OpenCode.";
+/// Static refusal when experimental voice transcription fails or is unusable.
+pub const VOICE_TRANSCRIPTION_FAILED_REPLY: &str =
+    "Could not transcribe the voice message. It was not sent to OpenCode.";
 /// Static refusal when an image exceeds the size limit.
 pub const IMAGE_TOO_LARGE_REPLY: &str = "Image is too large. The maximum size is 10 MiB.";
 /// Static refusal when a PDF document exceeds the size limit.
@@ -444,10 +460,14 @@ pub const PDF_TEXT_END_DELIMITER: &str = "----- END EXTRACTED PDF TEXT -----";
 pub const STALE_IMAGE_PLACEHOLDER: &str = "(image attachment)";
 /// Placeholder shown in stale confirmations for captionless PDF documents.
 pub const STALE_PDF_PLACEHOLDER: &str = "(PDF document)";
+/// Placeholder shown in stale confirmations for captionless voice messages.
+pub const STALE_VOICE_PLACEHOLDER: &str = "(voice message)";
 /// Metadata line prefix shown in stale image confirmations.
 pub const STALE_IMAGE_METADATA_PREFIX: &str = "Image: ";
 /// Metadata line prefix shown in stale PDF confirmations.
 pub const STALE_PDF_METADATA_PREFIX: &str = "PDF: ";
+/// Metadata line prefix shown in stale voice confirmations.
+pub const STALE_VOICE_METADATA_PREFIX: &str = "Voice: ";
 /// Metadata block prefix shown in stale album confirmations.
 pub const STALE_ALBUM_METADATA_PREFIX: &str = "Images:";
 /// Notice sent when a run fails.
@@ -541,6 +561,35 @@ enum PdfPreparation {
     Refused(&'static str),
 }
 
+/// Downloaded, validated voice bytes ready for one transient transcription call.
+struct PreparedVoiceAudio {
+    bytes: Vec<u8>,
+}
+
+/// Transient transcript ready for one prompt request (never persisted or logged).
+struct PreparedVoice {
+    transcript: String,
+    bytes: usize,
+    duration_secs: u32,
+    chars: usize,
+}
+
+/// Safe voice prompt log fields (no content or identifiers).
+#[derive(Clone, Copy)]
+struct VoicePromptLog {
+    bytes: usize,
+    duration_secs: u32,
+    chars: usize,
+}
+
+/// Outcome of resolving one voice attachment before transcription.
+enum VoiceAudioPreparation {
+    /// Download and Ogg/Opus magic validation succeeded.
+    Ready(PreparedVoiceAudio),
+    /// Static safe refusal to send to the owner.
+    Refused(&'static str),
+}
+
 /// Stale media metadata carried into confirmation rendering and persistence.
 enum StaleMedia {
     /// A single image or a bounded image album.
@@ -550,6 +599,8 @@ enum StaleMedia {
     },
     /// A single PDF document.
     Pdf(PdfAttachment),
+    /// A single voice message.
+    Voice(VoiceAttachment),
 }
 
 /// Shared dialogue state used by the Telegram poller and event loop.
@@ -572,6 +623,7 @@ pub struct Dialogue {
     draft_streams: Mutex<HashMap<i64, DraftHandle>>,
     outbox_wake: Arc<OutboxWake>,
     pdf_extractor: Arc<dyn PdfExtractor>,
+    voice_transcription_model: Option<ModelRef>,
     #[cfg(test)]
     auto_drain_outbox: bool,
 }
@@ -609,6 +661,7 @@ impl Dialogue {
             draft_streams: Mutex::new(HashMap::new()),
             outbox_wake: OutboxWake::new(),
             pdf_extractor: Arc::new(LocalPdfExtractor::new()),
+            voice_transcription_model: None,
             #[cfg(test)]
             auto_drain_outbox: true,
         }
@@ -618,6 +671,23 @@ impl Dialogue {
     #[cfg(test)]
     pub(crate) fn with_pdf_extractor(mut self, extractor: Arc<dyn PdfExtractor>) -> Self {
         self.pdf_extractor = extractor;
+        self
+    }
+
+    /// Enables voice transcription with a configured `provider/model` reference.
+    ///
+    /// `None` (the default) disables voice messages. Invalid references are
+    /// treated as disabled; production configuration validates the value
+    /// fail-fast before constructing the dialogue.
+    pub fn with_voice_transcription_model(mut self, model: Option<&str>) -> Self {
+        self.voice_transcription_model = model.and_then(|value| {
+            let (provider_id, model_id) = split_model_arg(value)?;
+            Some(ModelRef {
+                id: model_id.to_owned(),
+                provider_id: provider_id.to_owned(),
+                variant: None,
+            })
+        });
         self
     }
 
@@ -768,6 +838,17 @@ impl Dialogue {
                 }
                 Some(StaleMedia::Pdf(attachment.clone()))
             }
+            Some(MessageAttachment::Voice(attachment)) => {
+                if self.voice_transcription_model.is_none() {
+                    tracing::info!(chat_id, "stale voice refused: voice not enabled");
+                    return self.reply(chat_id, VOICE_NOT_ENABLED_REPLY).await;
+                }
+                if let Some(reply) = voice_metadata_refusal(attachment) {
+                    tracing::info!(chat_id, "stale voice metadata refused without confirmation");
+                    return self.reply(chat_id, reply).await;
+                }
+                Some(StaleMedia::Voice(attachment.clone()))
+            }
             Some(MessageAttachment::Album(attachments)) => {
                 if let Some(reply) = media_metadata_refusal(attachments, true) {
                     tracing::info!(
@@ -793,67 +874,110 @@ impl Dialogue {
             return self.reply(chat_id, ONLY_TEXT_SUPPORTED_REPLY).await;
         }
         let key = Uuid::new_v4().simple().to_string();
-        let (prompt_text, html, full_document_text, image_stale, album_stale, pdf_stale) =
-            match media.as_ref() {
-                Some(StaleMedia::Images {
-                    attachments,
-                    is_album: true,
-                }) => {
-                    let metadata = render_album_metadata_summary(attachments);
-                    let body = text
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("(image album, {} images)", attachments.len()));
-                    let html =
-                        render_stale_album_confirmation(&body, &metadata, self.stale_message_secs);
-                    let full = format!("{body}\n\n{STALE_ALBUM_METADATA_PREFIX}\n{metadata}\n");
-                    (text.unwrap_or("").to_owned(), html, full, true, true, false)
-                }
-                Some(StaleMedia::Images {
-                    attachments,
-                    is_album: false,
-                }) => {
-                    let attachment = attachments
-                        .first()
-                        .expect("single image metadata must contain one item");
-                    let metadata = attachment.metadata_summary();
-                    let body = text.unwrap_or(STALE_IMAGE_PLACEHOLDER);
-                    let html =
-                        render_stale_image_confirmation(body, &metadata, self.stale_message_secs);
-                    let full = format!("{body}\n\n{STALE_IMAGE_METADATA_PREFIX}{metadata}\n");
-                    (
-                        text.unwrap_or("").to_owned(),
-                        html,
-                        full,
-                        true,
-                        false,
-                        false,
-                    )
-                }
-                Some(StaleMedia::Pdf(attachment)) => {
-                    let metadata = attachment.metadata_summary();
-                    let body = text.unwrap_or(STALE_PDF_PLACEHOLDER);
-                    let html =
-                        render_stale_pdf_confirmation(body, &metadata, self.stale_message_secs);
-                    let full = format!("{body}\n\n{STALE_PDF_METADATA_PREFIX}{metadata}\n");
-                    (
-                        text.unwrap_or("").to_owned(),
-                        html,
-                        full,
-                        false,
-                        false,
-                        true,
-                    )
-                }
-                None => {
-                    let text = text.expect("text presence checked above");
-                    let html = render_stale_message_confirmation(text, self.stale_message_secs);
-                    (text.to_owned(), html, text.to_owned(), false, false, false)
-                }
-            };
+        let (
+            prompt_text,
+            html,
+            full_document_text,
+            image_stale,
+            album_stale,
+            pdf_stale,
+            voice_stale,
+        ) = match media.as_ref() {
+            Some(StaleMedia::Images {
+                attachments,
+                is_album: true,
+            }) => {
+                let metadata = render_album_metadata_summary(attachments);
+                let body = text
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("(image album, {} images)", attachments.len()));
+                let html =
+                    render_stale_album_confirmation(&body, &metadata, self.stale_message_secs);
+                let full = format!("{body}\n\n{STALE_ALBUM_METADATA_PREFIX}\n{metadata}\n");
+                (
+                    text.unwrap_or("").to_owned(),
+                    html,
+                    full,
+                    true,
+                    true,
+                    false,
+                    false,
+                )
+            }
+            Some(StaleMedia::Images {
+                attachments,
+                is_album: false,
+            }) => {
+                let attachment = attachments
+                    .first()
+                    .expect("single image metadata must contain one item");
+                let metadata = attachment.metadata_summary();
+                let body = text.unwrap_or(STALE_IMAGE_PLACEHOLDER);
+                let html =
+                    render_stale_image_confirmation(body, &metadata, self.stale_message_secs);
+                let full = format!("{body}\n\n{STALE_IMAGE_METADATA_PREFIX}{metadata}\n");
+                (
+                    text.unwrap_or("").to_owned(),
+                    html,
+                    full,
+                    true,
+                    false,
+                    false,
+                    false,
+                )
+            }
+            Some(StaleMedia::Pdf(attachment)) => {
+                let metadata = attachment.metadata_summary();
+                let body = text.unwrap_or(STALE_PDF_PLACEHOLDER);
+                let html = render_stale_pdf_confirmation(body, &metadata, self.stale_message_secs);
+                let full = format!("{body}\n\n{STALE_PDF_METADATA_PREFIX}{metadata}\n");
+                (
+                    text.unwrap_or("").to_owned(),
+                    html,
+                    full,
+                    false,
+                    false,
+                    true,
+                    false,
+                )
+            }
+            Some(StaleMedia::Voice(attachment)) => {
+                let metadata = attachment.metadata_summary();
+                let body = text.unwrap_or(STALE_VOICE_PLACEHOLDER);
+                let html =
+                    render_stale_voice_confirmation(body, &metadata, self.stale_message_secs);
+                let full = format!("{body}\n\n{STALE_VOICE_METADATA_PREFIX}{metadata}\n");
+                (
+                    text.unwrap_or("").to_owned(),
+                    html,
+                    full,
+                    false,
+                    false,
+                    false,
+                    true,
+                )
+            }
+            None => {
+                let text = text.expect("text presence checked above");
+                let html = render_stale_message_confirmation(text, self.stale_message_secs);
+                (
+                    text.to_owned(),
+                    html,
+                    text.to_owned(),
+                    false,
+                    false,
+                    false,
+                    false,
+                )
+            }
+        };
         let stored_attachments = match media.as_ref() {
             Some(StaleMedia::Images { attachments, .. }) => stored_media_attachments(attachments),
             Some(StaleMedia::Pdf(attachment)) => {
                 vec![MediaAttachment::Pdf(attachment.clone())]
+            }
+            Some(StaleMedia::Voice(attachment)) => {
+                vec![MediaAttachment::Voice(attachment.clone())]
             }
             None => Vec::new(),
         };
@@ -937,6 +1061,7 @@ impl Dialogue {
                     image = image_stale,
                     album = album_stale,
                     pdf = pdf_stale,
+                    voice = voice_stale,
                     "stale message requires confirmation"
                 );
                 Ok(())
@@ -1687,6 +1812,9 @@ impl Dialogue {
             Some(MessageAttachment::Pdf(attachment)) => {
                 return self.handle_pdf_prompt(accepted, attachment.clone()).await;
             }
+            Some(MessageAttachment::Voice(attachment)) => {
+                return self.handle_voice_prompt(accepted, attachment.clone()).await;
+            }
             Some(MessageAttachment::Album(attachments)) => {
                 return self
                     .handle_media_prompt(accepted, attachments.clone(), true)
@@ -2095,6 +2223,307 @@ impl Dialogue {
                 self.reply(chat_id, PROMPT_FAILED_REPLY).await
             }
         }
+    }
+
+    async fn handle_voice_prompt(
+        self: &Arc<Self>,
+        accepted: &AcceptedUpdate,
+        voice: VoiceAttachment,
+    ) -> Result<(), RuntimeError> {
+        let chat_id = accepted.chat_id();
+        let Some(model) = self.voice_transcription_model.clone() else {
+            tracing::info!(
+                chat_id,
+                "voice message refused: voice transcription is not enabled"
+            );
+            return self.reply(chat_id, VOICE_NOT_ENABLED_REPLY).await;
+        };
+        if let Some(reply) = voice_metadata_refusal(&voice) {
+            tracing::info!(
+                chat_id,
+                "voice attachment metadata refused without download"
+            );
+            return self.reply(chat_id, reply).await;
+        }
+        let caption = accepted.text().unwrap_or("");
+        let stored_attachments = vec![MediaAttachment::Voice(voice.clone())];
+        let existing_session = { lock_store(&self.store).get_session(chat_id)? };
+        if let Some(session) = existing_session.as_deref() {
+            let busy_before_download = {
+                let store = lock_store(&self.store);
+                store.active_run(session)?.is_some()
+            };
+            if busy_before_download {
+                return self
+                    .handle_busy_prompt(
+                        chat_id,
+                        accepted.from_id(),
+                        session,
+                        caption,
+                        stored_attachments,
+                    )
+                    .await;
+            }
+        }
+
+        let Some((_project_name, project_path)) = self.current_project(chat_id)? else {
+            tracing::warn!(
+                chat_id,
+                "voice transcription refused: no trusted project for model validation"
+            );
+            return self.reply(chat_id, VOICE_NOT_AVAILABLE_REPLY).await;
+        };
+        if !self
+            .opencode
+            .validate_transcription_model(&project_path, &model)
+            .await
+        {
+            tracing::warn!(
+                chat_id,
+                "voice transcription refused: configured model is unavailable or lacks audio capability"
+            );
+            return self.reply(chat_id, VOICE_NOT_AVAILABLE_REPLY).await;
+        }
+
+        // Download and validate Ogg/Opus bytes, then transcribe once, all
+        // before creating a session or run so failures leave no orphan state.
+        let audio = match self.prepare_voice_audio(chat_id, &voice).await {
+            VoiceAudioPreparation::Ready(audio) => audio,
+            VoiceAudioPreparation::Refused(reply) => return self.reply(chat_id, reply).await,
+        };
+        let prepared = match self
+            .transcribe_voice(chat_id, &model, voice.duration_secs, &audio.bytes)
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(reply) => return self.reply(chat_id, reply).await,
+        };
+        drop(audio);
+
+        let session = match existing_session {
+            Some(session) => session,
+            None => match self.ensure_new_session(chat_id).await? {
+                Some(session) => session,
+                None => return self.reply(chat_id, PROMPT_SESSION_FAILED_REPLY).await,
+            },
+        };
+
+        let prompt_id = format!("msg_{}", Uuid::new_v4().simple());
+        let created_run = {
+            let _start_guard = lock_queue_start(&self.queue_start_lock);
+            let store = lock_store(&self.store);
+            if store.active_run(&session)?.is_some() {
+                None
+            } else {
+                self.mark_in_flight(&session);
+                let created = store.create_run(chat_id, &session, Some(&prompt_id), self.now());
+                match created {
+                    Ok(run) => Some(run),
+                    Err(StoreError::ActiveRunExists { .. }) => {
+                        drop(store);
+                        self.clear_in_flight(&session);
+                        None
+                    }
+                    Err(error) => {
+                        drop(store);
+                        self.clear_in_flight(&session);
+                        return Err(error.into());
+                    }
+                }
+            }
+        };
+        let Some(run) = created_run else {
+            drop(prepared);
+            return self
+                .handle_busy_prompt(
+                    chat_id,
+                    accepted.from_id(),
+                    &session,
+                    caption,
+                    stored_attachments,
+                )
+                .await;
+        };
+
+        let prompt_bytes = prepared.bytes;
+        let prompt_chars = prepared.chars;
+        let prompt_duration_secs = prepared.duration_secs;
+        let request = build_voice_prompt_request(prompt_id, prepared.transcript);
+        let result = self.opencode.prompt(&session, &request).await;
+        match result {
+            Ok(_) => {
+                self.clear_in_flight(&session);
+                tracing::info!(
+                    chat_id,
+                    run_id = run.id,
+                    session_id = %session,
+                    mime = VOICE_MIME,
+                    bytes = prompt_bytes,
+                    duration_secs = prompt_duration_secs,
+                    chars = prompt_chars,
+                    "voice prompt accepted by OpenCode"
+                );
+                Ok(())
+            }
+            Err(error) => {
+                tracing::warn!(
+                    chat_id,
+                    run_id = run.id,
+                    session_id = %session,
+                    error_kind = opencode_error_kind(&error),
+                    status = opencode_error_http_status(&error),
+                    "OpenCode voice prompt failed; run will not be retried automatically"
+                );
+                self.stop_streaming(run.id).await;
+                let transition = self.transition_run(run.id, RunStatus::Failed);
+                self.clear_in_flight(&session);
+                transition?;
+                self.reply(chat_id, PROMPT_FAILED_REPLY).await
+            }
+        }
+    }
+
+    async fn prepare_voice_audio(
+        &self,
+        chat_id: i64,
+        voice: &VoiceAttachment,
+    ) -> VoiceAudioPreparation {
+        if let Some(reply) = voice_metadata_refusal(voice) {
+            tracing::info!(
+                chat_id,
+                "voice attachment metadata exceeds limits; refusing without download"
+            );
+            return VoiceAudioPreparation::Refused(reply);
+        }
+        let file = match self.telegram.get_file(&voice.file_id).await {
+            Ok(file) => file,
+            Err(error) => {
+                tracing::warn!(
+                    chat_id,
+                    error_kind = telegram_error_kind(&error),
+                    "voice getFile failed"
+                );
+                return VoiceAudioPreparation::Refused(VOICE_DOWNLOAD_FAILED_REPLY);
+            }
+        };
+        if file
+            .file_size()
+            .is_some_and(|size| size > MAX_VOICE_ATTACHMENT_BYTES)
+        {
+            tracing::info!(
+                chat_id,
+                mime = VOICE_MIME,
+                duration_secs = voice.duration_secs,
+                "voice getFile reports an oversized file; refusing without download"
+            );
+            return VoiceAudioPreparation::Refused(VOICE_TOO_LARGE_REPLY);
+        }
+        let bytes = match self
+            .telegram
+            .download_file_bytes_capped(file.file_path(), MAX_VOICE_ATTACHMENT_BYTES)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(TelegramError::FileTooLarge) => {
+                tracing::warn!(
+                    chat_id,
+                    error_kind = "file_too_large",
+                    "voice download exceeded size limit"
+                );
+                return VoiceAudioPreparation::Refused(VOICE_TOO_LARGE_REPLY);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    chat_id,
+                    error_kind = telegram_error_kind(&error),
+                    "voice download failed"
+                );
+                return VoiceAudioPreparation::Refused(VOICE_DOWNLOAD_FAILED_REPLY);
+            }
+        };
+        let byte_len = bytes.len();
+        if u64::try_from(byte_len).unwrap_or(u64::MAX) > MAX_VOICE_ATTACHMENT_BYTES {
+            tracing::warn!(
+                chat_id,
+                mime = VOICE_MIME,
+                duration_secs = voice.duration_secs,
+                bytes = byte_len,
+                "downloaded voice exceeds size limit"
+            );
+            return VoiceAudioPreparation::Refused(VOICE_TOO_LARGE_REPLY);
+        }
+        if byte_len == 0 || !VoiceAttachment::matches_magic(&bytes) {
+            tracing::warn!(
+                chat_id,
+                mime = VOICE_MIME,
+                duration_secs = voice.duration_secs,
+                bytes = byte_len,
+                "downloaded voice failed magic validation"
+            );
+            return VoiceAudioPreparation::Refused(VOICE_INVALID_REPLY);
+        }
+        tracing::info!(
+            chat_id,
+            mime = VOICE_MIME,
+            bytes = byte_len,
+            duration_secs = voice.duration_secs,
+            "voice attachment downloaded and validated"
+        );
+        VoiceAudioPreparation::Ready(PreparedVoiceAudio { bytes })
+    }
+
+    async fn transcribe_voice(
+        &self,
+        chat_id: i64,
+        model: &ModelRef,
+        duration_secs: u32,
+        bytes: &[u8],
+    ) -> Result<PreparedVoice, &'static str> {
+        let transcript = match self.opencode.transcribe_audio(model, bytes).await {
+            Ok(transcript) => transcript,
+            Err(error) => {
+                tracing::warn!(
+                    chat_id,
+                    error_kind = opencode_error_kind(&error),
+                    status = opencode_error_http_status(&error),
+                    "voice transcription failed; refusing without prompt or retry"
+                );
+                return Err(VOICE_TRANSCRIPTION_FAILED_REPLY);
+            }
+        };
+        let trimmed = transcript.trim();
+        if trimmed.is_empty() {
+            tracing::warn!(
+                chat_id,
+                error_kind = "empty_transcript",
+                "voice transcription returned empty text; refusing without prompt or retry"
+            );
+            return Err(VOICE_TRANSCRIPTION_FAILED_REPLY);
+        }
+        let chars = trimmed.chars().count();
+        if chars > MAX_TRANSCRIPT_CHARS {
+            tracing::warn!(
+                chat_id,
+                error_kind = "transcript_too_long",
+                chars,
+                "voice transcription exceeded character limit; refusing without prompt or retry"
+            );
+            return Err(VOICE_TRANSCRIPTION_FAILED_REPLY);
+        }
+        tracing::info!(
+            chat_id,
+            mime = VOICE_MIME,
+            bytes = bytes.len(),
+            duration_secs,
+            chars,
+            "voice message transcribed"
+        );
+        Ok(PreparedVoice {
+            transcript: trimmed.to_owned(),
+            bytes: bytes.len(),
+            duration_secs,
+            chars,
+        })
     }
 
     async fn prepare_pdf_prompt(&self, chat_id: i64, pdf: &PdfAttachment) -> PdfPreparation {
@@ -5118,7 +5547,7 @@ impl Dialogue {
         } = *queued;
         let is_image = is_image_attachment_list(&attachments);
         let media = classify_queued_media(&attachments);
-        let (request, pdf_info) = match media {
+        let (request, pdf_info, voice_info) = match media {
             QueuedMedia::Plain => (
                 PromptRequest {
                     id: Some(prompt_message_id),
@@ -5127,6 +5556,7 @@ impl Dialogue {
                     resume: Some(true),
                     files: Vec::new(),
                 },
+                None,
                 None,
             ),
             QueuedMedia::Images(images) => {
@@ -5150,6 +5580,7 @@ impl Dialogue {
                 };
                 (
                     build_media_prompt_request(prompt_message_id, &prompt_text, &prepared),
+                    None,
                     None,
                 )
             }
@@ -5177,6 +5608,119 @@ impl Dialogue {
                 (
                     build_pdf_prompt_request(prompt_message_id, &prompt_text, &prepared),
                     Some(info),
+                    None,
+                )
+            }
+            QueuedMedia::Voice(voice) => {
+                let Some(model) = self.voice_transcription_model.clone() else {
+                    tracing::warn!(
+                        chat_id,
+                        run_id = run.id,
+                        session_id,
+                        error_kind = "voice_not_enabled",
+                        "queued voice prompt refused: voice transcription is not enabled"
+                    );
+                    self.fail_queued_media_preparation(
+                        &run,
+                        session_id,
+                        chat_id,
+                        VOICE_NOT_ENABLED_REPLY,
+                    )
+                    .await?;
+                    return Ok(());
+                };
+                if let Some(reply) = voice_metadata_refusal(&voice) {
+                    tracing::warn!(
+                        chat_id,
+                        run_id = run.id,
+                        session_id,
+                        error_kind = "voice_refused",
+                        "queued voice metadata refused without download"
+                    );
+                    self.fail_queued_media_preparation(&run, session_id, chat_id, reply)
+                        .await?;
+                    return Ok(());
+                }
+                let Some((_project_name, project_path)) = self.current_project(chat_id)? else {
+                    tracing::warn!(
+                        chat_id,
+                        run_id = run.id,
+                        session_id,
+                        error_kind = "voice_model_unavailable",
+                        "queued voice transcription refused: no trusted project"
+                    );
+                    self.fail_queued_media_preparation(
+                        &run,
+                        session_id,
+                        chat_id,
+                        VOICE_NOT_AVAILABLE_REPLY,
+                    )
+                    .await?;
+                    return Ok(());
+                };
+                if !self
+                    .opencode
+                    .validate_transcription_model(&project_path, &model)
+                    .await
+                {
+                    tracing::warn!(
+                        chat_id,
+                        run_id = run.id,
+                        session_id,
+                        error_kind = "voice_model_unavailable",
+                        "queued voice transcription refused: model unavailable or lacks audio capability"
+                    );
+                    self.fail_queued_media_preparation(
+                        &run,
+                        session_id,
+                        chat_id,
+                        VOICE_NOT_AVAILABLE_REPLY,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                let audio = match self.prepare_voice_audio(chat_id, &voice).await {
+                    VoiceAudioPreparation::Ready(audio) => audio,
+                    VoiceAudioPreparation::Refused(reply) => {
+                        tracing::warn!(
+                            chat_id,
+                            run_id = run.id,
+                            session_id,
+                            error_kind = "voice_refused",
+                            "queued voice prompt could not be prepared; not retried automatically"
+                        );
+                        self.fail_queued_media_preparation(&run, session_id, chat_id, reply)
+                            .await?;
+                        return Ok(());
+                    }
+                };
+                let prepared = match self
+                    .transcribe_voice(chat_id, &model, voice.duration_secs, &audio.bytes)
+                    .await
+                {
+                    Ok(prepared) => prepared,
+                    Err(reply) => {
+                        tracing::warn!(
+                            chat_id,
+                            run_id = run.id,
+                            session_id,
+                            error_kind = "voice_transcription_refused",
+                            "queued voice transcription failed; not retried automatically"
+                        );
+                        self.fail_queued_media_preparation(&run, session_id, chat_id, reply)
+                            .await?;
+                        return Ok(());
+                    }
+                };
+                let info = VoicePromptLog {
+                    bytes: prepared.bytes,
+                    duration_secs: prepared.duration_secs,
+                    chars: prepared.chars,
+                };
+                (
+                    build_voice_prompt_request(prompt_message_id, prepared.transcript),
+                    None,
+                    Some(info),
                 )
             }
             QueuedMedia::Unsupported => {
@@ -5201,7 +5745,18 @@ impl Dialogue {
         match result {
             Ok(_) => {
                 self.clear_in_flight(session_id);
-                if let Some(info) = pdf_info {
+                if let Some(info) = voice_info {
+                    tracing::info!(
+                        chat_id,
+                        run_id = run.id,
+                        session_id,
+                        mime = VOICE_MIME,
+                        bytes = info.bytes,
+                        duration_secs = info.duration_secs,
+                        chars = info.chars,
+                        "queued voice prompt accepted by OpenCode"
+                    );
+                } else if let Some(info) = pdf_info {
                     tracing::info!(
                         chat_id,
                         run_id = run.id,
@@ -5224,7 +5779,16 @@ impl Dialogue {
                 Ok(())
             }
             Err(error) => {
-                if pdf_info.is_some() {
+                if voice_info.is_some() {
+                    tracing::warn!(
+                        chat_id,
+                        run_id = run.id,
+                        session_id,
+                        error_kind = opencode_error_kind(&error),
+                        status = opencode_error_http_status(&error),
+                        "queued OpenCode voice prompt failed; run will not be retried automatically"
+                    );
+                } else if pdf_info.is_some() {
                     tracing::warn!(
                         chat_id,
                         run_id = run.id,
@@ -6190,6 +6754,7 @@ enum QueuedMedia {
     Plain,
     Images(Vec<ImageAttachment>),
     Pdf(PdfAttachment),
+    Voice(VoiceAttachment),
     Unsupported,
 }
 
@@ -6197,6 +6762,7 @@ fn classify_queued_media(attachments: &[MediaAttachment]) -> QueuedMedia {
     match attachments {
         [] => QueuedMedia::Plain,
         [MediaAttachment::Pdf(pdf)] => QueuedMedia::Pdf(pdf.clone()),
+        [MediaAttachment::Voice(voice)] => QueuedMedia::Voice(voice.clone()),
         items
             if !items.is_empty()
                 && items
@@ -6225,6 +6791,7 @@ fn message_attachment_from_metadata(attachments: &[MediaAttachment]) -> Option<M
         [] => None,
         [MediaAttachment::Image(single)] => Some(MessageAttachment::Image(single.clone())),
         [MediaAttachment::Pdf(pdf)] => Some(MessageAttachment::Pdf(pdf.clone())),
+        [MediaAttachment::Voice(voice)] => Some(MessageAttachment::Voice(voice.clone())),
         items
             if items
                 .iter()
@@ -6236,6 +6803,16 @@ fn message_attachment_from_metadata(attachments: &[MediaAttachment]) -> Option<M
         }
         _ => Some(MessageAttachment::Unsupported),
     }
+}
+
+fn voice_metadata_refusal(voice: &VoiceAttachment) -> Option<&'static str> {
+    if !voice.is_valid() {
+        return Some(ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY);
+    }
+    if voice.is_oversized() {
+        return Some(VOICE_TOO_LARGE_REPLY);
+    }
+    None
 }
 
 fn pdf_metadata_refusal(pdf: &PdfAttachment) -> Option<&'static str> {
@@ -6302,6 +6879,16 @@ fn build_pdf_prompt_request(
     PromptRequest {
         id: Some(prompt_id),
         text,
+        delivery: Delivery::Queue,
+        resume: Some(true),
+        files: Vec::new(),
+    }
+}
+
+fn build_voice_prompt_request(prompt_id: String, transcript: String) -> PromptRequest {
+    PromptRequest {
+        id: Some(prompt_id),
+        text: transcript,
         delivery: Delivery::Queue,
         resume: Some(true),
         files: Vec::new(),
@@ -6608,6 +7195,18 @@ fn render_stale_image_confirmation(
 fn render_stale_pdf_confirmation(caption: &str, metadata: &str, stale_message_secs: u64) -> String {
     format!(
         "<b>Stale message confirmation</b>\nThis message is older than {stale_message_secs} seconds and was not executed.\nSend it anyway?\n{STALE_PDF_METADATA_PREFIX}{}\n<pre>{}</pre>",
+        escape_html_text(metadata),
+        escape_html_text(caption)
+    )
+}
+
+fn render_stale_voice_confirmation(
+    caption: &str,
+    metadata: &str,
+    stale_message_secs: u64,
+) -> String {
+    format!(
+        "<b>Stale message confirmation</b>\nThis message is older than {stale_message_secs} seconds and was not executed.\nSend it anyway?\n{STALE_VOICE_METADATA_PREFIX}{}\n<pre>{}</pre>",
         escape_html_text(metadata),
         escape_html_text(caption)
     )

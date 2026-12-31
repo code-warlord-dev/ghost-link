@@ -9,6 +9,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Opt-in voice messages with bounded transcription (2026-12-31, Issue #95): implemented ADR-0006
+  voice support in `ghost-link-core`, `ghost-link-tg`, `ghost-link-store`, `ghost-link-opencode`,
+  and `ghost-linkd` with no local bridge, host/deploy, schema migration (v9 unchanged), or
+  production voice enablement. Config adds optional `[voice] transcription_model` with strict
+  plain `provider/model` syntax validation (absent/empty disabled, variants/whitespace/control/
+  path/URL/backslash/traversal rejected fail-fast, unknown fields rejected, no raw values in
+  errors/logs, `--check-config` side-effect free, log summary `voice_enabled` only; example
+  commented out). Core adds `VoiceAttachment`/`MediaAttachment::Voice`/`MessageAttachment::Voice`
+  with fixed `audio/ogg`, bounded `file_id`, optional positive `file_size` up to 1 GiB metadata
+  (>10 MiB retained for pre-download refusal), duration 1–300 s, no filename, redacted `Debug`,
+  `OggS` + `OpusHead`-within-first-64-bytes magic helpers, and constants
+  `MAX_VOICE_ATTACHMENT_BYTES = 10 MiB`, `MAX_VOICE_DURATION_SECS = 300`,
+  `MAX_TRANSCRIPT_CHARS = 20_000`; voice in albums/media groups stays atomically unsupported.
+  Telegram parses only `message.voice` (valid `file_id`, integer duration 1–300, optional
+  `mime_type` absent or trimmed/case-insensitive `audio/ogg`, optional positive bounded
+  `file_size`, no filename); `audio` music files, stickers/video/combined media, malformed
+  metadata, and voice in `media_group_id` become `Unsupported`; downloads reuse the validated
+  `getFile`/file endpoint path with 10 MiB cap, 30 s timeout, disabled redirects, zero-byte
+  rejection, and token/error scrubbing. Store schema remains v9: v2 `attachment_json` supports
+  kind `voice` with `file_id`/`mime`/`file_size`/`duration_secs` (`duration_secs` optional only
+  for voice; voice single-item only, no filename), rejects duration on image/PDF, missing/
+  invalid voice duration, mixed/unknown/base64/data-URL/over-limit/corrupt metadata, and keeps
+  legacy v9 single-image and v2 image/PDF decode unchanged; `Debug`/DB scans contain no
+  transcript/audio/base64. OpenCode `ModelInfo` tolerantly parses safe `type` and
+  `capabilities.input` (audio) without changing `/models`; new location-scoped
+  `validate_transcription_model` (`GET /api/model?location[directory]=<trusted>&types=chat`)
+  requires an exact enabled match with type `chat`/`transcription` and audio input and fails safe
+  to false on errors/malformed/disabled/non-audio; new single-attempt 60 s `transcribe_audio`
+  locally validates model ref/no variant and non-empty ≤10 MiB Ogg/Opus magic, posts
+  `{model:{providerID,id},audio:{data:<base64>,mime:"audio/ogg",name:"voice.ogg"}}` to
+  `POST /api/experimental/generate/transcription` with no retry, trims/validates non-empty
+  ≤20,000-character `{data:{text,...}}` responses tolerating extra fields, and redacts `Debug`
+  and errors (password/base URL/model/base64/data URI/filename/URI tokens) without logging the
+  request body. Daemon wires the parsed config into `Dialogue` (default disabled): without config
+  fresh/stale/busy/queued voice immediately gets `Voice messages are not enabled.` with no
+  backend calls; fresh idle voice validates metadata/busy state, model availability against the
+  current trusted project catalog, downloads+validates Ogg/Opus, transcribes once, and creates
+  session/run only after a valid transcript; transcript is sent as-is as text-only prompt text
+  (no `files`), never stored/logged/`Debug`, and never executes commands/forms even starting with
+  `/`; model/download/magic/transcription failures are static refusals with no prompt/run/retry;
+  prompt failure marks the run failed with `PROMPT_FAILED_REPLY` and no retry. Busy Queue/
+  Interrupt actions and queued prompts store only Voice metadata (no transcript) and transcribe
+  once at dispatch; queued failures clear in-flight, mark the run failed, send a static outbox
+  notice, and never requeue/retry. Stale voice validates metadata before confirmation, shows
+  `(voice message)`/caption plus `audio/ogg`, duration, and size metadata without file_id/filename
+  (document-before-buttons when long), Discard/expiry never download/transcribe, Send anyway
+  validates/downloads/transcribes once, and failures stay static no-retry. Help and unsupported
+  media replies list the final supported media (text, images, PDF, voice) while `audio` music and
+  other docs remain unsupported. Updated architecture (§5.14 voice flow), security (generalized
+  I13 + new I14 voice invariant/threat/limits/deployment checklist), configuration, runbook
+  (disabled default, refusals, enablement steps, mandatory live-verification gate with
+  `opencode-go/mimo-v2.6-flash` only as example to verify, production remains disabled), isolation,
+  README, roadmap, STATE/NEXT, and this changelog. Added config/core/tg/store/opencode/daemon
+  tests (664 total passing: 66+4+26+54+8+5+53+54+383+10+1), including disabled fresh/stale/busy
+  paths, fresh success/slash transcript/form bypass, model missing/disabled/non-audio/wrong-type/
+  catalog error, metadata/oversize/magic/download/transcription/prompt failures with no retry,
+  stale placeholder/metadata/discard/expiry/long document/confirmed failure, busy Queue/Interrupt/
+  queued dispatch and failure no-requeue, log/DB redaction, and image/album/PDF regressions. No
+  merge, deploy, host/config/unit/local bridge changes; voice is not live-verified and production
+  remains disabled.
+
 - Single PDF documents with bounded local extraction (2026-12-31, Issue #94): implemented
   ADR-0006 single non-album `application/pdf` support in `ghost-link-core`, `ghost-link-tg`,
   `ghost-link-store`, and `ghost-linkd` with no voice, local bridge, host/deploy, or schema

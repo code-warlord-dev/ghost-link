@@ -8,7 +8,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ghost_link_core::{
-    ImageMime, Redacted, is_safe_attachment_file_name, is_valid_model_id,
+    ImageMime, MAX_TRANSCRIPT_CHARS, MAX_VOICE_ATTACHMENT_BYTES, Redacted, VOICE_MIME,
+    has_ogg_opus_magic, is_safe_attachment_file_name, is_valid_model_id,
     is_valid_model_provider_id, is_valid_model_variant, is_valid_session_id,
 };
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
@@ -29,6 +30,10 @@ use crate::types::{
 };
 
 const USERNAME: &str = "opencode";
+/// Timeout for the single-attempt experimental transcription request.
+pub const TRANSCRIPTION_TIMEOUT_SECS: u64 = 60;
+/// Maximum decoded voice duration cap for transcription input (10 MiB).
+pub const MAX_TRANSCRIPTION_AUDIO_BYTES: u64 = MAX_VOICE_ATTACHMENT_BYTES;
 
 /// Largest page size accepted by [`OpencodeClient::list_sessions`].
 pub const MAX_SESSION_LIST_LIMIT: u32 = 50;
@@ -263,6 +268,108 @@ impl OpencodeClient {
             ));
         }
         Ok(envelope.data)
+    }
+
+    /// Validates that `model` is an enabled, audio-capable chat or
+    /// transcription model in the location-scoped catalog for `directory`.
+    ///
+    /// Uses the same `GET /api/model?location[directory]=...&types=chat`
+    /// request as [`Self::list_models`] and performs one HTTP attempt with no
+    /// retries. Invalid refs, disabled/missing/non-audio/wrong-type models,
+    /// HTTP/network failures, and malformed catalogs fail safe with `false`.
+    pub async fn validate_transcription_model(&self, directory: &Path, model: &ModelRef) -> bool {
+        if model.variant.is_some() || validate_model_ref(model).is_err() {
+            return false;
+        }
+        let Ok(models) = self.list_models(directory).await else {
+            return false;
+        };
+        models.iter().any(|candidate| {
+            candidate.provider_id == model.provider_id
+                && candidate.model_id == model.id
+                && candidate.enabled != Some(false)
+                && candidate.is_chat_or_transcription_type()
+                && candidate.supports_audio_input()
+        })
+    }
+
+    /// Transcribes one validated Ogg/Opus voice payload with the experimental
+    /// OpenCode transcription endpoint.
+    ///
+    /// The model reference must be a plain validated `provider/model` (no
+    /// variant). The payload must be non-empty, at most 10 MiB, and match the
+    /// Ogg/Opus magic check (`OggS` plus `OpusHead` within the first 64 bytes).
+    /// The request body is `{"model":{"providerID":...,"id":...},"audio":
+    /// {"data":"<base64>","mime":"audio/ogg","name":"voice.ogg"}}` sent to
+    /// `POST /api/experimental/generate/transcription`. It performs exactly
+    /// one HTTP attempt with a bounded timeout and no retries. The response
+    /// must contain `{data:{text,...}}`; the text is trimmed and must be
+    /// non-empty and at most 20,000 characters. Request bytes, base64, and
+    /// response text are never included in errors or `Debug` output.
+    pub async fn transcribe_audio(
+        &self,
+        model: &ModelRef,
+        audio: &[u8],
+    ) -> Result<String, OpencodeError> {
+        if model.variant.is_some() {
+            return Err(OpencodeError::InvalidRequest(
+                "transcription model must not include a variant".to_owned(),
+            ));
+        }
+        validate_model_ref(model)?;
+        if audio.is_empty() {
+            return Err(OpencodeError::InvalidRequest(
+                "voice audio must not be empty".to_owned(),
+            ));
+        }
+        if u64::try_from(audio.len()).unwrap_or(u64::MAX) > MAX_TRANSCRIPTION_AUDIO_BYTES {
+            return Err(OpencodeError::InvalidRequest(
+                "voice audio exceeds the size limit".to_owned(),
+            ));
+        }
+        if !has_ogg_opus_magic(audio) {
+            return Err(OpencodeError::InvalidRequest(
+                "voice audio must be an Ogg/Opus stream".to_owned(),
+            ));
+        }
+        let data = STANDARD.encode(audio);
+        if data.is_empty() {
+            return Err(OpencodeError::InvalidRequest(
+                "voice audio base64 payload must not be empty".to_owned(),
+            ));
+        }
+        let request = TranscriptionRequest {
+            model: TranscriptionModelRef {
+                provider_id: &model.provider_id,
+                id: &model.id,
+            },
+            audio: TranscriptionAudio {
+                data: &data,
+                mime: VOICE_MIME,
+                name: TRANSCRIPTION_AUDIO_NAME,
+            },
+        };
+        let url = self.endpoint_url(&["api", "experimental", "generate", "transcription"], &[])?;
+        let result: Result<TranscriptionEnvelope, OpencodeError> = self
+            .send_json_with_timeout(
+                self.auth(self.http.post(url)).json(&request),
+                Duration::from_secs(TRANSCRIPTION_TIMEOUT_SECS),
+            )
+            .await;
+        let envelope =
+            result.map_err(|error| scrub_transcription_from_error(error, model, &data))?;
+        let text = envelope.data.text.trim();
+        if text.is_empty() {
+            return Err(OpencodeError::InvalidResponse(
+                "transcription result is empty".to_owned(),
+            ));
+        }
+        if text.chars().count() > MAX_TRANSCRIPT_CHARS {
+            return Err(OpencodeError::InvalidResponse(
+                "transcription result exceeds the character limit".to_owned(),
+            ));
+        }
+        Ok(text.to_owned())
     }
 
     /// Sets the model for a session with `POST /api/session/{id}/model`.
@@ -623,8 +730,17 @@ impl OpencodeClient {
         &self,
         request: RequestBuilder,
     ) -> Result<T, OpencodeError> {
+        self.send_json_with_timeout(request, self.request_timeout)
+            .await
+    }
+
+    async fn send_json_with_timeout<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+        timeout: Duration,
+    ) -> Result<T, OpencodeError> {
         let response = request
-            .timeout(self.request_timeout)
+            .timeout(timeout)
             .send()
             .await
             .map_err(|error| self.scrubber.transport(error))?;
@@ -671,6 +787,135 @@ impl OpencodeClient {
 #[derive(Debug, Deserialize)]
 struct DataEnvelope<T> {
     data: T,
+}
+
+const TRANSCRIPTION_AUDIO_NAME: &str = "voice.ogg";
+
+struct TranscriptionModelRef<'a> {
+    provider_id: &'a str,
+    id: &'a str,
+}
+
+impl fmt::Debug for TranscriptionModelRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TranscriptionModelRef")
+            .field("provider_id", &"[REDACTED]")
+            .field("id", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Serialize for TranscriptionModelRef<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            #[serde(rename = "providerID")]
+            provider_id: &'a str,
+            id: &'a str,
+        }
+        Wire {
+            provider_id: self.provider_id,
+            id: self.id,
+        }
+        .serialize(serializer)
+    }
+}
+
+struct TranscriptionAudio<'a> {
+    data: &'a str,
+    mime: &'static str,
+    name: &'static str,
+}
+
+impl fmt::Debug for TranscriptionAudio<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TranscriptionAudio")
+            .field("data", &"[REDACTED]")
+            .field("mime", &self.mime)
+            .field("name", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Serialize for TranscriptionAudio<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            data: &'a str,
+            mime: &'a str,
+            name: &'a str,
+        }
+        Wire {
+            data: self.data,
+            mime: self.mime,
+            name: self.name,
+        }
+        .serialize(serializer)
+    }
+}
+
+struct TranscriptionRequest<'a> {
+    model: TranscriptionModelRef<'a>,
+    audio: TranscriptionAudio<'a>,
+}
+
+impl fmt::Debug for TranscriptionRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TranscriptionRequest")
+            .field("model", &self.model)
+            .field("audio", &self.audio)
+            .finish()
+    }
+}
+
+impl Serialize for TranscriptionRequest<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            model: &'a TranscriptionModelRef<'a>,
+            audio: &'a TranscriptionAudio<'a>,
+        }
+        Wire {
+            model: &self.model,
+            audio: &self.audio,
+        }
+        .serialize(serializer)
+    }
+}
+
+#[derive(Deserialize)]
+struct TranscriptionEnvelope {
+    data: TranscriptionData,
+}
+
+#[derive(Deserialize)]
+struct TranscriptionData {
+    text: String,
+}
+
+impl fmt::Debug for TranscriptionData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TranscriptionData")
+            .field("text", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl fmt::Debug for TranscriptionEnvelope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TranscriptionEnvelope")
+            .field("data", &self.data)
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -940,6 +1185,64 @@ fn scrub_model_from_error(error: OpencodeError, model: &ModelRef) -> OpencodeErr
     scrub_strings_from_error(error, &values)
 }
 
+fn scrub_transcription_from_error(
+    error: OpencodeError,
+    model: &ModelRef,
+    base64_payload: &str,
+) -> OpencodeError {
+    let combined = format!("{}/{}", model.provider_id, model.id);
+    let data_url = format!("data:{VOICE_MIME};base64,{base64_payload}");
+    let prefix = format!("data:{VOICE_MIME};base64,");
+    let values = [
+        model.id.as_str(),
+        model.provider_id.as_str(),
+        combined.as_str(),
+        base64_payload,
+        data_url.as_str(),
+        prefix.as_str(),
+        TRANSCRIPTION_AUDIO_NAME,
+    ];
+    scrub_uri_tokens_from_error(scrub_strings_from_error(error, &values))
+}
+
+/// Removes raw URI-like tokens from transcription API error fields.
+fn scrub_uri_tokens_from_error(error: OpencodeError) -> OpencodeError {
+    let scrub = |value: String| {
+        let mut output = String::with_capacity(value.len());
+        let mut rest = value.as_str();
+        loop {
+            let next = ["http://", "https://", "file://", "data:"]
+                .iter()
+                .filter_map(|prefix| rest.find(prefix))
+                .min();
+            let Some(index) = next else {
+                output.push_str(rest);
+                break;
+            };
+            output.push_str(&rest[..index]);
+            let uri_start = &rest[index..];
+            let end = uri_start
+                .find(char::is_whitespace)
+                .unwrap_or(uri_start.len());
+            output.push_str("[REDACTED]");
+            rest = &uri_start[end..];
+        }
+        output
+    };
+    match error {
+        OpencodeError::Api {
+            status,
+            tag,
+            message,
+        } => OpencodeError::Api {
+            status,
+            tag: tag.map(scrub),
+            message: message.map(scrub),
+        },
+        other => other,
+    }
+}
+
 fn scrub_strings_from_error(error: OpencodeError, values: &[&str]) -> OpencodeError {
     match error {
         OpencodeError::Api {
@@ -1134,6 +1437,41 @@ mod tests {
             }
             other => panic!("unexpected error variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn transcription_request_and_response_debug_are_redacted() {
+        use super::{
+            TRANSCRIPTION_AUDIO_NAME, TranscriptionAudio, TranscriptionData, TranscriptionModelRef,
+            TranscriptionRequest,
+        };
+        let payload = STANDARD.encode(b"OggS-secret-audio-bytes");
+        let request = TranscriptionRequest {
+            model: TranscriptionModelRef {
+                provider_id: "mockmock",
+                id: "audio-model",
+            },
+            audio: TranscriptionAudio {
+                data: &payload,
+                mime: "audio/ogg",
+                name: TRANSCRIPTION_AUDIO_NAME,
+            },
+        };
+        let request_debug = format!("{request:?}");
+        for secret in [payload.as_str(), "mockmock", "audio-model", "voice.ogg"] {
+            assert!(
+                !request_debug.contains(secret),
+                "leaked {secret}: {request_debug}"
+            );
+        }
+        assert!(request_debug.contains("[REDACTED]"), "{request_debug}");
+
+        let data = TranscriptionData {
+            text: "secret transcript text".to_owned(),
+        };
+        let response_debug = format!("{data:?}");
+        assert!(!response_debug.contains("secret transcript text"));
+        assert!(response_debug.contains("[REDACTED]"));
     }
 
     #[test]
