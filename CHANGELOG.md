@@ -9,7 +9,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Read-only hybrid health-check tool (2026-12-31, Issue #87): added executable Python 3
+- Media attachments architecture decision (2026-12-31, Issue #91): added accepted
+  `docs/adr/0006-media-attachments-albums-pdf-voice.md` (Status Accepted, Date 2026-12-31) based
+  on the OpenCode 2.7.0 media spike and explicit owner request. The decision defines bounded
+  multi-image albums (`media_group_id`, 1–10 photos or JPEG/PNG/WebP image documents, 750 ms idle
+  debounce / 3 s maximum wait, deterministic ordering by `message_id`, 10 MiB per image and 30 MiB
+  total decoded album, `MAX_PROMPT_FILES` 8→10, ordered OpenCode `files`, atomic validation and one
+  no-retry prompt, combined captions or static fallback, stale/busy/queued safe metadata only),
+  single `application/pdf` documents (exact MIME, sanitized filename, ≤10 MiB, local `%PDF-` magic,
+  fixed-argv no-shell `pdftotext` with 10 s timeout, first 100 pages, max 100,000 extracted chars
+  plus truncation marker, static polite refusal for encrypted/unreadable/empty/nonzero errors, raw
+  PDF pass-through rejected by default, `poppler-utils` runtime dependency and deployment check),
+  and Telegram `voice` only (Ogg/Opus with `OggS` + `OpusHead` magic, ≤10 MiB, duration 1–300 s,
+  no prompt audio files, explicit `[voice] transcription_model` opt-in, location-scoped model
+  validation with `audio` capability and chat/transcription type, experimental
+  `POST /api/experimental/generate/transcription`, trimmed non-empty transcript ≤20,000 chars,
+  transient prompt text that never executes commands/forms and is never persisted/logged,
+  static refusals/no retries, no local STT dependency). Cross-cutting rules preserve
+  allowlist/private-chat admission, no download/extraction/transcription before dispatch, one
+  active run, no automatic replay, one-time TTL confirmations, stale captions plus per-item
+  metadata without file IDs/filenames, silent strangers/groups, scrubbed errors, static logs,
+  generalized I13 plus new I14 for voice transcription, and SQLite schema v9 `attachment_json` v2
+  JSON list backward-compatible with the v9 single-image object (no SQL migration; health-check
+  expected schema remains 9). Out of scope: mixed/PDF/voice albums, voice in albums, audio/music
+  files, video, OCR, raw PDF/audio prompt files, outbound bot PDF/voice/albums, and Phase 5.
+  Updated `docs/adr/README.md` (next ADR number 0007), `STATE.md`, `NEXT.md`, and this changelog;
+  no code, config, units, scripts, tests, or host state changed.
+
+- OpenCode 2.7.0 media attachments spike report (2026-12-31, Issue #88, PR #90, merged in
+  `a0bdad6`): published `docs/spikes/2026-12-31-opencode-media-attachments/README.md` and 15
+  sanitized fixtures covering the OpenCode prompt `files` schema, multi-image ordering and count
+  acceptance up to 50 files, the 20,971,520-byte decoded per-file limit, PDF behavior with and
+  without a `pdf`-capable model, prompt audio non-delivery to chat completions, and the
+  experimental `POST /api/experimental/generate/transcription` endpoint/model discovery. Conclusion:
+  use the ordered `files` array for albums with GhostLink-side limits/validation, local
+  `pdftotext` for PDF text extraction, and optional explicit-model transcription rather than
+  prompt audio; findings ground ADR-0006. No production code, configuration, or host state changed.
+
+- Read-only hybrid health-check tool (2026-12-31, Issue #87, PR #89, merged in `e8be5f4`): added executable Python 3
   stdlib-only `scripts/health-check.py` with `--base-url` (loopback http/https only; default
   `http://127.0.0.1:4096`), optional `--db`, `--expected-schema` (default 9), `--skip-systemd`,
   `--skip-bridge`, `--skip-db`, `--json`, and `--timeout` (default 5 s). Checks

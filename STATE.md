@@ -1,12 +1,16 @@
 # STATE — GhostLink
 
 Обновлено: 2026-12-31
-Текущий этап: Issue #87 (`feat/87-hybrid-health-check`) — добавлен read-only
-`scripts/health-check.py` (systemd/hybrid single-poller checks, OpenCode loopback `/api/info`
-401 JSON, optional `mode=ro` SQLite checks), stdlib-тесты `tests/test_health_check.py`, runbook
-и отчёт `docs/isolation/2026-12-31-hybrid-health-check.md`; PR ожидает CI/ревью, merge не
-выполнен. Текущий main `c380465` (docs Issue #85/#86), Rust-код/units/credentials/host state
-не менялись. Деплой: release из main `4b5f4a1` (PR #84 merged, Issue #33 closed) —
+Текущий этап: Issue #91 (`docs/91-adr-media-attachments`, docs-only) — добавлен принятый
+ADR-0006 `docs/adr/0006-media-attachments-albums-pdf-voice.md` (Accepted 2026-12-31) для
+альбомов изображений, PDF и voice, обновлены индекс ADR (следующий номер 0007) и
+STATE/NEXT/CHANGELOG; PR ожидает CI/ревью, merge не выполнен. Текущий main `a0bdad6`:
+Issue #88 (spike, PR #90) смержен в `a0bdad6` с отчётом
+`docs/spikes/2026-12-31-opencode-media-attachments/README.md` и 15 санитизированными
+фикстурами; Issue #87 (health-check, PR #89) смержен в `e8be5f4`, read-only
+`scripts/health-check.py` операционен (owner 5/5 PASS + privileged read-only DB PASS,
+SQLite только `mode=ro`, host state не менялся). Rust-код/units/credentials/host state этим
+docs-шагом не менялись. Деплой: release из main `4b5f4a1` (PR #84 merged, Issue #33 closed) —
 `ghost-linkd` SHA256
 `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d` установлен в
 `/usr/local/bin/ghost-linkd`, root-only backups
@@ -156,24 +160,37 @@ production caveats сохраняются.
 
 ## Сейчас
 
-- Текущий шаг — Issue #87 (`feat/87-hybrid-health-check`, PR ожидает CI/ревью, не смержен):
-  добавлен read-only `scripts/health-check.py` (Python 3 stdlib, без sudo/мутаций): проверки
-  `opencode.service` active+enabled, `ghost-linkd.service` disabled, user bridge
-  `ghostlink-telegram-bridge.service`, hybrid single-poller правила (FAIL при двух pollers;
-  WARN для manual window/no poller; SKIP при недоступном user bus), unauthenticated loopback
-  `/api/info` → HTTP 401 JSON object, опциональные `--db` проверки через `mode=ro` (schema,
-  `PRAGMA quick_check`, `clean_shutdown`, агрегатные counts и FAIL при base64/data URL в
-  attachment metadata); статические безопасные сообщения, `--json`, exit codes 0/1/2.
-  Добавлены stdlib-тесты `tests/test_health_check.py`, отчёт
-  `docs/isolation/2026-12-31-hybrid-health-check.md`, обновлены runbook/README/docs/
-  configuration/architecture/isolation/check-repo/STATE/NEXT/CHANGELOG. На целевом хосте как
-  owner выполнена read-only проверка (`--skip-db`): все 5 проверок PASS, exit 0, host state не
-  изменялся. Дополнительно выполнен privileged read-only DB check из local admin контекста
-  (`--skip-bridge --db /var/lib/ghostlink/ghost-link.db`, SQLite только `mode=ro`): все
-  проверки PASS/SKIP, exit 0 — schema 9, `quick_check` ok, `clean_shutdown` consistent, active
-  runs 0, outbox pending/sending 0, attachment metadata rows 1 / base64-data URL patterns 0; без
-  записи в БД, изменений services/config/units и без секретов/ID/содержимого. DB failure/leak
-  сценарии покрыты unit-тестами. Следующий шаг: зелёный CI, ревью и merge PR.
+- Текущий шаг — Issue #91 (`docs/91-adr-media-attachments`, docs-only, PR ожидает CI/ревью, не
+  смержен): добавлен `docs/adr/0006-media-attachments-albums-pdf-voice.md` (Status Accepted,
+  Date 2026-12-31) по явному запросу владельца после spike #88/PR #90; решение фиксирует
+  albums (`media_group_id`, 1–10 изображений, 750 ms idle / 3 s max wait, 10 MiB/item, 30 MiB
+  total, `MAX_PROMPT_FILES` 8→10, ordered `files`, `attachment_json` v2 list с обратной
+  совместимостью и schema v9 без миграции), PDF (одиночный `application/pdf`, `%PDF-`,
+  локальный `pdftotext` fixed argv/no shell, 10 s, первые 100 страниц, 100 000 chars +
+  truncation marker, `poppler-utils`), voice (только Telegram `voice` Ogg/Opus,
+  `[voice] transcription_model`, location-scoped проверка audio-capable модели,
+  экспериментальный transcription endpoint, ≤20 000 chars transient, без локального STT),
+  cross-cutting безопасность, границы и out-of-scope. Обновлены `docs/adr/README.md`
+  (ADR-0006 Accepted, следующий номер 0007), STATE/NEXT/CHANGELOG. Код, config, units,
+  scripts, tests, host state не менялись. Следующий шаг: зелёный CI, ревью и merge PR.
+
+- Предыдущий шаг — Issue #88 (`docs/88-media-spike`, spike PR #90 смержен в main `a0bdad6`):
+  опубликован отчёт `docs/spikes/2026-12-31-opencode-media-attachments/README.md` и 15
+  санитизированных фикстур; подтверждено, что OpenCode 2.7.0 принимает упорядоченный `files`
+  (до 50 файлов в пробе, decoded limit 20 971 520 байт), не имеет count limit, не извлекает PDF
+  и не доставляет prompt audio в OpenAI-compatible chat-completions, а экспериментальный
+  `POST /api/experimental/generate/transcription` требует явно настроенной модели и не
+  валидирует magic. Код/config/host не менялись; отчёт использован для ADR-0006.
+
+- Ранее — Issue #87 (`feat/87-hybrid-health-check`, PR #89 смержен в main `e8be5f4`):
+  read-only `scripts/health-check.py` (Python 3 stdlib, без sudo/мутаций; systemd/hybrid
+  single-poller проверки, OpenCode loopback `/api/info` → HTTP 401 JSON, optional `mode=ro`
+  SQLite checks), stdlib-тесты `tests/test_health_check.py`, runbook и отчёт
+  `docs/isolation/2026-12-31-hybrid-health-check.md`; на целевом хосте owner read-only проверка
+  прошла 5/5 PASS (exit 0), privileged read-only DB check из local admin контекста прошёл
+  (exit 0: schema 9, `quick_check` ok, `clean_shutdown` consistent, active runs 0, outbox
+  pending/sending 0, attachment metadata rows 1 / base64-data URL patterns 0; SQLite только
+  `mode=ro`, без записи в БД и изменений host state).
 
 - Предыдущий шаг — Issue #85 (`docs/85-image-live`, docs-only PR): зафиксирован выполненный
   2026-12-31 деплой Issue #33 (`ghost-linkd` из main `4b5f4a1`, SHA256
@@ -956,21 +973,35 @@ production caveats сохраняются.
 
 ## Последний значимый шаг
 
-- 2026-12-31 — Issue #87 (`feat/87-hybrid-health-check`, PR ожидает CI/ревью): добавлен
-  read-only `scripts/health-check.py` (stdlib Python 3) с проверками hybrid systemd/bridge/
-  single-poller, unauthenticated loopback `/api/info` (требуется HTTP 401 JSON object), а также
+- 2026-12-31 — Issue #91 (`docs/91-adr-media-attachments`, docs-only): добавлен принятый
+  ADR-0006 `docs/adr/0006-media-attachments-albums-pdf-voice.md` (Status Accepted, Date
+  2026-12-31) для albums/PDF/voice на основании spike #88; зафиксированы точные лимиты,
+  local `pdftotext`, opt-in экспериментальная voice transcription, schema v9 `attachment_json`
+  v2 list с обратной совместимостью, I13/I14, out-of-scope и отдельные implementation PR;
+  обновлены `docs/adr/README.md` (следующий номер 0007) и STATE/NEXT/CHANGELOG. Код/config/
+  units/scripts/host state не менялись; PR ожидает CI/ревью, merge не выполнен.
+
+- 2026-12-31 — Issue #88 (`docs/88-media-spike`, PR #90 смержен в main `a0bdad6`):
+  опубликован отчёт `docs/spikes/2026-12-31-opencode-media-attachments/README.md` и 15
+  санитизированных фикстур; подтверждены ordered `files` до 50 файлов (decoded limit
+  20 971 520 байт), отсутствие PDF extraction/magic validation, недоставка prompt audio в
+  chat-completions и необходимость явно настроенной модели для experimental transcription.
+  Использовано для ADR-0006; код/config/host не менялись.
+
+- 2026-12-31 — Issue #87 (`feat/87-hybrid-health-check`, PR #89 смержен в main `e8be5f4`):
+  добавлен read-only `scripts/health-check.py` (stdlib Python 3) с проверками hybrid
+  systemd/bridge/single-poller, unauthenticated loopback `/api/info` (HTTP 401 JSON object) и
   опциональными `--db` проверками SQLite через `mode=ro` (schema, `quick_check`,
   `clean_shutdown`, агрегатные counts, FAIL при base64/data URL в attachment metadata);
   `--json` и exit codes 0/1/2, только статический/агрегатный вывод без секретов/ID/строк/путей/
-  тел ответов/исключений. Добавлены 35 stdlib-тестов `tests/test_health_check.py` (loopback
-  HTTP + временные SQLite), отчёт `docs/isolation/2026-12-31-hybrid-health-check.md` (owner
-  read-only host run: 5/5 PASS, exit 0; privileged read-only DB run из local admin контекста:
-  schema 9, `quick_check` ok, `clean_shutdown` consistent, active runs 0, outbox pending/sending
-  0, metadata rows 1 / base64-data URL patterns 0, exit 0; SQLite только `mode=ro`, без записи
-  и изменений host state; DB failure/leak сценарии покрыты unit-тестами), обновлены
-  runbook/README/docs/configuration/architecture/isolation/docs index и
-  `scripts/check-repo.sh`. Host state, units, credentials, БД и Rust-код не менялись; merge не
-  выполнен.
+  тел ответов/исключений. Добавлены 35 stdlib-тестов `tests/test_health_check.py`, отчёт
+  `docs/isolation/2026-12-31-hybrid-health-check.md` (owner read-only host run: 5/5 PASS,
+  exit 0; privileged read-only DB check из local admin контекста: schema 9, `quick_check` ok,
+  `clean_shutdown` consistent, active runs 0, outbox pending/sending 0, metadata rows 1 /
+  base64-data URL patterns 0, exit 0; SQLite только `mode=ro`, без записи и изменений host
+  state; DB failure/leak сценарии покрыты unit-тестами), обновлены runbook/README/docs/
+  configuration/architecture/isolation/docs index и `scripts/check-repo.sh`. Host state, units,
+  credentials, БД и Rust-код не менялись.
 
 - 2026-12-31 — Issue #85 (`docs/85-image-live`, docs-only PR) фиксирует выполненный в тот же
   день деплой и live-проверку Issue #33: release `ghost-linkd` из main `4b5f4a1` (PR #84
@@ -1200,10 +1231,13 @@ production caveats сохраняются.
     прошёл, stop `inactive`/`Result=success`/`ExecMainStatus=143`, start active+enabled, health
     HTTP 401); Issue #80 follow-ups закрыты полностью. `ghost-linkd` disabled/manual по
     hybrid-дизайну. Issue #33 завершён и закрыт; обязательной работы по изображениям нет;
-    maintenance/hybrid health и post-change verification — регулярная практика (read-only `scripts/health-check.py` добавлен в Issue #87, PR #89 ожидает ревью/merge; owner + privileged read-only host checks прошли, SQLite открывалась только `mode=ro`, host state не менялся; DB failure/leak сценарии покрыты unit-тестами); optional Phase 5
-    Cloudflare heartbeat остаётся optional/not implemented; любые новые features (voice,
-    multi-image albums, outbound bot images и т.п.) требуют отдельного Issue/ADR + security
-    review без scope creep. Полная production readiness не заявлена сверх проверенного.
+    maintenance/hybrid health и post-change verification — регулярная практика (read-only
+    `scripts/health-check.py` добавлен в Issue #87 и смержен в main `e8be5f4`; owner +
+    privileged read-only host checks прошли, SQLite открывалась только `mode=ro`, host state не
+    менялся; DB failure/leak сценарии покрыты unit-тестами); ADR-0006 (albums/PDF/voice) принят,
+    реализация — отдельными atomic PR с security review; optional Phase 5
+    Cloudflare heartbeat остаётся optional/not implemented; иные новые features (outbound bot
+    media, video и т.п.) требуют отдельного Issue/ADR + security review без scope creep. Полная production readiness не заявлена сверх проверенного.
 
 ## Открытые решения
 
@@ -1214,7 +1248,8 @@ production caveats сохраняются.
   2026-12-31 (Issue #82; backup `/var/backups/ghostlink-4/opencode.service.pre-success-exit`);
   Issue #80 follow-ups закрыты полностью; Issue #33 image attachments завершены, задеплоены
   (`4b5f4a1`/schema v9) и live-verified 2026-12-31 (отчёт
-  `docs/isolation/2026-12-31-image-attachments-live.md`); hybrid manual `ghost-linkd` сохранён
+  `docs/isolation/2026-12-31-image-attachments-live.md`); ADR-0006 (albums/PDF/voice) принят
+  2026-12-31 (Issue #91), реализация — отдельными Issue/PR; hybrid manual `ghost-linkd` сохранён
   по дизайну; optional Phase 5 Cloudflare heartbeat остаётся optional/not implemented. Открытых
   архитектурных решений нет; оставшиеся optional/backlog пункты — в разделе «Блокеры»:
   - D1 — собственный Rust-демон `ghost-linkd`, без adopt/fork
