@@ -8,6 +8,7 @@ a question; it is not production code.
 | Date | Spike | Summary |
 | --- | --- | --- |
 | 2026-12-29 | [OpenCode 2.7.0 API](./2026-12-29-opencode-v2.7.0-api/README.md) | Auth/JSON health, sessions/prompts, SSE, permissions including Code Mode, forms, interrupt, and restart; 36 sanitized fixtures. |
+| 2026-12-31 | [OpenCode 2.7.0 media attachments](./2026-12-31-opencode-media-attachments/README.md) | Prompt file schema, multi-image albums/order, PDF pass-through vs error, audio rejection and experimental transcription, 20 MiB decoded limit and validation quirks; 15 sanitized fixtures. |
 
 ## Naming
 

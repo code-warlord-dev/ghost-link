@@ -1,0 +1,53 @@
+{
+  "session": "ses_test_album",
+  "event_types": [
+    "server.connected",
+    "session.inbox.enqueued",
+    "session.execution.started",
+    "session.instructions.updated",
+    "session.inbox.delivered",
+    "session.step.started",
+    "session.text.started",
+    "session.text.delta",
+    "session.text.ended",
+    "session.step.streamed",
+    "session.step.ended",
+    "session.usage.updated",
+    "session.execution.succeeded"
+  ],
+  "attachment_specific_event_types": [],
+  "inbox_enqueued_sample": {
+    "type": "session.inbox.enqueued",
+    "data": {
+      "inboxID": "msg_test_album",
+      "sessionID": "ses_test_album",
+      "item": {
+        "type": "user",
+        "payload": {
+          "text": "Compare both images.",
+          "files": [
+            {
+              "data": "<inline base64 omitted; same as prompt-two-images.json>",
+              "mime": "image/png",
+              "source": {
+                "type": "inline"
+              },
+              "name": "album-1.png"
+            },
+            {
+              "data": "<inline base64 omitted; same as prompt-two-images.json>",
+              "mime": "image/png",
+              "source": {
+                "type": "inline"
+              },
+              "name": "album-2.png"
+            }
+          ]
+        },
+        "delivery": "queue"
+      }
+    }
+  },
+  "note": "Selected observed event types in order (one intermediate step event omitted). No attachment-specific event types were observed; file bytes are present in the live session.inbox.enqueued event and replaced with a placeholder here.",
+  "observed_event_count": 14
+}

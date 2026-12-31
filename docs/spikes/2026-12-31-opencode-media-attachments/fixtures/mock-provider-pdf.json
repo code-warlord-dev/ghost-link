@@ -1,0 +1,34 @@
+{
+  "method": "POST",
+  "path": "/v1/chat/completions",
+  "model": "mock-model",
+  "model_capabilities": {
+    "input": [
+      "text",
+      "image",
+      "pdf",
+      "audio"
+    ]
+  },
+  "last_user_message": {
+    "role": "user",
+    "content": [
+      {
+        "type": "text",
+        "text": "What is in the PDF?"
+      },
+      {
+        "type": "file",
+        "file": {
+          "filename": "tiny.pdf",
+          "file_data": "data:application/pdf;base64,JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFszIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCAzMDAgMTQ0XSAvUmVzb3VyY2VzIDw8IC9Gb250IDw8IC9GMSA0IDAgUiA+PiA+PiAvQ29udGVudHMgNSAwIFIgPj4KZW5kb2JqCjQgMCBvYmoKPDwgL1R5cGUgL0ZvbnQgL1N1YnR5cGUgL1R5cGUxIC9CYXNlRm9udCAvSGVsdmV0aWNhID4+CmVuZG9iago1IDAgb2JqCjw8IC9MZW5ndGggNDggPj4Kc3RyZWFtCkJUIC9GMSAxOCBUZiAyMCA4MCBUZCAoU1BJS0VfUERGX1NFTlRJTkVMKSBUaiBFVAplbmRzdHJlYW0KZW5kb2JqCnhyZWYKMCA2CjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDAwOSAwMDAwMCBuIAowMDAwMDAwMDU4IDAwMDAwIG4gCjAwMDAwMDAxMTUgMDAwMDAgbiAKMDAwMDAwMDI0MSAwMDAwMCBuIAowMDAwMDAwMzExIDAwMDAwIG4gCnRyYWlsZXIKPDwgL1NpemUgNiAvUm9vdCAxIDAgUiA+PgpzdGFydHhyZWYKNDA5CiUlRU9GCg=="
+        }
+      }
+    ]
+  },
+  "observations": {
+    "pdf_forwarded_as_openai_file_content_part": true,
+    "local_text_extraction_observed": false,
+    "filename_from_request_name": true
+  }
+}

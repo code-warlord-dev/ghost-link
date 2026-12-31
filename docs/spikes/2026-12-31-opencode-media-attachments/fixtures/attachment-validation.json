@@ -1,0 +1,87 @@
+{
+  "missing_uri": {
+    "status": 400,
+    "body": {
+      "_tag": "InvalidRequestError",
+      "message": "Missing key\n  at [\"files\"][0][\"uri\"]",
+      "kind": "Payload"
+    }
+  },
+  "empty_uri": {
+    "status": 400,
+    "body": {
+      "_tag": "InvalidRequestError",
+      "message": "Invalid attachment URI: ",
+      "field": "files"
+    }
+  },
+  "malformed_data_url": {
+    "name": "x.png",
+    "status": 400,
+    "body": {
+      "_tag": "InvalidRequestError",
+      "message": "Invalid attachment data URL: x.png",
+      "field": "files"
+    }
+  },
+  "unsupported_https_uri": {
+    "uri": "https://example.invalid/a.png",
+    "status": 400,
+    "body": {
+      "_tag": "InvalidRequestError",
+      "message": "Unsupported attachment URI: https://example.invalid/a.png",
+      "field": "files"
+    }
+  },
+  "unsupported_media_scheme": {
+    "uri": "media:abc",
+    "status": 400,
+    "body": {
+      "_tag": "InvalidRequestError",
+      "message": "Unsupported attachment URI: media:abc",
+      "field": "files"
+    }
+  },
+  "extra_field_mime_accepted_and_stripped": {
+    "status": 200,
+    "response_file_keys": [
+      "data",
+      "mime",
+      "source",
+      "name"
+    ],
+    "note": "Input file entry included an extra mime field; runtime accepted it despite schema additionalProperties false and normalized the stored file."
+  },
+  "extra_field_data_accepted_and_stripped": {
+    "status": 200,
+    "response_file_keys": [
+      "data",
+      "mime",
+      "source",
+      "name"
+    ]
+  },
+  "bad_image_magic_sniffed_as_text": {
+    "declared_mime": "image/png",
+    "bytes": "not an image",
+    "name": "bad.png",
+    "status": 200,
+    "stored_mime": "text/plain",
+    "provider_last_user_content": "Probe invalid attachment.\n\nAttached file: bad.png\n\nnot an image"
+  },
+  "no_name_image": {
+    "status": 200,
+    "response_file_has_name": false,
+    "provider_content_types": [
+      "text",
+      "image_url"
+    ]
+  },
+  "non_base64_data_url": {
+    "uri": "data:text/plain,hello%20world",
+    "name": "x.txt",
+    "status": 200,
+    "stored_mime": "text/plain",
+    "provider_last_user_content": "Probe invalid attachment.\n\nAttached file: x.txt\n\nhello world"
+  }
+}

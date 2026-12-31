@@ -1,0 +1,74 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "mockmock/mock-model",
+  "providers": {
+    "mockmock": {
+      "name": "Mock Provider",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:14097/v1",
+        "apiKey": "<redacted>"
+      },
+      "models": {
+        "mock-model": {
+          "name": "Mock Model",
+          "limit": {
+            "context": 64000,
+            "output": 4096
+          },
+          "capabilities": {
+            "tools": true,
+            "input": [
+              "text",
+              "image",
+              "pdf",
+              "audio"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "type": "chat"
+        },
+        "mock-transcribe": {
+          "name": "Mock Transcribe",
+          "type": "transcription",
+          "limit": {
+            "context": 16000,
+            "output": 1024
+          }
+        },
+        "mock-model-basic": {
+          "name": "Mock Model Basic",
+          "type": "chat",
+          "limit": {
+            "context": 64000,
+            "output": 4096
+          },
+          "capabilities": {
+            "tools": true,
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "permissions": [
+    {
+      "action": "*",
+      "resource": "*",
+      "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "*",
+      "effect": "ask"
+    }
+  ]
+}

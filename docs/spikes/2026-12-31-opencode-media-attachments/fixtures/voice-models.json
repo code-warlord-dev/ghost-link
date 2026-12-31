@@ -1,0 +1,132 @@
+{
+  "status": 200,
+  "body": {
+    "data": {
+      "models": [
+        {
+          "model": "gpt-live-1.2",
+          "name": "GPT-Live 1.2",
+          "engine": "openai-live",
+          "provider": "openai",
+          "transports": [
+            "webrtc"
+          ],
+          "available": false
+        },
+        {
+          "model": "gpt-live-1.1",
+          "name": "GPT-Live 1.1",
+          "engine": "openai-live",
+          "provider": "openai",
+          "transports": [
+            "webrtc"
+          ],
+          "available": false
+        },
+        {
+          "model": "gpt-realtime-2.1",
+          "name": "GPT-Realtime-2.1",
+          "engine": "openai-realtime",
+          "provider": "openai",
+          "transports": [
+            "webrtc",
+            "websocket"
+          ],
+          "available": false
+        },
+        {
+          "model": "gpt-realtime-2.1-mini",
+          "name": "GPT-Realtime-2.1 Mini",
+          "engine": "openai-realtime",
+          "provider": "openai",
+          "transports": [
+            "webrtc",
+            "websocket"
+          ],
+          "available": false
+        },
+        {
+          "model": "gpt-realtime-1.5",
+          "name": "GPT-Realtime-1.5",
+          "engine": "openai-realtime",
+          "provider": "openai",
+          "transports": [
+            "webrtc",
+            "websocket"
+          ],
+          "available": false
+        },
+        {
+          "model": "grok-voice-3.0",
+          "name": "Grok Voice 3.0",
+          "engine": "xai-realtime",
+          "provider": "xai",
+          "transports": [
+            "websocket"
+          ],
+          "available": false
+        },
+        {
+          "model": "gemini-live-1",
+          "name": "Gemini Live 1",
+          "engine": "gemini-live",
+          "provider": "google",
+          "transports": [
+            "websocket"
+          ],
+          "available": false
+        },
+        {
+          "model": "gemini-4-live",
+          "name": "Gemini 4 Live",
+          "engine": "gemini-live",
+          "provider": "google",
+          "transports": [
+            "websocket"
+          ],
+          "available": false
+        },
+        {
+          "model": "gemini-3.8-live-extended-thinking",
+          "name": "Gemini 3.8 Live Extended Thinking",
+          "engine": "gemini-live",
+          "provider": "google",
+          "transports": [
+            "websocket"
+          ],
+          "available": false
+        },
+        {
+          "model": "gemini-3.8-live",
+          "name": "Gemini 3.8 Live",
+          "engine": "gemini-live",
+          "provider": "google",
+          "transports": [
+            "websocket"
+          ],
+          "available": false
+        },
+        {
+          "model": "gemini-3.1-flash-live-preview",
+          "name": "Gemini 3.1 Flash Live Preview",
+          "engine": "gemini-live",
+          "provider": "google",
+          "transports": [
+            "websocket"
+          ],
+          "available": false
+        },
+        {
+          "model": "gemini-2.5-flash-native-audio-preview-12-2025",
+          "name": "Gemini 2.5 Flash Native Audio Preview 12-2025",
+          "engine": "gemini-live",
+          "provider": "google",
+          "transports": [
+            "websocket"
+          ],
+          "available": false
+        }
+      ]
+    }
+  }
+}

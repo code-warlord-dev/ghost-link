@@ -1,0 +1,36 @@
+{
+  "prompt_file_attachment": {
+    "audio_capable_model": {
+      "model_config": "mock-model: type chat, capabilities.input includes audio",
+      "audio/ogg": {
+        "prompt_status": 200,
+        "provider_last_user_content": "Transcribe this voice note.ERROR: Cannot read \"voice.ogg\" (the chat-completions API does not support audio input). Inform the user."
+      },
+      "audio/mpeg": {
+        "prompt_status": 200,
+        "provider_last_user_content": "Transcribe this audio.ERROR: Cannot read \"voice.mp3\" (the chat-completions API does not support audio input). Inform the user."
+      },
+      "audio/wav": {
+        "prompt_status": 200,
+        "provider_last_user_content": "Transcribe this audio.ERROR: Cannot read \"voice.wav\" (the chat-completions API does not support audio input). Inform the user."
+      }
+    },
+    "basic_model": {
+      "model_config": "mock-model-basic: type chat, capabilities.input text+image only",
+      "audio/ogg": {
+        "prompt_status": 200,
+        "provider_last_user_content": "Transcribe this voice note.ERROR: Cannot read \"voice.ogg\" (this model does not support audio input). Inform the user."
+      }
+    },
+    "prompt_response_file_shape": {
+      "example_uri_prefix": "data:audio/ogg;base64,",
+      "example_name": "voice.ogg",
+      "mime": "audio/ogg",
+      "source": {
+        "type": "inline"
+      },
+      "decoded_bytes": 2372,
+      "note": "The prompt API stored the audio file and echoed it in the user message; the provider request contained only text with the appended error."
+    }
+  }
+}
