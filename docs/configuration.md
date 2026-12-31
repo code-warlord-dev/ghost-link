@@ -27,13 +27,14 @@ cargo run -p ghost-linkd -- --config config/ghost-link.local.toml
 ```
 
 Without `--check-config`, the daemon prepares the state directory (`0700`), acquires the
-single-instance lock, opens and migrates the SQLite store (schema v8), loads the Telegram bot token
+single-instance lock, opens and migrates the SQLite store (schema v9), loads the Telegram bot token
 and OpenCode password, calls `deleteWebhook` and `setMyCommands`, records lifecycle markers, starts
 the durable outbox worker and best-effort sleep inhibitor monitor, and runs Telegram long polling
-alongside an OpenCode SSE subscription with reconnect and reconciliation. Commands, prompts,
-streaming drafts, native draft Stop, permissions/forms, trusted projects/sessions/models/variants, durable
-outbox delivery, stale-update confirmation, gap reporting, and open-confirmation reconciliation are
-implemented and mock-tested (see [Roadmap](roadmap.md)). The OpenCode backend is not required to be
+alongside an OpenCode SSE subscription with reconnect and reconciliation. Commands, text and image
+prompts (photos and JPEG/PNG/WebP image documents, optional captions), streaming drafts, native
+draft Stop, permissions/forms, trusted projects/sessions/models/variants, durable outbox delivery,
+stale-update confirmation, gap reporting, and open-confirmation reconciliation are implemented and
+mock-tested (see [Roadmap](roadmap.md)). The OpenCode backend is not required to be
 reachable at startup; honest errors are returned while it is offline. `--check-config` remains
 side-effect free: it validates the configuration and logs the safe summary without touching the
 state directory, lock, credentials, network, or lifecycle markers.
@@ -130,6 +131,30 @@ instead of being silently ignored.
 - The offline gap report threshold is fixed at 24 hours (86,400 seconds) and is reported once on
   the first successful poll after a longer gap.
 
+### Incoming image attachment limits
+
+These limits are fixed safety constants, not TOML settings (changing them requires a code change
+and review):
+
+- One attachment per message: a Telegram `photo` (largest `PhotoSize` selected deterministically)
+  or an image `document` with MIME `image/jpeg`, `image/png`, or `image/webp`. Albums/media groups
+  arrive as separate messages and are never grouped; other media (non-image documents, stickers,
+  video, voice, audio, animation, etc.) and malformed metadata receive a polite static refusal.
+- Maximum download size is 10 MiB (`MAX_IMAGE_ATTACHMENT_BYTES`); Telegram-reported `file_size`
+  metadata above 10 MiB is refused without downloading, and malformed/non-positive/absurd
+  reported sizes (above 1 GiB) are treated as invalid metadata. Requested files are downloaded
+  in chunks with a streaming cap, 30 s timeout, disabled redirects, and zero-byte rejection.
+- Downloaded bytes must be non-empty, at most 10 MiB, and match JPEG (`FF D8 FF`), PNG signature,
+  or WebP (`RIFF....WEBP`) magic equal to the declared MIME; mismatches/unknown bytes are refused
+  before any OpenCode call.
+- Optional captions become prompt text (or the static fallback `Please analyze the attached
+  image.` when absent/empty); captions never execute slash commands and image messages bypass
+  free-text form routing. OpenCode receives a transient `files` entry as a base64 data URL
+  (`data:<mime>;base64,...`, `name: image.<ext>`); no temporary files are written.
+- Only safe attachment metadata is persisted in SQLite (`file_id`, MIME, optional size, optional
+  sanitized filename); bytes/base64, logs, and `Debug` never contain file IDs, filenames,
+  captions, payloads, or tokens beyond existing prompt text fields.
+
 ## Laptop/systemd operations
 
 Phase 4.4 adds no new TOML configuration fields. Laptop lifecycle behavior is driven by the systemd
@@ -154,8 +179,9 @@ and standard systemd-provided environment variables read only by the daemon runt
   (`exit_code=Some(1)`, no sleep lock, runs unaffected, hardening unchanged) and not add a broad
   polkit exception; any future narrow polkit exception would require security review and live
   verification. Verify manually on the target host before relying on it.
-- `runtime_state` (schema v8) adds only numeric `clean_shutdown` and `last_started_at` keys; no
-  schema migration is required from v8.
+- `runtime_state` (schema v8) adds only numeric `clean_shutdown` and `last_started_at` keys;
+  schema v9 adds only nullable `attachment_json` metadata columns on `inbox`, `pending_actions`,
+  and `queued_prompts` (stepwise v8→v9 migration preserves all rows; no bytes/base64).
 
 `opencode.service` remains `Type=simple` with `Restart=on-failure`/`RestartSec=5` and no
 `WatchdogSec` because OpenCode 2.7.0 does not implement `sd_notify`. The repository template
@@ -175,7 +201,8 @@ owner home, SSH files, and non-trusted files (`ghostlink` has only traversal `x`
 parents/project directories, no read on contents); all other hardening lines are unchanged and no
 bind lines are used.
 
-The target host was updated to main `03df7c2` with these units and schema v8 on 2026-12-30; the
+The repository schema is v9 (attachment metadata columns); the target host was last updated to
+main `03df7c2` with these units and schema v8 on 2026-12-30; the
 startup and non-interactive Gate G4 technical smoke passed, and the Gate G4 live checks completed
 on 2026-12-31 (interactive owner-driven Telegram smoke, laptop sleep/wake recovery, and live
 `systemd-inhibit` probe with an honest denial under the hardened service user: no sleep lock held,
@@ -203,8 +230,10 @@ the target-host installed unit was updated and verified on 2026-12-31 (Issue #82
 `/var/backups/ghostlink-4/opencode.service.pre-success-exit`; `systemd-analyze verify`, stop
 `inactive`/`Result=success`/`ExecMainStatus=143` without `reset-failed`, start
 `active`/`Result=success` and `enabled`, health HTTP 401), closing the Issue #80 follow-ups.
-`ghost-linkd` remains manual by hybrid design, and Issue #33 (image attachments, daemon and
-owner's local TUI bridge) is the next prioritized step; no full production-readiness claim. A newly configured project path can return 0 models from `/api/model` until the first
+`ghost-linkd` remains manual by hybrid design. Issue #33 daemon-side image attachment support is
+implemented in the repository (schema v9); updating the owner's local TUI bridge outside the
+repository and deploying/verifying on the target host are the next prioritized steps. No full
+production-readiness claim. A newly configured project path can return 0 models from `/api/model` until the first
 session/provider warm-up; see the
 [production configuration report](isolation/2026-12-31-production-configuration.md), the
 [final production validation report](isolation/2026-12-31-production-validation.md), the

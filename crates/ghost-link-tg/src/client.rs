@@ -4,8 +4,9 @@ use std::fmt;
 use std::time::Duration;
 
 use ghost_link_core::{
-    CALLBACK_DATA_MAX_BYTES, CallbackQueryUpdate, ChatKind, MessageUpdate, Redacted,
-    StoppedGenerationUpdate,
+    CALLBACK_DATA_MAX_BYTES, CallbackQueryUpdate, ChatKind, ImageAttachment, ImageMime,
+    MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGE_REPORTED_FILE_SIZE, MessageAttachment, MessageUpdate,
+    Redacted, StoppedGenerationUpdate, is_valid_telegram_file_id, sanitize_attachment_file_name,
 };
 use reqwest::multipart::{Form, Part};
 use reqwest::redirect::Policy;
@@ -25,6 +26,26 @@ const MAX_PARSE_MODE_BYTES: usize = 32;
 const MAX_DOCUMENT_FILENAME_BYTES: usize = 255;
 const MAX_DOCUMENT_BYTES: usize = 50 * 1024 * 1024;
 const MAX_DOCUMENT_CAPTION_CHARS: usize = 1024;
+const MAX_REMOTE_FILE_PATH_BYTES: usize = 512;
+const FILE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const UNSUPPORTED_MEDIA_KEYS: &[&str] = &[
+    "animation",
+    "audio",
+    "sticker",
+    "video",
+    "video_note",
+    "voice",
+    "contact",
+    "location",
+    "venue",
+    "poll",
+    "dice",
+    "game",
+    "invoice",
+    "successful_payment",
+    "story",
+    "paid_media",
+];
 /// Maximum text length accepted by `sendMessageDraft`, in UTF-16 code units.
 pub const MAX_DRAFT_TEXT_UTF16_UNITS: usize = 4096;
 /// Upper bound applied to Telegram `parameters.retry_after`, in seconds.
@@ -34,6 +55,36 @@ pub const MAX_DRAFT_TEXT_UTF16_UNITS: usize = 4096;
 /// indefinitely; zero, negative, fractional, string, or missing values are
 /// ignored and callers fall back to their own bounded backoff.
 pub const MAX_RETRY_AFTER_SECS: u64 = 86_400;
+
+/// Result of `getFile`: a relative Telegram file path and optional size.
+///
+/// The manual [`fmt::Debug`] implementation redacts the path.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TelegramFile {
+    file_path: String,
+    file_size: Option<u64>,
+}
+
+impl TelegramFile {
+    /// Relative path for the Bot API file download endpoint.
+    pub fn file_path(&self) -> &str {
+        &self.file_path
+    }
+
+    /// Telegram-reported file size, when present.
+    pub const fn file_size(&self) -> Option<u64> {
+        self.file_size
+    }
+}
+
+impl fmt::Debug for TelegramFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TelegramFile")
+            .field("file_path", &"[REDACTED]")
+            .field("file_size", &self.file_size)
+            .finish()
+    }
+}
 
 /// Thin async client for the outbound Telegram Bot API methods used by GhostLink.
 ///
@@ -138,6 +189,114 @@ impl TelegramClient {
         );
         let result: Value = self.post_json("getUpdates", &body, http_timeout).await?;
         parse_updates(&result)
+    }
+
+    /// Calls `getFile` for a Telegram `file_id` and returns a validated path.
+    ///
+    /// `file_id` must be bounded printable ASCII without whitespace. The
+    /// returned `file_path` must be a safe relative path (bounded, no leading
+    /// slash, no `..`, no control characters or unusual bytes). The optional
+    /// `file_size` must be a positive integer when present. API errors are
+    /// scrubbed of both the bot token and the `file_id`.
+    pub async fn get_file(&self, file_id: &str) -> Result<TelegramFile, TelegramError> {
+        if !is_valid_telegram_file_id(file_id) {
+            return Err(TelegramError::InvalidRequest(
+                "file_id must be bounded printable ASCII without whitespace".to_owned(),
+            ));
+        }
+
+        #[derive(Serialize)]
+        struct GetFileRequest<'a> {
+            file_id: &'a str,
+        }
+
+        #[derive(Deserialize)]
+        struct GetFileResult {
+            file_path: String,
+            #[serde(default)]
+            file_size: Option<i64>,
+        }
+
+        let body = GetFileRequest { file_id };
+        let result: GetFileResult = self
+            .post_json("getFile", &body, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .map_err(|error| scrub_telegram_error_secret(error, file_id))?;
+        if validate_remote_file_path(&result.file_path).is_err() {
+            return Err(TelegramError::InvalidResponse(
+                "getFile returned an unsafe file_path".to_owned(),
+            ));
+        }
+        let file_size = match result.file_size {
+            None => None,
+            Some(size) if size > 0 => Some(u64::try_from(size).map_err(|_| {
+                TelegramError::InvalidResponse("getFile returned an invalid file_size".to_owned())
+            })?),
+            Some(_) => {
+                return Err(TelegramError::InvalidResponse(
+                    "getFile returned an invalid file_size".to_owned(),
+                ));
+            }
+        };
+        Ok(TelegramFile {
+            file_path: result.file_path,
+            file_size,
+        })
+    }
+
+    /// Downloads a Telegram file from the Bot API file endpoint with a hard cap.
+    ///
+    /// `file_path` is the safe relative path returned by [`Self::get_file`].
+    /// The request uses `GET <api_base>/file/bot<token>/<file_path>`, disables
+    /// redirects, applies a bounded timeout, rejects oversized
+    /// `Content-Length` values and streams chunks while enforcing
+    /// [`MAX_IMAGE_ATTACHMENT_BYTES`]. Empty bodies are rejected. Errors never
+    /// include the token or request URL.
+    pub async fn download_file_bytes(&self, file_path: &str) -> Result<Vec<u8>, TelegramError> {
+        if validate_remote_file_path(file_path).is_err() {
+            return Err(TelegramError::InvalidRequest(
+                "file_path must be a safe relative path".to_owned(),
+            ));
+        }
+        let url = self.file_download_url(file_path)?;
+        let mut response = self
+            .http
+            .get(url)
+            .timeout(FILE_DOWNLOAD_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| self.map_transport_error(error))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(TelegramError::Request(format!(
+                "Telegram file download failed with HTTP {}",
+                status.as_u16()
+            )));
+        }
+        if let Some(length) = response.content_length()
+            && length > MAX_IMAGE_ATTACHMENT_BYTES
+        {
+            return Err(TelegramError::FileTooLarge);
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| self.map_transport_error(error))?
+        {
+            if u64::try_from(body.len() + chunk.len()).unwrap_or(u64::MAX)
+                > MAX_IMAGE_ATTACHMENT_BYTES
+            {
+                return Err(TelegramError::FileTooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if body.is_empty() {
+            return Err(TelegramError::InvalidResponse(
+                "Telegram file download returned an empty body".to_owned(),
+            ));
+        }
+        Ok(body)
     }
 
     /// Sends a plain text message to `chat_id`.
@@ -513,6 +672,22 @@ impl TelegramClient {
         Ok(url)
     }
 
+    fn file_download_url(&self, file_path: &str) -> Result<Url, TelegramError> {
+        let mut url = self.base_url.clone();
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .map_err(|_| TelegramError::InvalidBaseUrl)?;
+            segments.clear();
+            segments.push("file");
+            segments.push(&format!("bot{}", self.token.expose_secret()));
+            for segment in file_path.split('/') {
+                segments.push(segment);
+            }
+        }
+        Ok(url)
+    }
+
     fn map_transport_error(&self, error: reqwest::Error) -> TelegramError {
         sanitize_transport_error(error, self.token.expose_secret())
     }
@@ -844,11 +1019,13 @@ fn parse_update(value: &Value) -> Result<Update, TelegramError> {
     let text = message
         .get("text")
         .and_then(Value::as_str)
+        .or_else(|| message.get("caption").and_then(Value::as_str))
         .map(str::to_owned);
     let message_date = message
         .get("date")
         .and_then(Value::as_i64)
         .ok_or_else(|| invalid_update("message date is missing or not an integer"))?;
+    let attachment = parse_message_attachment(message);
 
     Ok(Update::Message(MessageUpdate {
         update_id,
@@ -857,7 +1034,194 @@ fn parse_update(value: &Value) -> Result<Update, TelegramError> {
         chat_kind,
         text,
         message_date,
+        attachment,
     }))
+}
+
+/// Parses image attachment metadata or a typed unsupported-media marker.
+///
+/// Only one attachment kind per message is accepted: a `photo` array or an
+/// image `document` (JPEG/PNG/WebP). Presence of both, any other media key,
+/// or malformed/unsupported metadata yields [`MessageAttachment::Unsupported`]
+/// without ever downloading or retaining raw payloads.
+fn parse_message_attachment(message: &Map<String, Value>) -> Option<MessageAttachment> {
+    let photo = message.get("photo").filter(|value| !value.is_null());
+    let document = message.get("document").filter(|value| !value.is_null());
+    let other_media = UNSUPPORTED_MEDIA_KEYS
+        .iter()
+        .any(|key| message.get(*key).is_some_and(|value| !value.is_null()));
+    if other_media {
+        return Some(MessageAttachment::Unsupported);
+    }
+    match (photo, document) {
+        (Some(_), Some(_)) => Some(MessageAttachment::Unsupported),
+        (Some(photo), None) => Some(parse_photo_attachment(photo)),
+        (None, Some(document)) => Some(parse_document_attachment(document)),
+        (None, None) => None,
+    }
+}
+
+fn parse_optional_telegram_file_size(object: &Map<String, Value>) -> Result<Option<u64>, ()> {
+    match object.get("file_size") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let size = value.as_i64().ok_or(())?;
+            let size = u64::try_from(size).map_err(|_| ())?;
+            if size == 0 || size > MAX_IMAGE_REPORTED_FILE_SIZE {
+                return Err(());
+            }
+            Ok(Some(size))
+        }
+    }
+}
+
+fn parse_photo_attachment(value: &Value) -> MessageAttachment {
+    let Some(entries) = value.as_array() else {
+        return MessageAttachment::Unsupported;
+    };
+    if entries.is_empty() {
+        return MessageAttachment::Unsupported;
+    }
+    // Compare by (area, file_size, width, height); keep the first entry on a
+    // full tie so selection is deterministic.
+    let mut best: Option<((u128, u64, u64, u64), ImageAttachment)> = None;
+    for entry in entries {
+        let Some(object) = entry.as_object() else {
+            return MessageAttachment::Unsupported;
+        };
+        let Some(file_id) = object
+            .get("file_id")
+            .and_then(Value::as_str)
+            .filter(|id| is_valid_telegram_file_id(id))
+        else {
+            return MessageAttachment::Unsupported;
+        };
+        let Some(width) = object
+            .get("width")
+            .and_then(Value::as_i64)
+            .and_then(|width| u64::try_from(width).ok())
+            .filter(|width| *width > 0)
+        else {
+            return MessageAttachment::Unsupported;
+        };
+        let Some(height) = object
+            .get("height")
+            .and_then(Value::as_i64)
+            .and_then(|height| u64::try_from(height).ok())
+            .filter(|height| *height > 0)
+        else {
+            return MessageAttachment::Unsupported;
+        };
+        let Ok(file_size) = parse_optional_telegram_file_size(object) else {
+            return MessageAttachment::Unsupported;
+        };
+        let key = (
+            u128::from(width) * u128::from(height),
+            file_size.unwrap_or(0),
+            width,
+            height,
+        );
+        let candidate = ImageAttachment {
+            file_id: file_id.to_owned(),
+            mime: ImageMime::Jpeg,
+            file_size,
+            file_name: None,
+        };
+        if best.as_ref().is_none_or(|(best_key, _)| key > *best_key) {
+            best = Some((key, candidate));
+        }
+    }
+    match best {
+        Some((_, attachment)) if attachment.is_valid() => MessageAttachment::Image(attachment),
+        _ => MessageAttachment::Unsupported,
+    }
+}
+
+fn parse_document_attachment(value: &Value) -> MessageAttachment {
+    let Some(object) = value.as_object() else {
+        return MessageAttachment::Unsupported;
+    };
+    let Some(file_id) = object
+        .get("file_id")
+        .and_then(Value::as_str)
+        .filter(|id| is_valid_telegram_file_id(id))
+    else {
+        return MessageAttachment::Unsupported;
+    };
+    let Some(mime) = object
+        .get("mime_type")
+        .and_then(Value::as_str)
+        .and_then(ImageMime::parse)
+    else {
+        return MessageAttachment::Unsupported;
+    };
+    let Ok(file_size) = parse_optional_telegram_file_size(object) else {
+        return MessageAttachment::Unsupported;
+    };
+    let file_name = object
+        .get("file_name")
+        .and_then(Value::as_str)
+        .and_then(sanitize_attachment_file_name);
+    let attachment = ImageAttachment {
+        file_id: file_id.to_owned(),
+        mime,
+        file_size,
+        file_name,
+    };
+    if attachment.is_valid() {
+        MessageAttachment::Image(attachment)
+    } else {
+        MessageAttachment::Unsupported
+    }
+}
+
+fn validate_remote_file_path(path: &str) -> Result<(), ()> {
+    if path.is_empty()
+        || path.len() > MAX_REMOTE_FILE_PATH_BYTES
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.contains("..")
+        || path
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return Err(());
+    }
+    for segment in path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(());
+        }
+        if !segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+fn scrub_telegram_error_secret(error: TelegramError, secret: &str) -> TelegramError {
+    if secret.is_empty() {
+        return error;
+    }
+    let scrub = |value: String| value.replace(secret, "[REDACTED]");
+    match error {
+        TelegramError::Request(message) => TelegramError::Request(scrub(message)),
+        TelegramError::Api {
+            error_code,
+            description,
+            retry_after,
+        } => TelegramError::Api {
+            error_code,
+            description: scrub(description),
+            retry_after,
+        },
+        TelegramError::InvalidResponse(message) => TelegramError::InvalidResponse(scrub(message)),
+        TelegramError::InvalidRequest(message) => TelegramError::InvalidRequest(scrub(message)),
+        other => other,
+    }
 }
 
 fn parse_callback_query(update_id: i64, value: &Value) -> Result<Update, TelegramError> {

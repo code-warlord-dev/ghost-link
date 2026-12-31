@@ -1,6 +1,9 @@
 use std::fs;
 
-use ghost_link_core::{Admission, ChatKind, MessageUpdate, RunStatus, admit_update};
+use ghost_link_core::{
+    Admission, ChatKind, ImageAttachment, ImageMime, MessageAttachment, MessageUpdate, RunStatus,
+    admit_update,
+};
 use ghost_link_store::{
     FormCancelOutcome, FormOptionOutcome, FormStatus, FormTextOutcome, InboxEntry, InboxStatus,
     NewInboxEntry, NewPendingAction, NewPendingForm, NewQueuedPrompt,
@@ -39,6 +42,7 @@ fn accepted_update(update_id: i64, text: Option<&str>) -> ghost_link_core::Accep
         chat_kind: ChatKind::Private,
         text: text.map(str::to_owned),
         message_date: MESSAGE_DATE,
+        attachment: None,
     };
     match admit_update(&update, &[ALLOWED_ID]) {
         Admission::Accepted(accepted) => accepted,
@@ -72,7 +76,7 @@ fn in_memory_migration_creates_schema_and_user_version() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 8);
+    assert_eq!(SCHEMA_VERSION, 9);
 
     let mut statement = conn
         .prepare(
@@ -118,6 +122,7 @@ fn in_memory_migration_creates_schema_and_user_version() {
             "status",
             "received_at",
             "updated_at",
+            "attachment_json",
         ]
     );
 
@@ -146,6 +151,7 @@ fn in_memory_migration_creates_schema_and_user_version() {
             "permission_resources",
             "permission_save",
             "form_id",
+            "attachment_json",
         ]
     );
 
@@ -211,6 +217,7 @@ fn insert_new_returns_true_and_duplicate_returns_false_without_modifying_row() {
         text: Some("replacement text".to_owned()),
         message_date: MESSAGE_DATE + 99,
         received_at: RECEIVED_AT + 999,
+        attachment: None,
     };
     assert!(!store.insert_received(&duplicate).expect("duplicate insert"));
 
@@ -459,7 +466,7 @@ fn migrates_v1_database_in_place_preserving_inbox_rows() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 8);
+    assert_eq!(SCHEMA_VERSION, 9);
     let inbox_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM inbox", [], |row| row.get(0))
         .expect("count inbox rows");
@@ -1105,6 +1112,7 @@ fn pending_action(key: &str, chat_id: i64, from_id: u64, expires_at: i64) -> New
         message_id: None,
         permission: None,
         form_id: None,
+        attachment: None,
         created_at: 1_000,
         expires_at,
     }
@@ -1131,6 +1139,7 @@ fn permission_choice_action(
             save: vec!["printf *".to_owned()],
         }),
         form_id: None,
+        attachment: None,
         created_at: 1_000,
         expires_at,
     }
@@ -1150,6 +1159,7 @@ fn queued_prompt(
         prompt_message_id: prompt_message_id.to_owned(),
         priority,
         created_at,
+        attachment: None,
     }
 }
 
@@ -1223,7 +1233,7 @@ fn migrates_v2_database_in_place_preserving_all_rows_and_adds_v3_tables() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 8);
+    assert_eq!(SCHEMA_VERSION, 9);
     let mut statement = conn
         .prepare(
             "SELECT name FROM sqlite_master
@@ -1655,7 +1665,7 @@ fn migrates_v3_database_in_place_preserving_busy_pending_actions_and_queued_prom
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 8);
+    assert_eq!(SCHEMA_VERSION, 9);
     let mut statement = conn
         .prepare(
             "SELECT name FROM sqlite_master
@@ -1830,6 +1840,7 @@ fn permission_pending_action_round_trips_redacts_and_enforces_context_and_unique
         form_id: new_action.form_id.clone(),
         created_at: 1_600,
         expires_at: 2_000,
+        attachment: None,
     };
     store
         .create_pending_action(&confirm)
@@ -2490,6 +2501,7 @@ fn form_action(
         message_id: None,
         permission: None,
         form_id: Some(form_id.to_owned()),
+        attachment: None,
         created_at,
         expires_at,
     }
@@ -4032,7 +4044,7 @@ fn migrates_v6_database_in_place_preserving_all_rows_and_adds_outbox_table() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     let outbox_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
         .expect("count outbox");
@@ -4136,6 +4148,7 @@ fn stale_message_pending_action_is_kind_user_chat_and_ttl_bound() {
         form_id: None,
         created_at: 1_000,
         expires_at: 1_300,
+        attachment: None,
     };
     let debug = format!("{action:?}");
     assert!(debug.contains("[REDACTED]"), "{debug}");
@@ -4298,6 +4311,7 @@ fn stale_message_expiry_claim_clears_only_expired_stale_actions() {
         message_id: Some(77),
         permission: None,
         form_id: None,
+        attachment: None,
         created_at: 100,
         expires_at,
     };
@@ -4416,8 +4430,13 @@ fn migrates_v7_database_in_place_preserving_rows_and_adds_runtime_state_table() 
     }
     {
         let conn = Connection::open(&path).expect("open raw database");
-        conn.execute_batch("DROP TABLE runtime_state;")
-            .expect("drop runtime_state to simulate v7");
+        conn.execute_batch(
+            "DROP TABLE runtime_state;
+             ALTER TABLE inbox DROP COLUMN attachment_json;
+             ALTER TABLE pending_actions DROP COLUMN attachment_json;
+             ALTER TABLE queued_prompts DROP COLUMN attachment_json;",
+        )
+        .expect("revert current schema to v7 shape");
         conn.pragma_update(None, "user_version", 7_i64)
             .expect("set v7 user_version");
         conn.execute(
@@ -4548,7 +4567,7 @@ fn migrates_v7_database_in_place_preserving_rows_and_adds_runtime_state_table() 
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     let runtime_rows: i64 = conn
         .query_row("SELECT COUNT(*) FROM runtime_state", [], |row| row.get(0))
         .expect("count runtime_state");
@@ -4557,4 +4576,428 @@ fn migrates_v7_database_in_place_preserving_rows_and_adds_runtime_state_table() 
         .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
         .expect("count outbox");
     assert_eq!(outbox_count, 1);
+}
+
+fn sample_image_attachment() -> ImageAttachment {
+    ImageAttachment {
+        file_id: "secret-file-id-value".to_owned(),
+        mime: ImageMime::Png,
+        file_size: Some(2048),
+        file_name: Some("private-screenshot.png".to_owned()),
+    }
+}
+
+fn accepted_with_attachment(
+    update_id: i64,
+    text: Option<&str>,
+    attachment: MessageAttachment,
+) -> ghost_link_core::AcceptedUpdate {
+    let update = MessageUpdate {
+        update_id,
+        from_id: Some(ALLOWED_ID),
+        chat_id: CHAT_ID,
+        chat_kind: ChatKind::Private,
+        text: text.map(str::to_owned),
+        message_date: MESSAGE_DATE,
+        attachment: Some(attachment),
+    };
+    match admit_update(&update, &[ALLOWED_ID]) {
+        Admission::Accepted(accepted) => accepted,
+        Admission::Rejected(reason) => panic!("test update must be accepted: {reason}"),
+    }
+}
+
+#[test]
+fn attachment_metadata_round_trips_through_inbox_pending_and_queued_with_restart() {
+    let dir = tempdir().expect("create tempdir");
+    let path = dir.path().join("ghost-link.db");
+    let attachment = sample_image_attachment();
+    let accepted = accepted_with_attachment(
+        501,
+        Some("caption text"),
+        MessageAttachment::Image(attachment.clone()),
+    );
+    let new_entry = NewInboxEntry::from_accepted(&accepted, RECEIVED_AT);
+    assert_eq!(new_entry.attachment, Some(attachment.clone()));
+    let new_debug = format!("{new_entry:?}");
+    assert!(!new_debug.contains("secret-file-id-value"), "{new_debug}");
+    assert!(!new_debug.contains("private-screenshot.png"), "{new_debug}");
+    assert!(!new_debug.contains("caption text"), "{new_debug}");
+
+    let pending_key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let queued_id = "msg_image_queued_1";
+    {
+        let store = Store::open(&path).expect("open store");
+        assert!(store.insert_received(&new_entry).expect("insert inbox"));
+        // Duplicate update_id redelivery is ignored and keeps the first row.
+        let duplicate_accepted = accepted_with_attachment(
+            501,
+            Some("duplicate caption"),
+            MessageAttachment::Unsupported,
+        );
+        let duplicate = NewInboxEntry::from_accepted(&duplicate_accepted, RECEIVED_AT + 5);
+        assert!(
+            !store
+                .insert_received(&duplicate)
+                .expect("duplicate ignored")
+        );
+        let stored_inbox = store.get(501).expect("get inbox").expect("row");
+        assert_eq!(stored_inbox.attachment, Some(attachment.clone()));
+        assert_eq!(stored_inbox.text.as_deref(), Some("caption text"));
+        let inbox_debug = format!("{stored_inbox:?}");
+        assert!(
+            !inbox_debug.contains("secret-file-id-value"),
+            "{inbox_debug}"
+        );
+        assert!(
+            !inbox_debug.contains("private-screenshot.png"),
+            "{inbox_debug}"
+        );
+
+        let pending = store
+            .create_pending_action(&NewPendingAction {
+                key: pending_key.to_owned(),
+                kind: PENDING_ACTION_KIND_STALE_MESSAGE.to_owned(),
+                chat_id: CHAT_ID,
+                from_id: ALLOWED_ID,
+                session_id: None,
+                prompt_text: String::new(),
+                message_id: None,
+                permission: None,
+                form_id: None,
+                attachment: Some(attachment.clone()),
+                created_at: 1_000,
+                expires_at: 5_000,
+            })
+            .expect("create pending image action");
+        assert_eq!(pending.attachment, Some(attachment.clone()));
+        assert_eq!(pending.prompt_text, "");
+        let pending_debug = format!("{pending:?}");
+        assert!(
+            !pending_debug.contains("secret-file-id-value"),
+            "{pending_debug}"
+        );
+        assert!(
+            !pending_debug.contains("private-screenshot.png"),
+            "{pending_debug}"
+        );
+
+        let queued = store
+            .enqueue_prompt(&NewQueuedPrompt {
+                chat_id: CHAT_ID,
+                session_id: "ses_image_existing".to_owned(),
+                prompt_text: String::new(),
+                prompt_message_id: queued_id.to_owned(),
+                priority: 0,
+                created_at: 1_000,
+                attachment: Some(attachment.clone()),
+            })
+            .expect("enqueue image prompt");
+        assert_eq!(queued.attachment, Some(attachment.clone()));
+        let queued_debug = format!("{queued:?}");
+        assert!(
+            !queued_debug.contains("secret-file-id-value"),
+            "{queued_debug}"
+        );
+        assert!(
+            !queued_debug.contains("private-screenshot.png"),
+            "{queued_debug}"
+        );
+    }
+
+    // Reopen to verify persistence across restart.
+    let store = Store::open(&path).expect("reopen store");
+    assert_eq!(
+        store.get(501).expect("inbox").expect("row").attachment,
+        Some(attachment.clone())
+    );
+    let stored_pending = store
+        .get_pending_action(pending_key)
+        .expect("pending lookup")
+        .expect("pending row");
+    assert_eq!(stored_pending.attachment, Some(attachment.clone()));
+    assert_eq!(stored_pending.prompt_text, "");
+    let taken = store
+        .take_pending_action_for_kind(
+            pending_key,
+            ALLOWED_ID,
+            CHAT_ID,
+            2_000,
+            PENDING_ACTION_KIND_STALE_MESSAGE,
+        )
+        .expect("take pending");
+    match taken {
+        TakePendingAction::Taken(action) => {
+            assert_eq!(action.attachment, Some(attachment.clone()));
+        }
+        other => panic!("expected taken, got {other:?}"),
+    }
+    assert_eq!(
+        store
+            .list_queued_prompts("ses_image_existing")
+            .expect("list queued")
+            .first()
+            .and_then(|prompt| prompt.attachment.clone()),
+        Some(attachment.clone())
+    );
+    let dequeued = store
+        .dequeue_next_prompt("ses_image_existing")
+        .expect("dequeue")
+        .expect("queued row");
+    assert_eq!(dequeued.prompt_message_id, queued_id);
+    assert_eq!(dequeued.attachment, Some(attachment));
+    assert_eq!(dequeued.prompt_text, "");
+}
+
+#[test]
+fn attachment_metadata_validation_rejects_invalid_and_forbidden_contexts() {
+    let store = Store::open_in_memory().expect("open store");
+    let attachment = sample_image_attachment();
+
+    // Empty prompt text without an attachment is still rejected.
+    let error = store
+        .create_pending_action(&NewPendingAction {
+            key: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+            kind: PENDING_ACTION_KIND_BUSY_CHOICE.to_owned(),
+            chat_id: CHAT_ID,
+            from_id: ALLOWED_ID,
+            session_id: Some("ses_test".to_owned()),
+            prompt_text: String::new(),
+            message_id: None,
+            permission: None,
+            form_id: None,
+            attachment: None,
+            created_at: 1_000,
+            expires_at: 5_000,
+        })
+        .expect_err("empty text without attachment");
+    assert!(matches!(error, StoreError::InvalidInput(_)));
+
+    let error = store
+        .enqueue_prompt(&NewQueuedPrompt {
+            chat_id: CHAT_ID,
+            session_id: "ses_test".to_owned(),
+            prompt_text: String::new(),
+            prompt_message_id: "msg_empty".to_owned(),
+            priority: 0,
+            created_at: 1_000,
+            attachment: None,
+        })
+        .expect_err("empty queued text without attachment");
+    assert!(matches!(error, StoreError::InvalidInput(_)));
+
+    // Invalid image metadata is rejected on every path.
+    let invalid_attachment = ImageAttachment {
+        file_id: "bad id with space".to_owned(),
+        mime: ImageMime::Jpeg,
+        file_size: Some(10),
+        file_name: None,
+    };
+    let error = store
+        .insert_received(&NewInboxEntry {
+            update_id: 601,
+            from_id: ALLOWED_ID,
+            chat_id: CHAT_ID,
+            text: Some("caption".to_owned()),
+            message_date: MESSAGE_DATE,
+            received_at: RECEIVED_AT,
+            attachment: Some(invalid_attachment.clone()),
+        })
+        .expect_err("invalid inbox attachment");
+    assert!(matches!(error, StoreError::InvalidInput(_)));
+    let error = store
+        .enqueue_prompt(&NewQueuedPrompt {
+            chat_id: CHAT_ID,
+            session_id: "ses_test".to_owned(),
+            prompt_text: "caption".to_owned(),
+            prompt_message_id: "msg_bad_attachment".to_owned(),
+            priority: 0,
+            created_at: 1_000,
+            attachment: Some(invalid_attachment.clone()),
+        })
+        .expect_err("invalid queued attachment");
+    assert!(matches!(error, StoreError::InvalidInput(_)));
+
+    // Permission and form pending actions must not carry attachments.
+    let error = store
+        .create_pending_action(&NewPendingAction {
+            key: "cccccccccccccccccccccccccccccccc".to_owned(),
+            kind: PENDING_ACTION_KIND_PERMISSION_CHOICE.to_owned(),
+            chat_id: CHAT_ID,
+            from_id: ALLOWED_ID,
+            session_id: Some("ses_test".to_owned()),
+            prompt_text: String::new(),
+            message_id: None,
+            permission: Some(PendingPermission {
+                request_id: "per_test_1".to_owned(),
+                action: "shell".to_owned(),
+                resources: vec!["ls".to_owned()],
+                save: vec!["ls".to_owned()],
+            }),
+            form_id: None,
+            attachment: Some(attachment.clone()),
+            created_at: 1_000,
+            expires_at: 5_000,
+        })
+        .expect_err("permission action with attachment");
+    assert!(matches!(error, StoreError::InvalidInput(_)));
+    let error = store
+        .create_pending_action(&NewPendingAction {
+            key: "dddddddddddddddddddddddddddddddd".to_owned(),
+            kind: PENDING_ACTION_KIND_FORM_CHOICE.to_owned(),
+            chat_id: CHAT_ID,
+            from_id: ALLOWED_ID,
+            session_id: Some("ses_test".to_owned()),
+            prompt_text: String::new(),
+            message_id: None,
+            permission: None,
+            form_id: Some("frm_test".to_owned()),
+            attachment: Some(attachment),
+            created_at: 1_000,
+            expires_at: 5_000,
+        })
+        .expect_err("form action with attachment");
+    assert!(matches!(error, StoreError::InvalidInput(_)));
+}
+
+#[test]
+fn migrates_v8_database_in_place_preserving_rows_and_adds_attachment_columns() {
+    const STALE_KEY: &str = "1234567890abcdef1234567890abcdef";
+    let dir = tempdir().expect("create tempdir");
+    let path = dir.path().join("ghost-link.db");
+    {
+        let store = Store::open(&path).expect("create database with current schema");
+        drop(store);
+    }
+    {
+        let conn = Connection::open(&path).expect("open raw database");
+        conn.execute_batch(
+            "ALTER TABLE inbox DROP COLUMN attachment_json;
+             ALTER TABLE pending_actions DROP COLUMN attachment_json;
+             ALTER TABLE queued_prompts DROP COLUMN attachment_json;",
+        )
+        .expect("revert current schema to v8 shape");
+        conn.pragma_update(None, "user_version", 8_i64)
+            .expect("set v8 user_version");
+        conn.execute(
+            "INSERT INTO inbox (
+                 update_id, from_id, chat_id, message_text, message_date, status,
+                 received_at, updated_at
+             ) VALUES (40, ?1, ?2, 'legacy v8 text', ?3, 'done', 100, 110)",
+            params![
+                i64::try_from(ALLOWED_ID).expect("id fits"),
+                CHAT_ID,
+                MESSAGE_DATE
+            ],
+        )
+        .expect("insert v8 inbox");
+        conn.execute(
+            "INSERT INTO pending_actions (
+                 key, kind, chat_id, from_id, session_id, prompt_text, created_at,
+                 expires_at, consumed_at, message_id, permission_request_id,
+                 permission_action, permission_resources, permission_save, form_id
+             ) VALUES (?1, 'stale_message', ?2, ?3, NULL, 'legacy v8 stale prompt',
+                       100, 500, NULL, 88, NULL, NULL, NULL, NULL, NULL)",
+            params![
+                STALE_KEY,
+                CHAT_ID,
+                i64::try_from(ALLOWED_ID).expect("id fits")
+            ],
+        )
+        .expect("insert v8 pending action");
+        conn.execute(
+            "INSERT INTO queued_prompts (
+                 chat_id, session_id, prompt_text, prompt_message_id, priority, created_at
+             ) VALUES (?1, 'ses_v8_existing', 'legacy v8 queued', 'msg_q_v8', 0, 100)",
+            [CHAT_ID],
+        )
+        .expect("insert v8 queued prompt");
+    }
+
+    let store = Store::open(&path).expect("migrate v8 to v9");
+    let inbox = store.list_all().expect("inbox");
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].text.as_deref(), Some("legacy v8 text"));
+    assert_eq!(inbox[0].attachment, None);
+    let stale = store
+        .get_pending_action(STALE_KEY)
+        .expect("pending lookup")
+        .expect("pending preserved");
+    assert_eq!(stale.prompt_text, "legacy v8 stale prompt");
+    assert_eq!(stale.attachment, None);
+    let queued = store
+        .list_queued_prompts("ses_v8_existing")
+        .expect("queued list");
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].prompt_text, "legacy v8 queued");
+    assert_eq!(queued[0].attachment, None);
+
+    // New attachment columns are usable after the migration.
+    let attachment = sample_image_attachment();
+    let accepted = accepted_with_attachment(
+        41,
+        Some("new caption"),
+        MessageAttachment::Image(attachment.clone()),
+    );
+    assert!(
+        store
+            .insert_received(&NewInboxEntry::from_accepted(&accepted, 120))
+            .expect("insert attachment inbox after migration")
+    );
+    assert_eq!(
+        store.get(41).expect("inbox").expect("row").attachment,
+        Some(attachment)
+    );
+    drop(store);
+
+    let conn = Connection::open(&path).expect("open migrated raw database");
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("read user_version");
+    assert_eq!(version, SCHEMA_VERSION);
+    assert_eq!(version, 9);
+    for table in ["inbox", "pending_actions", "queued_prompts"] {
+        let has_column: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = 'attachment_json'"),
+                [],
+                |row| row.get(0),
+            )
+            .expect("table_info");
+        assert_eq!(has_column, 1, "{table} must have attachment_json");
+    }
+}
+
+#[test]
+fn corrupt_stored_attachment_metadata_is_rejected_as_invalid_data() {
+    let dir = tempdir().expect("create tempdir");
+    let path = dir.path().join("ghost-link.db");
+    let store = Store::open(&path).expect("open store");
+    assert!(
+        store
+            .insert_received(&entry(700, Some("text"), RECEIVED_AT))
+            .expect("insert")
+    );
+    {
+        let conn = Connection::open(&path).expect("open raw connection");
+        conn.execute(
+            "UPDATE inbox SET attachment_json = '{\"kind\":\"image\",\"file_id\":\"bad id\",\"mime\":\"image/png\"}' WHERE update_id = 700",
+            [],
+        )
+        .expect("corrupt attachment json");
+    }
+    let error = store.get(700).expect_err("corrupt metadata rejected");
+    assert!(matches!(error, StoreError::InvalidData(_)));
+    let rendered = format!("{error}");
+    assert!(!rendered.contains("bad id"), "{rendered}");
+
+    {
+        let conn = Connection::open(&path).expect("open raw connection");
+        conn.execute(
+            "UPDATE inbox SET attachment_json = '{\"kind\":\"other\"}' WHERE update_id = 700",
+            [],
+        )
+        .expect("corrupt kind");
+    }
+    assert!(matches!(store.get(700), Err(StoreError::InvalidData(_))));
 }

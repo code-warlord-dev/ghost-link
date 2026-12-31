@@ -22,8 +22,9 @@ template, and the target host's installed unit was updated and verified on 2026-
 root-only backup `/var/backups/ghostlink-4/opencode.service.pre-success-exit`: `systemd-analyze
 verify` passed, stop `inactive`/`Result=success`/`ExecMainStatus=143` without `reset-failed`,
 start `active`/`Result=success`+`enabled`, health HTTP 401), closing the Issue #80 follow-ups;
-`ghost-linkd` stays manual by hybrid design, and Issue #33 (image attachments, daemon and local
-TUI bridge) is the next prioritized step. This document is operational guidance,
+`ghost-linkd` stays manual by hybrid design. Issue #33 daemon-side incoming image attachment
+support is implemented in the repository (schema v9; local bridge update outside this repository
+and target-host deploy/verification remain next). This document is operational guidance,
 not a production-readiness claim. See [Isolation and sandbox](isolation.md), the
 [production configuration report](isolation/2026-12-31-production-configuration.md), the
 [final production validation report](isolation/2026-12-31-production-validation.md), and the
@@ -69,7 +70,7 @@ increment `NRestarts`. See
 journalctl -u ghost-linkd.service -u opencode.service --since "1 hour ago" --no-pager
 
 journalctl -u ghost-linkd.service --since "1 hour ago" --no-pager \
-  | grep -E 'daemon ready|polling iteration failed|waiting to reconnect OpenCode event stream|restart notice|outbox|sleep inhibitor|stale message|offline gap|clean shutdown'
+  | grep -E 'daemon ready|polling iteration failed|waiting to reconnect OpenCode event stream|restart notice|outbox|sleep inhibitor|stale message|image attachment|image getFile|image download|offline gap|clean shutdown'
 ```
 
 If journal access is denied, run locally as root/admin. Logs follow the redacted logging policy, but
@@ -249,6 +250,30 @@ Both are expected recovery behaviors, not bugs:
   `last_poll_at`; first start, gaps of 24 hours or less, and repeated polls/restarts for the same
   incident do not duplicate it. This is expected, not a crash or missed-message error. Stale messages
   that still arrive are confirmed normally.
+
+### Incoming image attachments and polite refusals
+
+Allowlisted private-chat messages may carry one photo or one JPEG/PNG/WebP image document up to
+10 MiB with an optional caption (the caption becomes the prompt text, or `Please analyze the
+attached image.` when absent). The daemon validates metadata, downloads in bounded chunks from the
+Bot API file endpoint, checks magic bytes against the declared MIME, and sends one transient
+base64 data URL in the OpenCode prompt `files` array. Images bypass free-text form answers and
+slash captions never run commands.
+
+Expected non-failure refusals: `Only text and images (JPEG, PNG, WebP) are supported.` for
+non-image documents, stickers, video, voice, audio, animations and malformed metadata; `Image is
+too large. The maximum size is 10 MiB.` for oversized metadata/reports/downloads; safe static
+notices for `getFile`/download failures or unknown/mismatched image bytes. These paths never call
+OpenCode and are never retried automatically; the owner can resend a valid image or text manually.
+Stale images show the normal Send anyway / Discard confirmation with full caption (or
+`(image attachment)`) plus MIME/size metadata and re-download only after confirmation; busy
+Queue/Interrupt pending actions and queued prompts keep only safe metadata and download at
+dispatch, so a failed download/preparation leaves a failed run/notice without prompt replay.
+Schema v9 adds nullable attachment metadata JSON columns on `inbox`, `pending_actions`, and
+`queued_prompts` with a stepwise v8→v9 migration preserving rows; raw bytes, base64, file IDs,
+filenames, captions, and tokens are never in logs or `Debug` output (captions remain only in the
+existing prompt text fields). Never paste raw image payloads, file IDs, or captions into chat or
+issues when triaging.
 
 ### Pending permissions and forms can block a run
 
@@ -524,9 +549,10 @@ No full production-readiness claim is made; the remaining follow-ups above stay 
 - **No `--auto`, no bypass:** never add `--auto` to OpenCode, disable or edit the permission
   baseline, approve requests outside the Telegram one-time TTL flow, answer forms directly, or
   weaken OS users, filesystem permissions/ACLs, or systemd hardening.
-- **No automatic replay:** prompts and failed runs are never replayed automatically. Stale messages
-  require one-time Send anyway/Discard confirmation; after expiry or failure the user must resend
-  explicitly. Confirmations are one-time and TTL-limited.
+- **No automatic replay:** prompts, image downloads/validation failures, and failed runs are never
+  replayed automatically. Stale messages and stale images require one-time Send anyway/Discard
+  confirmation; after expiry or failure the user must resend explicitly. Confirmations are
+  one-time and TTL-limited.
 - **Safe maintenance:** do not edit `/etc/ghostlink` or installed systemd units without a root-only
   backup and verification (`--check-config`, `systemd-analyze verify`, `systemctl daemon-reload`),
   and never remove `LoadCredential=` or hardening lines. Keep one `ghost-linkd` instance per state

@@ -1,13 +1,15 @@
 # Architecture
 
 > **Status:** target design, pre-alpha. The daemon runtime now has configuration, redacted logging,
-> the Telegram Bot API adapter, SQLite schema v8 persistence (`inbox`, `chat_state` with selected
+> the Telegram Bot API adapter, SQLite schema v9 persistence (`inbox`, `chat_state` with selected
 > trusted project, `runs`, `pending_actions`, `pending_forms`, `queued_prompts`, `outbox`,
-> `runtime_state`), a single-instance
+> `runtime_state`, and nullable attachment metadata columns on `inbox`, `pending_actions`, and
+> `queued_prompts`), a single-instance
 > lock, and concurrent Telegram long polling plus OpenCode SSE subscription with
 > reconnect/reconciliation for `/new`, `/projects`, `/project <name>`, `/sessions`,
 > `/resume <session-id>`, `/models`, `/model <provider/model[#variant]>`, `/variant <name>`,
-> plain-text prompts, `/status`,
+> text and image prompts (photos and JPEG/PNG/WebP image documents up to 10 MiB, one per message,
+> optional caption; safe metadata persisted, raw bytes/base64 transient only), `/status`,
 > `/cancel` (`/stop`), busy-session Queue /
 > Interrupt-and-send buttons, one-time TTL pending actions, local queued prompts, final answer
 > delivery with safe Markdown→Telegram HTML, plain fallback, UTF-16 splitting, and document
@@ -58,8 +60,10 @@
 > `127.0.0.1:4096/api/info` returned HTTP 401), closing the Issue #80 follow-ups. The
 > `systemd-inhibit` honest-denial policy is accepted (no broad polkit exception; any future narrow
 > change needs security review and live verification), hybrid manual `ghost-linkd` remains, and
-> Issue #33 (image attachments, daemon and owner's local TUI bridge) is prioritized next; optional
-> Phase 5 heartbeat remains optional/not implemented. See the
+> daemon-side Issue #33 incoming image attachment support is implemented in the repository (schema
+> v9; §5.12); updating the owner's local TUI bridge outside the repository and target-host
+> deployment/verification remain next. Optional Phase 5 heartbeat remains optional/not implemented.
+> See the
 > [production configuration report](isolation/2026-12-31-production-configuration.md) and the
 > [final production validation report](isolation/2026-12-31-production-validation.md). No full
 > production-readiness claim. `ghost-link-core`
@@ -188,7 +192,9 @@ The crates are in place as skeletons since Phase 1.1 (root `Cargo.toml`, edition
    move to `Failed`/`Aborted`; any next queued prompt starts after that notice reaches a terminal
    state.
 
-Phase 2.3c implements steps 1–8 for text commands and prompts, including busy-session inline
+Phase 2.3c implements steps 1–8 for text commands and prompts (and Issue #33 extends the same
+prompt path to one incoming image attachment with optional caption, §5.12, while bypassing
+free-text form routing), including busy-session inline
 buttons (Queue / Interrupt and send) backed by one-time TTL `pending_actions`, separate callback
 ingress admission, and a local per-session `queued_prompts` queue. Callback updates are deliberately
 not inserted into `inbox` (which stores message text); the atomic pending-action take is their
@@ -736,6 +742,62 @@ one-interrupt claim, no immediate Telegram reply, and a static outbox notice on 
    text. Long-task completion needs no extra notification path: final answers and terminal run
    notices already go through the durable outbox with retries.
 
+### 5.12 Incoming image attachments (Issue #33)
+
+1. **Transport parsing and admission.** `ghost-link-tg` parses `message.photo` (array of
+   `PhotoSize`; largest selected deterministically by area, then optional `file_size`, then
+   dimensions) and `message.document` with MIME allowlist `image/jpeg`, `image/png`, `image/webp`
+   into bounded `ghost-link-core` metadata (`ImageAttachment`: `file_id`, MIME, optional positive
+   `file_size`, optional sanitized filename). `message.caption` becomes the existing
+   `MessageUpdate.text`; absent or empty captions are handled gracefully. Non-image documents,
+   stickers, video, voice, audio, animations, other media, both photo+document, and
+   missing/invalid metadata (empty/overlong/invalid `file_id`, non-positive or absurd size,
+   invalid MIME) become the typed `MessageAttachment::Unsupported` marker. Normal allowlist by
+   numeric `from.id` and private-chat admission still runs before any parsing/action in dialogue
+   and before any download; strangers and groups remain silent with no Telegram reply, inbox row,
+   or backend call. Core types contain no raw bytes and redact `file_id`, filenames, and caption
+   in `Debug`; `command_parse` returns `PlainText` for every message carrying an attachment so
+   image captions never execute slash commands.
+2. **Download, limits, and validation.** After admission and only when an image is actually
+   dispatched, the daemon checks metadata size (over 10 MiB refused without downloading), calls
+   `getFile`, validates the returned relative `file_path` (bounded, no leading slash, `..`,
+   control/whitespace, backslash, or unusual bytes; segments are URL-encoded when building
+   `<api_base>/file/bot<token>/<path>`), rejects an oversized reported size, and downloads chunks
+   with a 30 s timeout, disabled redirects, zero-byte rejection, and a hard `MAX_IMAGE_ATTACHMENT_BYTES`
+   = 10 MiB streaming cap. Error messages and `Debug` never include the bot token or request URL;
+   API error descriptions are scrubbed of token and `file_id`. Downloaded bytes are validated by
+   magic (`FF D8 FF` JPEG, PNG signature, `RIFF....WEBP`) and must match the declared MIME; unknown
+   or mismatched magic, empty/oversized bodies, and download failures produce static polite
+   refusals with no OpenCode call and no automatic retry. No temporary files are created; bytes
+   stay in memory only.
+3. **Prompt dispatch.** Fresh idle image prompts follow the text prompt path: resolve/create the
+   session, check the active run/busy path first, then download/validate and build the same
+   single no-retry `POST /api/session/{id}/prompt` with the same idempotency `id`, `delivery:
+   queue`, and `resume: true`. The prompt text is the caption or static fallback `Please analyze
+   the attached image.`; `files` contains one `PromptInputFile` with `uri:
+   data:<canonical-mime>;base64,<payload>` and `name: image.<ext>`. The data URL exists only in
+   the transient request body. The OpenCode adapter validates the data URL MIME/magic/size/name
+   before the HTTP call, omits `files` when empty (preserving text-only JSON), and redacts prompt
+   text and files in `Debug`/errors. OpenCode prompt failure marks the run `Failed`, clears the
+   in-flight marker, replies honestly, and never replays automatically. Image messages bypass
+   free-text form routing and are treated as image prompts (busy path while a run/form is active).
+4. **Stale, busy, restart, and persistence.** Stale images apply before parsing/routing and require
+   the one-time TTL `stale_message` confirmation: the HTML shows the full escaped caption (or
+   `(image attachment)`) plus MIME/size metadata without `file_id`/filename, long content is sent
+   as the full stale document (caption plus metadata) before buttons, and the pending action
+   stores caption in `prompt_text` plus attachment metadata. `Send anyway` re-downloads and
+   validates at dispatch once; failures after confirmation report a static safe refusal without
+   replay/retry; Discard and expiry discard. Busy Queue / Interrupt pending actions and
+   `queued_prompts` preserve metadata without downloading; queued image dispatch downloads once
+   and calls OpenCode once, with failed preparation marking the run failed, clearing in-flight,
+   and sending a safe notice without requeueing. Schema v9 adds nullable `attachment_json` TEXT
+   columns to `inbox`, `pending_actions`, and `queued_prompts` via stepwise v8→v9 migration
+   preserving rows; JSON stores only safe metadata (`kind`, `file_id`, `mime`, `file_size`,
+   `file_name`) — never bytes, base64, or extra caption copies. `update_id` duplicate suppression
+   and pending/queue round-trips continue to work with attachments, and logs contain only chat/run/
+   session IDs, static error kinds/statuses, MIME, and byte counts (never `file_id`, filename,
+   caption, base64, token, or error descriptions).
+
 ## 6. State and persistence
 
 Run state machine:
@@ -747,26 +809,28 @@ Idle ──▶ Running ⇄ AwaitingInput ──▶ Done
              └──▶ Aborted
 ```
 
-SQLite schema v8 is implemented in `ghost-link-store` with stepwise `PRAGMA user_version`
+SQLite schema v9 is implemented in `ghost-link-store` with stepwise `PRAGMA user_version`
 migrations: `inbox` landed in Phase 2.1b, `chat_state` and `runs` in Phase 2.3a,
 `pending_actions` plus `queued_prompts` in Phase 2.3c, Phase 3.1 adds Telegram message IDs and
 permission request context to `pending_actions`, Phase 3.2 adds `pending_forms` plus
 `pending_actions.form_id`/indexes, Phase 3.4a adds `chat_state.project_name` (selected trusted
-project name; schema v6), Phase 4.2 adds `outbox` (schema v7), and Phase 4.3a adds
-`runtime_state` (schema v8); Phase 4.3.1, Phase 3.3 native draft Stop, and Phase 4.4 add no schema
+project name; schema v6), Phase 4.2 adds `outbox` (schema v7), Phase 4.3a adds
+`runtime_state` (schema v8), and Issue #33 adds nullable `attachment_json` metadata columns to
+`inbox`, `pending_actions`, and `queued_prompts` (schema v9); Phase 4.3.1, Phase 3.3 native draft
+Stop, and Phase 4.4 add no schema
 change (Phase 4.4 uses new numeric `runtime_state` keys `clean_shutdown`/`last_started_at`;
-v1–v7 databases migrate in place without losing existing rows):
+v1–v8 databases migrate in place without losing existing rows):
 
 | Table | Purpose |
 | --- | --- |
-| `chat_state` | Implemented: `chat_id`, active `session_id` (nullable), selected trusted `project_name` (nullable, schema v6), `updated_at`; project selection and `/resume` update one column without clobbering the other, and project switch clears `session_id` atomically. Model selection lives in OpenCode session state and is not persisted in SQLite (no model fields in schema v8). |
-| `inbox` | Implemented: unique `update_id`, payload reference, status (`received`, `dispatching`, `done`), timestamps. Messages only; callbacks use their one-time pending action as the guard, and `stopped_message_generation` updates are handled directly with the active-run/chat check and per-run native-stop claim. Stale messages are marked `done` after the confirmation prompt/fail-closed path; the pending stale action holds the original text for confirmation. |
+| `chat_state` | Implemented: `chat_id`, active `session_id` (nullable), selected trusted `project_name` (nullable, schema v6), `updated_at`; project selection and `/resume` update one column without clobbering the other, and project switch clears `session_id` atomically. Model selection lives in OpenCode session state and is not persisted in SQLite (no model fields in schema v9). |
+| `inbox` | Implemented: unique `update_id`, payload reference, status (`received`, `dispatching`, `done`), timestamps, and nullable `attachment_json` safe image metadata (schema v9; never bytes/base64). Messages only; callbacks use their one-time pending action as the guard, and `stopped_message_generation` updates are handled directly with the active-run/chat check and per-run native-stop claim. Stale messages are marked `done` after the confirmation prompt/fail-closed path; the pending stale action holds the original text (or caption) and attachment metadata for confirmation. |
 | `runs` | Implemented: `chat_id`, `session_id`, optional client `prompt_message_id`, `status` (`running`, `awaiting_input`, `done`, `failed`, `aborted`), timestamps; a partial unique index enforces one active run per session. Telegram status message ID and failure reason land later. |
-| `pending_actions` | Implemented: short random key, `kind` (`busy_choice`, `permission_choice`, `permission_always_confirm`, `form_choice`, `stale_message`), `chat_id`, bound `from_id`, nullable `session_id`, locally stored `prompt_text` (empty for permission/form actions; original message text for `stale_message`), Telegram `message_id`, permission `request_id`/`action`/`resources` (JSON)/`save` (JSON), nullable `form_id`, timestamps, nullable `consumed_at`; `Debug` redacts key, prompt text, and permission resources/save. One-time atomic take checks user/chat/TTL/expected kind; partial unique indexes allow one active permission action per request ID and one active form action per form ID; expiry claims and form invalidation consume actions atomically without touching busy-choice, permission, or stale rows unless explicitly targeted. Stale actions are listed/claimed on reconcile for expiry cleanup. |
+| `pending_actions` | Implemented: short random key, `kind` (`busy_choice`, `permission_choice`, `permission_always_confirm`, `form_choice`, `stale_message`), `chat_id`, bound `from_id`, nullable `session_id`, locally stored `prompt_text` (empty for permission/form actions and captionless image actions; original message text or caption for `stale_message`), Telegram `message_id`, permission `request_id`/`action`/`resources` (JSON)/`save` (JSON), nullable `form_id`, nullable `attachment_json` safe image metadata for busy/stale actions (schema v9; forbidden for permission/form actions), timestamps, nullable `consumed_at`; `Debug` redacts key, prompt text, permission resources/save, and attachment identifiers. One-time atomic take checks user/chat/TTL/expected kind; partial unique indexes allow one active permission action per request ID and one active form action per form ID; expiry claims and form invalidation consume actions atomically without touching busy-choice, permission, or stale rows unless explicitly targeted. Stale actions are listed/claimed on reconcile for expiry cleanup. |
 | `pending_forms` | Implemented: durable form context keyed by `form_id`, bound to `session_id`/`chat_id`/`from_id`, storing title, fields JSON, current field index, accumulated answers JSON, status (`active`/`submitting`/`settled`/`cancelled`), timestamps, and latest prompt `message_id`; `Debug` redacts title, fields/descriptions/options, and answers. Terminal/submitting transitions clear content; atomic option/text answer methods validate bindings and option indices, consume the current action, insert the next action, and claim a single submission; Cancel/expiry/event/session invalidation methods return consumed actions/forms for keyboard cleanup. |
-| `queued_prompts` | Implemented: local per-session queue with `chat_id`, `session_id`, `prompt_text`, reserved client `prompt_message_id`, integer `priority` (higher first), `created_at`; index `(session_id, priority DESC, id ASC)`; atomic dequeue deletes the claimed row. `Debug` redacts prompt text. |
+| `queued_prompts` | Implemented: local per-session queue with `chat_id`, `session_id`, `prompt_text`, reserved client `prompt_message_id`, integer `priority` (higher first), `created_at`, and nullable `attachment_json` safe image metadata (schema v9; never bytes/base64); index `(session_id, priority DESC, id ASC)`; atomic dequeue deletes the claimed row. `Debug` redacts prompt text and attachment identifiers. |
 | `outbox` | Implemented schema v7: durable outbound informational Telegram messages (`kind` text/HTML/document, payload/fallback BLOBs, parse mode, optional filename/caption, `purpose` notification/final_answer/run_notice, optional `run_id`, unique optional `dedupe_key`), delivery state (`pending`/`sending`/`done`/`failed`/`superseded`), attempts, `next_attempt_at`/timestamps in Unix ms, optional `sent_message_id`, and static `last_error_kind`. Payload/fallback/filename/caption are cleared on terminal statuses; `Debug` redacts content. Atomic enqueue/dedupe/batch, strict-FIFO claim, retry reschedule, done/failed scrub, startup recovery, HTML plain fallback conversion, document supersede+chunk insertion, and run-state/count queries are implemented. Offline-gap notices use this outbox with per-incident dedupe keys. |
-| `runtime_state` | Implemented schema v8: `key` (validated 1–64 lowercase ASCII letters/digits/underscores), numeric `value`, `updated_at`; stores small non-content runtime markers: `last_poll_at` (Unix seconds), `clean_shutdown` (`0` running/unclean, `1` clean stop), and `last_started_at` (Unix ms). Migration v7→v8 preserves all existing tables/rows. |
+| `runtime_state` | Implemented schema v8: `key` (validated 1–64 lowercase ASCII letters/digits/underscores), numeric `value`, `updated_at`; stores small non-content runtime markers: `last_poll_at` (Unix seconds), `clean_shutdown` (`0` running/unclean, `1` clean stop), and `last_started_at` (Unix ms). Migration v7→v8 preserves all existing tables/rows; migration v8→v9 adds only nullable `attachment_json` columns on `inbox`/`pending_actions`/`queued_prompts` and preserves all rows. |
 
 Run transitions are defined by the pure state machine in `ghost-link-core::run` and enforced by the
 store on update. The daemon wires commands, prompts, busy callbacks, `/cancel`, SSE
@@ -887,7 +951,8 @@ auto-resume after a crash; `--service` auto-resume remains unverified. See
 | Outbox restart recovery | Startup worker resets interrupted `sending` rows to `pending` due immediately and resumes pending rows; final answer rows use deterministic dedupe keys and reconciliation skips already-queued final answers. |
 | HTML parse rejection / document upload rejection | 400 HTML parse/entity/tag rejection converts current and remaining final-answer chunks to plain text immediately; permanent document rejection atomically supersedes the document with chunked fallback rows; transient failures retry instead of falling back. |
 | Interactive keyboard/document/callback/draft send failure | Busy/permission/form UI, cleanup edits, callback answers, and drafts stay direct with no automatic outbox retry; fail-closed approval/form semantics and one-time TTL actions remain unchanged. Stale-message confirmation document/button send failures discard fail-closed (consume/avoid the action) and enqueue a notice; the inbox row completes and no stale message executes. |
-| Stale Telegram message update (`message.date` older than `stale_message_secs`) | Not parsed or executed; creates a durable one-time TTL `stale_message` action, shows the full escaped content (document before buttons when long) with `sa:` Send anyway / `sd:` Discard, and marks the inbox row done. Confirm dispatches the stored original once via the normal fresh path (commands, busy/queue, or current free-text form); discard has no backend effect; expired/wrong-user/group/replayed callbacks answer unavailable and never execute; expiry is rejected lazily and cleared on reconcile without automatic execution. |
+| Incoming image attachment (photo or JPEG/PNG/WebP image document, max 10 MiB, one per message) | Metadata parsed only after allowlist/private admission; caption becomes prompt text (or static fallback), slash captions never run commands, image messages bypass free-text form routing. Download/getFile/file-path/size/magic/MIME validation runs only at dispatch (fresh/confirmed/queued) with a hard byte cap, no redirects, and no retry; static polite refusals for unsupported media, oversize reports, download failures, and unknown/mismatched magic. Only safe metadata is persisted (schema v9) and redacted in Debug; logs never contain `file_id`, filename, caption, base64, token, or error descriptions. |
+| Stale Telegram message update (`message.date` older than `stale_message_secs`) | Not parsed or executed; creates a durable one-time TTL `stale_message` action, shows the full escaped content (document before buttons when long) with `sa:` Send anyway / `sd:` Discard, and marks the inbox row done. Stale images show full caption or `(image attachment)` plus MIME/size metadata and re-download only at confirmed dispatch with safe failure notices; discard/expiry discard without download. Confirm dispatches the stored original once via the normal fresh path (commands, busy/queue, current free-text form, or image prompt); discard has no backend effect; expired/wrong-user/group/replayed callbacks answer unavailable and never execute; expiry is rejected lazily and cleared on reconcile without automatic execution. |
 | Laptop sleep or long offline gap | The first successful poll records `last_poll_at` in `runtime_state`; a strict >24-hour gap enqueues one deduplicated outbox notice per allowlisted private chat that Telegram may have dropped updates, then advances contact. First start, <=24-hour gaps, and failed polls do not report; stale messages that still arrive require confirmation. While runs are active, a best-effort `systemd-inhibit` sleep lock is held and released on idle/shutdown. Lid close/power loss are handled by the OS; on wake reconnect, reconciliation, stale confirmation, and gap reporting apply. Polkit may deny sleep inhibition under the hardened unit; that is logged sanitized and never blocks runs. |
 | systemd notify/watchdog failure or hung daemon | Minimal datagram `sd_notify` with static one-time error logging; `READY=1` only after startup is ready; `WATCHDOG=1` at bounded `WATCHDOG_USEC/3` interval; unit `WatchdogSec=60`/`Restart=on-failure`. Notifications never fail the daemon or a run and never bypass authorization/confirmation invariants. A hung daemon is restarted by systemd, then reconciles persisted state on startup. |
 | SIGTERM/SIGINT graceful shutdown vs crash (`kill -9`) | Signal cancels poll/event loops and backoffs, stops inhibitor/outbox/watchdog tasks, persists clean marker `1`, and exits 0; a crash/SIGKILL cannot set the marker and leaves `clean_shutdown=0`. Pending outbox rows and active runs persist; restart reconciles runs/open confirmations and enqueues one deduplicated content-free restart notice per allowlisted private chat. A crash in the narrow window after startup marker update but before `READY=1` may notify once. |

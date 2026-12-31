@@ -80,6 +80,7 @@ async fn rejects_empty_identifiers_before_network_calls() {
         text: "Hello".to_owned(),
         delivery: Delivery::Queue,
         resume: Some(true),
+        files: Vec::new(),
     };
 
     let errors = [
@@ -332,4 +333,126 @@ async fn rejects_invalid_model_references_and_directories_before_network_calls()
             other => panic!("unexpected error variant: {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn rejects_invalid_prompt_files_before_network_calls() {
+    use base64::Engine as _;
+    use ghost_link_core::ImageMime;
+    use ghost_link_opencode::PromptInputFile;
+
+    let client = client_for("http://127.0.0.1:9/").expect("client builds");
+    let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+    let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
+    let valid = PromptInputFile::image_from_bytes(ImageMime::Png, &png);
+    let png_b64 = valid
+        .uri
+        .split_once(',')
+        .map(|(_, payload)| payload.to_owned())
+        .expect("data url payload");
+
+    let invalid_files = [
+        PromptInputFile {
+            uri: String::new(),
+            name: Some("image.png".to_owned()),
+        },
+        PromptInputFile {
+            uri: "file:///etc/passwd".to_owned(),
+            name: None,
+        },
+        PromptInputFile {
+            uri: "data:image/png;base64,".to_owned(),
+            name: None,
+        },
+        PromptInputFile {
+            uri: format!("data:image/png;base64,{png_b64}"),
+            name: Some("../evil.png".to_owned()),
+        },
+        PromptInputFile {
+            uri: format!("data:image/png;base64,{png_b64}"),
+            name: Some(String::new()),
+        },
+        PromptInputFile {
+            uri: format!("data:image/gif;base64,{png_b64}"),
+            name: Some("image.gif".to_owned()),
+        },
+        PromptInputFile {
+            uri: "data:image/png,rawdata".to_owned(),
+            name: None,
+        },
+        PromptInputFile {
+            uri: "data:image/png;base64,***".to_owned(),
+            name: None,
+        },
+        // MIME/magic mismatch: PNG payload declared as JPEG.
+        PromptInputFile {
+            uri: format!("data:image/jpeg;base64,{png_b64}"),
+            name: Some("image.jpg".to_owned()),
+        },
+        // Truncated PNG magic.
+        PromptInputFile {
+            uri: format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&png[..4])
+            ),
+            name: None,
+        },
+        PromptInputFile {
+            uri: format!(
+                "data:image/jpeg;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&jpeg[..2])
+            ),
+            name: None,
+        },
+    ];
+    for file in invalid_files {
+        let request = PromptRequest {
+            id: Some("msg_test_1".to_owned()),
+            text: "caption".to_owned(),
+            delivery: Delivery::Queue,
+            resume: Some(true),
+            files: vec![file],
+        };
+        let error = client
+            .prompt("ses_test_1", &request)
+            .await
+            .expect_err("invalid prompt file rejected before network");
+        assert!(
+            matches!(error, OpencodeError::InvalidRequest(_)),
+            "unexpected error: {error:?}"
+        );
+        let rendered = format!("{request:?} {error} {error:?}");
+        assert!(!rendered.contains(TEST_PASSWORD));
+        assert!(!rendered.contains(&png_b64));
+    }
+
+    // More files than allowed are rejected before network as well.
+    let too_many = PromptRequest {
+        id: None,
+        text: "caption".to_owned(),
+        delivery: Delivery::Queue,
+        resume: None,
+        files: vec![valid; ghost_link_opencode::MAX_PROMPT_FILES + 1],
+    };
+    let error = client
+        .prompt("ses_test_1", &too_many)
+        .await
+        .expect_err("too many prompt files rejected");
+    assert!(matches!(error, OpencodeError::InvalidRequest(_)));
+}
+
+#[test]
+fn prompt_request_files_field_is_optional_and_skipped_when_empty() {
+    let parsed: PromptRequest = serde_json::from_str(
+        r#"{"id":"msg_test_1","text":"Hello","delivery":"queue","resume":true}"#,
+    )
+    .expect("deserialize prompt without files");
+    assert!(parsed.files.is_empty());
+    let serialized = serde_json::to_value(&parsed).expect("serialize prompt");
+    assert!(serialized.get("files").is_none());
+    assert_eq!(serialized["text"], "Hello");
+
+    let debug = format!("{parsed:?}");
+    assert!(!debug.contains("Hello"), "{debug}");
+    assert!(debug.contains("[REDACTED]"), "{debug}");
 }

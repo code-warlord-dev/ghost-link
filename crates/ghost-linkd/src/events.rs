@@ -255,6 +255,7 @@ mod tests {
 
         async fn send_prompt(&self, text: &str) {
             let update = MessageUpdate {
+                attachment: None,
                 update_id: 1,
                 from_id: Some(OWNER_ID),
                 chat_id: CHAT_ID,

@@ -13,6 +13,8 @@
 
 use std::fmt;
 
+use crate::attachment::MessageAttachment;
+
 /// Maximum Telegram `callback_data` length in bytes.
 pub const CALLBACK_DATA_MAX_BYTES: usize = 64;
 /// Minimum length of a pending-action key embedded in callback data.
@@ -39,7 +41,8 @@ pub enum ChatKind {
 ///
 /// `from_id` is optional because some Telegram messages (for example channel
 /// posts) have no sender. The manual [`fmt::Debug`] implementation redacts
-/// `text` so message content cannot leak through formatting.
+/// `text` and the redacted attachment metadata so message content and file
+/// identifiers cannot leak through formatting.
 #[derive(Clone, PartialEq, Eq)]
 pub struct MessageUpdate {
     /// Telegram update identifier.
@@ -50,10 +53,12 @@ pub struct MessageUpdate {
     pub chat_id: i64,
     /// Kind of chat the message was sent in.
     pub chat_kind: ChatKind,
-    /// Message text, when the message has text; never included in rejection reasons.
+    /// Message text or image caption, when present; never included in rejection reasons.
     pub text: Option<String>,
     /// Telegram `message.date` value as a Unix timestamp.
     pub message_date: i64,
+    /// Optional image attachment metadata or typed unsupported-media marker.
+    pub attachment: Option<MessageAttachment>,
 }
 
 impl fmt::Debug for MessageUpdate {
@@ -65,6 +70,7 @@ impl fmt::Debug for MessageUpdate {
             .field("chat_kind", &self.chat_kind)
             .field("text", &self.text.as_ref().map(|_| "[REDACTED]"))
             .field("message_date", &self.message_date)
+            .field("attachment", &self.attachment)
             .finish()
     }
 }
@@ -96,7 +102,7 @@ impl fmt::Display for RejectReason {
 ///
 /// Fields are private so values can only be produced by [`admit_update`]
 /// (within this crate). The manual [`fmt::Debug`] implementation redacts
-/// `text`.
+/// `text` and attachment identifiers.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AcceptedUpdate {
     update_id: i64,
@@ -104,6 +110,7 @@ pub struct AcceptedUpdate {
     chat_id: i64,
     text: Option<String>,
     message_date: i64,
+    attachment: Option<MessageAttachment>,
 }
 
 impl AcceptedUpdate {
@@ -132,11 +139,26 @@ impl AcceptedUpdate {
         self.message_date
     }
 
+    /// Attachment metadata or unsupported-media marker, when the message
+    /// carried an attachment.
+    pub fn attachment(&self) -> Option<&MessageAttachment> {
+        self.attachment.as_ref()
+    }
+
+    /// Returns the supported image attachment metadata, when present.
+    pub fn image_attachment(&self) -> Option<&crate::attachment::ImageAttachment> {
+        match self.attachment() {
+            Some(MessageAttachment::Image(attachment)) => Some(attachment),
+            _ => None,
+        }
+    }
+
     /// Parses a supported slash command from the admitted message text.
     ///
-    /// Returns `None` for malformed, unknown, or plain-text input. Use
-    /// [`Self::command_parse`] when the caller must distinguish an invalid
-    /// command from ordinary plain text.
+    /// Returns `None` for malformed, unknown, or plain-text input. Messages
+    /// carrying any attachment never execute slash commands from their caption
+    /// and therefore always return `None`. Use [`Self::command_parse`] when the
+    /// caller must distinguish an invalid command from ordinary plain text.
     pub fn command(&self) -> Option<Command> {
         match self.command_parse() {
             CommandParse::Command(command) => Some(command),
@@ -147,8 +169,14 @@ impl AcceptedUpdate {
     /// Parses admitted message text into a command, an invalid command, or
     /// plain text.
     ///
-    /// This never returns raw message text in errors.
+    /// Messages carrying any attachment (supported image or unsupported-media
+    /// marker) always return [`CommandParse::PlainText`] so captions are never
+    /// executed as slash commands. This never returns raw message text in
+    /// errors.
     pub fn command_parse(&self) -> CommandParse {
+        if self.attachment.is_some() {
+            return CommandParse::PlainText;
+        }
         match self.text() {
             Some(text) => parse_command_input(text),
             None => CommandParse::PlainText,
@@ -164,6 +192,7 @@ impl fmt::Debug for AcceptedUpdate {
             .field("chat_id", &self.chat_id)
             .field("text", &self.text.as_ref().map(|_| "[REDACTED]"))
             .field("message_date", &self.message_date)
+            .field("attachment", &self.attachment)
             .finish()
     }
 }
@@ -206,6 +235,7 @@ pub fn admit_update(update: &MessageUpdate, allowed_user_ids: &[u64]) -> Admissi
         chat_id: update.chat_id,
         text: update.text.clone(),
         message_date: update.message_date,
+        attachment: update.attachment.clone(),
     })
 }
 
@@ -1257,6 +1287,7 @@ mod tests {
             chat_kind,
             text: text.map(str::to_owned),
             message_date: 1_767_000_000,
+            attachment: None,
         }
     }
 
@@ -2695,5 +2726,104 @@ mod tests {
         ] {
             assert!(!reason.to_string().contains("123456789"));
         }
+    }
+
+    #[test]
+    fn admitted_attachment_metadata_is_accessor_only_and_redacted_in_debug() {
+        use crate::attachment::{ImageAttachment, ImageMime, MessageAttachment};
+
+        let attachment = ImageAttachment {
+            file_id: "file-id-secret-token".to_owned(),
+            mime: ImageMime::Png,
+            file_size: Some(2048),
+            file_name: Some("secret-caption-name.png".to_owned()),
+        };
+        let mut update = message(
+            Some(ALLOWED_USER),
+            ChatKind::Private,
+            Some("/new secret caption"),
+        );
+        update.attachment = Some(MessageAttachment::Image(attachment.clone()));
+
+        let Admission::Accepted(accepted) = admit_update(&update, ALLOWED) else {
+            panic!("owner should be admitted");
+        };
+        assert_eq!(accepted.image_attachment(), Some(&attachment));
+        assert_eq!(accepted.attachment(), update.attachment.as_ref());
+        assert_eq!(accepted.text(), Some("/new secret caption"));
+
+        // Captions on image messages are prompt text, never slash commands.
+        assert_eq!(accepted.command_parse(), CommandParse::PlainText);
+        assert_eq!(accepted.command(), None);
+
+        for debug in [format!("{update:?}"), format!("{accepted:?}")] {
+            assert!(!debug.contains("file-id-secret-token"), "{debug}");
+            assert!(!debug.contains("secret-caption-name.png"), "{debug}");
+            assert!(!debug.contains("/new secret caption"), "{debug}");
+            assert!(debug.contains("[REDACTED]"), "{debug}");
+        }
+
+        // Text-only messages still parse commands normally.
+        let text_only = message(Some(ALLOWED_USER), ChatKind::Private, Some("/new"));
+        let Admission::Accepted(accepted) = admit_update(&text_only, ALLOWED) else {
+            panic!("owner should be admitted");
+        };
+        assert_eq!(accepted.attachment(), None);
+        assert!(matches!(
+            accepted.command_parse(),
+            CommandParse::Command(Command::New)
+        ));
+    }
+
+    #[test]
+    fn attachment_strangers_and_groups_are_rejected_without_exposing_metadata() {
+        use crate::attachment::{ImageAttachment, ImageMime, MessageAttachment};
+
+        let attachment = ImageAttachment {
+            file_id: "stranger-file-id".to_owned(),
+            mime: ImageMime::Jpeg,
+            file_size: Some(10),
+            file_name: None,
+        };
+        let mut stranger = message(Some(STRANGER), ChatKind::Private, Some("caption"));
+        stranger.attachment = Some(MessageAttachment::Image(attachment));
+        assert_eq!(
+            admit_update(&stranger, ALLOWED),
+            Admission::Rejected(RejectReason::NotAllowlisted)
+        );
+
+        let mut group = message(Some(ALLOWED_USER), ChatKind::Group, Some("caption"));
+        group.attachment = Some(MessageAttachment::Unsupported);
+        assert_eq!(
+            admit_update(&group, ALLOWED),
+            Admission::Rejected(RejectReason::NotPrivateChat)
+        );
+
+        // Missing sender is rejected before private-chat checks as well.
+        let mut missing = message(None, ChatKind::Private, None);
+        missing.attachment = Some(MessageAttachment::Unsupported);
+        assert_eq!(
+            admit_update(&missing, ALLOWED),
+            Admission::Rejected(RejectReason::MissingSender)
+        );
+    }
+
+    #[test]
+    fn unsupported_attachment_marker_is_carried_and_caption_never_parses_as_command() {
+        use crate::attachment::MessageAttachment;
+
+        let mut update = message(
+            Some(ALLOWED_USER),
+            ChatKind::Private,
+            Some("/status with caption"),
+        );
+        update.attachment = Some(MessageAttachment::Unsupported);
+        let Admission::Accepted(accepted) = admit_update(&update, ALLOWED) else {
+            panic!("owner should be admitted");
+        };
+        assert_eq!(accepted.attachment(), Some(&MessageAttachment::Unsupported));
+        assert_eq!(accepted.image_attachment(), None);
+        assert_eq!(accepted.command_parse(), CommandParse::PlainText);
+        assert_eq!(accepted.command(), None);
     }
 }

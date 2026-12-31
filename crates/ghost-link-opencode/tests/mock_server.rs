@@ -558,6 +558,7 @@ async fn prompt_sends_fixture_shape_and_parses_queue_item() {
         text: "Hello spike".to_owned(),
         delivery: Delivery::Queue,
         resume: Some(true),
+        files: Vec::new(),
     };
 
     let item: PromptInboxItem = await_call(client.prompt("ses_test_1", &request))
@@ -601,6 +602,7 @@ async fn prompt_conflict_maps_api_error_and_does_not_retry() {
         text: "Hello spike".to_owned(),
         delivery: Delivery::Queue,
         resume: None,
+        files: Vec::new(),
     };
 
     let error = await_call(client.prompt("ses_test_1", &request))
@@ -641,6 +643,7 @@ async fn prompt_transport_failure_is_a_single_attempt_and_sanitized() {
         text: "Hello spike".to_owned(),
         delivery: Delivery::Steer,
         resume: Some(false),
+        files: Vec::new(),
     };
 
     let error = await_call(client.prompt("ses_test_1", &request))
@@ -2326,4 +2329,72 @@ async fn session_list_and_get_transport_failures_are_single_attempt_and_sanitize
         second_connections, 0,
         "get_session must not retry automatically"
     );
+}
+
+#[tokio::test]
+async fn prompt_with_image_file_sends_data_url_name_and_scrubs_errors() {
+    use ghost_link_core::ImageMime;
+    use ghost_link_opencode::{PromptInputFile, PromptRequest};
+
+    let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7];
+    let file = PromptInputFile::image_from_bytes(ImageMime::Png, &png);
+    assert_eq!(
+        file.uri,
+        format!("data:image/png;base64,{}", STANDARD.encode(&png))
+    );
+    assert_eq!(file.name.as_deref(), Some("image.png"));
+    let request = PromptRequest {
+        id: Some("msg_img_1".to_owned()),
+        text: "describe this screenshot".to_owned(),
+        delivery: Delivery::Queue,
+        resume: Some(true),
+        files: vec![file.clone()],
+    };
+    let debug = format!("{request:?}");
+    assert!(!debug.contains("describe this screenshot"), "{debug}");
+    assert!(!debug.contains(STANDARD.encode(&png).as_str()), "{debug}");
+    assert!(!debug.contains("image.png"), "{debug}");
+    assert!(debug.contains("[REDACTED]"), "{debug}");
+
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        200,
+        fixture_json("prompt-queue-response.json"),
+    )])
+    .await;
+    let client = test_client(base_url);
+    let _ = await_call(client.prompt("ses_test_1", &request))
+        .await
+        .expect("prompt with image succeeds");
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].json().get("files"),
+        Some(&json!([{ "uri": file.uri, "name": "image.png" }]))
+    );
+    assert_eq!(requests[0].json()["text"], "describe this screenshot");
+
+    let payload = STANDARD.encode(&png);
+    let error_body = json!({
+        "tag": "BadRequestError",
+        "message": format!(
+            "bad prompt describe this screenshot {} image.png",
+            file.uri
+        )
+    });
+    let (base_url, server) = start_mock(vec![MockResponse::json(400, error_body)]).await;
+    let client = test_client(base_url);
+    let error = await_call(client.prompt("ses_test_1", &request))
+        .await
+        .expect_err("api error");
+    let rendered = format!("{error} {error:?}");
+    for secret in [
+        "describe this screenshot",
+        file.uri.as_str(),
+        payload.as_str(),
+        "image.png",
+    ] {
+        assert!(!rendered.contains(secret), "secret leaked: {rendered}");
+    }
+    assert!(rendered.contains("[REDACTED]"), "{rendered}");
+    assert_eq!(finish_mock(server).await.len(), 1);
 }

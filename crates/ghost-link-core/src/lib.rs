@@ -7,10 +7,16 @@
 //! command parsing in [`ingress`]; Phase 2.3a adds the pure run state machine
 //! and prompt dispatch decisions in [`run`].
 
+pub mod attachment;
 pub mod ingress;
 pub mod redact;
 pub mod run;
 
+pub use attachment::{
+    ImageAttachment, ImageMime, MAX_ATTACHMENT_FILE_ID_BYTES, MAX_ATTACHMENT_FILE_NAME_BYTES,
+    MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGE_REPORTED_FILE_SIZE, MessageAttachment,
+    is_safe_attachment_file_name, is_valid_telegram_file_id, sanitize_attachment_file_name,
+};
 pub use ingress::{
     AcceptedCallback, AcceptedStoppedGeneration, AcceptedUpdate, Admission,
     CALLBACK_DATA_MAX_BYTES, CallbackAction, CallbackAdmission, CallbackDataError,

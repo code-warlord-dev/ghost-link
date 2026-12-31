@@ -587,6 +587,7 @@ fn draft_error_fields(error: &TelegramError) -> (&'static str, Option<i64>) {
         TelegramError::InvalidResponse(_) => ("invalid_response", None),
         TelegramError::InvalidBaseUrl => ("invalid_base_url", None),
         TelegramError::InvalidRequest(_) => ("invalid_request", None),
+        TelegramError::FileTooLarge => ("file_too_large", None),
     }
 }
 
