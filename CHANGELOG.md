@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `SuccessExitStatus=143` in `deploy/systemd/opencode.service` (2026-12-31, Issue #80): added the
+  directive with a concise comment so a requested `systemctl stop opencode.service` (OpenCode
+  2.7.0 exits 143 on SIGTERM) ends `inactive`/`Result=success` instead of failed until
+  `reset-failed`; all other unit lines and hardening are unchanged. The target host's installed
+  unit has **not** yet been updated or verified — applying the template (root-only backup under
+  `/var/backups/ghostlink-4`) and checking clean stop/start plus `systemd-analyze verify` remain a
+  pending privileged step.
 - Final production validation and `ProtectHome=read-only` unit sync (2026-12-31, Issue #78):
   recorded the completed bounded real-provider validation in
   `docs/isolation/2026-12-31-production-validation.md` — deployed release `ghost-linkd` built from
@@ -747,6 +754,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     remain.
 
 ### Changed
+
+- Closed systemd follow-ups and reprioritized next work (2026-12-31, Issue #80): accepted the
+  `systemd-inhibit` honest-denial policy under the hardened service user (`exit_code=Some(1)`, no
+  sleep lock, runs unaffected, unit hardening unchanged; no broad polkit exception; a future
+  narrow polkit change would require security review and live verification), prioritized Issue #33
+  image attachments (GhostLink daemon and owner's local TUI bridge) next ahead of optional
+  Phase 5, kept hybrid manual `ghost-linkd`, and synchronized current status/follow-up wording
+  across `README.md`, `docs/README.md`, `docs/isolation.md`, `docs/configuration.md`,
+  `docs/security.md`, `docs/runbook.md`, `docs/roadmap.md`, `docs/architecture.md`, production
+  reports, `STATE.md`, and `NEXT.md`. No Rust code, tests, scripts, credentials, local bridge, or
+  host state changed.
 
 - Updated current-status documentation for the completed 2026-12-31 final production validation
   and `ProtectHome=read-only` unit sync (Issue #78): linked the new validation report from

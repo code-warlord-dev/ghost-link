@@ -50,9 +50,11 @@
 > installed unit to `ProtectHome=read-only` (all other hardening lines unchanged; `/home` remains
 > non-writable and OS permissions/ACLs protect owner home/SSH/non-trusted files). After cleanup
 > `opencode.service` is enabled and active, `ghost-linkd.service` is disabled and inactive, and
-> the local bridge is active. Remaining follow-ups are the optional `opencode.service` stop
-> exit-code (`SuccessExitStatus=143`) and `systemd-inhibit` policy decisions, hybrid manual
-> `ghost-linkd`, and Issue #33; see the
+> the local bridge is active. Issue #80 added `SuccessExitStatus=143` to the `opencode.service`
+> template (target-host installed-unit apply and clean stop/start verification pending), accepted
+> the `systemd-inhibit` honest-denial policy (no broad polkit exception), kept hybrid manual
+> `ghost-linkd`, and prioritized Issue #33 (image attachments, daemon and owner's local TUI
+> bridge) next; optional Phase 5 heartbeat remains optional/not implemented. See the
 > [production configuration report](isolation/2026-12-31-production-configuration.md) and the
 > [final production validation report](isolation/2026-12-31-production-validation.md). No full
 > production-readiness claim. `ghost-link-core`

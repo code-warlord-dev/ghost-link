@@ -17,9 +17,11 @@
   `ghost-linkd.service` to `ProtectHome=read-only` (backup
   `/var/backups/ghostlink-4/ghost-linkd.service.pre-projects-bind`). After cleanup
   `opencode.service` is enabled and active, `ghost-linkd.service` is disabled and inactive, and the
-  local bridge is active. Remaining follow-ups are `SuccessExitStatus=143` for `opencode.service`
-  stops, the `systemd-inhibit` policy, the hybrid manual `ghost-linkd` mode, and Issue #33; no full
-  production-readiness claim is made. See the
+  local bridge is active. Issue #80 then added `SuccessExitStatus=143` to the repository
+  `opencode.service` template (target-host installed-unit apply/verification pending), accepted the
+  `systemd-inhibit` honest-denial policy, kept hybrid manual `ghost-linkd`, and prioritized Issue
+  #33 (image attachments, daemon and local TUI bridge) next; no full production-readiness claim is
+  made. See the
   [final production validation report](2026-12-31-production-validation.md).
 - **Environment:** Linux x86_64 target host with systemd; separate OS users `ghostlink` (daemon)
   and `agent` (OpenCode); OpenCode 2.7.0 listening only on loopback `127.0.0.1:4096`; separate
@@ -151,15 +153,20 @@
   the real OpenCode Go provider; see the
   [final production validation report](2026-12-31-production-validation.md). The
   `ProtectHome=read-only` unit fix is recorded above; no bounded validation window remains pending.
-- **`opencode.service` stop quirk:** `systemctl stop opencode.service` still reports exit 143 and
-  leaves the unit `failed` until `reset-failed`; optional follow-up is `SuccessExitStatus=143`
-  without weakening hardening (not applied here).
-- **`systemd-inhibit` policy:** the honest denial observed in the Gate G4 probe remains current
-  behavior (`exit_code=Some(1)`, no sleep lock); decide whether to keep the honest denial or add a
-  narrow polkit permission without weakening unit hardening.
+- **`opencode.service` stop exit code:** Issue #80 added `SuccessExitStatus=143` to the repository
+  `deploy/systemd/opencode.service` template so a requested stop of OpenCode 2.7.0 is treated as
+  clean instead of failed until `reset-failed`; all other lines/hardening are unchanged. The target
+  host's installed unit has not yet been updated or verified — applying it and verifying clean
+  stop/start is pending a privileged step.
+- **`systemd-inhibit` policy:** accepted (Issue #80) — keep the honest denial observed in the Gate
+  G4 probe and final validation (`exit_code=Some(1)`, no sleep lock, runs unaffected, hardening
+  unchanged); no broad polkit exception. An optional future narrow polkit exception would require
+  security review and live verification.
 - **Hybrid by design:** `ghost-linkd.service` stays disabled and inactive unless a later decision
   changes the single-poller ownership model.
-- **Backlog:** Issue #33 (image attachments) remains in the backlog.
+- **Next priority:** Issue #33 (image attachments) is prioritized next for the GhostLink daemon
+  and the owner's local TUI bridge; optional Phase 5 Cloudflare heartbeat remains optional and not
+  implemented.
 - **No full production-readiness claim:** the final real-provider validation step is complete, but
   the remaining follow-ups above stay open.
 

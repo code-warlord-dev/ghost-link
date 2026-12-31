@@ -59,6 +59,10 @@ LoadCredential=opencode_password:/etc/opencode/credentials/opencode_password
 ExecStart=/bin/sh -c 'set -eu; OPENCODE_PASSWORD="$(cat "$${CREDENTIALS_DIRECTORY}/opencode_password")"; export OPENCODE_PASSWORD; exec /usr/local/bin/opencode serve --hostname 127.0.0.1 --port 4096'
 Restart=on-failure
 RestartSec=5
+# OpenCode 2.7.0 exits 143 (SIGTERM) on a requested stop. Treat that as a clean
+# exit so `systemctl stop opencode.service` ends inactive/Result=success
+# instead of failed until `reset-failed`; unexpected exits still fail.
+SuccessExitStatus=143
 
 # Runtime state (data, state, cache) under /var/lib/opencode, owned
 # agent:agent with mode 0700.

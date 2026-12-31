@@ -28,9 +28,12 @@
 > outbox); `systemd-inhibit` remained honestly denied, cleanup recorded `clean_shutdown=1`,
 > schema v8, `quick_check=ok`, runs 12 done + 10 aborted, outbox 50 rows all done, and final
 > units `opencode.service` enabled+active, `ghost-linkd.service` disabled+inactive, local bridge
-> active. Remaining follow-ups: optional `opencode.service` stop exit-code
-> (`SuccessExitStatus=143`) and `systemd-inhibit` policy decisions, hybrid manual `ghost-linkd`,
-> and Issue #33 backlog. No full production-readiness claim is made. See the
+> active. Issue #80 added `SuccessExitStatus=143` to the `deploy/systemd/opencode.service`
+> template (target-host installed-unit apply and clean stop/start verification pending a
+> privileged step), accepted the `systemd-inhibit` honest-denial policy (no broad polkit
+> exception), kept hybrid manual `ghost-linkd`, and prioritized Issue #33 image attachments
+> (daemon and owner's local TUI bridge) next; optional Phase 5 Cloudflare heartbeat remains
+> optional and not implemented. No full production-readiness claim is made. See the
 > [production configuration report](isolation/2026-12-31-production-configuration.md), the
 > [final production validation report](isolation/2026-12-31-production-validation.md), and the
 > [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md). Phase 3.3 native draft Stop
@@ -71,9 +74,10 @@
 > [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md). Final production validation
 > completed on 2026-12-31 with the deployed binary from main `53d9304`, the real OpenCode Go
 > provider, and the `ProtectHome=read-only` unit fix; see the
-> [final production validation report](isolation/2026-12-31-production-validation.md). Remaining:
-> optional `opencode.service` stop exit-code (`SuccessExitStatus=143`) and `systemd-inhibit` policy
-> decisions, hybrid manual `ghost-linkd`, and Issue #33 backlog; see the
+> [final production validation report](isolation/2026-12-31-production-validation.md). Issue #80
+> added the `SuccessExitStatus=143` template change (host apply/verify pending), accepted the
+> honest `systemd-inhibit` denial policy, kept hybrid manual `ghost-linkd`, and prioritized Issue
+> #33 image support next; see the
 > [production configuration report](isolation/2026-12-31-production-configuration.md). Phase 3.4 (trusted work context and
 > models) and its live redeploy were completed on 2026-12-29: `/projects`, `/project <name>`,
 > `/sessions`, `/resume <session-id>`, `/models`, `/model <provider/model>`, selected-project
@@ -91,8 +95,9 @@
 > enables/activates `opencode.service` while keeping `ghost-linkd.service` disabled/inactive for
 > manual starts (local bridge active and owning the bot by default), and configures 8 trusted
 > projects with ACLs; the final real-provider validation completed on 2026-12-31 with the
-> `ProtectHome=read-only` unit fix, while optional stop exit-code / inhibit-policy decisions,
-> hybrid manual `ghost-linkd`, and Issue #33 remain open; see the
+> `ProtectHome=read-only` unit fix; Issue #80 then updated the stop-exit template (host
+> apply/verify pending), accepted the honest inhibit-denial policy, kept hybrid manual
+> `ghost-linkd`, and prioritized Issue #33 image support next; see the
 > [production configuration report](isolation/2026-12-31-production-configuration.md) and the
 > [final production validation report](isolation/2026-12-31-production-validation.md). Phase 3.3 is complete: basic
 > cancellation (`/cancel` / `/stop`) shipped in Phase 2.3c, and native draft Stop (`can_stop` /
@@ -131,12 +136,12 @@
 > local bridge active and owning the bot by default). The installed `ghost-linkd.service` uses
 > `ProtectHome=read-only` after the final validation fixed startup validation of trusted projects
 > under `/home`; the final validation passed `/variant`, real prompt, and real permission flows,
-> and cleaned up with `clean_shutdown=1`. Remaining follow-ups: optional `opencode.service` stop
-> exit-code (`SuccessExitStatus=143`) and `systemd-inhibit` policy decisions, hybrid manual
-> `ghost-linkd`, and Issue #33 backlog; see the
+> and cleaned up with `clean_shutdown=1`. Issue #80 added `SuccessExitStatus=143` to the
+> `opencode.service` template (target-host installed-unit apply/verify pending), accepted the
+> `systemd-inhibit` honest-denial policy, kept hybrid manual `ghost-linkd`, and prioritized Issue
+> #33 (image attachments, daemon and owner's local TUI bridge) next; see the
 > [production configuration report](isolation/2026-12-31-production-configuration.md) and the
-> [final production validation report](isolation/2026-12-31-production-validation.md). Issue #33
-> (image attachments) remains in the backlog until prioritized.
+> [final production validation report](isolation/2026-12-31-production-validation.md).
 >
 > **Phase 1 is complete (2026-12-29):** Gate G1 isolation is closed and the Phase 1.3 live bot run
 > passed with a real test bot token and a mock OpenCode provider (`/start`, `/new`, `/status`,
@@ -146,8 +151,9 @@
 > bot token, configured 8 trusted projects with ACLs, enabled/activated `opencode.service`, and
 > kept `ghost-linkd.service` disabled/inactive for manual starts with the local bridge owning the
 > bot by default; the final real-provider validation completed on 2026-12-31 on deployed `53d9304`
-> with the `ProtectHome=read-only` unit fix, while optional stop-exit/inhibit decisions, hybrid
-> manual `ghost-linkd`, and Issue #33 remain open.
+> with the `ProtectHome=read-only` unit fix; Issue #80 then added the `SuccessExitStatus=143`
+> template (host apply/verify pending), accepted honest inhibit denial, kept hybrid manual
+> `ghost-linkd`, and prioritized Issue #33 image support next.
 > Phase 2.1 is complete (2026-12-29): the Telegram adapter and ingress filter (2.1a) plus the SQLite
 > inbox, single-instance lock, token loading, polling loop, offset-after-inbox ordering, and
 > duplicate suppression (2.1b) are implemented and tested against a local mock Bot API. Phase 2.2 is
@@ -189,8 +195,8 @@
 | 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | Done — Gate G1 closed; Phase 1.3 live bot run passed (mock OpenCode provider); production provider configured 2026-12-31 (OpenCode Go, mock removed); final real-provider validation passed 2026-12-31 |
 | 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | Done — Phase 2.1–2.4 complete (dialogue, busy controls/queue/`/cancel`, formatted output/documents; mock-tested) |
 | 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | Implementation done (mock-tested) — Phase 3.1 permissions, Phase 3.2 forms/questions, Phase 3.3 `/cancel` + native draft Stop, and Phase 3.4 trusted project/session/model context plus `/variant` done; target-host redeploy done, interactive live smoke and real-provider validation completed 2026-12-31 |
-| 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Implementation complete (mock-tested; schema v8) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale confirmations + >24h gap reporting, Phase 4.3.1 open-confirmation reconciliation, and Phase 4.4 systemd watchdog/notify, graceful shutdown, sleep inhibition, and crash notices done; live redeploy and non-interactive Gate G4 technical smoke passed 2026-12-30; Gate G4 live verification completed 2026-12-31 (interactive smoke, sleep/wake, honest inhibit denial); production configuration applied 2026-12-31 (OpenCode Go provider, 8 trusted projects with ACLs, hybrid enablement: opencode enabled/active, ghost-linkd disabled/manual, local bridge owns bot); final production validation completed 2026-12-31 on deployed `53d9304` (real provider `/variant`, prompt, and permission flows; `ProtectHome=read-only` unit sync); remaining optional stop-exit/inhibit decisions, hybrid manual ghost-linkd, and Issue #33 backlog |
-| 5. External heartbeat | S | Optional Cloudflare Worker alert when the laptop goes silent. | Optional |
+| 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Implementation complete (mock-tested; schema v8) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale confirmations + >24h gap reporting, Phase 4.3.1 open-confirmation reconciliation, and Phase 4.4 systemd watchdog/notify, graceful shutdown, sleep inhibition, and crash notices done; live redeploy and non-interactive Gate G4 technical smoke passed 2026-12-30; Gate G4 live verification completed 2026-12-31 (interactive smoke, sleep/wake, accepted honest inhibit denial); production configuration applied 2026-12-31 (OpenCode Go provider, 8 trusted projects with ACLs, hybrid enablement: opencode enabled/active, ghost-linkd disabled/manual, local bridge owns bot); final production validation completed 2026-12-31 on deployed `53d9304` (real provider `/variant`, prompt, and permission flows; `ProtectHome=read-only` unit sync); Issue #80 added `SuccessExitStatus=143` to the opencode template (host apply/verify pending), accepted honest inhibit denial, and prioritized Issue #33 image support (daemon + local TUI bridge) next; hybrid manual ghost-linkd remains by design |
+| 5. External heartbeat | S | Optional Cloudflare Worker alert when the laptop goes silent. | Optional — not implemented; Issue #33 image support prioritized before it |
 | 6. Verification and release | M | Tests, attack scenarios, checklist, runbook, first release. | Planned |
 
 ## Phase 0 — Research and decisions
@@ -705,7 +711,8 @@ including one denied permission and one cancelled run.
   and graceful stop on the target host. The 2026-12-31 Gate G4 live smoke verified the interactive
   owner-driven Telegram paths, sleep/wake recovery, and the live `systemd-inhibit` probe; under
   the hardened service user the inhibitor request was honestly denied (`exit_code=Some(1)`, no
-  sleep lock held, runs continued normally, hardening unchanged). See the
+  sleep lock held, runs continued normally, hardening unchanged); Issue #80 accepted keeping this
+  honest denial (no broad polkit exception). See the
   [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md).
 
 **Gate G4 and final production validation (completed 2026-12-31 — real provider and honest
@@ -728,11 +735,12 @@ temporary stack, and confirmed `clean_shutdown=1`, outbox 32 rows all `done`, `q
 schema v8, and unchanged permissions; see the
 [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md). Limits/caveats: Send anyway,
 reconciliation, and outbox HTTP 429 retries were not pressed individually live (covered by
-automated tests); the sleep inhibitor is best-effort and the policy choice between keeping the
-honest denial and adding a narrow polkit permission remains open (do not weaken hardening);
-`systemctl stop opencode.service` leaves `ActiveState=failed`/`Result=exit-code`/
-`ExecMainStatus=143` until `reset-failed` (optional `SuccessExitStatus=143` follow-up). The
-2026-12-31 production configuration applied the built-in OpenCode Go provider model
+automated tests); the sleep inhibitor is best-effort and Issue #80 accepted keeping the honest
+denial (no broad polkit exception; any future narrow change needs security review/live
+verification; do not weaken hardening); `systemctl stop opencode.service` left
+`ActiveState=failed`/`Result=exit-code`/`ExecMainStatus=143` until `reset-failed`, so Issue #80
+added `SuccessExitStatus=143` to the template (target-host installed-unit apply/verify pending).
+The 2026-12-31 production configuration applied the built-in OpenCode Go provider model
 `opencode-go/deepseek-v4.1-flash` (mock removed, 10-rule baseline unchanged, provider OAuth
 credential in the agent-owned store), kept the current bot token, configured 8 trusted projects
 with ACLs, and set hybrid enablement: `opencode.service` enabled/active, `ghost-linkd.service`
@@ -760,14 +768,17 @@ through the outbox (`attempts=1`). `systemd-inhibit` remained honestly denied
 `queued_prompts` 0, `quick_check` ok, schema v8; `opencode.service` enabled+active,
 `ghost-linkd.service` disabled+inactive, local bridge active; config still OpenCode Go/no mock
 and 10-rule permission baseline unchanged. See the
-[final production validation report](isolation/2026-12-31-production-validation.md). Remaining
-follow-ups: the `opencode.service` stop exit-code (`SuccessExitStatus=143`) and `systemd-inhibit`
-policy decisions; hybrid manual `ghost-linkd` by design; Issue #33 backlog. No full
+[final production validation report](isolation/2026-12-31-production-validation.md). Issue #80
+added `SuccessExitStatus=143` to the `opencode.service` template (host apply/verify pending),
+accepted honest `systemd-inhibit` denial, kept hybrid manual `ghost-linkd` by design, and
+prioritized Issue #33 (image attachments, daemon and owner's local TUI bridge) next. No full
 production-readiness claim.
 
 ## Phase 5 — External heartbeat (optional)
 
 **Goal:** notice silence from outside the laptop.
+
+Optional and not implemented; the owner prioritized Issue #33 image support before Phase 5.
 
 - **5.1 Worker.** TypeScript Cloudflare Worker: `POST /heartbeat` with a shared secret; `last_seen`
   in D1.
