@@ -1,67 +1,61 @@
 # NEXT — GhostLink
 
 Обновлено: 2026-12-31
-Issue #33 (входящие image attachments) завершён, задеплоен и live-verified 2026-12-31: PR #84
-смержен в main `4b5f4a1`, release `ghost-linkd` (SHA256
-`32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`) установлен на целевом
-хосте с SQLite schema v9 (миграция v8→v9 с сохранением строк; root-only backups
-`/var/backups/ghostlink-4/ghost-linkd.pre-4b5f4a1` и
-`/var/backups/ghostlink-4/ghost-link.db.pre-v9`). Локальный TUI bridge владельца (вне
-репозитория) live-verified для изображений в обе стороны (Telegram→TUI фото/image documents
-JPEG/PNG/WebP ≤10 MiB; TUI→Telegram `sendPhoto` до 4 изображений/10 MiB с escaped caption +
-italic signature; без echo; 31 loopback test), GhostLink bot live-verified с реальным OpenCode
-Go provider (фото → OpenCode → ответ через durable outbox + реальный `shell` permission Once;
-SQLite metadata only, 0 base64/data URL в journal). Финальное состояние: `opencode.service`
-enabled+active (health 401), `ghost-linkd.service` disabled+inactive (hybrid manual), локальный
-TUI bridge active, schema v9; Issue #33 closed. Ограничения: одно изображение на
-Telegram-сообщение, ≤10 MiB, только JPEG/PNG/WebP; albums не группируются, нет voice/PDF/других
-документов и outbound bot image attachments; bridge TUI→Telegram до 4 изображений, daemon —
-один attachment. Отчёт: `docs/isolation/2026-12-31-image-attachments-live.md`. Обязательной
-незавершённой работы по изображениям нет. Issue #87 (`feat/87-hybrid-health-check`, PR ожидает CI/
-ревью) добавил read-only `scripts/health-check.py` (systemd/hybrid bridge/OpenCode 401 JSON и
-опциональные read-only SQLite checks) и отчёт
-`docs/isolation/2026-12-31-hybrid-health-check.md`; на целевом хосте owner read-only проверка
-прошла 5/5 PASS (exit 0); privileged read-only DB check из local admin контекста также прошёл
+Текущий main — `a0bdad6` (Issue #88, spike PR #90). Issue #87 (PR #89, `e8be5f4`) и Issue #88
+(PR #90, `a0bdad6`) смержены. Issue #87 добавил read-only `scripts/health-check.py` и отчёт
+`docs/isolation/2026-12-31-hybrid-health-check.md`: на целевом хосте owner read-only проверка
+прошла 5/5 PASS (exit 0), privileged read-only DB check из local admin контекста прошёл
 (`mode=ro`, exit 0): schema 9, `quick_check` ok, `clean_shutdown` consistent, active runs 0,
 outbox pending/sending 0, attachment metadata rows 1 / base64-data URL patterns 0; без записи в БД
-и изменений host state; DB failure/leak сценарии покрыты unit-тестами. Ближайшие шаги (1–3):
+и изменений host state. Issue #88 (spike PR #90) опубликовал отчёт
+`docs/spikes/2026-12-31-opencode-media-attachments/README.md` и 15 санитизированных фикстур:
+OpenCode 2.7.0 принимает упорядоченный `files` (до 50 файлов в пробе, decoded limit 20 MiB),
+не извлекает PDF и не доставляет audio из prompt `files`, а экспериментальный
+`POST /api/experimental/generate/transcription` требует явно настроенной модели. Issue #91
+(docs-only) добавил принятый **ADR-0006** (`docs/adr/0006-media-attachments-albums-pdf-voice.md`,
+Accepted 2026-12-31) для albums/PDF/voice; следующий номер ADR — 0007. Деплой на целевом хосте
+не менялся: release из main `4b5f4a1`/schema v9, Issue #33 live-verified, `opencode.service`
+enabled+active (health 401), `ghost-linkd.service` disabled+inactive (hybrid manual), локальный
+TUI bridge active. Phase 5 Cloudflare heartbeat остаётся optional/not implemented.
 
-1. **[Maintenance / ops] Поддерживать hybrid-состояние, health checks и post-change
-   верификацию.** Read-only tool `scripts/health-check.py` добавлен и операционен (Issue #87,
-   PR ожидает CI/ревью; отчёт `docs/isolation/2026-12-31-hybrid-health-check.md`): запускать
-   `python3 scripts/health-check.py` как owner (или `--json`) для проверки `opencode.service`
-   (enabled+active), `ghost-linkd.service` (disabled/inactive, ручной старт только после handoff
-   локального bridge), активного локального Telegram TUI bridge, hybrid single-poller правил и
-   unauthenticated `http://127.0.0.1:4096/api/info` → HTTP 401 JSON. Опциональные DB checks —
-   только read-only через
-   `sudo python3 scripts/health-check.py --skip-bridge --db /var/lib/ghostlink/ghost-link.db`
-   (schema 9, `PRAGMA quick_check`, `clean_shutdown`, агрегатные counts, отсутствие base64/data
-   URL в metadata); DB check выполнен read-only на хосте 2026-12-31 (все PASS/SKIP, exit 0;
-   schema 9, `quick_check` ok, `clean_shutdown` consistent, active runs 0, outbox pending/sending
-   0, metadata rows 1 / base64-data URL patterns 0; SQLite только `mode=ro`, host state не
-   менялся), failure/leak сценарии покрыты unit-тестами. После любых изменений
-   units/config/binary выполнять `systemd-analyze verify`, handoff, clean
-   stop/start `opencode.service` и санитизированные journal/health checks без ослабления
-   hardening. **Готово, когда:** подтверждены актуальные состояния units/bridge и health,
-   schema v9 проверена read-only/SQLite checks (где применимо), post-change проверки (если
-   что-то менялось) пройдены и задокументированы без секретов/приватных данных, hybrid-режим и
-   hardening сохранены.
+Ближайшие шаги (1–3):
 
-2. **[Optional next scope] Любой новый scope — только после отдельного Issue/ADR и security
-   review.** Phase 5 Cloudflare heartbeat остаётся optional и не реализован; любые новые
-   возможности (например voice, multi-image albums, outbound bot images, PDF/other documents)
-   требуют отдельного Issue/ADR, security review и явного решения владельца — не расширять
-   текущий этап самовольно. **Готово, когда:** для Phase 5 или иной новой возможности есть
-   отдельный согласованный Issue/ADR с scope и security review (или она явно остаётся
-   optional/нереализованной), а текущие docs/STATE/NEXT/CHANGELOG не содержат ложных обещаний
-   реализованного.
+1. **[Реализация] Реализовать media attachments отдельными атомарными PR в порядке albums → PDF
+   → voice.** Каждый шаг — отдельный Issue/PR от main по ADR-0006 с security review и тестами,
+   без смешивания тем и без изменения схемы SQLite (schema остаётся v9, health-check expected
+   schema 9). **Albums:** `media_group_id` 1–10 изображений, 750 ms idle / 3 s max wait,
+   детерминированный порядок, 10 MiB на изображение и 30 MiB total, `MAX_PROMPT_FILES` 8→10,
+   ordered `files`, атомарная проверка/отказ, captions/fallback, stale/busy/queued только safe
+   metadata, `attachment_json` v2 list с обратной совместимостью к v9 object. **PDF:** одиночный
+   `application/pdf`, `%PDF-` magic, локальный `pdftotext` с fixed argv/без shell, 10 s timeout,
+   первые 100 страниц, 100 000 chars + truncation marker, static refusals для
+   encrypted/unreadable/empty/nonzero, `poppler-utils` deployment check, raw pass-through
+   отклонён. **Voice:** только Telegram `voice` (Ogg/Opus, `OggS`+`OpusHead`, 1–300 s, 10 MiB),
+   явный `[voice] transcription_model`, location-scoped проверка модели с `audio` capability,
+   экспериментальный `POST /api/experimental/generate/transcription`, transcript ≤20 000 chars
+   transient и не в SQLite/logs/Debug, отказы без prompt/run/retry.
+   Обобщить инвариант I13 на все media attachments и добавить I14 для voice transcription в
+   `docs/security.md` вместе с соответствующими тестами. **Готово, когда:** все три PR
+   смержены с зелёным CI, тестами и security review, I13/I14 и docs обновлены, schema v9
+   сохранена.
 
-3. **[Backlog / follow-ups] Держать ограничения Issue #33 и optional-политику в backlog без
-   расширения scope.** Отслеживать задокументированные ограничения изображений (одно
-   вложение на сообщение, 10 MiB, JPEG/PNG/WebP, без albums/voice/PDF/других документов и
-   outbound bot images; bridge TUI→Telegram до 4 изображений) и опциональное будущее узкое
-   polkit-исключение для `systemd-inhibit` (текущая принятая политика — honest denial, hardening
-   не ослаблять; любое узкое изменение — только с security review и live verification).
-   **Готово, когда:** ограничения и optional-политика остаются явно в backlog без scope creep,
-   новых задач не добавлено в текущий этап без отдельного Issue, а docs/STATE/NEXT/CHANGELOG
-   согласованы между собой.
+2. **[Bridge / деплой] После merge PR выполнить local bridge parity и финальный
+   deploy/live verification.** Отслеживать parity локального TUI bridge владельца (вне
+   репозитория) для albums/PDF/voice как операционный follow-up; на целевом хосте проверить
+   наличие/работу `poppler-utils` (`pdftotext`) в условиях hardening, задеплоить новые release
+   после merge и выполнить live-проверки с синтетическими media, а voice включать в production
+   config только после явного opt-in и успешной live verification с реальной audio-capable/
+   transcription моделью. Использовать `scripts/health-check.py` (owner и privileged read-only
+   DB checks, только `mode=ro`) для post-change проверок без ослабления hardening и без
+   секретов/реальных ID/содержимого. **Готово, когда:** parity bridge отслежен/проверен,
+   `poppler-utils` проверен, release задеплоен, live verification и health checks
+   задокументированы, voice не включён без opt-in и live verification.
+
+3. **[Optional / scope] Сохранять Phase 5 optional/not implemented и не расширять scope.**
+   Phase 5 Cloudflare heartbeat остаётся optional и не реализован; mixed/PDF/voice albums,
+   voice в albums, `audio`/music, video, OCR для сканированных PDF, raw PDF/audio prompt files,
+   outbound bot PDF/voice/albums и прочие новые возможности остаются вне scope до отдельного
+   Issue/ADR, security review и явного решения владельца. Политика `systemd-inhibit` остаётся
+   принятым honest denial (узкое polkit-исключение — только с security review и live
+   verification). **Готово, когда:** docs/STATE/NEXT/CHANGELOG согласованы, не содержат ложных
+   обещаний реализованного, backlog/optional-пункты явно отделены, scope creep отсутствует.
