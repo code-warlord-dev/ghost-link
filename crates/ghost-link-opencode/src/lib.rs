@@ -17,19 +17,23 @@ mod error;
 mod sse;
 mod types;
 
-pub use client::{MAX_SESSION_LIST_LIMIT, OpencodeClient};
+pub use client::{
+    MAX_SESSION_LIST_LIMIT, MAX_TRANSCRIPTION_AUDIO_BYTES, OpencodeClient,
+    TRANSCRIPTION_TIMEOUT_SECS,
+};
 pub use error::OpencodeError;
 pub use sse::{EventStream, SseParser};
 pub use types::{
     CreateSessionRequest, Delivery, FormCancelled, FormField, FormInfo, FormOption, FormReplied,
-    FormState, InterruptResult, MAX_MODEL_VARIANTS, MAX_PROMPT_FILE_URI_BYTES, MAX_PROMPT_FILES,
-    MAX_PROMPT_IMAGE_BYTES, MessageContent, MessageError, MessageTime, ModelInfo, ModelRef,
-    PINNED_OPENCODE_VERSION, PermissionDecision, PermissionReplied, PermissionRequest,
-    PromptInboxItem, PromptInputFile, PromptRequest, RecordTime, SavedPermission, ServerEvent,
-    ServerInfo, Session, SessionInfo, SessionLocation, SessionMessage, SessionTextDelta,
-    SessionTextEnded, SessionTextStarted, SessionToolEvent, ToolEventStatus, assistant_text,
-    decode_form_cancelled, decode_form_created, decode_form_replied, decode_permission_asked,
-    decode_permission_replied, decode_session_text_delta, decode_session_text_ended,
-    decode_session_text_started, decode_session_tool_event,
+    FormState, InterruptResult, MAX_MODEL_INPUTS, MAX_MODEL_TYPE_CHARS, MAX_MODEL_VARIANTS,
+    MAX_PROMPT_FILE_URI_BYTES, MAX_PROMPT_FILES, MAX_PROMPT_IMAGE_BYTES, MessageContent,
+    MessageError, MessageTime, ModelInfo, ModelRef, PINNED_OPENCODE_VERSION, PermissionDecision,
+    PermissionReplied, PermissionRequest, PromptInboxItem, PromptInputFile, PromptRequest,
+    RecordTime, SavedPermission, ServerEvent, ServerInfo, Session, SessionInfo, SessionLocation,
+    SessionMessage, SessionTextDelta, SessionTextEnded, SessionTextStarted, SessionToolEvent,
+    ToolEventStatus, assistant_text, decode_form_cancelled, decode_form_created,
+    decode_form_replied, decode_permission_asked, decode_permission_replied,
+    decode_session_text_delta, decode_session_text_ended, decode_session_text_started,
+    decode_session_tool_event,
 };
 pub use url::Url;

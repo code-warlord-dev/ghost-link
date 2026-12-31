@@ -31,8 +31,10 @@ single-instance lock, opens and migrates the SQLite store (schema v9), loads the
 and OpenCode password, calls `deleteWebhook` and `setMyCommands`, records lifecycle markers, starts
 the durable outbox worker and best-effort sleep inhibitor monitor, and runs Telegram long polling
 alongside an OpenCode SSE subscription with reconnect and reconciliation. Commands, text, image,
-multi-image album, and single PDF document prompts (photos and JPEG/PNG/WebP image documents;
-single `application/pdf` with bounded local `pdftotext` extraction; optional captions), streaming
+multi-image album, single PDF document, and opt-in voice message prompts (photos and JPEG/PNG/WebP
+image documents; single `application/pdf` with bounded local `pdftotext` extraction; single
+Ogg/Opus `voice` with explicit `[voice] transcription_model` and bounded experimental
+transcription; optional captions), streaming
 drafts, native
 draft Stop, permissions/forms, trusted projects/sessions/models/variants, durable outbox delivery,
 stale-update confirmation, gap reporting, and open-confirmation reconciliation are implemented and
@@ -80,6 +82,11 @@ ghostlink = "/home/owner/projects/GhostLink"
 http_request_secs = 15
 confirmation_ttl_secs = 300
 stale_message_secs = 300
+
+[voice]
+# Optional section. Voice transcription is disabled by default and when unset/empty.
+# Set a plain provider/model reference (no variant, whitespace, URL, or path syntax) to opt in.
+# transcription_model = "provider/model"
 ```
 
 Root and section fields are strict: unknown keys are rejected at parse time, so typos fail fast
@@ -133,7 +140,28 @@ instead of being silently ignored.
 - The offline gap report threshold is fixed at 24 hours (86,400 seconds) and is reported once on
   the first successful poll after a longer gap.
 
-### Incoming media attachment limits (images, albums, PDF)
+### `voice.transcription_model`
+
+- Optional section and optional single field. Absent, omitted, or an empty string disables voice
+  transcription (`None`); every voice message then receives the static refusal
+  `Voice messages are not enabled.` with no download, catalog query, transcription, prompt, run,
+  or retry. The default and example configuration keep it commented/disabled.
+- When non-empty it must be a strict plain `provider/model` reference matching the existing
+  `/model` syntax helpers: provider and model IDs use bounded ASCII alphanumerics plus `.`, `_`,
+  `-` (model IDs additionally allow `/`, `:`, `@`), and the whole value rejects variants (`#`),
+  whitespace/control characters, backslashes, URL/query syntax, `..`, `//`, and leading/trailing
+  slashes. Unknown fields or malformed values fail `--check-config`/startup validation with a safe
+  error that does not echo the raw value; the loaded-config log summary records only
+  `voice_enabled=true|false`, never the model value.
+- The configured model is validated at dispatch against the location-scoped catalog
+  `GET /api/model?location[directory]=<trusted project>&types=chat` and must be an exact enabled
+  match with `type` `chat` or `transcription` and `capabilities.input` containing `audio`.
+  Missing/disabled/wrong-type/non-audio/catalog-error states get the static refusal
+  `Voice transcription is not available right now.` with no download/transcription/prompt/run.
+  Production configuration remains disabled until the owner configures an audio-capable model and
+  live-verifies synthetic audio; see [Runbook](runbook.md).
+
+### Incoming media attachment limits (images, albums, PDF, voice)
 
 These limits are fixed safety constants, not TOML settings (changing them requires a code change
 and review):
@@ -145,9 +173,10 @@ and review):
   latest item and a **3 s absolute maximum** from the first item; albums flush at 10 items or
   before a same-chat non-album message, ordered by `message_id` ascending (`update_id` fallback).
   While albums are pending `getUpdates` uses a 1 s timeout. Any unsupported/non-image/non-PDF
-  item, PDF in a media group, malformed item, or album over 10 items gets an atomic static
-  refusal; other media (non-image/non-PDF documents, stickers, video, voice, audio, animation,
-  etc.) and malformed metadata receive a polite static refusal. Albums remain image-only.
+  item, PDF or voice in a media group, malformed item, or album over 10 items gets an atomic
+  static refusal; other media (non-image/non-PDF documents, stickers, video, `audio` music files,
+  animation, etc.) and malformed metadata receive a polite static refusal. Albums remain
+  image-only.
 - Per-image maximum is 10 MiB (`MAX_IMAGE_ATTACHMENT_BYTES`); album maximum is 10 images
   (`MAX_ALBUM_IMAGES`) and 30 MiB decoded total (`MAX_ALBUM_BYTES`). Telegram-reported `file_size`
   metadata above the per-item/total limits is refused without downloading, and
@@ -193,17 +222,50 @@ and review):
   sent to OpenCode.`). `poppler-utils` (`pdftotext`) is a runtime deployment dependency verified
   under service hardening (`pdftotext -v`); it is not installed automatically and a missing binary
   yields the static extraction refusal.
+- Voice messages (Issue #95): only single non-album Telegram `message.voice` updates are accepted;
+  `audio` music files and other media remain unsupported. Metadata requires a valid bounded
+  `file_id`, integer duration 1–300 s (`MAX_VOICE_DURATION_SECS`), optional `mime_type` absent or
+  trimmed/case-insensitive `audio/ogg`, optional positive `file_size` up to 1 GiB metadata
+  (`MAX_VOICE_REPORTED_FILE_SIZE`; >10 MiB retained to refuse before download), and no filename.
+  `MAX_VOICE_ATTACHMENT_BYTES = 10 MiB` and `MAX_TRANSCRIPT_CHARS = 20_000` are fixed constants.
+  Download reuses the bounded relative-path/file-endpoint path (disabled redirects, 30 s timeout,
+  zero-byte rejection, 10 MiB streaming cap), and bytes must start with `OggS` and contain the
+  complete `OpusHead` signature within the first 64 bytes; mismatches/oversize/download failures
+  get static refusals with no transcription/prompt/run/retry. Transcription requires explicit
+  `[voice] transcription_model`; the single-attempt experimental
+  `POST /api/experimental/generate/transcription` request body is
+  `{model:{providerID,id},audio:{data:<base64>,mime:"audio/ogg",name:"voice.ogg"}}` with a bounded
+  60 s timeout and no retry. The adapter validates the model ref and Ogg/Opus bytes locally,
+  redacts `Debug`/errors (password, base URL, model IDs, base64, data URI, `voice.ogg`, URI tokens),
+  and never logs the request body or transcript. Responses `{data:{text,...}}` tolerate extra
+  fields; text is trimmed, must be non-empty and ≤20,000 characters, and otherwise gets the static
+  refusal `Could not transcribe the voice message. It was not sent to OpenCode.` Valid transcript
+  is transient prompt text as-is with no prompt `files`, never stored in SQLite/logs/`Debug`, and
+  never executes slash commands/forms even if it starts with `/`. Stale confirmations show the
+  placeholder `(voice message)` (or caption) plus `audio/ogg`, duration, and size metadata without
+  `file_id`/filename, with document-before-buttons for long content; Discard/expiry never
+  download/transcribe, Send anyway transcribes once. Busy Queue/Interrupt/queued paths store only
+  metadata (no transcript) and transcribe once at dispatch; failures mark runs failed with static
+  notices and no requeue/retry. Static voice refusals include `Voice messages are not enabled.`,
+  `Voice transcription is not available right now.`, `The voice message is too large. The maximum
+  size is 10 MiB.`, `Could not download the voice message from Telegram. It was not sent to
+  OpenCode.`, `The voice message could not be verified as a valid Ogg/Opus audio file. It was not
+  sent to OpenCode.`, and `Could not transcribe the voice message. It was not sent to OpenCode.`
 - Only safe attachment metadata lists are persisted in SQLite schema v9 (`attachment_json` v2 list
-  with `version:2` and `attachments` array, kinds `image` and `pdf`, backward-compatible with
-  legacy single-image object decoding; no SQL migration): `kind`, `file_id`, MIME, optional size,
-  optional sanitized filename. Bytes/base64/extracted text, logs, and `Debug` never contain file
-  IDs, filenames, captions, payloads, or tokens beyond existing prompt text fields.
+  with `version:2` and `attachments` array, kinds `image`, `pdf`, and `voice`, backward-compatible
+  with legacy single-image object decoding; no SQL migration): `kind`, `file_id`, MIME, optional
+  size, optional sanitized filename (absent for voice), and optional `duration_secs` (required for
+  voice, rejected on image/PDF). Bytes/base64/extracted text/transcripts, logs, and `Debug` never
+  contain file IDs, filenames, captions, payloads, or tokens beyond existing prompt text fields.
 - Current scope limits: JPEG/PNG/WebP images and image-only albums up to 10 images / 30 MiB total,
-  plus single PDF documents up to 10 MiB / first 100 pages / 100,000 extracted chars; no voice,
-  PDF-in-albums, raw PDF pass-through, OCR, or other document types; GhostLink bot reports remain
-  text/emoji only (no outbound bot media attachments). The owner's local TUI bridge outside this
-  repository also forwards up to 4 images per message to Telegram, but the daemon bot path handles
-  single images, albums, and PDFs (local bridge PDF parity remains a later operational follow-up).
+  plus single PDF documents up to 10 MiB / first 100 pages / 100,000 extracted chars and opt-in
+  single voice messages up to 10 MiB / 1–300 s / 20,000 transcript chars; no `audio` music files,
+  PDF or voice in albums, raw PDF/audio pass-through, OCR, local STT, or other document types;
+  GhostLink bot reports remain text/emoji only (no outbound bot media attachments). The owner's
+  local TUI bridge outside this repository also forwards up to 4 images per message to Telegram,
+  but the daemon bot path handles single images, albums, PDFs, and opt-in voice (local bridge
+  PDF/voice parity remains a later operational follow-up). Voice production config remains
+  disabled until live verification.
 
 ## Laptop/systemd operations
 
@@ -232,10 +294,13 @@ and standard systemd-provided environment variables read only by the daemon runt
 - `runtime_state` (schema v8) adds only numeric `clean_shutdown` and `last_started_at` keys;
   schema v9 adds only nullable `attachment_json` metadata columns on `inbox`, `pending_actions`,
   and `queued_prompts` (stepwise v8→v9 migration preserves all rows; no bytes/base64). Issues #93
-  albums and #94 PDF documents reuse the same schema v9 columns with a v2 metadata list and legacy
-  object decoding; no SQL migration or configuration change is required. PDF support requires
-  `poppler-utils` (`pdftotext`) on the runtime host verified under service hardening; deploy and
-  live-verify before relying on it (not yet deployed for #93/#94).
+  albums, #94 PDF documents, and #95 voice messages reuse the same schema v9 columns with a v2
+  metadata list and legacy object decoding; no SQL migration is required. Issue #95 adds only
+  the optional `[voice] transcription_model` configuration (disabled by default). PDF support
+  requires `poppler-utils` (`pdftotext`) on the runtime host verified under service hardening;
+  voice requires an explicit audio-capable model and live verification of the experimental
+  transcription endpoint; deploy and live-verify before relying on them (not yet deployed for
+  #93/#94/#95).
 
 `opencode.service` remains `Type=simple` with `Restart=on-failure`/`RestartSec=5` and no
 `WatchdogSec` because OpenCode 2.7.0 does not implement `sd_notify`. The repository template
@@ -295,10 +360,11 @@ Once flow; SQLite keeps metadata only and logs contain no base64/data URLs. Fina
 `opencode.service` enabled and active, `ghost-linkd.service` disabled and inactive (hybrid
 manual), local bridge active, schema v9. `ghost-linkd` remains manual by hybrid design. Limits:
 deployed host supports one image per Telegram message up to 10 MiB, JPEG/PNG/WebP only.
-Issues #93 multi-image albums and #94 single PDF documents (with `poppler-utils` local extraction)
-are implemented in repository code/tests on the same schema v9 and have not been deployed or
-live-verified on the target host yet; voice/other documents, raw PDF pass-through, and outbound
-bot media remain unsupported, and bot reports remain text/emoji only. Optional Phase 5 Cloudflare
+Issues #93 multi-image albums, #94 single PDF documents (with `poppler-utils` local extraction),
+and #95 opt-in voice messages (explicit `[voice] transcription_model`, disabled by default) are
+implemented in repository code/tests on the same schema v9 and have not been deployed or
+live-verified on the target host yet; `audio` music/other documents, raw PDF pass-through, local
+STT, and outbound bot media remain unsupported, and bot reports remain text/emoji only. Optional Phase 5 Cloudflare
 heartbeat remains optional and not implemented. No full production-readiness claim. A newly configured project path can return 0 models from `/api/model`
 until the first session/provider warm-up; see the
 [production configuration report](isolation/2026-12-31-production-configuration.md), the

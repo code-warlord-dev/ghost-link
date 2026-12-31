@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use ghost_link_core::{
     CALLBACK_DATA_MAX_BYTES, CallbackQueryUpdate, ChatKind, ImageAttachment, ImageMime,
-    MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGE_REPORTED_FILE_SIZE, MessageAttachment, MessageUpdate,
-    PDF_MIME, PdfAttachment, Redacted, StoppedGenerationUpdate, is_valid_media_group_id,
+    MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGE_REPORTED_FILE_SIZE, MAX_VOICE_DURATION_SECS,
+    MAX_VOICE_REPORTED_FILE_SIZE, MessageAttachment, MessageUpdate, PDF_MIME, PdfAttachment,
+    Redacted, StoppedGenerationUpdate, VOICE_MIME, VoiceAttachment, is_valid_media_group_id,
     is_valid_telegram_file_id, sanitize_attachment_file_name,
 };
 use reqwest::multipart::{Form, Part};
@@ -35,7 +36,6 @@ const UNSUPPORTED_MEDIA_KEYS: &[&str] = &[
     "sticker",
     "video",
     "video_note",
-    "voice",
     "contact",
     "location",
     "venue",
@@ -1073,17 +1073,19 @@ fn parse_update(value: &Value) -> Result<Update, TelegramError> {
     }))
 }
 
-/// Parses image/PDF attachment metadata or a typed unsupported-media marker.
+/// Parses image/PDF/voice attachment metadata or a typed unsupported-media marker.
 ///
 /// Only one attachment kind per message is accepted: a `photo` array, an
-/// image `document` (JPEG/PNG/WebP), or a single non-album `application/pdf`
-/// `document`. Presence of both, any other media key, a PDF inside a Telegram
-/// media group (`media_group_id`), or malformed/unsupported metadata yields
-/// [`MessageAttachment::Unsupported`] without ever downloading or retaining
-/// raw payloads.
+/// image `document` (JPEG/PNG/WebP), a single non-album `application/pdf`
+/// `document`, or a single non-album Telegram `voice` message. Presence of any
+/// combination, any other media key (`audio` music files remain unsupported),
+/// a PDF or voice inside a Telegram media group (`media_group_id`), or
+/// malformed/unsupported metadata yields [`MessageAttachment::Unsupported`]
+/// without ever downloading or retaining raw payloads.
 fn parse_message_attachment(message: &Map<String, Value>) -> Option<MessageAttachment> {
     let photo = message.get("photo").filter(|value| !value.is_null());
     let document = message.get("document").filter(|value| !value.is_null());
+    let voice = message.get("voice").filter(|value| !value.is_null());
     let has_media_group_id = message
         .get("media_group_id")
         .is_some_and(|value| !value.is_null());
@@ -1093,10 +1095,12 @@ fn parse_message_attachment(message: &Map<String, Value>) -> Option<MessageAttac
     if other_media {
         return Some(MessageAttachment::Unsupported);
     }
-    match (photo, document) {
-        (Some(_), Some(_)) => Some(MessageAttachment::Unsupported),
-        (Some(photo), None) => Some(parse_photo_attachment(photo)),
-        (None, Some(document)) => {
+    match (photo, document, voice) {
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) | (_, Some(_), Some(_)) => {
+            Some(MessageAttachment::Unsupported)
+        }
+        (Some(photo), None, None) => Some(parse_photo_attachment(photo)),
+        (None, Some(document), None) => {
             let attachment = parse_document_attachment(document);
             if has_media_group_id && matches!(attachment, MessageAttachment::Pdf(_)) {
                 Some(MessageAttachment::Unsupported)
@@ -1104,7 +1108,8 @@ fn parse_message_attachment(message: &Map<String, Value>) -> Option<MessageAttac
                 Some(attachment)
             }
         }
-        (None, None) => None,
+        (None, None, Some(voice)) => Some(parse_voice_attachment(voice, has_media_group_id)),
+        (None, None, None) => None,
     }
 }
 
@@ -1228,6 +1233,60 @@ fn parse_document_attachment(value: &Value) -> MessageAttachment {
     };
     if attachment.is_valid() {
         MessageAttachment::Image(attachment)
+    } else {
+        MessageAttachment::Unsupported
+    }
+}
+
+fn parse_voice_attachment(value: &Value, has_media_group_id: bool) -> MessageAttachment {
+    if has_media_group_id {
+        return MessageAttachment::Unsupported;
+    }
+    let Some(object) = value.as_object() else {
+        return MessageAttachment::Unsupported;
+    };
+    let Some(file_id) = object
+        .get("file_id")
+        .and_then(Value::as_str)
+        .filter(|id| is_valid_telegram_file_id(id))
+    else {
+        return MessageAttachment::Unsupported;
+    };
+    let Some(duration_secs) = object
+        .get("duration")
+        .and_then(Value::as_i64)
+        .and_then(|duration| u32::try_from(duration).ok())
+        .filter(|duration| (1..=MAX_VOICE_DURATION_SECS).contains(duration))
+    else {
+        return MessageAttachment::Unsupported;
+    };
+    let mime_ok = match object.get("mime_type") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(mime_type)) => mime_type.trim().eq_ignore_ascii_case(VOICE_MIME),
+        Some(_) => false,
+    };
+    if !mime_ok {
+        return MessageAttachment::Unsupported;
+    }
+    let file_size = match object.get("file_size") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let Some(size) = value.as_i64().and_then(|size| u64::try_from(size).ok()) else {
+                return MessageAttachment::Unsupported;
+            };
+            if size == 0 || size > MAX_VOICE_REPORTED_FILE_SIZE {
+                return MessageAttachment::Unsupported;
+            }
+            Some(size)
+        }
+    };
+    let attachment = VoiceAttachment {
+        file_id: file_id.to_owned(),
+        file_size,
+        duration_secs,
+    };
+    if attachment.is_valid() {
+        MessageAttachment::Voice(attachment)
     } else {
         MessageAttachment::Unsupported
     }

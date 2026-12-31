@@ -31,3 +31,13 @@ ghostlink = "/home/owner/projects/GhostLink"
 http_request_secs = 15
 confirmation_ttl_secs = 300
 stale_message_secs = 300
+
+[voice]
+# Optional section. Voice transcription is disabled by default and when
+# transcription_model is empty. To opt in, set a plain provider/model
+# reference (no #variant, whitespace, URL, or path syntax) for an enabled
+# audio-capable chat or transcription model in the project-scoped catalog.
+# Requires live verification of the experimental OpenCode transcription
+# endpoint before enabling on a production host; see docs/runbook.md.
+#
+# transcription_model = "provider/model"

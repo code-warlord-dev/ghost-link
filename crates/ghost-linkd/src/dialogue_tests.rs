@@ -10,8 +10,9 @@ use base64::engine::general_purpose::STANDARD;
 use ghost_link_core::{
     AcceptedCallback, AcceptedUpdate, Admission, CallbackAction, CallbackAdmission,
     CallbackQueryUpdate, ChatKind, ImageAttachment, ImageMime, MAX_IMAGE_ATTACHMENT_BYTES,
-    MAX_PDF_ATTACHMENT_BYTES, MediaAttachment, MessageAttachment, MessageUpdate, PDF_MIME,
-    PdfAttachment, Redacted, RunStatus, admit_callback, admit_update,
+    MAX_PDF_ATTACHMENT_BYTES, MAX_VOICE_ATTACHMENT_BYTES, MediaAttachment, MessageAttachment,
+    MessageUpdate, PDF_MIME, PdfAttachment, Redacted, RunStatus, VOICE_MIME, VoiceAttachment,
+    admit_callback, admit_update,
 };
 use ghost_link_opencode::{OpencodeClient, ServerEvent};
 use ghost_link_store::{
@@ -71,12 +72,14 @@ use crate::dialogue::{
     STALE_MESSAGE_DELIVERY_FAILED_DISCARDED_NOTICE, STALE_MESSAGE_DISCARD_BUTTON_TEXT,
     STALE_MESSAGE_DOCUMENT_CAPTION, STALE_MESSAGE_DOCUMENT_FAILED_DISCARDED_NOTICE,
     STALE_MESSAGE_DOCUMENT_PREFIX, STALE_MESSAGE_DOCUMENT_PROMPT, STALE_MESSAGE_EXPIRED_NOTICE,
-    STALE_MESSAGE_SEND_BUTTON_TEXT, STALE_PDF_METADATA_PREFIX, STALE_PDF_PLACEHOLDER, START_REPLY,
-    STOP_FAILED_NOTICE, UNEXPECTED_ARGUMENTS_REPLY, UNKNOWN_COMMAND_REPLY,
-    VARIANT_INVALID_ARGUMENT_REPLY, VARIANT_MODEL_UNAVAILABLE_REPLY, VARIANT_NO_MODEL_REPLY,
-    VARIANT_NONE_AVAILABLE_REPLY, VARIANT_SELECTED_PREFIX, VARIANT_SET_FAILED_REPLY,
-    VARIANT_UNKNOWN_PREFIX, VARIANT_UNKNOWN_SUFFIX, VARIANT_USAGE_REPLY, classify_turn, lock_store,
-    split_message,
+    STALE_MESSAGE_SEND_BUTTON_TEXT, STALE_PDF_METADATA_PREFIX, STALE_PDF_PLACEHOLDER,
+    STALE_VOICE_METADATA_PREFIX, STALE_VOICE_PLACEHOLDER, START_REPLY, STOP_FAILED_NOTICE,
+    UNEXPECTED_ARGUMENTS_REPLY, UNKNOWN_COMMAND_REPLY, VARIANT_INVALID_ARGUMENT_REPLY,
+    VARIANT_MODEL_UNAVAILABLE_REPLY, VARIANT_NO_MODEL_REPLY, VARIANT_NONE_AVAILABLE_REPLY,
+    VARIANT_SELECTED_PREFIX, VARIANT_SET_FAILED_REPLY, VARIANT_UNKNOWN_PREFIX,
+    VARIANT_UNKNOWN_SUFFIX, VARIANT_USAGE_REPLY, VOICE_DOWNLOAD_FAILED_REPLY, VOICE_INVALID_REPLY,
+    VOICE_NOT_AVAILABLE_REPLY, VOICE_NOT_ENABLED_REPLY, VOICE_TOO_LARGE_REPLY,
+    VOICE_TRANSCRIPTION_FAILED_REPLY, classify_turn, lock_store, split_message,
 };
 use crate::format::{DOCUMENT_THRESHOLD_UTF16_UNITS, TELEGRAM_SAFE_MESSAGE_UTF16_UNITS, utf16_len};
 use crate::pdf::{FakePdfExtractor, PdfExtractError, PdfExtractor};
@@ -233,6 +236,41 @@ impl DialogueRig {
             TestClock::new(unix_now_secs()),
         )
         .await
+    }
+
+    async fn with_voice_model(model: Option<&str>) -> Self {
+        Self::with_voice_model_and_clock(model, 300, 300, TestClock::new(unix_now_secs())).await
+    }
+
+    async fn with_voice_model_and_clock(
+        model: Option<&str>,
+        ttl_secs: u64,
+        stale_secs: u64,
+        clock: TestClock,
+    ) -> Self {
+        let telegram = MockTelegram::start().await;
+        let opencode = MockOpencode::start().await;
+        let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
+        let dialogue = Arc::new(
+            Dialogue::new(
+                Arc::new(telegram.client()),
+                Arc::new(opencode.client()),
+                Arc::clone(&store),
+                default_projects(),
+                ttl_secs,
+            )
+            .with_voice_transcription_model(model)
+            .with_stale_message_secs(stale_secs)
+            .with_clock(clock.reader())
+            .with_pdf_extractor(Arc::new(FakePdfExtractor::success("Extracted PDF text.")))
+            .with_streaming_throttle(Duration::from_millis(5)),
+        );
+        Self {
+            telegram,
+            opencode,
+            store,
+            dialogue,
+        }
     }
 
     async fn with_stale_clock(ttl_secs: u64, stale_secs: u64, clock: TestClock) -> Self {
@@ -13893,4 +13931,1510 @@ async fn pdf_messages_bypass_form_text_routing_and_slash_captions() {
     assert_eq!(pending.kind, PENDING_ACTION_KIND_BUSY_CHOICE);
     assert_eq!(pending.attachments, vec![MediaAttachment::Pdf(attachment)]);
     assert_eq!(pending.prompt_text, "/new caption not a form answer");
+}
+
+const VOICE_MODEL_REF: &str = "mockmock/audio-model";
+const VOICE_SECRET_FILE_ID: &str = "SECRET_VOICE_FILE_ID";
+const VOICE_SECRET_TRANSCRIPT: &str = "SECRET_VOICE_TRANSCRIPT";
+
+fn voice_model_value() -> Value {
+    let mut model = mock_model(
+        "mockmock",
+        "audio-model",
+        "mockmock/audio-model",
+        Some("Audio Model"),
+        Some(true),
+    );
+    model["type"] = json!("chat");
+    model["capabilities"] = json!({ "input": ["text", "image", "audio"] });
+    model
+}
+
+fn transcription_model_value() -> Value {
+    let mut model = mock_model(
+        "mockmock",
+        "audio-model",
+        "mockmock/audio-model",
+        Some("Transcription Model"),
+        Some(true),
+    );
+    model["type"] = json!("transcription");
+    model["capabilities"] = json!({ "input": ["audio"] });
+    model
+}
+
+fn voice_bytes() -> Vec<u8> {
+    let mut bytes = b"OggS".to_vec();
+    bytes.extend_from_slice(&[0u8; 24]);
+    bytes.extend_from_slice(b"OpusHead");
+    bytes.extend_from_slice(&[1u8; 32]);
+    bytes
+}
+
+fn voice_attachment_for(
+    file_id: &str,
+    file_size: Option<u64>,
+    duration_secs: u32,
+) -> VoiceAttachment {
+    VoiceAttachment {
+        file_id: file_id.to_owned(),
+        file_size,
+        duration_secs,
+    }
+}
+
+fn accepted_voice_dated(
+    update_id: i64,
+    text: Option<&str>,
+    attachment: &VoiceAttachment,
+    message_date: i64,
+) -> AcceptedUpdate {
+    let update = MessageUpdate {
+        update_id,
+        message_id: None,
+        media_group_id: None,
+        from_id: Some(OWNER_ID),
+        chat_id: CHAT_ID,
+        chat_kind: ChatKind::Private,
+        text: text.map(str::to_owned),
+        message_date,
+        attachment: Some(MessageAttachment::Voice(attachment.clone())),
+    };
+    match admit_update(&update, &[OWNER_ID, OTHER_CHAT_ID as u64]) {
+        Admission::Accepted(accepted) => accepted,
+        Admission::Rejected(reason) => panic!("voice update must be accepted: {reason}"),
+    }
+}
+
+fn accepted_voice(
+    update_id: i64,
+    text: Option<&str>,
+    attachment: &VoiceAttachment,
+) -> AcceptedUpdate {
+    accepted_voice_dated(update_id, text, attachment, unix_now_secs())
+}
+
+fn assert_voice_prompt_request(
+    request: &crate::test_support::MockRequest,
+    session_id: &str,
+    transcript: &str,
+) {
+    assert_eq!(request.target, format!("/api/session/{session_id}/prompt"));
+    let body = request.json();
+    assert_eq!(body["text"], json!(transcript));
+    assert_eq!(body["delivery"], json!("queue"));
+    assert_eq!(body["resume"], json!(true));
+    let id = body["id"].as_str().expect("prompt id");
+    assert!(id.starts_with("msg_"), "{id}");
+    assert!(
+        body.get("files").is_none(),
+        "voice prompts must never include files: {body}"
+    );
+    let text = body["text"].as_str().expect("prompt text");
+    assert!(!text.contains("data:audio"), "{text}");
+    assert!(!text.contains("base64,"), "{text}");
+    assert!(!text.contains("voice.ogg"), "{text}");
+}
+
+fn assert_voice_transcription_request(
+    request: &crate::test_support::MockRequest,
+    expected_audio: &[u8],
+) {
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.target, "/api/experimental/generate/transcription");
+    assert_eq!(
+        request.json(),
+        json!({
+            "model": { "providerID": "mockmock", "id": "audio-model" },
+            "audio": {
+                "data": STANDARD.encode(expected_audio),
+                "mime": "audio/ogg",
+                "name": "voice.ogg"
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn voice_disabled_refuses_fresh_stale_and_busy_without_any_backend_work() {
+    // Fresh message without configured [voice] transcription_model.
+    let rig = DialogueRig::new().await;
+    let voice = voice_attachment_for(VOICE_SECRET_FILE_ID, Some(128), 5);
+    rig.telegram
+        .set_image_file(VOICE_SECRET_FILE_ID, "voice/disabled.ogg", voice_bytes());
+    dispatch_accepted(&rig, &accepted_voice(1, Some("disabled caption"), &voice)).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![VOICE_NOT_ENABLED_REPLY.to_owned()]
+    );
+    assert!(rig.opencode.requests().is_empty());
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.active_runs().is_empty());
+    assert_eq!(rig.session(), None);
+    assert!(rig.telegram.keyboard_messages().is_empty());
+
+    // Busy session still gets the immediate enabled check, with no pending action.
+    let rig = DialogueRig::new().await;
+    rig.handle(2, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    assert_eq!(rig.active_runs().len(), 1);
+    let requests_before = rig.opencode.requests().len();
+    dispatch_accepted(&rig, &accepted_voice(3, Some("busy voice"), &voice)).await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == VOICE_NOT_ENABLED_REPLY)
+    );
+    assert_eq!(rig.opencode.requests().len(), requests_before);
+    assert!(rig.opencode.model_list_requests().is_empty());
+    assert!(rig.opencode.transcription_requests().is_empty());
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.telegram.keyboard_messages().is_empty());
+    assert_eq!(rig.active_runs().len(), 1);
+    assert!(
+        lock_store(&rig.store)
+            .list_unconsumed_stale_message_actions()
+            .expect("actions")
+            .is_empty()
+    );
+    assert_eq!(rig.session().as_deref(), Some(session_id.as_str()));
+
+    // Stale message with disabled voice never creates a confirmation.
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let stale_rig = DialogueRig::with_voice_model_and_clock(None, 300, 300, clock).await;
+    dispatch_accepted(
+        &stale_rig,
+        &accepted_voice_dated(4, Some("stale voice"), &voice, base - 1_000),
+    )
+    .await;
+    assert_eq!(
+        stale_rig.telegram.sent_texts(),
+        vec![VOICE_NOT_ENABLED_REPLY.to_owned()]
+    );
+    assert!(stale_rig.telegram.keyboard_messages().is_empty());
+    assert!(stale_rig.opencode.requests().is_empty());
+    assert!(stale_rig.telegram.get_file_requests().is_empty());
+    assert!(stale_rig.telegram.file_download_requests().is_empty());
+    assert!(
+        lock_store(&stale_rig.store)
+            .list_unconsumed_stale_message_actions()
+            .expect("actions")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn fresh_voice_transcribes_once_sends_transcript_as_text_only_prompt_and_redacts_logs() {
+    let capture = LogCapture::start();
+    let rig = DialogueRig::with_voice_model(Some(VOICE_MODEL_REF)).await;
+    rig.opencode.set_models(&[voice_model_value()]);
+    let bytes = voice_bytes();
+    let voice = voice_attachment_for(VOICE_SECRET_FILE_ID, Some(bytes.len() as u64), 12);
+    rig.telegram
+        .set_image_file(VOICE_SECRET_FILE_ID, "voice/secret.ogg", bytes.clone());
+    let transcript = format!("{VOICE_SECRET_TRANSCRIPT} /new not a command");
+    rig.opencode.set_transcription_response(json!({
+        "data": {
+            "text": format!("  {transcript} \n"),
+            "extraField": "ignored"
+        },
+        "extraEnvelope": true
+    }));
+    let caption = "voice caption /new";
+    dispatch_accepted(&rig, &accepted_voice(10, Some(caption), &voice)).await;
+
+    assert!(
+        rig.telegram.sent_texts().is_empty(),
+        "successful prompt has no immediate reply"
+    );
+    assert_eq!(rig.opencode.session_create_requests().len(), 1);
+    let session_id = rig.session().expect("session");
+    let catalog = rig.opencode.model_list_requests();
+    assert_eq!(catalog.len(), 1);
+    let params = query_params(&catalog[0].target);
+    assert_eq!(
+        params.get("location[directory]").map(String::as_str),
+        Some(PROJECT_DIR)
+    );
+    assert_eq!(params.get("types").map(String::as_str), Some("chat"));
+    assert_eq!(rig.telegram.get_file_requests().len(), 1);
+    assert_eq!(rig.telegram.file_download_requests().len(), 1);
+    let transcriptions = rig.opencode.transcription_requests();
+    assert_eq!(transcriptions.len(), 1);
+    assert_voice_transcription_request(&transcriptions[0], &bytes);
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_voice_prompt_request(&prompts[0], &session_id, &transcript);
+    let body = prompts[0].json();
+    assert!(!body["text"].as_str().unwrap_or_default().contains(caption));
+    let active = rig.active_runs();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].prompt_message_id.as_deref(), body["id"].as_str());
+
+    let logs = capture.contents();
+    assert!(
+        logs.contains("voice attachment downloaded and validated"),
+        "{logs}"
+    );
+    assert!(logs.contains("voice message transcribed"), "{logs}");
+    assert!(logs.contains("voice prompt accepted by OpenCode"), "{logs}");
+    assert!(logs.contains("audio/ogg"), "{logs}");
+    assert!(logs.contains("duration_secs=12"), "{logs}");
+    assert!(logs.contains("chars="), "{logs}");
+    for secret in [
+        VOICE_SECRET_TRANSCRIPT,
+        VOICE_SECRET_FILE_ID,
+        caption,
+        "voice/secret.ogg",
+        "data:audio",
+        "base64",
+        &STANDARD.encode(&bytes),
+        TEST_TELEGRAM_TOKEN,
+        TEST_OPENCODE_PASSWORD,
+    ] {
+        assert!(!logs.contains(secret), "log leaked {secret}: {logs}");
+    }
+}
+
+#[tokio::test]
+async fn fresh_voice_accepts_enabled_audio_transcription_type_catalog_model() {
+    let rig = DialogueRig::with_voice_model(Some(VOICE_MODEL_REF)).await;
+    rig.opencode.set_models(&[transcription_model_value()]);
+    let bytes = voice_bytes();
+    let voice = voice_attachment_for("voice-transcription-type", Some(bytes.len() as u64), 3);
+    rig.telegram
+        .set_image_file("voice-transcription-type", "voice/type.ogg", bytes.clone());
+    rig.opencode
+        .set_transcription_response(json!({ "data": { "text": "typed transcript" } }));
+    dispatch_accepted(&rig, &accepted_voice(11, None, &voice)).await;
+    let session_id = rig.session().expect("session");
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_voice_prompt_request(&prompts[0], &session_id, "typed transcript");
+    assert_eq!(rig.opencode.transcription_requests().len(), 1);
+}
+
+async fn assert_voice_model_unavailable(models: &[Value], fail_catalog: bool) {
+    let rig = DialogueRig::with_voice_model(Some(VOICE_MODEL_REF)).await;
+    rig.opencode.set_models(models);
+    if fail_catalog {
+        rig.opencode.fail_model_list(500);
+    }
+    let bytes = voice_bytes();
+    let voice = voice_attachment_for("voice-model-unavailable", Some(bytes.len() as u64), 4);
+    rig.telegram
+        .set_image_file("voice-model-unavailable", "voice/unavailable.ogg", bytes);
+    rig.opencode
+        .set_transcription_response(json!({ "data": { "text": "must not transcribe" } }));
+    dispatch_accepted(&rig, &accepted_voice(20, Some("voice"), &voice)).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![VOICE_NOT_AVAILABLE_REPLY.to_owned()]
+    );
+    assert_eq!(rig.opencode.model_list_requests().len(), 1);
+    assert!(rig.opencode.transcription_requests().is_empty());
+    assert!(rig.opencode.prompt_requests().is_empty());
+    assert!(rig.opencode.session_create_requests().is_empty());
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.active_runs().is_empty());
+    assert_eq!(rig.session(), None);
+    assert!(rig.telegram.keyboard_messages().is_empty());
+}
+
+#[tokio::test]
+async fn voice_model_missing_disabled_non_audio_wrong_type_malformed_or_catalog_error_refuses() {
+    let disabled = {
+        let mut model = voice_model_value();
+        model["enabled"] = json!(false);
+        model
+    };
+    let non_audio = {
+        let mut model = voice_model_value();
+        model["capabilities"] = json!({ "input": ["text", "image"] });
+        model
+    };
+    let wrong_type = {
+        let mut model = voice_model_value();
+        model["type"] = json!("embedding");
+        model
+    };
+    let malformed_catalog = json!({
+        "id": "mockmock/audio-model",
+        "modelID": "audio-model"
+    });
+    assert_voice_model_unavailable(&[], false).await;
+    assert_voice_model_unavailable(&[disabled], false).await;
+    assert_voice_model_unavailable(&[non_audio], false).await;
+    assert_voice_model_unavailable(&[wrong_type], false).await;
+    assert_voice_model_unavailable(&[malformed_catalog], false).await;
+    assert_voice_model_unavailable(&[voice_model_value()], true).await;
+}
+
+#[tokio::test]
+async fn voice_metadata_magic_download_and_oversize_failures_refuse_without_prompt_or_run() {
+    let rig = DialogueRig::with_voice_model(Some(VOICE_MODEL_REF)).await;
+    rig.opencode.set_models(&[voice_model_value()]);
+    let oversized = voice_attachment_for(
+        VOICE_SECRET_FILE_ID,
+        Some(MAX_VOICE_ATTACHMENT_BYTES + 1),
+        5,
+    );
+    dispatch_accepted(&rig, &accepted_voice(30, Some("too big"), &oversized)).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![VOICE_TOO_LARGE_REPLY.to_owned()]
+    );
+    assert!(rig.opencode.requests().is_empty());
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.telegram.keyboard_messages().is_empty());
+    assert!(rig.active_runs().is_empty());
+    assert_eq!(rig.session(), None);
+
+    for invalid in [
+        voice_attachment_for("bad id with space", Some(10), 5),
+        voice_attachment_for("voice-zero", Some(10), 0),
+        voice_attachment_for("voice-too-long", Some(10), 301),
+        voice_attachment_for("data:audio/ogg;base64,AAAA", Some(10), 5),
+    ] {
+        let rig = DialogueRig::with_voice_model(Some(VOICE_MODEL_REF)).await;
+        rig.opencode.set_models(&[voice_model_value()]);
+        dispatch_accepted(&rig, &accepted_voice(31, Some("invalid"), &invalid)).await;
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY.to_owned()]
+        );
+        assert!(rig.opencode.requests().is_empty());
+        assert!(rig.telegram.get_file_requests().is_empty());
+        assert!(rig.active_runs().is_empty());
+    }
+
+    // Oversized getFile metadata refuses before download.
+    let rig = DialogueRig::with_voice_model(Some(VOICE_MODEL_REF)).await;
+    rig.opencode.set_models(&[voice_model_value()]);
+    let voice = voice_attachment_for("voice-reported-big", Some(100), 6);
+    rig.telegram.set_get_file_result(
+        "voice-reported-big",
+        json!({
+            "file_path": "voice/reported_big.ogg",
+            "file_size": MAX_VOICE_ATTACHMENT_BYTES + 1
+        }),
+    );
+    rig.telegram
+        .set_file_download("voice/reported_big.ogg", voice_bytes());
+    dispatch_accepted(&rig, &accepted_voice(32, Some("reported big"), &voice)).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![VOICE_TOO_LARGE_REPLY.to_owned()]
+    );
+    assert_eq!(rig.opencode.model_list_requests().len(), 1);
+    assert_eq!(rig.telegram.get_file_requests().len(), 1);
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.transcription_requests().is_empty());
+    assert!(rig.opencode.prompt_requests().is_empty());
+    assert!(rig.opencode.session_create_requests().is_empty());
+
+    // Magic mismatches and truncated/Ogg-only/header-too-late payloads.
+    let mut opus_too_late = b"OggS".to_vec();
+    opus_too_late.resize(57, b'x');
+    opus_too_late.extend_from_slice(b"OpusHead");
+    let bad_payloads = [
+        b"GIF89a-not-audio".to_vec(),
+        b"OggS".to_vec(),
+        b"NotOggS-012345678901234567890123OpusHead".to_vec(),
+        opus_too_late,
+        b"OggS012345678901234567890123OpusHea".to_vec(),
+    ];
+    for (index, bad) in bad_payloads.into_iter().enumerate() {
+        let rig = DialogueRig::with_voice_model(Some(VOICE_MODEL_REF)).await;
+        rig.opencode.set_models(&[voice_model_value()]);
+        let voice = voice_attachment_for("voice-bad-magic", Some(bad.len() as u64), 7);
+        rig.telegram
+            .set_image_file("voice-bad-magic", "voice/bad_magic.ogg", bad);
+        dispatch_accepted(&rig, &accepted_voice(40 + index as i64, None, &voice)).await;
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![VOICE_INVALID_REPLY.to_owned()],
+            "case {index}"
+        );
+        assert_eq!(rig.opencode.model_list_requests().len(), 1);
+        assert_eq!(rig.telegram.get_file_requests().len(), 1);
+        assert_eq!(rig.telegram.file_download_requests().len(), 1);
+        assert!(rig.opencode.transcription_requests().is_empty());
+        assert!(rig.opencode.prompt_requests().is_empty());
+        assert!(rig.opencode.session_create_requests().is_empty());
+        assert!(rig.active_runs().is_empty());
+    }
+
+    // getFile failure.
+    let rig = DialogueRig::with_voice_model(Some(VOICE_MODEL_REF)).await;
+    rig.opencode.set_models(&[voice_model_value()]);
+    let voice = voice_attachment_for("voice-getfile-fail", Some(100), 8);
+    rig.telegram
+        .fail_next_get_file(500, "internal test-token voice-getfile-fail failure");
+    dispatch_accepted(&rig, &accepted_voice(50, None, &voice)).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![VOICE_DOWNLOAD_FAILED_REPLY.to_owned()]
+    );
+    assert_eq!(rig.telegram.get_file_requests().len(), 1);
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.transcription_requests().is_empty());
+    assert!(rig.opencode.prompt_requests().is_empty());
+    assert!(rig.active_runs().is_empty());
+
+    // Download HTTP failure.
+    let rig = DialogueRig::with_voice_model(Some(VOICE_MODEL_REF)).await;
+    rig.opencode.set_models(&[voice_model_value()]);
+    let voice = voice_attachment_for("voice-download-fail", Some(100), 9);
+    rig.telegram.set_image_file(
+        "voice-download-fail",
+        "voice/download_fail.ogg",
+        voice_bytes(),
+    );
+    rig.telegram.fail_next_download(500);
+    dispatch_accepted(&rig, &accepted_voice(51, None, &voice)).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![VOICE_DOWNLOAD_FAILED_REPLY.to_owned()]
+    );
+    assert_eq!(rig.telegram.get_file_requests().len(), 1);
+    assert_eq!(rig.telegram.file_download_requests().len(), 1);
+    assert!(rig.opencode.transcription_requests().is_empty());
+    assert!(rig.opencode.prompt_requests().is_empty());
+    assert!(rig.active_runs().is_empty());
+}
+
+#[tokio::test]
+async fn voice_transcription_failures_refuse_without_prompt_run_or_retry() {
+    let responses = [
+        (
+            "api_error",
+            json!({ "error": "ignored" }),
+            Some((500u16, "transcription failed SECRET_ERROR_ECHO")),
+        ),
+        ("empty", json!({ "data": { "text": "" } }), None),
+        ("whitespace", json!({ "data": { "text": " \n\t " } }), None),
+        (
+            "overlong",
+            json!({ "data": { "text": "a".repeat(20_001) } }),
+            None,
+        ),
+        ("missing_text", json!({ "data": {} }), None),
+        ("wrong_type", json!({ "data": { "text": 7 } }), None),
+        ("missing_data", json!({ "ok": true }), None),
+    ];
+    for (index, (label, response, api_error)) in responses.into_iter().enumerate() {
+        let capture = LogCapture::start();
+        let rig = DialogueRig::with_voice_model(Some(VOICE_MODEL_REF)).await;
+        rig.opencode.set_models(&[voice_model_value()]);
+        let bytes = voice_bytes();
+        let voice = voice_attachment_for("voice-transcription-fail", Some(bytes.len() as u64), 10);
+        rig.telegram
+            .set_image_file("voice-transcription-fail", "voice/fail.ogg", bytes);
+        rig.opencode.set_transcription_response(response);
+        if let Some((status, message)) = api_error {
+            rig.opencode
+                .fail_transcription_with_message(status, message);
+        }
+        dispatch_accepted(
+            &rig,
+            &accepted_voice(60 + index as i64, Some("voice"), &voice),
+        )
+        .await;
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![VOICE_TRANSCRIPTION_FAILED_REPLY.to_owned()],
+            "case {label}"
+        );
+        assert_eq!(rig.opencode.model_list_requests().len(), 1, "{label}");
+        assert_eq!(rig.telegram.get_file_requests().len(), 1, "{label}");
+        assert_eq!(rig.telegram.file_download_requests().len(), 1, "{label}");
+        assert_eq!(
+            rig.opencode.transcription_requests().len(),
+            1,
+            "{label}: single attempt"
+        );
+        assert!(rig.opencode.prompt_requests().is_empty(), "{label}");
+        assert!(rig.opencode.session_create_requests().is_empty(), "{label}");
+        assert!(rig.active_runs().is_empty(), "{label}");
+        assert_eq!(rig.session(), None, "{label}");
+
+        // Reconcile never retries or replays the failed voice message.
+        rig.dialogue.reconcile().await.expect("reconcile");
+        rig.drain_outbox().await;
+        assert_eq!(rig.opencode.transcription_requests().len(), 1, "{label}");
+        assert!(rig.opencode.prompt_requests().is_empty(), "{label}");
+
+        let logs = capture.contents();
+        assert!(
+            logs.contains("voice transcription failed"),
+            "{label}: {logs}"
+        );
+        for secret in [
+            "SECRET_ERROR_ECHO",
+            VOICE_SECRET_TRANSCRIPT,
+            "voice-transcription-fail",
+            "voice/fail.ogg",
+            "aaaaaaaaaa",
+            TEST_TELEGRAM_TOKEN,
+            TEST_OPENCODE_PASSWORD,
+        ] {
+            assert!(
+                !logs.contains(secret),
+                "{label}: log leaked {secret}: {logs}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn voice_prompt_failure_marks_run_failed_without_retry_and_redacts_logs() {
+    let capture = LogCapture::start();
+    let rig = DialogueRig::with_voice_model(Some(VOICE_MODEL_REF)).await;
+    rig.opencode.set_models(&[voice_model_value()]);
+    let bytes = voice_bytes();
+    let voice = voice_attachment_for(VOICE_SECRET_FILE_ID, Some(bytes.len() as u64), 11);
+    rig.telegram
+        .set_image_file(VOICE_SECRET_FILE_ID, "voice/prompt_fail.ogg", bytes.clone());
+    rig.opencode.set_transcription_response(json!({
+        "data": { "text": format!("{VOICE_SECRET_TRANSCRIPT} prompt failure") }
+    }));
+    rig.opencode.fail_prompt(500);
+    dispatch_accepted(&rig, &accepted_voice(70, Some("secret caption"), &voice)).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![PROMPT_FAILED_REPLY.to_owned()]
+    );
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert_eq!(rig.opencode.transcription_requests().len(), 1);
+    assert_eq!(rig.telegram.get_file_requests().len(), 1);
+    assert_eq!(rig.telegram.file_download_requests().len(), 1);
+    assert!(rig.active_runs().is_empty());
+    assert_eq!(rig.run(1).status, RunStatus::Failed);
+
+    rig.dialogue.reconcile().await.expect("reconcile");
+    rig.drain_outbox().await;
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert_eq!(rig.opencode.transcription_requests().len(), 1);
+    assert_eq!(rig.telegram.file_download_requests().len(), 1);
+
+    let logs = capture.contents();
+    assert!(
+        logs.contains("OpenCode voice prompt failed; run will not be retried automatically"),
+        "{logs}"
+    );
+    for secret in [
+        VOICE_SECRET_TRANSCRIPT,
+        VOICE_SECRET_FILE_ID,
+        "secret caption",
+        "voice/prompt_fail.ogg",
+        "data:audio",
+        "base64",
+        &STANDARD.encode(&bytes),
+        TEST_TELEGRAM_TOKEN,
+        TEST_OPENCODE_PASSWORD,
+    ] {
+        assert!(!logs.contains(secret), "log leaked {secret}: {logs}");
+    }
+}
+
+#[tokio::test]
+async fn voice_transcript_slash_is_plain_prompt_and_voice_bypasses_form_routing() {
+    let rig = DialogueRig::with_voice_model(Some(VOICE_MODEL_REF)).await;
+    rig.opencode.set_models(&[voice_model_value()]);
+    rig.handle(1, Some("/new")).await;
+    let session_id = rig.session().expect("session");
+    assert_eq!(rig.opencode.session_create_requests().len(), 1);
+
+    let bytes = voice_bytes();
+    let voice = voice_attachment_for(VOICE_SECRET_FILE_ID, Some(bytes.len() as u64), 12);
+    rig.telegram
+        .set_image_file(VOICE_SECRET_FILE_ID, "voice/slash.ogg", bytes);
+    rig.opencode.set_transcription_response(json!({
+        "data": { "text": "/new do not execute this as a command" }
+    }));
+    dispatch_accepted(&rig, &accepted_voice(2, Some("/start caption"), &voice)).await;
+    assert_eq!(rig.opencode.session_create_requests().len(), 1);
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_voice_prompt_request(
+        &prompts[0],
+        &session_id,
+        "/new do not execute this as a command",
+    );
+    assert_eq!(rig.active_runs().len(), 1);
+    assert_eq!(rig.opencode.form_reply_requests().len(), 0);
+
+    // Active form while the run is busy: voice goes to busy choice, never form.
+    let fields = json!([form_field(
+        "q0",
+        "Describe",
+        Some("Type anything"),
+        json!([]),
+        true
+    )]);
+    rig.dialogue
+        .handle_server_event(&form_created_event(
+            "frm_voice_bypass",
+            &session_id,
+            "Form waiting",
+            fields,
+        ))
+        .await
+        .expect("form created");
+    let second = voice_attachment_for("form-bypass-voice", Some(64), 4);
+    dispatch_accepted(
+        &rig,
+        &accepted_voice(3, Some("/new caption not a form answer"), &second),
+    )
+    .await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().expect("busy reply"),
+        BUSY_SESSION_REPLY
+    );
+    assert!(rig.opencode.form_reply_requests().is_empty());
+    assert!(rig.opencode.form_cancel_requests().is_empty());
+    let form = form_pending(&rig, "frm_voice_bypass");
+    assert_eq!(form.status, FormStatus::Active);
+    assert_eq!(form.current_field, 0);
+    assert!(form.answers.is_empty());
+    assert_eq!(rig.opencode.model_list_requests().len(), 1);
+    assert_eq!(rig.opencode.transcription_requests().len(), 1);
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert_eq!(rig.telegram.get_file_requests().len(), 1);
+    assert_eq!(rig.telegram.file_download_requests().len(), 1);
+    let keyboard = rig.telegram.last_reply_markup().expect("busy keyboard");
+    let key = button_data(&keyboard, QUEUE_BUTTON_TEXT)
+        .strip_prefix("q:")
+        .expect("queue prefix")
+        .to_owned();
+    let pending = permission_pending(&rig, &key);
+    assert_eq!(pending.kind, PENDING_ACTION_KIND_BUSY_CHOICE);
+    assert_eq!(pending.attachments, vec![MediaAttachment::Voice(second)]);
+    assert_eq!(pending.prompt_text, "/new caption not a form answer");
+}
+
+#[tokio::test]
+async fn stale_voice_confirmation_shows_placeholder_metadata_and_sends_once() {
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let rig = DialogueRig::with_voice_model_and_clock(Some(VOICE_MODEL_REF), 300, 300, clock).await;
+    rig.opencode.set_models(&[voice_model_value()]);
+    let bytes = voice_bytes();
+    let voice = voice_attachment_for(VOICE_SECRET_FILE_ID, Some(bytes.len() as u64), 15);
+    rig.telegram
+        .set_image_file(VOICE_SECRET_FILE_ID, "voice/stale.ogg", bytes.clone());
+    rig.opencode.set_transcription_response(json!({
+        "data": { "text": "  Stale voice transcript /new  \n" }
+    }));
+    dispatch_accepted(&rig, &accepted_voice_dated(80, None, &voice, base - 1_000)).await;
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.requests().is_empty());
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 1);
+    assert_eq!(keyboards[0]["parse_mode"], json!("HTML"));
+    let html = keyboards[0]["text"].as_str().expect("confirmation html");
+    assert!(html.contains(STALE_VOICE_PLACEHOLDER), "{html}");
+    assert!(html.contains(VOICE_MIME), "{html}");
+    assert!(
+        html.contains(&format!(
+            "{STALE_VOICE_METADATA_PREFIX}{}",
+            voice.metadata_summary()
+        )),
+        "{html}"
+    );
+    assert!(html.contains("15s"), "{html}");
+    assert!(html.contains(&format!("{} bytes", bytes.len())), "{html}");
+    assert!(!html.contains(VOICE_SECRET_FILE_ID), "{html}");
+    assert_balanced_telegram_html(html);
+    let key = stale_key(&keyboards[0]["reply_markup"]);
+    let pending = permission_pending(&rig, &key);
+    assert_eq!(pending.kind, PENDING_ACTION_KIND_STALE_MESSAGE);
+    assert_eq!(pending.prompt_text, "");
+    assert_eq!(
+        pending.attachments,
+        vec![MediaAttachment::Voice(voice.clone())]
+    );
+    let debug = format!("{pending:?}");
+    assert!(!debug.contains(VOICE_SECRET_FILE_ID), "{debug}");
+
+    let confirm = accepted_callback(CallbackAction::StaleMessageConfirm, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm stale voice");
+    rig.drain_outbox().await;
+    assert_eq!(rig.opencode.session_create_requests().len(), 1);
+    assert_eq!(rig.opencode.model_list_requests().len(), 1);
+    assert_eq!(rig.telegram.get_file_requests().len(), 1);
+    assert_eq!(rig.telegram.file_download_requests().len(), 1);
+    assert_eq!(rig.opencode.transcription_requests().len(), 1);
+    let session_id = rig.session().expect("session");
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_voice_prompt_request(&prompts[0], &session_id, "Stale voice transcript /new");
+    assert_eq!(rig.active_runs().len(), 1);
+
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("replayed confirm");
+    rig.drain_outbox().await;
+    assert_eq!(rig.telegram.get_file_requests().len(), 1);
+    assert_eq!(rig.telegram.file_download_requests().len(), 1);
+    assert_eq!(rig.opencode.transcription_requests().len(), 1);
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn stale_voice_discard_long_document_expiry_and_metadata_refusals_never_download() {
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let rig =
+        DialogueRig::with_voice_model_and_clock(Some(VOICE_MODEL_REF), 300, 300, clock.clone())
+            .await;
+    rig.opencode.set_models(&[voice_model_value()]);
+    let bytes = voice_bytes();
+    let voice = voice_attachment_for("stale-discard-voice", Some(bytes.len() as u64), 8);
+    rig.telegram
+        .set_image_file("stale-discard-voice", "voice/stale_discard.ogg", bytes);
+
+    // Captionless placeholder + Discard.
+    dispatch_accepted(&rig, &accepted_voice_dated(90, None, &voice, base - 1_000)).await;
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let key = stale_key(&keyboard);
+    assert_eq!(permission_pending(&rig, &key).prompt_text, "");
+    let discard = accepted_callback(CallbackAction::StaleMessageDiscard, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&discard)
+        .await
+        .expect("discard stale voice");
+    rig.drain_outbox().await;
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.requests().is_empty());
+
+    // Long caption sends the full document before buttons; Discard never downloads.
+    clock.set(base);
+    let long_caption = "V<&>".repeat(1_200);
+    dispatch_accepted(
+        &rig,
+        &accepted_voice_dated(91, Some(&long_caption), &voice, base - 1_000),
+    )
+    .await;
+    let documents = rig.telegram.sent_documents();
+    assert_eq!(documents.len(), 1);
+    assert!(
+        documents[0]
+            .filename
+            .starts_with(STALE_MESSAGE_DOCUMENT_PREFIX)
+    );
+    let expected_document = format!(
+        "{long_caption}\n\n{STALE_VOICE_METADATA_PREFIX}{}\n",
+        voice.metadata_summary()
+    );
+    assert_eq!(documents[0].bytes, expected_document.as_bytes());
+    assert_eq!(
+        documents[0].caption.as_deref(),
+        Some(STALE_MESSAGE_DOCUMENT_CAPTION)
+    );
+    assert!(!documents[0].filename.contains("stale-discard-voice"));
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(
+        keyboards.last().expect("keyboard")["text"],
+        json!(STALE_MESSAGE_DOCUMENT_PROMPT)
+    );
+    let long_key = stale_key(&keyboards.last().expect("keyboard")["reply_markup"]);
+    let requests = rig.telegram.requests();
+    let document_index = requests
+        .iter()
+        .rposition(|request| request.path() == "/bottest-token/sendDocument")
+        .expect("document request");
+    let keyboard_index = requests
+        .iter()
+        .rposition(|request| {
+            request.path() == "/bottest-token/sendMessage"
+                && request.json().get("reply_markup").is_some()
+        })
+        .expect("keyboard request");
+    assert!(document_index < keyboard_index);
+    let discard = accepted_callback(
+        CallbackAction::StaleMessageDiscard,
+        &long_key,
+        OWNER_ID,
+        CHAT_ID,
+    );
+    rig.dialogue
+        .handle_callback(&discard)
+        .await
+        .expect("discard long stale voice");
+    rig.drain_outbox().await;
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.requests().is_empty());
+
+    // Expiry: callbacks and reconciliation never download/transcribe.
+    clock.set(base + 500);
+    dispatch_accepted(
+        &rig,
+        &accepted_voice_dated(92, Some("expiring voice"), &voice, base + 500 - 1_000),
+    )
+    .await;
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let expired_key = stale_key(&keyboard);
+    let message_id = permission_pending(&rig, &expired_key)
+        .message_id
+        .expect("message id");
+    clock.set(base + 800);
+    let expired_confirm = accepted_callback(
+        CallbackAction::StaleMessageConfirm,
+        &expired_key,
+        OWNER_ID,
+        CHAT_ID,
+    );
+    rig.dialogue
+        .handle_callback(&expired_confirm)
+        .await
+        .expect("expired confirm");
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+    rig.dialogue.reconcile().await.expect("reconcile expiry");
+    rig.drain_outbox().await;
+    assert_eq!(
+        permission_pending(&rig, &expired_key).consumed_at,
+        Some(base + 800)
+    );
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_id).await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == STALE_MESSAGE_EXPIRED_NOTICE)
+    );
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.requests().is_empty());
+
+    // Oversized and invalid stale voice metadata refuse before confirmation.
+    let oversized = voice_attachment_for(
+        "stale-oversized-voice",
+        Some(MAX_VOICE_ATTACHMENT_BYTES + 1),
+        5,
+    );
+    let rig = DialogueRig::with_voice_model_and_clock(
+        Some(VOICE_MODEL_REF),
+        300,
+        300,
+        TestClock::new(base),
+    )
+    .await;
+    rig.opencode.set_models(&[voice_model_value()]);
+    dispatch_accepted(
+        &rig,
+        &accepted_voice_dated(93, Some("stale too big"), &oversized, base - 1_000),
+    )
+    .await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![VOICE_TOO_LARGE_REPLY.to_owned()]
+    );
+    assert!(rig.telegram.keyboard_messages().is_empty());
+    assert!(
+        lock_store(&rig.store)
+            .list_unconsumed_stale_message_actions()
+            .expect("actions")
+            .is_empty()
+    );
+    assert!(rig.opencode.requests().is_empty());
+    assert!(rig.telegram.get_file_requests().is_empty());
+
+    let invalid = voice_attachment_for("bad id", Some(10), 301);
+    dispatch_accepted(
+        &rig,
+        &accepted_voice_dated(94, Some("stale invalid"), &invalid, base - 1_000),
+    )
+    .await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some(ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY)
+    );
+    assert!(rig.telegram.keyboard_messages().is_empty());
+    assert!(rig.opencode.requests().is_empty());
+    assert!(rig.telegram.get_file_requests().is_empty());
+}
+
+#[tokio::test]
+async fn stale_voice_confirmed_model_download_and_transcription_failures_refuse_without_retry() {
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let bytes = voice_bytes();
+    let voice = voice_attachment_for("stale-fail-voice", Some(bytes.len() as u64), 6);
+
+    // Model unavailable at confirm time: no download/transcription/prompt.
+    let rig =
+        DialogueRig::with_voice_model_and_clock(Some(VOICE_MODEL_REF), 300, 300, clock.clone())
+            .await;
+    rig.opencode.set_models(&[]);
+    rig.telegram
+        .set_image_file("stale-fail-voice", "voice/stale_fail.ogg", bytes.clone());
+    dispatch_accepted(
+        &rig,
+        &accepted_voice_dated(100, Some("stale unavailable"), &voice, base - 1_000),
+    )
+    .await;
+    let key = stale_key(&rig.telegram.last_reply_markup().expect("keyboard"));
+    let confirm = accepted_callback(CallbackAction::StaleMessageConfirm, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm unavailable stale voice");
+    rig.drain_outbox().await;
+    assert_eq!(rig.opencode.model_list_requests().len(), 1);
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.transcription_requests().is_empty());
+    assert!(rig.opencode.prompt_requests().is_empty());
+    assert!(rig.active_runs().is_empty());
+    assert_eq!(rig.session(), None);
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == VOICE_NOT_AVAILABLE_REPLY)
+    );
+
+    // Invalid downloaded magic: static refusal, no transcription/prompt/run.
+    let rig =
+        DialogueRig::with_voice_model_and_clock(Some(VOICE_MODEL_REF), 300, 300, clock.clone())
+            .await;
+    rig.opencode.set_models(&[voice_model_value()]);
+    rig.telegram.set_image_file(
+        "stale-fail-voice",
+        "voice/stale_bad.ogg",
+        b"not-ogg".to_vec(),
+    );
+    dispatch_accepted(
+        &rig,
+        &accepted_voice_dated(101, Some("stale bad"), &voice, base - 1_000),
+    )
+    .await;
+    let key = stale_key(&rig.telegram.last_reply_markup().expect("keyboard"));
+    let confirm = accepted_callback(CallbackAction::StaleMessageConfirm, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm bad stale voice");
+    rig.drain_outbox().await;
+    assert_eq!(rig.opencode.model_list_requests().len(), 1);
+    assert_eq!(rig.telegram.get_file_requests().len(), 1);
+    assert_eq!(rig.telegram.file_download_requests().len(), 1);
+    assert!(rig.opencode.transcription_requests().is_empty());
+    assert!(rig.opencode.prompt_requests().is_empty());
+    assert!(rig.active_runs().is_empty());
+    assert_eq!(rig.session(), None);
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == VOICE_INVALID_REPLY)
+    );
+
+    // Transcription API failure: static refusal, no prompt/run/retry.
+    let rig = DialogueRig::with_voice_model_and_clock(Some(VOICE_MODEL_REF), 300, 300, clock).await;
+    rig.opencode.set_models(&[voice_model_value()]);
+    rig.telegram
+        .set_image_file("stale-fail-voice", "voice/stale_transcribe.ogg", bytes);
+    rig.opencode.fail_transcription(500);
+    dispatch_accepted(
+        &rig,
+        &accepted_voice_dated(102, Some("stale transcription fails"), &voice, base - 1_000),
+    )
+    .await;
+    let key = stale_key(&rig.telegram.last_reply_markup().expect("keyboard"));
+    let confirm = accepted_callback(CallbackAction::StaleMessageConfirm, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm failing stale voice");
+    rig.drain_outbox().await;
+    assert_eq!(rig.telegram.get_file_requests().len(), 1);
+    assert_eq!(rig.telegram.file_download_requests().len(), 1);
+    assert_eq!(rig.opencode.transcription_requests().len(), 1);
+    assert!(rig.opencode.prompt_requests().is_empty());
+    assert!(rig.active_runs().is_empty());
+    assert_eq!(rig.session(), None);
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == VOICE_TRANSCRIPTION_FAILED_REPLY)
+    );
+    rig.dialogue.reconcile().await.expect("reconcile");
+    rig.drain_outbox().await;
+    assert_eq!(rig.opencode.transcription_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn busy_voice_queue_stores_metadata_only_and_dispatches_transcription_once() {
+    let rig = DialogueRig::with_voice_model(Some(VOICE_MODEL_REF)).await;
+    rig.opencode.set_models(&[voice_model_value()]);
+    rig.handle(110, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let first_prompt_id = rig.run(1).prompt_message_id.expect("first prompt id");
+    let bytes = voice_bytes();
+    let voice = voice_attachment_for(VOICE_SECRET_FILE_ID, Some(bytes.len() as u64), 14);
+    rig.telegram
+        .set_image_file(VOICE_SECRET_FILE_ID, "voice/busy.ogg", bytes.clone());
+    let transcript = format!("{VOICE_SECRET_TRANSCRIPT} queued");
+    rig.opencode.set_transcription_response(json!({
+        "data": { "text": transcript.clone() }
+    }));
+    let caption = "busy voice caption /new";
+    dispatch_accepted(&rig, &accepted_voice(111, Some(caption), &voice)).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![BUSY_SESSION_REPLY.to_owned()]
+    );
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.model_list_requests().is_empty());
+    assert!(rig.opencode.transcription_requests().is_empty());
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    let keyboard = rig.telegram.last_reply_markup().expect("busy keyboard");
+    let key = button_data(&keyboard, QUEUE_BUTTON_TEXT)
+        .strip_prefix("q:")
+        .expect("queue key prefix")
+        .to_owned();
+    let pending = permission_pending(&rig, &key);
+    assert_eq!(
+        pending.attachments,
+        vec![MediaAttachment::Voice(voice.clone())]
+    );
+    assert_eq!(pending.prompt_text, caption);
+    let pending_debug = format!("{pending:?}");
+    for secret in [VOICE_SECRET_FILE_ID, caption, VOICE_SECRET_TRANSCRIPT] {
+        assert!(
+            !pending_debug.contains(secret),
+            "Debug leaked {secret}: {pending_debug}"
+        );
+    }
+
+    let queue_callback = accepted_callback(CallbackAction::Queue, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&queue_callback)
+        .await
+        .expect("queue voice callback");
+    rig.drain_outbox().await;
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.model_list_requests().is_empty());
+    assert!(rig.opencode.transcription_requests().is_empty());
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    let queued = lock_store(&rig.store)
+        .list_queued_prompts(&session_id)
+        .expect("queued");
+    assert_eq!(queued.len(), 1);
+    assert_eq!(
+        queued[0].attachments,
+        vec![MediaAttachment::Voice(voice.clone())]
+    );
+    assert_eq!(queued[0].prompt_text, caption);
+    let queued_debug = format!("{queued:?}");
+    for secret in [VOICE_SECRET_FILE_ID, caption, VOICE_SECRET_TRANSCRIPT] {
+        assert!(
+            !queued_debug.contains(secret),
+            "Debug leaked {secret}: {queued_debug}"
+        );
+    }
+
+    rig.opencode
+        .set_messages(&session_id, success_messages_for_prompt(&first_prompt_id));
+    rig.dialogue
+        .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
+        .await
+        .expect("success event");
+    rig.drain_outbox().await;
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    assert_eq!(rig.opencode.model_list_requests().len(), 1);
+    assert_eq!(rig.telegram.get_file_requests().len(), 1);
+    assert_eq!(rig.telegram.file_download_requests().len(), 1);
+    assert_eq!(rig.opencode.transcription_requests().len(), 1);
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(
+        prompts[1].json()["id"],
+        json!(queued[0].prompt_message_id.clone())
+    );
+    assert_voice_prompt_request(&prompts[1], &session_id, &transcript);
+    let active = rig.active_runs();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, 2);
+    assert_eq!(
+        lock_store(&rig.store)
+            .queued_prompt_count(&session_id)
+            .expect("count"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn busy_voice_interrupt_queues_metadata_only_until_dispatch() {
+    let rig = DialogueRig::with_voice_model(Some(VOICE_MODEL_REF)).await;
+    rig.opencode.set_models(&[voice_model_value()]);
+    rig.handle(120, Some("slow first")).await;
+    let session_id = rig.session().expect("session");
+    let bytes = voice_bytes();
+    let voice = voice_attachment_for("busy-interrupt-voice", Some(bytes.len() as u64), 9);
+    rig.telegram
+        .set_image_file("busy-interrupt-voice", "voice/interrupt.ogg", bytes);
+    rig.opencode
+        .set_transcription_response(json!({ "data": { "text": "urgent transcript" } }));
+    dispatch_accepted(&rig, &accepted_voice(121, Some("urgent voice"), &voice)).await;
+    let keyboard = rig.telegram.last_reply_markup().expect("busy keyboard");
+    let key = button_data(&keyboard, INTERRUPT_BUTTON_TEXT)
+        .strip_prefix("x:")
+        .expect("interrupt key prefix")
+        .to_owned();
+    let interrupt = accepted_callback(CallbackAction::InterruptAndSend, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&interrupt)
+        .await
+        .expect("interrupt voice callback");
+    rig.drain_outbox().await;
+    assert_eq!(rig.opencode.interrupt_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_INTERRUPTING_REPLY)
+    );
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.opencode.model_list_requests().is_empty());
+    assert!(rig.opencode.transcription_requests().is_empty());
+    let queued = lock_store(&rig.store)
+        .list_queued_prompts(&session_id)
+        .expect("queued");
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].priority, 1);
+    assert_eq!(queued[0].attachments, vec![MediaAttachment::Voice(voice)]);
+    assert_eq!(queued[0].prompt_text, "urgent voice");
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+
+    rig.dialogue
+        .handle_server_event(&execution_event(
+            "session.execution.interrupted",
+            &session_id,
+        ))
+        .await
+        .expect("interrupted event");
+    rig.drain_outbox().await;
+    assert_eq!(rig.run(1).status, RunStatus::Aborted);
+    assert_eq!(rig.opencode.model_list_requests().len(), 1);
+    assert_eq!(rig.telegram.get_file_requests().len(), 1);
+    assert_eq!(rig.telegram.file_download_requests().len(), 1);
+    assert_eq!(rig.opencode.transcription_requests().len(), 1);
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 2);
+    assert_voice_prompt_request(&prompts[1], &session_id, "urgent transcript");
+    let active = rig.active_runs();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, 2);
+}
+
+#[tokio::test]
+async fn queued_voice_preparation_and_transcription_failures_fail_run_without_retry_or_requeue() {
+    for (case_index, magic_failure) in [true, false].into_iter().enumerate() {
+        let rig = DialogueRig::with_voice_model(Some(VOICE_MODEL_REF)).await;
+        rig.opencode.set_models(&[voice_model_value()]);
+        rig.handle(130 + case_index as i64, Some("first")).await;
+        let session_id = rig.session().expect("session");
+        let first_prompt_id = rig.run(1).prompt_message_id.expect("first prompt id");
+        let voice = voice_attachment_for(
+            if magic_failure {
+                "queued-bad-voice"
+            } else {
+                "queued-transcribe-voice"
+            },
+            Some(128),
+            10,
+        );
+        let payload = if magic_failure {
+            b"not-ogg-audio".to_vec()
+        } else {
+            voice_bytes()
+        };
+        rig.telegram
+            .set_image_file(voice.file_id.as_str(), "voice/queued_fail.ogg", payload);
+        if !magic_failure {
+            rig.opencode.fail_transcription(500);
+        }
+        dispatch_accepted(
+            &rig,
+            &accepted_voice(140 + case_index as i64, Some("queued voice"), &voice),
+        )
+        .await;
+        let keyboard = rig.telegram.last_reply_markup().expect("busy keyboard");
+        let key = button_data(&keyboard, QUEUE_BUTTON_TEXT)
+            .strip_prefix("q:")
+            .expect("queue prefix")
+            .to_owned();
+        let queue_callback = accepted_callback(CallbackAction::Queue, &key, OWNER_ID, CHAT_ID);
+        rig.dialogue
+            .handle_callback(&queue_callback)
+            .await
+            .expect("queue voice");
+        assert!(rig.telegram.get_file_requests().is_empty());
+        assert_eq!(rig.opencode.prompt_requests().len(), 1);
+
+        rig.opencode
+            .set_messages(&session_id, success_messages_for_prompt(&first_prompt_id));
+        rig.dialogue
+            .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
+            .await
+            .expect("success event");
+        rig.drain_outbox().await;
+        assert_eq!(rig.run(1).status, RunStatus::Done, "case {case_index}");
+        assert_eq!(rig.run(2).status, RunStatus::Failed, "case {case_index}");
+        assert!(rig.active_runs().is_empty(), "case {case_index}");
+        assert_eq!(rig.opencode.prompt_requests().len(), 1, "case {case_index}");
+        assert_eq!(rig.opencode.model_list_requests().len(), 1);
+        assert_eq!(rig.telegram.get_file_requests().len(), 1);
+        assert_eq!(rig.telegram.file_download_requests().len(), 1);
+        assert_eq!(
+            rig.opencode.transcription_requests().len(),
+            usize::from(!magic_failure),
+            "case {case_index}"
+        );
+        let expected = if magic_failure {
+            VOICE_INVALID_REPLY
+        } else {
+            VOICE_TRANSCRIPTION_FAILED_REPLY
+        };
+        assert!(
+            rig.telegram
+                .sent_texts()
+                .iter()
+                .any(|text| text == expected),
+            "case {case_index}: {:?}",
+            rig.telegram.sent_texts()
+        );
+        assert!(
+            lock_store(&rig.store)
+                .list_queued_prompts(&session_id)
+                .expect("queued")
+                .is_empty()
+        );
+
+        // Reconcile and new input never replay/requeue; in-flight is released.
+        rig.dialogue.reconcile().await.expect("reconcile");
+        rig.drain_outbox().await;
+        assert_eq!(rig.opencode.prompt_requests().len(), 1, "case {case_index}");
+        rig.handle(160 + case_index as i64, Some("after failed queued voice"))
+            .await;
+        assert_eq!(rig.opencode.prompt_requests().len(), 2, "case {case_index}");
+        assert_eq!(rig.active_runs().len(), 1, "case {case_index}");
+        assert_eq!(rig.telegram.get_file_requests().len(), 1);
+        assert_eq!(
+            rig.opencode.transcription_requests().len(),
+            usize::from(!magic_failure),
+            "case {case_index}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn voice_busy_queue_and_dispatch_never_leak_transcript_audio_file_id_or_token_to_logs_or_store()
+ {
+    let capture = LogCapture::start();
+    let rig = DialogueRig::with_voice_model(Some(VOICE_MODEL_REF)).await;
+    rig.opencode.set_models(&[voice_model_value()]);
+    rig.handle(170, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let first_prompt_id = rig.run(1).prompt_message_id.expect("first prompt id");
+    let bytes = voice_bytes();
+    let voice = voice_attachment_for(VOICE_SECRET_FILE_ID, Some(bytes.len() as u64), 13);
+    rig.telegram
+        .set_image_file(VOICE_SECRET_FILE_ID, "voice/leak_check.ogg", bytes.clone());
+    let transcript = format!("{VOICE_SECRET_TRANSCRIPT} leak check");
+    rig.opencode.set_transcription_response(json!({
+        "data": { "text": transcript.clone() }
+    }));
+    dispatch_accepted(&rig, &accepted_voice(171, None, &voice)).await;
+    let keyboard = rig.telegram.last_reply_markup().expect("busy keyboard");
+    let key = button_data(&keyboard, QUEUE_BUTTON_TEXT)
+        .strip_prefix("q:")
+        .expect("queue prefix")
+        .to_owned();
+    let queue_callback = accepted_callback(CallbackAction::Queue, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&queue_callback)
+        .await
+        .expect("queue voice");
+    rig.drain_outbox().await;
+
+    // The persisted pending/queued metadata has never seen the transcript or audio.
+    for pending in lock_store(&rig.store)
+        .list_unconsumed_permission_actions()
+        .expect("pending")
+    {
+        assert!(!format!("{pending:?}").contains(VOICE_SECRET_TRANSCRIPT));
+    }
+    let queued = lock_store(&rig.store)
+        .list_queued_prompts(&session_id)
+        .expect("queued");
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].prompt_text, "");
+    assert_eq!(queued[0].attachments, vec![MediaAttachment::Voice(voice)]);
+
+    rig.opencode
+        .set_messages(&session_id, success_messages_for_prompt(&first_prompt_id));
+    rig.dialogue
+        .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
+        .await
+        .expect("success event");
+    rig.drain_outbox().await;
+    assert_eq!(rig.opencode.prompt_requests().len(), 2);
+    assert_eq!(rig.active_runs().len(), 1);
+
+    let logs = capture.contents();
+    assert!(
+        logs.contains("queued voice prompt accepted by OpenCode"),
+        "{logs}"
+    );
+    let forbidden = [
+        VOICE_SECRET_TRANSCRIPT.to_owned(),
+        VOICE_SECRET_FILE_ID.to_owned(),
+        "voice/leak_check.ogg".to_owned(),
+        "data:audio".to_owned(),
+        "base64".to_owned(),
+        STANDARD.encode(&bytes),
+        TEST_TELEGRAM_TOKEN.to_owned(),
+        TEST_OPENCODE_PASSWORD.to_owned(),
+    ];
+    for secret in &forbidden {
+        assert!(!logs.contains(secret), "log leaked {secret}: {logs}");
+    }
+    assert!(
+        lock_store(&rig.store)
+            .list_queued_prompts(&session_id)
+            .expect("queued")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn queued_voice_disabled_or_unavailable_model_fails_with_static_notice_without_download() {
+    // Disabled voice: a queued voice row (for example from before a config change/restart)
+    // fails the queued run with the not-enabled refusal and no backend work.
+    let rig = DialogueRig::new().await;
+    rig.handle(900, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let first_prompt_id = rig.run(1).prompt_message_id.expect("first prompt id");
+    let voice = voice_attachment_for("queued-disabled-voice", Some(64), 5);
+    lock_store(&rig.store)
+        .enqueue_prompt(&NewQueuedPrompt {
+            chat_id: CHAT_ID,
+            session_id: session_id.clone(),
+            prompt_text: String::new(),
+            prompt_message_id: "msg_queued_disabled_voice".to_owned(),
+            priority: 0,
+            created_at: unix_now_secs(),
+            attachments: vec![MediaAttachment::Voice(voice.clone())],
+        })
+        .expect("enqueue disabled voice");
+    rig.opencode
+        .set_messages(&session_id, success_messages_for_prompt(&first_prompt_id));
+    rig.dialogue
+        .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
+        .await
+        .expect("success event");
+    rig.drain_outbox().await;
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    assert_eq!(rig.run(2).status, RunStatus::Failed);
+    assert!(rig.active_runs().is_empty());
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.model_list_requests().is_empty());
+    assert!(rig.opencode.transcription_requests().is_empty());
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == VOICE_NOT_ENABLED_REPLY)
+    );
+    assert!(
+        lock_store(&rig.store)
+            .list_queued_prompts(&session_id)
+            .expect("queued")
+            .is_empty()
+    );
+
+    // Enabled config but the model became unavailable/non-audio before queued dispatch.
+    let rig = DialogueRig::with_voice_model(Some(VOICE_MODEL_REF)).await;
+    rig.opencode.set_models(&[]);
+    rig.handle(910, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let first_prompt_id = rig.run(1).prompt_message_id.expect("first prompt id");
+    let voice = voice_attachment_for("queued-unavailable-voice", Some(64), 5);
+    dispatch_accepted(&rig, &accepted_voice(911, Some("queued voice"), &voice)).await;
+    let keyboard = rig.telegram.last_reply_markup().expect("busy keyboard");
+    let key = button_data(&keyboard, QUEUE_BUTTON_TEXT)
+        .strip_prefix("q:")
+        .expect("queue prefix")
+        .to_owned();
+    let queue_callback = accepted_callback(CallbackAction::Queue, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&queue_callback)
+        .await
+        .expect("queue voice");
+    rig.drain_outbox().await;
+    assert!(rig.opencode.model_list_requests().is_empty());
+    rig.opencode
+        .set_messages(&session_id, success_messages_for_prompt(&first_prompt_id));
+    rig.dialogue
+        .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
+        .await
+        .expect("success event");
+    rig.drain_outbox().await;
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    assert_eq!(rig.run(2).status, RunStatus::Failed);
+    assert!(rig.active_runs().is_empty());
+    assert_eq!(rig.opencode.model_list_requests().len(), 1);
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.transcription_requests().is_empty());
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == VOICE_NOT_AVAILABLE_REPLY)
+    );
+    assert!(
+        lock_store(&rig.store)
+            .list_queued_prompts(&session_id)
+            .expect("queued")
+            .is_empty()
+    );
 }

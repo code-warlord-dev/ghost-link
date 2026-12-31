@@ -1,59 +1,80 @@
-# STATE — GhostLink
-
 Обновлено: 2026-12-31
-Текущий этап: Issue #94 (`feat/94-pdf-documents`, base main `1a1650f`) — реализована поддержка
-одиночных PDF-документов по принятому ADR-0006 (без voice/local bridge/host/deploy изменений):
-`ghost-link-core` расширен `PdfAttachment`/`MediaAttachment::Pdf`/`MessageAttachment::Pdf`
-(kind `pdf`, фиксированный MIME `application/pdf`, bounded `file_id`, optional positive `file_size`
-≤1 GiB metadata с сохранением >10 MiB для отказа до скачивания, sanitized `file_name`, redacted
-`Debug`, константы `MAX_PDF_ATTACHMENT_BYTES=10 MiB`, `MAX_PDF_PAGES=100`,
-`MAX_PDF_TEXT_CHARS=100_000`, `PDF_EXTRACT_TIMEOUT_SECS=10`, `%PDF-` magic helper, валидаторы);
-`ghost-link-tg` парсит exact trimmed/case-insensitive `message.document` MIME `application/pdf`
-(прочие/octet-stream/other docs/photo+doc/malformed -> `Unsupported`, PDF в media group ->
-`Unsupported`, filename sanitize, oversized metadata retained), переиспользует `getFile` +
-bounded download 10 MiB/path/redirects/timeout/zero-byte/token scrubbing; `ghost-link-store`
-кодирует/декодирует v2 `attachment_json` kind `pdf` (`kind,file_id,mime,file_size,file_name`),
-сохраняет legacy v9 single-image и v2 image lists, отклоняет corrupt/unknown/base64/data-URL/
-invalid/over-count/mixed PDF metadata, schema остаётся v9 без миграции; новый модуль
-`ghost-linkd::pdf` делает локальное bounded извлечение `pdftotext` (fixed binary/argv
-`-q -enc UTF-8 -f 1 -l 101 <private temp> -` bounded page probe, без shell, cleared env +
-minimal PATH, null stdin/stderr, 10 s timeout с kill+reap, private temp mode 0600 с cleanup на
-всех путях, form-feed page splitting с сохранением первых 100 страниц и детектом 101-й
-(включая пустую) с marker, raw stdout cap 1 MiB, 100 000 chars UTF-8 boundary + fixed
-truncation marker (однократно), control stripping,
-typed static failures, injectable trait/fake для тестов без poppler). `ghost-linkd` интегрировал
-PDF в fresh/stale/busy/queued пути: metadata refusal до download, busy pending хранит только
-metadata+caption, fresh/idle и queued dispatch скачивают/валидируют magic/извлекают один раз до
-создания/использования prompt, prompt text = caption или fallback `Please analyze the attached
-PDF document.` + fixed delimiters с transient extracted text, `files` отсутствует, один no-retry
-prompt; stale подтверждение показывает caption/`(PDF document)` + `PDF: application/pdf (...)` без
-file_id/filename, long document-before-buttons, Discard/expiry не скачивают, Send anyway один раз;
-failures static/no retry; albums остаются image-only (PDF в альбоме atomic refusal); captions не
-команды и обходят формы; логи/Debug/DB без file_id/filename/caption/extracted text/PDF bytes/
-base64/token (кроме safe metadata в attachment_json и caption в существующих text полях).
-Обновлены docs (architecture §5.13/PDF flow, security I13/threat/checklist, configuration,
-runbook с `poppler-utils` verification, isolation, README, roadmap), STATE/NEXT, CHANGELOG.
-Добавлены core/tg/store/pdf/daemon тесты (всего 628 тестов: 63+3+26+48+8+5+51+50+364+9+1;
-fmt/clippy/test проверки зелёные). PR открывается, ожидает 5 зелёных CI и ревью; merge не
-выполнен, deploy/host/config/units/local bridge не менялись; PDF на целевом хосте не
-деплоился и не live-verified, `poppler-utils` не устанавливался автоматически. Текущий main
-`1a1650f`: смержены Issue #93/PR #96 (multi-image albums), Issue #91/PR #92 (ADR-0006),
-Issue #88/PR #90 (spike) и Issue #87/PR #89 (health-check). Деплой на целевом хосте не менялся:
-release из main `4b5f4a1` (Issue #33, schema v9), `opencode.service` enabled+active,
+Текущий этап: Issue #95 (`feat/95-voice-messages`, base main `1ef394a`) — реализована
+opt-in поддержка голосовых сообщений Telegram с bounded транскрибацией через
+экспериментальный endpoint OpenCode по ADR-0006 (без local bridge/host/deploy/config/units
+изменений и без миграции schema v9): `ghost-link-core` расширен `VoiceAttachment`/
+`MediaAttachment::Voice`/`MessageAttachment::Voice` (kind `voice`, фиксированный MIME
+`audio/ogg`, bounded `file_id`, optional positive `file_size` ≤1 GiB metadata с сохранением
+>10 MiB для отказа до скачивания, `duration_secs` 1..=300, без filename, redacted `Debug`,
+Ogg/Opus magic `OggS` + `OpusHead` в первых 64 байтах, константы
+`MAX_VOICE_ATTACHMENT_BYTES=10 MiB`, `MAX_VOICE_DURATION_SECS=300`,
+`MAX_TRANSCRIPT_CHARS=20_000`, валидаторы/accessors); `ghost-link-tg` парсит только
+`message.voice` (валидный `file_id`, duration 1..=300 integer, mime отсутствует или
+trim/case-insensitive `audio/ogg`, optional positive bounded `file_size`; `audio`/music,
+стикеры/video/комбинации media, voice в `media_group_id` -> `Unsupported`), переиспользует
+bounded getFile/download 10 MiB/30 s/redirects off/zero-byte/token scrubbing; `ghost-link-store`
+кодирует/декодирует v2 `attachment_json` kind `voice` (`kind,file_id,mime,file_size,
+duration_secs`, `duration_secs` optional только для voice, voice single-item only, без
+filename, duration на image/pdf и missing/invalid duration отклоняются, mixed/unknown/base64/
+data-URL/over-limit/corrupt отклоняются, legacy v9 single-image и v2 image/pdf decode
+сохранены, schema v9); `ghost-link-opencode` парсит `ModelInfo.type` и
+`capabilities.input` (audio) толерантно, валидирует configured model через location-scoped
+`GET /api/model?location[directory]=<trusted>&types=chat` (exact enabled match, type
+chat/transcription, audio input; fail-safe false), добавляет single-attempt 60 s
+`transcribe_audio` с локальной проверкой model ref/no variant, non-empty ≤10 MiB Ogg/Opus magic,
+JSON `{model:{providerID,id},audio:{data:base64,mime:"audio/ogg",name:"voice.ogg"}}`,
+trim/non-empty/≤20 000 chars ответом, redacted `Debug`/scrubbed ошибками (token/audio/base64/
+data URI/filename/model/raw URI); `ghost-linkd` config `[voice] transcription_model` (optional,
+absent/empty = disabled, строгая `provider/model` синтаксическая валидация без variant/
+whitespace/path/URL/backslash/`..`, unknown fields reject, safe error/log only
+`voice_enabled`, `--check-config` side-effect free, пример закомментирован/disabled), default
+None в Dialogue; без configured model fresh/stale/busy/queued voice сразу получает
+`Voice messages are not enabled.` без getFile/download/catalog/transcription/prompt/run/retry;
+fresh idle voice после config/metadata/busy проверяет модель по location-scoped каталогу
+текущего trusted project, затем bounded download+OggS/OpusHead magic, затем один вызов
+транскрибации; valid transcript — transient prompt text as-is без `files`, отправляется одним
+no-retry prompt, не сохраняется в SQLite/логах/Debug и не исполняет команды/формы даже с `/`;
+session/run создаются только после успешной транскрибации; ошибки model/download/magic/
+transcription/prompt — static отказы без prompt/run/retry; stale voice показывает one-time TTL
+Send anyway/Discard с placeholder `(voice message)` (или caption) + metadata summary
+`audio/ogg`, duration, size без file_id/filename, long document-before-buttons, Discard/expiry
+не скачивают, Send anyway скачивает/транскрибирует один раз; busy pending и queued хранят
+только Voice metadata (no transcript), dispatch транскрибирует один раз, failures
+mark Failed/static notice/no requeue/retry; transcript с `/` не команда, voice обходит формы;
+логи содержат только IDs/static kinds/MIME/bytes/duration/chars/error kinds, без transcript/
+audio/base64/file_id/token; schema v9 `attachment_json` v2 voice metadata only; image/album/PDF
+регрессии сохранены; help/unsupported-media текст обновлён на поддерживаемый список с voice,
+`audio`/music и прочие остаются unsupported; disabled voice получает специфичный отказ.
+Обновлены docs (architecture §5.14/voice flow, security I13 generalized + новая I14 + threat/
+limits/checklist, configuration, runbook с voice enablement/live-verification gate и примером
+`opencode-go/mimo-v2.6-flash` только как verify-пример не enabled, isolation, README, roadmap),
+STATE/NEXT, CHANGELOG. Добавлены config/core/tg/store/opencode/daemon тесты (всего 664 теста:
+66+4+26+54+8+5+53+54+383+10+1; fmt/clippy/test проверки зелёные). PR открывается, ожидает 5
+зелёных CI и ревью; merge не выполнен; voice **не** live-verified и production не enabled;
+deploy/host/config/units/local bridge не менялись. Текущий main `1ef394a`: смержены Issue #94
+single PDF documents (PR #97) и Issue #93 multi-image albums (PR #96, `1a1650f`), а также
+ADR-0006 (#91), spike (#88) и health-check (#87). Деплой на целевом хосте не менялся: release
+из main `4b5f4a1` (Issue #33, schema v9), `opencode.service` enabled+active,
 `ghost-linkd.service` disabled/inactive (hybrid manual), локальный TUI bridge active; schema v9
-совместима с v2 metadata list без миграции. Следующие шаги: merge Issue #94 после зелёного
-CI/ревью, затем отдельный атомарный Issue/PR для voice по ADR-0006, затем local bridge parity
-и deploy/live verification (включая проверку `poppler-utils` под hardening и явный opt-in
-voice); optional Phase 5 остаётся optional/not implemented.
+совместима с v2 metadata list без миграции. Следующие шаги: merge Issue #95 после зелёного
+CI/ревью, затем local bridge parity (albums/PDF/voice) и финальный deploy/live verification
+(включая проверку `poppler-utils` под hardening и явный voice opt-in только после live
+verification с синтетическим аудио); optional Phase 5 остаётся optional/not implemented.
 
 ## Сейчас
 
-- Текущий шаг — Issue #94 (`feat/94-pdf-documents`, PR открывается/ожидает CI и ревью,
-  не смержен) — single PDF document support с bounded local `pdftotext` extraction по
-  ADR-0006: core/tg/store/daemon реализация и тесты (628 tests), schema v9 без миграции с
-  backward-compatible v2 `attachment_json` PDF metadata, документация и security I13 обновлены;
-  host/deploy/config/units/voice/local bridge не затронуты, `poppler-utils` не устанавливался
-  автоматически, PDF на хосте не live-verified.
+- Текущий шаг — Issue #95 (`feat/95-voice-messages`, PR открывается/ожидает CI и ревью,
+  не смержен) — opt-in voice messages с bounded транскрибацией через экспериментальный
+  OpenCode endpoint по ADR-0006: config/core/tg/store/opencode/daemon реализация и тесты
+  (664 tests), schema v9 без миграции с backward-compatible v2 `attachment_json` voice
+  metadata, security I13/I14 и docs обновлены; voice disabled by default, host/deploy/config/
+  units/local bridge не затронуты, voice не live-verified и production не enabled.
+
+- Предыдущий шаг — Issue #94 (`feat/94-pdf-documents`, PR #97 смержен в main `1ef394a`) —
+  single PDF documents с bounded local `pdftotext` extraction по ADR-0006: core/tg/store/daemon
+  реализация и тесты (628 tests), schema v9 без миграции с backward-compatible v2
+  `attachment_json` PDF metadata, security I13 обновлён; host/deploy/config/units/voice/local
+  bridge не затронуты, PDF на хосте не live-verified, `poppler-utils` не устанавливался.
 
 - Предыдущий шаг — Issue #93 (`feat/93-multi-image-albums`, PR #96 смержен в main `1a1650f`) —
   multi-image albums по ADR-0006: core/tg/store/opencode/daemon реализация и тесты (593 tests),

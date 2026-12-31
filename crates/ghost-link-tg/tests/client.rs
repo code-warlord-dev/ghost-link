@@ -4,7 +4,9 @@ use std::time::Duration;
 use ghost_link_core::{
     CallbackQueryUpdate, ChatKind, ImageAttachment, ImageMime, MAX_IMAGE_ATTACHMENT_BYTES,
     MAX_IMAGE_REPORTED_FILE_SIZE, MAX_PDF_ATTACHMENT_BYTES, MAX_PDF_REPORTED_FILE_SIZE,
+    MAX_VOICE_ATTACHMENT_BYTES, MAX_VOICE_DURATION_SECS, MAX_VOICE_REPORTED_FILE_SIZE,
     MessageAttachment, MessageUpdate, PDF_MIME, PdfAttachment, Redacted, StoppedGenerationUpdate,
+    VOICE_MIME, VoiceAttachment, has_ogg_opus_magic,
 };
 use ghost_link_tg::{
     BotCommand, DraftOptions, InlineButton, MAX_RETRY_AFTER_SECS, TelegramClient, TelegramError,
@@ -24,6 +26,7 @@ struct MockResponse {
     content_type: &'static str,
     body: Vec<u8>,
     omit_content_length: bool,
+    content_length: Option<u64>,
 }
 
 impl MockResponse {
@@ -37,6 +40,7 @@ impl MockResponse {
             content_type: "application/json",
             body: body.to_string().into_bytes(),
             omit_content_length: false,
+            content_length: None,
         }
     }
 
@@ -46,6 +50,7 @@ impl MockResponse {
             content_type,
             body: body.as_bytes().to_vec(),
             omit_content_length: false,
+            content_length: None,
         }
     }
 
@@ -55,11 +60,17 @@ impl MockResponse {
             content_type,
             body,
             omit_content_length: false,
+            content_length: None,
         }
     }
 
     fn without_content_length(mut self) -> Self {
         self.omit_content_length = true;
+        self
+    }
+
+    fn with_content_length(mut self, length: u64) -> Self {
+        self.content_length = Some(length);
         self
     }
 }
@@ -92,7 +103,12 @@ async fn start_mock(responses: Vec<MockResponse>) -> (Url, JoinHandle<Vec<Captur
             let length_header = if response.omit_content_length {
                 String::new()
             } else {
-                format!("Content-Length: {}\r\n", response.body.len())
+                format!(
+                    "Content-Length: {}\r\n",
+                    response
+                        .content_length
+                        .unwrap_or(response.body.len() as u64)
+                )
             };
             let head = format!(
                 "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{}Connection: close\r\n\r\n",
@@ -2789,4 +2805,265 @@ async fn download_file_bytes_capped_enforces_custom_cap_and_zero_cap_rejected() 
     assert!(matches!(error, TelegramError::InvalidRequest(_)));
     assert_error_is_sanitized(&error, &["photos/small.png"]);
     assert_eq!(finish_mock(server).await.len(), 2);
+}
+
+fn ogg_opus_bytes() -> Vec<u8> {
+    let mut bytes = b"OggS".to_vec();
+    bytes.extend_from_slice(&[0u8; 24]);
+    bytes.extend_from_slice(b"OpusHead");
+    bytes.extend_from_slice(&[1u8; 16]);
+    bytes
+}
+
+#[tokio::test]
+async fn parses_voice_messages_with_bounds_mime_variants_and_redaction() {
+    let oversized_size = MAX_VOICE_ATTACHMENT_BYTES + 1;
+    let updates = parse_messages(vec![
+        photo_message(
+            1,
+            json!({
+                "caption": "secret voice caption /new",
+                "voice": {
+                    "file_id": "voice-secret-file-id",
+                    "duration": 12,
+                    "file_size": 2048,
+                    "mime_type": " Audio/OGG "
+                }
+            }),
+        ),
+        photo_message(
+            2,
+            json!({
+                "voice": {
+                    "file_id": "voice-no-mime",
+                    "duration": MAX_VOICE_DURATION_SECS,
+                    "file_name": "ignored-name.ogg"
+                }
+            }),
+        ),
+        photo_message(
+            3,
+            json!({
+                "voice": {
+                    "file_id": "voice-oversized",
+                    "duration": 1,
+                    "mime_type": null,
+                    "file_size": oversized_size
+                }
+            }),
+        ),
+    ])
+    .await;
+    let Update::Message(first) = &updates[0] else {
+        panic!("expected message");
+    };
+    assert_eq!(first.text.as_deref(), Some("secret voice caption /new"));
+    let attachment = first
+        .attachment
+        .as_ref()
+        .and_then(MessageAttachment::voice)
+        .expect("voice attachment");
+    assert_eq!(
+        attachment,
+        &VoiceAttachment {
+            file_id: "voice-secret-file-id".to_owned(),
+            file_size: Some(2048),
+            duration_secs: 12,
+        }
+    );
+    assert_eq!(attachment.mime(), VOICE_MIME);
+    assert!(attachment.is_valid() && !attachment.is_oversized());
+    let debug = format!("{:?}", updates[0]);
+    for secret in [
+        "voice-secret-file-id",
+        "secret voice caption /new",
+        "ignored-name.ogg",
+    ] {
+        assert!(!debug.contains(secret), "leaked {secret}: {debug}");
+    }
+    assert!(debug.contains("[REDACTED]"), "{debug}");
+
+    let Update::Message(second) = &updates[1] else {
+        panic!("expected message");
+    };
+    let no_mime = second
+        .attachment
+        .as_ref()
+        .and_then(MessageAttachment::voice)
+        .expect("absent mime accepted");
+    assert_eq!(no_mime.duration_secs, 300);
+    assert_eq!(no_mime.file_size, None);
+
+    let Update::Message(third) = &updates[2] else {
+        panic!("expected message");
+    };
+    let oversized = third
+        .attachment
+        .as_ref()
+        .and_then(MessageAttachment::voice)
+        .expect("oversized metadata retained");
+    assert_eq!(oversized.file_size, Some(oversized_size));
+    assert!(oversized.is_valid() && oversized.is_oversized());
+    assert!(!format!("{:?}", updates[2]).contains("voice-oversized"));
+    assert_eq!(VOICE_MIME, "audio/ogg");
+}
+
+#[tokio::test]
+async fn invalid_voice_metadata_audio_music_combinations_and_albums_are_unsupported() {
+    let valid_voice = json!({
+        "file_id": "agree-voice",
+        "duration": 10,
+        "mime_type": "audio/ogg"
+    });
+    let cases = vec![
+        json!({ "voice": valid_voice.clone(), "audio": { "file_id": "music-id", "duration": 10 } }),
+        json!({ "voice": valid_voice.clone(), "photo": [{ "file_id": "p", "width": 10, "height": 10 }] }),
+        json!({ "voice": valid_voice.clone(), "document": { "file_id": "d", "mime_type": "audio/ogg" } }),
+        json!({ "voice": valid_voice.clone(), "sticker": { "file_id": "s" } }),
+        json!({ "voice": valid_voice.clone(), "video": { "file_id": "v" } }),
+        json!({ "audio": { "file_id": "music-only", "duration": 10, "mime_type": "audio/mpeg" } }),
+        json!({ "voice": "not-an-object" }),
+        json!({ "voice": [] }),
+        json!({ "voice": { "file_id": "bad id", "duration": 10 } }),
+        json!({ "voice": { "file_id": "no-duration" } }),
+        json!({ "voice": { "file_id": "zero", "duration": 0 } }),
+        json!({ "voice": { "file_id": "negative", "duration": -1 } }),
+        json!({ "voice": { "file_id": "too-long", "duration": 301 } }),
+        json!({ "voice": { "file_id": "string", "duration": "10" } }),
+        json!({ "voice": { "file_id": "float", "duration": 10.5 } }),
+        json!({ "voice": { "file_id": "bool", "duration": true } }),
+        json!({ "voice": { "file_id": "mime-empty", "duration": 10, "mime_type": "" } }),
+        json!({ "voice": { "file_id": "mime-mpeg", "duration": 10, "mime_type": "audio/mpeg" } }),
+        json!({ "voice": { "file_id": "mime-params", "duration": 10, "mime_type": "audio/ogg; codecs=opus" } }),
+        json!({ "voice": { "file_id": "mime-number", "duration": 10, "mime_type": 5 } }),
+        json!({ "voice": { "file_id": "size-zero", "duration": 10, "file_size": 0 } }),
+        json!({ "voice": { "file_id": "size-neg", "duration": 10, "file_size": -5 } }),
+        json!({ "voice": { "file_id": "size-bool", "duration": 10, "file_size": true } }),
+        json!({ "voice": { "file_id": "size-huge", "duration": 10, "file_size": MAX_VOICE_REPORTED_FILE_SIZE as i64 + 1 } }),
+        json!({ "media_group_id": "voice-album", "message_id": 10, "voice": valid_voice.clone() }),
+    ];
+    let wire = cases
+        .into_iter()
+        .enumerate()
+        .map(|(index, extra)| photo_message(index as i64 + 1, extra))
+        .collect();
+    let updates = parse_messages(wire).await;
+    for (index, update) in updates.iter().enumerate() {
+        let Update::Message(message) = update else {
+            panic!("expected message");
+        };
+        assert_eq!(
+            message.attachment,
+            Some(MessageAttachment::Unsupported),
+            "case {index} must be unsupported"
+        );
+        let debug = format!("{update:?}");
+        assert!(!debug.contains("agree-voice"), "leaked: {debug}");
+        assert!(!debug.contains("music-id"), "leaked: {debug}");
+    }
+}
+
+#[test]
+fn voice_magic_helper_validates_ogg_opus_boundaries() {
+    let valid = ogg_opus_bytes();
+    assert!(has_ogg_opus_magic(&valid));
+    assert!(VoiceAttachment::matches_magic(&valid));
+    assert!(!has_ogg_opus_magic(b""));
+    assert!(!has_ogg_opus_magic(b"OggS"));
+    assert!(!has_ogg_opus_magic(b"OggS012345678901234567890123"));
+    assert!(!has_ogg_opus_magic(
+        b"NotOggS012345678901234567890123OpusHead"
+    ));
+    assert!(!has_ogg_opus_magic(b"OggSOpusHea"));
+    assert!(has_ogg_opus_magic(b"OggSOpusHead"));
+    let mut at_57 = b"OggS".to_vec();
+    at_57.resize(57, b'x');
+    at_57.extend_from_slice(b"OpusHead");
+    assert!(
+        !has_ogg_opus_magic(&at_57),
+        "OpusHead beyond first 64 bytes"
+    );
+    let mut at_56 = b"OggS".to_vec();
+    at_56.resize(56, b'x');
+    at_56.extend_from_slice(b"OpusHead");
+    assert!(has_ogg_opus_magic(&at_56));
+}
+
+#[tokio::test]
+async fn voice_download_uses_bounded_cap_rejects_empty_and_scrubs_secrets() {
+    let voice = ogg_opus_bytes();
+    let (base_url, server) = start_mock(vec![
+        MockResponse::ok(json!({
+            "file_path": "voice/private_voice.ogg",
+            "file_size": voice.len()
+        })),
+        MockResponse::raw_bytes(200, "audio/ogg", voice.clone()),
+    ])
+    .await;
+    let client = test_client(base_url);
+    let file = await_call(client.get_file("voice-download-secret-id"))
+        .await
+        .expect("getFile voice");
+    let bytes =
+        await_call(client.download_file_bytes_capped(file.file_path(), MAX_VOICE_ATTACHMENT_BYTES))
+            .await
+            .expect("download voice");
+    assert_eq!(bytes, voice);
+    assert!(VoiceAttachment::matches_magic(&bytes));
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].body,
+        json!({ "file_id": "voice-download-secret-id" })
+    );
+    assert_eq!(
+        requests[1].target,
+        "/file/bottest-token/voice/private_voice.ogg"
+    );
+
+    // Oversized Content-Length is rejected before streaming the body.
+    let (base_url, server) = start_mock(vec![
+        MockResponse::raw_bytes(200, "audio/ogg", Vec::new())
+            .with_content_length(MAX_VOICE_ATTACHMENT_BYTES + 1),
+    ])
+    .await;
+    let client = test_client(base_url);
+    let error = await_call(
+        client.download_file_bytes_capped("voice/oversized.ogg", MAX_VOICE_ATTACHMENT_BYTES),
+    )
+    .await
+    .expect_err("oversized voice rejected");
+    assert!(matches!(error, TelegramError::FileTooLarge));
+    assert_error_is_sanitized(&error, &[]);
+    assert_eq!(finish_mock(server).await.len(), 1);
+
+    // Zero-byte body is rejected.
+    let (base_url, server) =
+        start_mock(vec![MockResponse::raw_bytes(200, "audio/ogg", Vec::new())]).await;
+    let client = test_client(base_url);
+    let error = await_call(
+        client.download_file_bytes_capped("voice/empty.ogg", MAX_VOICE_ATTACHMENT_BYTES),
+    )
+    .await
+    .expect_err("empty voice rejected");
+    assert!(matches!(error, TelegramError::InvalidResponse(_)));
+    assert_error_is_sanitized(&error, &[]);
+    assert_eq!(finish_mock(server).await.len(), 1);
+
+    // getFile API errors scrub both token and file_id.
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        400,
+        json!({
+            "ok": false,
+            "error_code": 400,
+            "description": "bad voice-download-secret test-token file"
+        }),
+    )])
+    .await;
+    let client = test_client(base_url);
+    let error = await_call(client.get_file("voice-download-secret"))
+        .await
+        .expect_err("getFile voice error");
+    assert_error_is_sanitized(&error, &["voice-download-secret"]);
+    assert_eq!(finish_mock(server).await.len(), 1);
 }

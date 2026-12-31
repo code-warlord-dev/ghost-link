@@ -90,7 +90,7 @@ defense-in-depth layer and a usability contract, not the boundary.
 > stale/busy/queued paths keep only safe metadata lists and download only at dispatch. SQLite
 > schema remains v9 with no migration (`attachment_json` v2 list, legacy v9 single-image object
 > decoded as one item; metadata-only DB/logs/Debug). No host/deploy/config changes were made;
-> PDF and voice are the next atomic Issues/PRs. No full production-readiness claim is made.
+> PDF and voice followed as separate atomic Issues/PRs. No full production-readiness claim is made.
 >
 > **Issue #94 single PDF documents (2026-12-31, repository code/tests; not yet deployed):**
 > allowlisted private-chat single non-album `application/pdf` documents up to 10 MiB are
@@ -105,8 +105,27 @@ defense-in-depth layer and a usability contract, not the boundary.
 > text/PDF bytes/base64 in DB/logs/Debug). The extractor is injectable in tests so CI does not
 > require `poppler-utils`; deployment must verify `pdftotext -v` (preferably as the hardened
 > `ghostlink` service user) before enabling PDF support — no packages or host config were changed
-> automatically and a missing binary yields the static extraction refusal. Voice remains the next
-> atomic Issue/PR; no full production-readiness claim is made. The production
+> automatically and a missing binary yields the static extraction refusal. No full
+> production-readiness claim is made.
+>
+> **Issue #95 opt-in voice messages (2026-12-31, repository code/tests; not yet deployed):**
+> allowlisted private-chat single non-album Telegram `voice` messages (Ogg/Opus, 10 MiB max,
+> 1–300 s, `OggS` + `OpusHead` within first 64 bytes, optional `audio/ogg` MIME) are supported
+> only with explicit `[voice] transcription_model = "<provider>/<model>"`; absent/empty disables
+> voice and returns `Voice messages are not enabled.` with no download/catalog/transcription/
+> prompt/run/retry. Fresh/confirmed/queued dispatch validates the exact enabled audio-capable
+> chat/transcription model in the location-scoped project catalog before download, then performs
+> one no-retry 60 s-bounded `POST /api/experimental/generate/transcription` call with transient
+> base64 Ogg/Opus audio and redacted `Debug`/errors; response text is trimmed, non-empty, and
+> ≤20,000 chars or refused statically. The transcript is transient prompt text as-is (no `files`),
+> never stored in SQLite/logs/`Debug`, and never executes slash commands/forms; busy/stale/queued
+> paths store only safe Voice metadata (no transcript) and transcribe once at dispatch with static
+> refusals/no retry on failures. `audio` music files, voice in albums, local STT/Whisper, host/
+> deploy/config changes, and outbound bot voice remain out of scope; schema stays v9
+> (`attachment_json` v2 kind `voice` with `duration_secs`, no filename; legacy decode preserved).
+> Production voice stays disabled until the owner configures an audio-capable model and live-
+> verifies synthetic audio; no voice live verification has occurred. No full production-readiness
+> claim is made. The production
 > templates and the root-free bubblewrap development sandbox remain in place
 > ([bubblewrap sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md)). See
 > [Gate G1 status](#gate-g1-status).

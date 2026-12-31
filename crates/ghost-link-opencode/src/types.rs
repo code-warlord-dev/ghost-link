@@ -98,14 +98,20 @@ pub type SessionInfo = Session;
 /// Maximum validated catalog variants retained per [`ModelInfo`].
 pub const MAX_MODEL_VARIANTS: usize = 64;
 
+/// Maximum accepted length of a safe catalog model `type` value.
+pub const MAX_MODEL_TYPE_CHARS: usize = 64;
+/// Maximum number of validated capability input entries retained per model.
+pub const MAX_MODEL_INPUTS: usize = 32;
+
 /// Minimal OpenCode `Model.Info` entry returned by `GET /api/model`.
 ///
-/// Only the fields needed for listing and selection are decoded; unknown
-/// metadata fields (capabilities, time, cost, limit, and future additions) are
-/// ignored for forward compatibility. Catalog `variants` entries are parsed
-/// tolerantly into validated, deduplicated variant IDs; malformed entries or
-/// unrelated metadata never fail model listing.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Only the fields needed for listing, selection, and opt-in voice
+/// transcription validation are decoded; unknown metadata fields (time, cost,
+/// limit, and future additions) are ignored for forward compatibility.
+/// Catalog `variants` entries are parsed tolerantly into validated,
+/// deduplicated variant IDs; malformed `type` or `capabilities.input` values
+/// never fail model listing.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ModelInfo {
     /// Catalog model ID.
     pub id: String,
@@ -126,20 +132,144 @@ pub struct ModelInfo {
     pub status: Option<String>,
     /// Validated, deduplicated variant IDs advertised by the catalog, in
     /// catalog order (bounded by [`MAX_MODEL_VARIANTS`]).
-    #[serde(
-        default,
-        deserialize_with = "deserialize_model_variants",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variants: Vec<String>,
+    /// Validated catalog model type (for example `chat` or `transcription`),
+    /// when reported as a safe bounded ASCII identifier.
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Validated bounded capability input identifiers parsed from
+    /// `capabilities.input` (for example `text`, `image`, `audio`).
+    #[serde(skip_serializing)]
+    pub input: Vec<String>,
 }
 
-fn deserialize_model_variants<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Value::deserialize(deserializer)?;
-    Ok(parse_model_variants(&value))
+impl ModelInfo {
+    /// Returns whether the catalog model type is `chat` or `transcription`.
+    pub fn is_chat_or_transcription_type(&self) -> bool {
+        self.kind.as_deref().is_some_and(|kind| {
+            kind.eq_ignore_ascii_case("chat") || kind.eq_ignore_ascii_case("transcription")
+        })
+    }
+
+    /// Returns whether `capabilities.input` advertises audio input support.
+    pub fn supports_audio_input(&self) -> bool {
+        self.input
+            .iter()
+            .any(|input| input.eq_ignore_ascii_case("audio"))
+    }
+
+    /// Returns whether the model is eligible for voice transcription calls.
+    pub fn supports_voice_transcription(&self) -> bool {
+        self.is_chat_or_transcription_type() && self.supports_audio_input()
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelInfo {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+
+        let value = Value::deserialize(deserializer)?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| D::Error::custom("model entry must be an object"))?;
+        let required = |key: &str| -> Result<String, D::Error> {
+            object
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    D::Error::custom(format!("model entry is missing string field {key}"))
+                })
+        };
+        let id = required("id")?;
+        let model_id = required("modelID")?;
+        let provider_id = required("providerID")?;
+        let optional_string = |key: &str| -> Result<Option<String>, D::Error> {
+            match object.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(value)) => Ok(Some(value.clone())),
+                Some(_) => Err(D::Error::custom(format!(
+                    "model entry field {key} must be a string"
+                ))),
+            }
+        };
+        let name = optional_string("name")?;
+        let status = optional_string("status")?;
+        let enabled = match object.get("enabled") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(value)) => Some(*value),
+            Some(_) => {
+                return Err(D::Error::custom(
+                    "model entry field enabled must be a boolean",
+                ));
+            }
+        };
+        let variants = object
+            .get("variants")
+            .map(parse_model_variants)
+            .unwrap_or_default();
+        let kind = object.get("type").and_then(parse_model_type);
+        let input = object
+            .get("capabilities")
+            .and_then(Value::as_object)
+            .and_then(|capabilities| capabilities.get("input"))
+            .map(parse_model_inputs)
+            .unwrap_or_default();
+        Ok(Self {
+            id,
+            model_id,
+            provider_id,
+            name,
+            enabled,
+            status,
+            variants,
+            kind,
+            input,
+        })
+    }
+}
+
+fn parse_model_type(value: &Value) -> Option<String> {
+    let kind = value.as_str()?;
+    if kind.is_empty()
+        || kind.len() > MAX_MODEL_TYPE_CHARS
+        || !kind
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(kind.to_owned())
+}
+
+fn parse_model_inputs(value: &Value) -> Vec<String> {
+    let Some(entries) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut inputs = Vec::new();
+    for entry in entries {
+        if inputs.len() >= MAX_MODEL_INPUTS {
+            break;
+        }
+        let Some(input) = entry.as_str() else {
+            continue;
+        };
+        if input.is_empty()
+            || input.len() > MAX_MODEL_TYPE_CHARS
+            || !input.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'+' | b'.' | b'/')
+            })
+            || inputs.iter().any(|existing| existing == input)
+        {
+            continue;
+        }
+        inputs.push(input.to_owned());
+    }
+    inputs
 }
 
 fn parse_model_variants(value: &Value) -> Vec<String> {

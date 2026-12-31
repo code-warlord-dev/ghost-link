@@ -181,7 +181,8 @@ async fn run_daemon(cli: &Cli, config: &Config) -> Result<(), DaemonError> {
             config.projects.clone(),
             config.timeouts.confirmation_ttl_secs,
         )
-        .with_stale_message_secs(config.timeouts.stale_message_secs),
+        .with_stale_message_secs(config.timeouts.stale_message_secs)
+        .with_voice_transcription_model(config.voice.transcription_model.as_deref()),
     );
 
     telegram.delete_webhook().await?;

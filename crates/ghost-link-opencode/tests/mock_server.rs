@@ -7,10 +7,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ghost_link_core::Redacted;
 use ghost_link_opencode::{
-    CreateSessionRequest, Delivery, InterruptResult, ModelInfo, ModelRef, OpencodeClient,
-    OpencodeError, PINNED_OPENCODE_VERSION, PermissionDecision, PromptInboxItem, PromptRequest,
-    SavedPermission, ServerEvent, ServerInfo, Session, SessionInfo, SessionLocation,
-    SessionMessage, Url, assistant_text,
+    CreateSessionRequest, Delivery, InterruptResult, MAX_TRANSCRIPTION_AUDIO_BYTES, ModelInfo,
+    ModelRef, OpencodeClient, OpencodeError, PINNED_OPENCODE_VERSION, PermissionDecision,
+    PromptInboxItem, PromptRequest, SavedPermission, ServerEvent, ServerInfo, Session, SessionInfo,
+    SessionLocation, SessionMessage, Url, assistant_text,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2488,5 +2488,401 @@ async fn prompt_with_ten_numbered_images_preserves_order_and_rejects_eleven() {
         .await
         .expect_err("eleven files rejected");
     assert!(matches!(error, OpencodeError::InvalidRequest(_)));
+    assert!(finish_mock(server).await.is_empty());
+}
+
+fn ogg_opus_fixture() -> Vec<u8> {
+    let mut bytes = b"OggS".to_vec();
+    bytes.extend_from_slice(&[0u8; 24]);
+    bytes.extend_from_slice(b"OpusHead");
+    bytes.extend_from_slice(&[1u8; 16]);
+    bytes
+}
+
+fn transcription_model() -> ModelRef {
+    ModelRef {
+        id: "audio-model".to_owned(),
+        provider_id: "mockmock".to_owned(),
+        variant: None,
+    }
+}
+
+#[tokio::test]
+async fn list_models_parses_type_and_audio_capabilities_tolerantly() {
+    let directory = "/home/test/project";
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        200,
+        json!({
+            "data": [
+                {
+                    "id": "mockmock/audio-chat",
+                    "modelID": "audio-chat",
+                    "providerID": "mockmock",
+                    "type": "chat",
+                    "capabilities": {
+                        "input": ["text", "image", "audio"],
+                        "output": ["text"],
+                        "tools": true
+                    },
+                    "enabled": true
+                },
+                {
+                    "id": "mockmock/transcribe",
+                    "modelID": "transcribe",
+                    "providerID": "mockmock",
+                    "type": "transcription",
+                    "capabilities": { "input": ["audio"] }
+                },
+                {
+                    "id": "mockmock/text-only",
+                    "modelID": "text-only",
+                    "providerID": "mockmock",
+                    "type": "chat",
+                    "capabilities": { "input": ["text"] }
+                },
+                {
+                    "id": "mockmock/malformed",
+                    "modelID": "malformed",
+                    "providerID": "mockmock",
+                    "type": ["chat"],
+                    "capabilities": { "input": "audio" }
+                },
+                {
+                    "id": "mockmock/unknown",
+                    "modelID": "unknown",
+                    "providerID": "mockmock",
+                    "type": "embedding",
+                    "capabilities": { "input": ["audio", 5, null, "audio"] }
+                }
+            ]
+        }),
+    )])
+    .await;
+    let client = test_client(base_url);
+    let models = await_call(client.list_models(Path::new(directory)))
+        .await
+        .expect("list models succeeds");
+    assert_eq!(models.len(), 5);
+    assert_eq!(models[0].kind.as_deref(), Some("chat"));
+    assert_eq!(models[0].input, vec!["text", "image", "audio"]);
+    assert!(models[0].is_chat_or_transcription_type());
+    assert!(models[0].supports_audio_input());
+    assert!(models[0].supports_voice_transcription());
+    assert_eq!(models[1].kind.as_deref(), Some("transcription"));
+    assert!(models[1].supports_voice_transcription());
+    assert!(!models[2].supports_audio_input());
+    assert!(!models[2].supports_voice_transcription());
+    assert_eq!(models[3].kind, None);
+    assert!(models[3].input.is_empty());
+    assert!(!models[3].supports_voice_transcription());
+    assert_eq!(models[4].kind.as_deref(), Some("embedding"));
+    assert_eq!(models[4].input, vec!["audio"]);
+    assert!(!models[4].is_chat_or_transcription_type());
+    assert!(!models[4].supports_voice_transcription());
+    assert_eq!(finish_mock(server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn validate_transcription_model_is_location_scoped_audio_capable_and_fail_safe() {
+    let directory = "/home/test/project with space&x";
+    let model = transcription_model();
+    let valid = json!({
+        "id": "mockmock/audio-model",
+        "modelID": "audio-model",
+        "providerID": "mockmock",
+        "type": "chat",
+        "capabilities": { "input": ["text", "audio"] },
+        "enabled": true
+    });
+    let transcription = json!({
+        "id": "mockmock/audio-model",
+        "modelID": "audio-model",
+        "providerID": "mockmock",
+        "type": "transcription",
+        "capabilities": { "input": ["audio"] }
+    });
+    let non_audio = json!({
+        "id": "mockmock/audio-model",
+        "modelID": "audio-model",
+        "providerID": "mockmock",
+        "type": "chat",
+        "capabilities": { "input": ["text", "image"] },
+        "enabled": true
+    });
+    let wrong_type = json!({
+        "id": "mockmock/audio-model",
+        "modelID": "audio-model",
+        "providerID": "mockmock",
+        "type": "embedding",
+        "capabilities": { "input": ["audio"] },
+        "enabled": true
+    });
+    let disabled = json!({
+        "id": "mockmock/audio-model",
+        "modelID": "audio-model",
+        "providerID": "mockmock",
+        "type": "chat",
+        "capabilities": { "input": ["audio"] },
+        "enabled": false
+    });
+    let other_model = json!({
+        "id": "mockmock/other",
+        "modelID": "other",
+        "providerID": "mockmock",
+        "type": "chat",
+        "capabilities": { "input": ["audio"] },
+        "enabled": true
+    });
+    let responses = vec![
+        MockResponse::json(200, json!({ "data": [valid] })),
+        MockResponse::json(200, json!({ "data": [transcription] })),
+        MockResponse::json(200, json!({ "data": [non_audio] })),
+        MockResponse::json(200, json!({ "data": [wrong_type] })),
+        MockResponse::json(200, json!({ "data": [disabled] })),
+        MockResponse::json(200, json!({ "data": [other_model] })),
+        MockResponse::json(200, json!({ "data": "not-an-array" })),
+        MockResponse::json(
+            500,
+            json!({ "_tag": "InternalError", "message": "catalog failed" }),
+        ),
+        MockResponse::raw(200, "application/json", "not-json"),
+    ];
+    let (base_url, server) = start_mock(responses).await;
+    let client = test_client(base_url);
+
+    for expected in [true, true, false, false, false, false, false, false, false] {
+        assert_eq!(
+            client
+                .validate_transcription_model(Path::new(directory), &model)
+                .await,
+            expected
+        );
+    }
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 9, "one request per call, no retries");
+    for request in &requests {
+        assert_eq!(request.method, "GET");
+        assert!(request.target.starts_with("/api/model?"));
+        assert_authorized(request);
+        let parsed =
+            Url::parse(&format!("http://127.0.0.1:1{}", request.target)).expect("parse target");
+        let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(
+            params.get("location[directory]").map(String::as_str),
+            Some(directory)
+        );
+        assert_eq!(params.get("types").map(String::as_str), Some("chat"));
+    }
+
+    // Invalid refs and variant-bearing refs fail closed without a network call.
+    let (base_url, server) = start_mock(vec![]).await;
+    let client = test_client(base_url);
+    for invalid in [
+        ModelRef {
+            id: "".to_owned(),
+            provider_id: "mockmock".to_owned(),
+            variant: None,
+        },
+        ModelRef {
+            id: "audio-model".to_owned(),
+            provider_id: "bad/provider".to_owned(),
+            variant: None,
+        },
+        ModelRef {
+            id: "audio-model".to_owned(),
+            provider_id: "mockmock".to_owned(),
+            variant: Some("high".to_owned()),
+        },
+    ] {
+        assert!(
+            !client
+                .validate_transcription_model(Path::new(directory), &invalid)
+                .await
+        );
+    }
+    assert!(finish_mock(server).await.is_empty());
+}
+
+#[tokio::test]
+async fn transcribe_audio_posts_expected_json_trims_and_tolerates_extra_fields() {
+    let audio = ogg_opus_fixture();
+    let encoded = STANDARD.encode(&audio);
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        200,
+        json!({
+            "data": {
+                "text": "  Hello voice transcript \n",
+                "language": "en",
+                "extra": { "ignored": true }
+            },
+            "metadata": { "ignored": true }
+        }),
+    )])
+    .await;
+    let client = test_client(base_url);
+    let model = transcription_model();
+
+    let transcript = await_call(client.transcribe_audio(&model, &audio))
+        .await
+        .expect("transcription succeeds");
+    assert_eq!(transcript, "Hello voice transcript");
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.target, "/api/experimental/generate/transcription");
+    assert_authorized(request);
+    let content_type = request.header("content-type").unwrap_or_default();
+    assert!(
+        content_type.starts_with("application/json"),
+        "{content_type}"
+    );
+    assert_eq!(
+        request.json(),
+        json!({
+            "model": { "providerID": "mockmock", "id": "audio-model" },
+            "audio": {
+                "data": encoded,
+                "mime": "audio/ogg",
+                "name": "voice.ogg"
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn transcribe_audio_rejects_empty_overlong_and_malformed_responses_without_retry() {
+    let audio = ogg_opus_fixture();
+    let too_long = "a".repeat(20_001);
+    let exact = "b".repeat(20_000);
+    let (base_url, server) = start_mock(vec![
+        MockResponse::json(200, json!({ "data": { "text": "   \n\t" } })),
+        MockResponse::json(200, json!({ "data": { "text": too_long } })),
+        MockResponse::json(200, json!({ "data": {} })),
+        MockResponse::json(200, json!({ "data": { "text": 123 } })),
+        MockResponse::json(200, json!({ "data": null })),
+        MockResponse::raw(200, "application/json", "not-json"),
+        MockResponse::json(200, json!({ "data": { "text": exact } })),
+    ])
+    .await;
+    let client = test_client(base_url);
+    let model = transcription_model();
+
+    for _ in 0..6 {
+        let error = await_call(client.transcribe_audio(&model, &audio))
+            .await
+            .expect_err("unusable transcription rejected");
+        assert!(
+            matches!(error, OpencodeError::InvalidResponse(_)),
+            "{error:?}"
+        );
+        let rendered = format!("{error} {error:?}");
+        assert!(!rendered.contains("aaaa"), "{rendered}");
+        assert!(!rendered.contains("not-json"), "{rendered}");
+        assert_sanitized_error(&error, &[STANDARD.encode(&audio).as_str(), "voice.ogg"]);
+    }
+    let transcript = await_call(client.transcribe_audio(&model, &audio))
+        .await
+        .expect("exact 20,000 chars accepted");
+    assert_eq!(transcript.chars().count(), 20_000);
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 7, "one request per call, no retries");
+    for request in &requests {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.target, "/api/experimental/generate/transcription");
+        assert_authorized(request);
+    }
+}
+
+#[tokio::test]
+async fn transcribe_audio_scrubs_api_errors_and_does_not_retry_transport_failures() {
+    let audio = ogg_opus_fixture();
+    let encoded = STANDARD.encode(&audio);
+    let model = transcription_model();
+    let echoed = format!(
+        "bad model mockmock audio-model mockmock/audio-model voice.ogg data:audio/ogg;base64,{encoded} {encoded} {TEST_PASSWORD} http://127.0.0.1:1/"
+    );
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        400,
+        json!({ "_tag": "BadRequestError", "message": echoed }),
+    )])
+    .await;
+    let client = test_client(base_url);
+    let error = await_call(client.transcribe_audio(&model, &audio))
+        .await
+        .expect_err("API error mapped");
+    assert!(matches!(error, OpencodeError::Api { status: 400, .. }));
+    let rendered = format!("{error} {error:?}");
+    assert!(rendered.contains("[REDACTED]"), "{rendered}");
+    for secret in [
+        encoded.as_str(),
+        "voice.ogg",
+        "data:audio/ogg",
+        "mockmock",
+        "audio-model",
+        TEST_PASSWORD,
+        "http://127.0.0.1",
+    ] {
+        assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
+    }
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+
+    let (base_url, server) = start_closing_mock().await;
+    let client = test_client(base_url);
+    let error = await_call(client.transcribe_audio(&model, &audio))
+        .await
+        .expect_err("closing mock fails");
+    assert!(matches!(error, OpencodeError::Transport(_)));
+    assert_sanitized_error(&error, &[encoded.as_str(), "voice.ogg"]);
+    let second_connections = tokio::time::timeout(CALL_TIMEOUT, server)
+        .await
+        .expect("closing mock timed out")
+        .expect("closing mock task panicked");
+    assert_eq!(second_connections, 0, "must not retry automatically");
+}
+
+#[tokio::test]
+async fn transcribe_audio_rejects_invalid_input_before_network() {
+    let (base_url, server) = start_mock(vec![]).await;
+    let client = test_client(base_url);
+    let valid_audio = ogg_opus_fixture();
+    let valid_model = transcription_model();
+    let mut bad_variant = transcription_model();
+    bad_variant.variant = Some("high".to_owned());
+    let cases = [
+        (
+            ModelRef {
+                id: "audio-model".to_owned(),
+                provider_id: "bad/provider".to_owned(),
+                variant: None,
+            },
+            valid_audio.clone(),
+        ),
+        (bad_variant, valid_audio.clone()),
+        (valid_model.clone(), Vec::new()),
+        (valid_model.clone(), b"GIF89a-not-audio".to_vec()),
+        (valid_model.clone(), b"OggS-but-no-opus-header".to_vec()),
+        (valid_model.clone(), {
+            let mut beyond = b"OggS".to_vec();
+            beyond.resize(58, b'x');
+            beyond.extend_from_slice(b"OpusHead");
+            beyond
+        }),
+        (
+            valid_model.clone(),
+            vec![0u8; usize::try_from(MAX_TRANSCRIPTION_AUDIO_BYTES).unwrap() + 1],
+        ),
+    ];
+    for (model, audio) in cases {
+        let error = await_call(client.transcribe_audio(&model, &audio))
+            .await
+            .expect_err("invalid transcription input rejected");
+        assert!(
+            matches!(error, OpencodeError::InvalidRequest(_)),
+            "{error:?}"
+        );
+    }
     assert!(finish_mock(server).await.is_empty());
 }

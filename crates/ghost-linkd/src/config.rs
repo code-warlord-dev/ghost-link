@@ -14,7 +14,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use ghost_link_core::Redacted;
+use ghost_link_core::{Redacted, split_model_arg};
 use serde::Deserialize;
 use thiserror::Error;
 use url::{Host, Url};
@@ -39,6 +39,28 @@ pub struct Config {
     pub projects: BTreeMap<String, PathBuf>,
     /// Timeout settings with defaults applied.
     pub timeouts: TimeoutsConfig,
+    /// Voice transcription settings (disabled by default).
+    pub voice: VoiceConfig,
+}
+
+/// Validated voice transcription settings.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct VoiceConfig {
+    /// Explicitly opted-in transcription model reference `"provider/model"`.
+    ///
+    /// `None` (the default) disables voice transcription.
+    pub transcription_model: Option<String>,
+}
+
+impl fmt::Debug for VoiceConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VoiceConfig")
+            .field(
+                "transcription_model",
+                &self.transcription_model.as_ref().map(|_| "[CONFIGURED]"),
+            )
+            .finish()
+    }
 }
 
 /// Validated Telegram settings.
@@ -89,6 +111,7 @@ impl fmt::Debug for Config {
             .field("backend_host", &self.opencode.url.host_str())
             .field("backend_port", &self.opencode.url.port_or_known_default())
             .field("timeouts", &self.timeouts)
+            .field("voice_enabled", &self.voice.transcription_model.is_some())
             .finish()
     }
 }
@@ -164,12 +187,14 @@ impl Config {
         let url = validate_url(&raw.opencode.url)?;
         let projects = validate_projects(raw.projects)?;
         let timeouts = validate_timeouts(raw.timeouts)?;
+        let voice = validate_voice(raw.voice)?;
 
         Ok(Self {
             telegram: TelegramConfig { allowed_user_ids },
             opencode: OpencodeConfig { url },
             projects,
             timeouts,
+            voice,
         })
     }
 }
@@ -182,6 +207,8 @@ struct RawConfig {
     projects: BTreeMap<String, PathBuf>,
     #[serde(default)]
     timeouts: RawTimeouts,
+    #[serde(default)]
+    voice: RawVoice,
 }
 
 #[derive(Deserialize)]
@@ -213,6 +240,30 @@ impl Default for RawTimeouts {
             stale_message_secs: defaults.stale_message_secs,
         }
     }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+struct RawVoice {
+    transcription_model: Option<String>,
+}
+
+fn validate_voice(raw: RawVoice) -> Result<VoiceConfig, ConfigError> {
+    let transcription_model = match raw.transcription_model {
+        None => None,
+        Some(value) if value.is_empty() => None,
+        Some(value) => {
+            if split_model_arg(&value).is_none() {
+                return Err(invalid(
+                    "`voice.transcription_model` must be a valid `provider/model` reference without a variant",
+                ));
+            }
+            Some(value)
+        }
+    };
+    Ok(VoiceConfig {
+        transcription_model,
+    })
 }
 
 fn invalid(message: impl Into<String>) -> ConfigError {
@@ -899,5 +950,95 @@ url = "http://127.0.0.1:4096"
         let error = load_error(&missing);
         assert!(error.contains(&missing.display().to_string()), "{error}");
         assert!(error.contains("failed to read"), "{error}");
+    }
+
+    #[test]
+    fn voice_config_is_disabled_by_default_and_accepts_empty_or_valid_model() {
+        let dir = tempdir().expect("create tempdir");
+        let base = basic_config(dir.path(), "http://127.0.0.1:4096");
+        let config = Config::from_toml_str(&base).expect("valid config");
+        assert_eq!(config.voice.transcription_model, None);
+
+        let empty = format!("{base}\n[voice]\ntranscription_model = \"\"\n");
+        let config = Config::from_toml_str(&empty).expect("empty voice model disables voice");
+        assert_eq!(config.voice.transcription_model, None);
+
+        let enabled =
+            format!("{base}\n[voice]\ntranscription_model = \"opencode-go/mimo-v2.6-flash\"\n");
+        let config = Config::from_toml_str(&enabled).expect("valid voice model");
+        assert_eq!(
+            config.voice.transcription_model.as_deref(),
+            Some("opencode-go/mimo-v2.6-flash")
+        );
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("mimo-v2.6-flash"), "{debug}");
+        assert!(debug.contains("voice_enabled: true"), "{debug}");
+
+        let section_only = format!("{base}\n[voice]\n");
+        let config = Config::from_toml_str(&section_only).expect("empty voice section disables");
+        assert_eq!(config.voice.transcription_model, None);
+    }
+
+    #[test]
+    fn voice_config_rejects_invalid_model_and_unknown_fields_without_echoing_values() {
+        let dir = tempdir().expect("create tempdir");
+        let base = basic_config(dir.path(), "http://127.0.0.1:4096");
+        let bad_values = [
+            "provider",
+            "/model",
+            "provider/",
+            "provider/model#variant",
+            "provider/model trailing",
+            " provider/model",
+            "provider /model",
+            "provider/model\nnext",
+            "provider\tmodel",
+            "provider/../model",
+            "provider/model/..",
+            "provider/model//x",
+            "http://provider/model",
+            "https://provider/model",
+            "http://127.0.0.1/model",
+            "provider\\model",
+            "provider/model?x=1",
+            "provider/model\u{0000}",
+        ];
+        for bad in bad_values {
+            let escaped = bad
+                .replace('\\', "\\\\")
+                .replace('\n', "\\n")
+                .replace('\t', "\\t")
+                .replace('\u{0000}', "\\u0000");
+            let input = format!("{base}\n[voice]\ntranscription_model = \"{escaped}\"\n");
+            let error = parse_error(&input);
+            assert!(
+                error.contains("voice.transcription_model") || error.contains("invalid TOML"),
+                "{bad:?}: {error}"
+            );
+            if error.starts_with("invalid configuration") {
+                assert_eq!(
+                    error,
+                    "invalid configuration: `voice.transcription_model` must be a valid `provider/model` reference without a variant",
+                    "{bad:?}: {error}"
+                );
+            } else {
+                assert!(
+                    error.contains("invalid TOML configuration"),
+                    "{bad:?}: {error}"
+                );
+                assert!(
+                    !error.contains("provider/model trailing"),
+                    "{bad:?}: {error}"
+                );
+            }
+        }
+
+        let unknown_field = format!("{base}\n[voice]\nunknown_voice = true\n");
+        let error = parse_error(&unknown_field);
+        assert!(error.contains("unknown field"), "{error}");
+
+        let wrong_type = format!("{base}\n[voice]\ntranscription_model = 42\n");
+        let error = parse_error(&wrong_type);
+        assert!(error.contains("invalid TOML"), "{error}");
     }
 }

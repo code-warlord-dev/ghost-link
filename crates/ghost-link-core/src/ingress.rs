@@ -61,7 +61,7 @@ pub struct MessageUpdate {
     pub text: Option<String>,
     /// Telegram `message.date` value as a Unix timestamp.
     pub message_date: i64,
-    /// Optional image/PDF attachment metadata or typed unsupported-media marker.
+    /// Optional image/PDF/voice attachment metadata or typed unsupported-media marker.
     pub attachment: Option<MessageAttachment>,
 }
 
@@ -179,6 +179,14 @@ impl AcceptedUpdate {
         }
     }
 
+    /// Returns the supported single voice message metadata, when present.
+    pub fn voice_attachment(&self) -> Option<&crate::attachment::VoiceAttachment> {
+        match self.attachment() {
+            Some(MessageAttachment::Voice(attachment)) => Some(attachment),
+            _ => None,
+        }
+    }
+
     /// Returns the supported image attachment metadata list for a single image
     /// or an album, when present.
     pub fn image_attachments(&self) -> Option<&[crate::attachment::ImageAttachment]> {
@@ -195,6 +203,11 @@ impl AcceptedUpdate {
             }
             Some(MessageAttachment::Pdf(attachment)) => {
                 vec![crate::attachment::MediaAttachment::Pdf(attachment.clone())]
+            }
+            Some(MessageAttachment::Voice(attachment)) => {
+                vec![crate::attachment::MediaAttachment::Voice(
+                    attachment.clone(),
+                )]
             }
             Some(MessageAttachment::Album(attachments)) => attachments
                 .iter()
@@ -221,11 +234,10 @@ impl AcceptedUpdate {
     /// Parses admitted message text into a command, an invalid command, or
     /// plain text.
     ///
-    /// Messages carrying any attachment (supported image, PDF, album, or
-    /// unsupported-media marker) always return [`CommandParse::PlainText`] so
-    /// captions are never
-    /// executed as slash commands. This never returns raw message text in
-    /// errors.
+    /// Messages carrying any attachment (supported image, PDF, voice, album,
+    /// or unsupported-media marker) always return [`CommandParse::PlainText`]
+    /// so captions are never executed as slash commands. This never returns
+    /// raw message text in errors.
     pub fn command_parse(&self) -> CommandParse {
         if self.attachment.is_some() {
             return CommandParse::PlainText;
@@ -2990,6 +3002,56 @@ mod tests {
         }
 
         // Strangers and groups are rejected before PDF metadata is exposed.
+        let mut stranger = update.clone();
+        stranger.from_id = Some(STRANGER);
+        assert_eq!(
+            admit_update(&stranger, ALLOWED),
+            Admission::Rejected(RejectReason::NotAllowlisted)
+        );
+        let mut group = update;
+        group.chat_kind = ChatKind::Group;
+        assert_eq!(
+            admit_update(&group, ALLOWED),
+            Admission::Rejected(RejectReason::NotPrivateChat)
+        );
+    }
+
+    #[test]
+    fn admitted_voice_metadata_is_accessor_only_redacted_and_caption_is_plain_text() {
+        use crate::attachment::{MediaAttachment, MessageAttachment, VoiceAttachment};
+
+        let attachment = VoiceAttachment {
+            file_id: "voice-file-id-secret".to_owned(),
+            file_size: Some(4096),
+            duration_secs: 42,
+        };
+        let mut update = message(
+            Some(ALLOWED_USER),
+            ChatKind::Private,
+            Some("/new secret voice caption"),
+        );
+        update.attachment = Some(MessageAttachment::Voice(attachment.clone()));
+        let Admission::Accepted(accepted) = admit_update(&update, ALLOWED) else {
+            panic!("owner should be admitted");
+        };
+        assert_eq!(accepted.voice_attachment(), Some(&attachment));
+        assert_eq!(accepted.attachment(), update.attachment.as_ref());
+        assert_eq!(accepted.image_attachment(), None);
+        assert_eq!(accepted.image_attachments(), None);
+        assert_eq!(accepted.pdf_attachment(), None);
+        assert_eq!(
+            accepted.stored_attachments(),
+            vec![MediaAttachment::Voice(attachment)]
+        );
+        assert_eq!(accepted.command_parse(), CommandParse::PlainText);
+        assert_eq!(accepted.command(), None);
+        for debug in [format!("{update:?}"), format!("{accepted:?}")] {
+            for secret in ["voice-file-id-secret", "/new secret voice caption"] {
+                assert!(!debug.contains(secret), "leaked {secret}: {debug}");
+            }
+            assert!(debug.contains("[REDACTED]"), "{debug}");
+        }
+
         let mut stranger = update.clone();
         stranger.from_id = Some(STRANGER);
         assert_eq!(

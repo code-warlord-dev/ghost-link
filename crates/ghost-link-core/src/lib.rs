@@ -17,11 +17,13 @@ pub use attachment::{
     MAX_ALBUM_BYTES, MAX_ALBUM_IMAGES, MAX_ATTACHMENT_FILE_ID_BYTES,
     MAX_ATTACHMENT_FILE_NAME_BYTES, MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGE_REPORTED_FILE_SIZE,
     MAX_MEDIA_GROUP_ID_BYTES, MAX_PDF_ATTACHMENT_BYTES, MAX_PDF_PAGES, MAX_PDF_REPORTED_FILE_SIZE,
-    MAX_PDF_TEXT_CHARS, MediaAttachment, MessageAttachment, PDF_EXTRACT_TIMEOUT_SECS, PDF_MAGIC,
-    PDF_MIME, PdfAttachment, contains_inline_payload_marker, has_pdf_magic,
+    MAX_PDF_TEXT_CHARS, MAX_TRANSCRIPT_CHARS, MAX_VOICE_ATTACHMENT_BYTES, MAX_VOICE_DURATION_SECS,
+    MAX_VOICE_REPORTED_FILE_SIZE, MediaAttachment, MessageAttachment, OGG_MAGIC, OPUS_HEAD_MAGIC,
+    OPUS_HEAD_SEARCH_BYTES, PDF_EXTRACT_TIMEOUT_SECS, PDF_MAGIC, PDF_MIME, PdfAttachment,
+    VOICE_MIME, VoiceAttachment, contains_inline_payload_marker, has_ogg_opus_magic, has_pdf_magic,
     is_safe_attachment_file_name, is_valid_media_group_id, is_valid_telegram_file_id,
     sanitize_attachment_file_name, validate_album_images, validate_attachment,
-    validate_pdf_attachment,
+    validate_pdf_attachment, validate_voice_attachment,
 };
 pub use ingress::{
     AcceptedCallback, AcceptedStoppedGeneration, AcceptedUpdate, Admission,

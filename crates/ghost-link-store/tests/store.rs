@@ -2,8 +2,9 @@ use std::fs;
 
 use ghost_link_core::{
     Admission, ChatKind, ImageAttachment, ImageMime, MAX_ALBUM_IMAGES, MAX_PDF_ATTACHMENT_BYTES,
-    MAX_PDF_REPORTED_FILE_SIZE, MediaAttachment, MessageAttachment, MessageUpdate, PDF_MIME,
-    PdfAttachment, RunStatus, admit_update,
+    MAX_PDF_REPORTED_FILE_SIZE, MAX_VOICE_ATTACHMENT_BYTES, MAX_VOICE_REPORTED_FILE_SIZE,
+    MediaAttachment, MessageAttachment, MessageUpdate, PDF_MIME, PdfAttachment, RunStatus,
+    VOICE_MIME, VoiceAttachment, admit_update,
 };
 use ghost_link_store::{
     FormCancelOutcome, FormOptionOutcome, FormStatus, FormTextOutcome, InboxEntry, InboxStatus,
@@ -5493,4 +5494,302 @@ fn corrupt_stored_attachment_metadata_is_rejected_as_invalid_data() {
     .expect("write overlong metadata");
     drop(conn);
     assert!(matches!(store.get(700), Err(StoreError::InvalidData(_))));
+}
+
+fn sample_voice_attachment() -> VoiceAttachment {
+    VoiceAttachment {
+        file_id: "secret-voice-file-id".to_owned(),
+        file_size: Some(8192),
+        duration_secs: 17,
+    }
+}
+
+#[test]
+fn voice_attachment_metadata_round_trips_through_inbox_pending_and_queued_with_restart() {
+    let dir = tempdir().expect("create tempdir");
+    let path = dir.path().join("ghost-link.db");
+    let voice = sample_voice_attachment();
+    let media = vec![MediaAttachment::Voice(voice.clone())];
+    let accepted = accepted_with_attachment(
+        520,
+        Some("voice caption"),
+        MessageAttachment::Voice(voice.clone()),
+    );
+    let new_entry = NewInboxEntry::from_accepted(&accepted, RECEIVED_AT);
+    assert_eq!(new_entry.attachments, media);
+    let new_debug = format!("{new_entry:?}");
+    for secret in ["secret-voice-file-id", "voice caption"] {
+        assert!(!new_debug.contains(secret), "leak {secret}: {new_debug}");
+    }
+
+    let pending_key = "efefefefefefefefefefefefefefefef";
+    let queued_id = "msg_voice_queued_1";
+    {
+        let store = Store::open(&path).expect("open store");
+        assert!(store.insert_received(&new_entry).expect("insert inbox"));
+        let stored_inbox = store.get(520).expect("get inbox").expect("row");
+        assert_eq!(stored_inbox.attachments, media);
+        assert_eq!(stored_inbox.text.as_deref(), Some("voice caption"));
+        assert_eq!(
+            raw_attachment_json(&path, "inbox", "update_id", 520),
+            Some(
+                r#"{"version":2,"attachments":[{"kind":"voice","file_id":"secret-voice-file-id","mime":"audio/ogg","file_size":8192,"duration_secs":17}]}"#
+                    .to_owned()
+            )
+        );
+        let inbox_debug = format!("{stored_inbox:?}");
+        assert!(
+            !inbox_debug.contains("secret-voice-file-id"),
+            "{inbox_debug}"
+        );
+
+        let pending = store
+            .create_pending_action(&NewPendingAction {
+                key: pending_key.to_owned(),
+                kind: PENDING_ACTION_KIND_STALE_MESSAGE.to_owned(),
+                chat_id: CHAT_ID,
+                from_id: ALLOWED_ID,
+                session_id: None,
+                prompt_text: "voice caption".to_owned(),
+                message_id: None,
+                permission: None,
+                form_id: None,
+                attachments: media.clone(),
+                created_at: 1_000,
+                expires_at: 5_000,
+            })
+            .expect("create pending voice action");
+        assert_eq!(pending.attachments, media);
+        assert!(!format!("{pending:?}").contains("secret-voice-file-id"));
+
+        let queued = store
+            .enqueue_prompt(&NewQueuedPrompt {
+                chat_id: CHAT_ID,
+                session_id: "ses_voice_existing".to_owned(),
+                prompt_text: "voice caption".to_owned(),
+                prompt_message_id: queued_id.to_owned(),
+                priority: 0,
+                created_at: 1_000,
+                attachments: media.clone(),
+            })
+            .expect("enqueue voice prompt");
+        assert_eq!(queued.attachments, media);
+        assert!(!format!("{queued:?}").contains("secret-voice-file-id"));
+
+        // Oversized-but-valid metadata up to 1 GiB is retained for pre-download refusal.
+        let oversized = VoiceAttachment {
+            file_id: "oversized-voice".to_owned(),
+            file_size: Some(MAX_VOICE_ATTACHMENT_BYTES + 1),
+            duration_secs: 30,
+        };
+        let oversized_entry = NewInboxEntry {
+            update_id: 521,
+            from_id: ALLOWED_ID,
+            chat_id: CHAT_ID,
+            text: None,
+            message_date: MESSAGE_DATE,
+            received_at: RECEIVED_AT,
+            attachments: vec![MediaAttachment::Voice(oversized.clone())],
+        };
+        assert!(
+            store
+                .insert_received(&oversized_entry)
+                .expect("insert oversized voice metadata")
+        );
+        assert_eq!(
+            store.get(521).expect("get").expect("row").attachments,
+            vec![MediaAttachment::Voice(oversized)]
+        );
+    }
+
+    let store = Store::open(&path).expect("reopen store");
+    assert_eq!(
+        store.get(520).expect("inbox").expect("row").attachments,
+        media
+    );
+    assert_eq!(
+        store
+            .get_pending_action(pending_key)
+            .expect("pending lookup")
+            .expect("pending row")
+            .attachments,
+        media
+    );
+    let listed = store
+        .list_queued_prompts("ses_voice_existing")
+        .expect("list queued");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].attachments, media);
+    let dequeued = store
+        .dequeue_next_prompt("ses_voice_existing")
+        .expect("dequeue")
+        .expect("queued row");
+    assert_eq!(dequeued.prompt_message_id, queued_id);
+    assert_eq!(dequeued.attachments, media);
+    assert_eq!(SCHEMA_VERSION, 9);
+
+    let conn = Connection::open(&path).expect("open raw connection");
+    for table in ["inbox", "pending_actions", "queued_prompts"] {
+        let mut statement = conn
+            .prepare(&format!(
+                "SELECT attachment_json FROM {table} WHERE attachment_json IS NOT NULL"
+            ))
+            .expect("prepare metadata scan");
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("query metadata scan");
+        for raw in rows {
+            let raw = raw.expect("metadata row");
+            let lower = raw.to_ascii_lowercase();
+            assert!(!lower.contains("data:"), "{table}: {raw}");
+            assert!(!lower.contains("base64"), "{table}: {raw}");
+            assert!(!lower.contains("transcript"), "{table}: {raw}");
+            assert!(!lower.contains("oggs"), "{table}: {raw}");
+        }
+    }
+}
+
+#[test]
+fn invalid_voice_attachment_metadata_is_rejected_on_write_and_read() {
+    let store = Store::open_in_memory().expect("open store");
+    let base = sample_voice_attachment();
+    let invalid = [
+        VoiceAttachment {
+            file_id: "data:audio/ogg;base64,AAAA".to_owned(),
+            ..base.clone()
+        },
+        VoiceAttachment {
+            file_id: "bad id".to_owned(),
+            ..base.clone()
+        },
+        VoiceAttachment {
+            file_id: "valid".to_owned(),
+            file_size: Some(0),
+            duration_secs: 10,
+        },
+        VoiceAttachment {
+            file_id: "valid".to_owned(),
+            file_size: Some(MAX_VOICE_REPORTED_FILE_SIZE + 1),
+            duration_secs: 10,
+        },
+        VoiceAttachment {
+            file_id: "valid".to_owned(),
+            file_size: None,
+            duration_secs: 0,
+        },
+        VoiceAttachment {
+            file_id: "valid".to_owned(),
+            file_size: None,
+            duration_secs: 301,
+        },
+    ];
+    for candidate in invalid {
+        let error = store
+            .insert_received(&NewInboxEntry {
+                update_id: 620,
+                from_id: ALLOWED_ID,
+                chat_id: CHAT_ID,
+                text: Some("caption".to_owned()),
+                message_date: MESSAGE_DATE,
+                received_at: RECEIVED_AT,
+                attachments: vec![MediaAttachment::Voice(candidate)],
+            })
+            .expect_err("invalid voice metadata rejected on write");
+        assert!(matches!(error, StoreError::InvalidInput(_)), "{error:?}");
+    }
+
+    // Voice and PDF cannot be combined or used in multi-item lists.
+    for mixed in [
+        vec![
+            MediaAttachment::Voice(base.clone()),
+            MediaAttachment::Image(sample_image_attachment()),
+        ],
+        vec![
+            MediaAttachment::Voice(base.clone()),
+            MediaAttachment::Voice(base.clone()),
+        ],
+        vec![
+            MediaAttachment::Voice(base.clone()),
+            MediaAttachment::Pdf(PdfAttachment {
+                file_id: "pdf".to_owned(),
+                file_size: None,
+                file_name: None,
+            }),
+        ],
+    ] {
+        let error = store
+            .insert_received(&NewInboxEntry {
+                update_id: 621,
+                from_id: ALLOWED_ID,
+                chat_id: CHAT_ID,
+                text: Some("caption".to_owned()),
+                message_date: MESSAGE_DATE,
+                received_at: RECEIVED_AT,
+                attachments: mixed,
+            })
+            .expect_err("mixed voice metadata rejected");
+        assert!(matches!(error, StoreError::InvalidInput(_)), "{error:?}");
+    }
+
+    // Corrupt stored voice metadata (and durations on image/pdf) fail as
+    // InvalidData without echoing content.
+    let dir = tempdir().expect("create tempdir");
+    let path = dir.path().join("ghost-link.db");
+    let store = Store::open(&path).expect("open store");
+    store
+        .insert_received(&entry(622, Some("text"), RECEIVED_AT))
+        .expect("insert");
+    let valid_voice_json =
+        r#"{"kind":"voice","file_id":"ok","mime":"audio/ogg","duration_secs":30}"#;
+    let cases = [
+        r#"{"kind":"voice","file_id":"ok","mime":"audio/ogg"}"#.to_owned(),
+        r#"{"kind":"voice","file_id":"ok","mime":"audio/ogg","duration_secs":0}"#.to_owned(),
+        r#"{"kind":"voice","file_id":"ok","mime":"audio/ogg","duration_secs":301}"#.to_owned(),
+        r#"{"kind":"voice","file_id":"ok","mime":"audio/mpeg","duration_secs":30}"#.to_owned(),
+        r#"{"kind":"voice","file_id":"ok","mime":"audio/ogg","duration_secs":30,"file_size":0}"#.to_owned(),
+        r#"{"kind":"voice","file_id":"ok","mime":"audio/ogg","duration_secs":30,"file_size":1073741825}"#.to_owned(),
+        r#"{"kind":"voice","file_id":"ok","mime":"audio/ogg","duration_secs":30,"file_name":"voice.ogg"}"#.to_owned(),
+        r#"{"kind":"voice","file_id":"bad id","mime":"audio/ogg","duration_secs":30}"#.to_owned(),
+        r#"{"kind":"voice","file_id":"data:audio/ogg;base64,AAAA","mime":"audio/ogg","duration_secs":30}"#.to_owned(),
+        r#"{"kind":"voice","file_id":"ok","mime":"audio/ogg","duration_secs":30,"transcript":"secret"}"#.to_owned(),
+        r#"{"kind":"voice","file_id":"ok","mime":"audio/ogg","duration_secs":30,"base64":"AAAA"}"#.to_owned(),
+        r#"{"version":2,"attachments":[{"kind":"voice","file_id":"ok","mime":"audio/ogg","duration_secs":30},{"kind":"image","file_id":"img","mime":"image/png"}]}"#.to_owned(),
+        r#"{"version":2,"attachments":[{"kind":"image","file_id":"img","mime":"image/png","duration_secs":5}]}"#.to_owned(),
+        r#"{"kind":"pdf","file_id":"ok","mime":"application/pdf","duration_secs":5}"#.to_owned(),
+    ];
+    for raw in cases {
+        let conn = Connection::open(&path).expect("open raw connection");
+        conn.execute(
+            "UPDATE inbox SET attachment_json = ?1 WHERE update_id = 622",
+            [raw.as_str()],
+        )
+        .expect("write corrupt voice metadata");
+        drop(conn);
+        let error = store.get(622).expect_err("corrupt voice metadata rejected");
+        assert!(
+            matches!(error, StoreError::InvalidData(_)),
+            "{raw}: {error:?}"
+        );
+        let rendered = format!("{error}");
+        assert!(!rendered.contains("base64"), "{rendered}");
+        assert!(!rendered.contains("secret"), "{rendered}");
+        assert!(!rendered.contains("transcript"), "{rendered}");
+    }
+
+    let conn = Connection::open(&path).expect("open raw connection");
+    conn.execute(
+        "UPDATE inbox SET attachment_json = ?1 WHERE update_id = 622",
+        [valid_voice_json],
+    )
+    .expect("restore valid voice metadata");
+    drop(conn);
+    assert_eq!(
+        store.get(622).expect("get").expect("row").attachments,
+        vec![MediaAttachment::Voice(VoiceAttachment {
+            file_id: "ok".to_owned(),
+            file_size: None,
+            duration_secs: 30,
+        })]
+    );
+    assert_eq!(VOICE_MIME, "audio/ogg");
 }

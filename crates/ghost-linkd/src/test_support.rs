@@ -878,6 +878,9 @@ struct OpencodeMockState {
     sessions: Vec<Value>,
     model_list_error: Option<u16>,
     models: Vec<Value>,
+    transcription_status: u16,
+    transcription_response: Value,
+    transcription_error_message: String,
     session_model_error: Option<u16>,
     prompt_error: Option<u16>,
     interrupt_error: Option<u16>,
@@ -934,6 +937,9 @@ impl MockOpencode {
             sessions: Vec::new(),
             model_list_error: None,
             models: Vec::new(),
+            transcription_status: 200,
+            transcription_response: json!({ "data": { "text": "MOCK_TRANSCRIPT" } }),
+            transcription_error_message: "transcription failed".to_owned(),
             session_model_error: None,
             prompt_error: None,
             interrupt_error: None,
@@ -1048,6 +1054,42 @@ impl MockOpencode {
     /// Restores successful `GET /api/model`.
     pub fn allow_model_list(&self) {
         lock(&self.state).model_list_error = None;
+    }
+
+    /// Sets the JSON response returned by the experimental transcription endpoint.
+    pub fn set_transcription_response(&self, response: Value) {
+        let mut state = lock(&self.state);
+        state.transcription_status = 200;
+        state.transcription_response = response;
+    }
+
+    /// Makes the experimental transcription endpoint return an HTTP error.
+    pub fn fail_transcription(&self, status: u16) {
+        let mut state = lock(&self.state);
+        state.transcription_status = status;
+        state.transcription_error_message = "transcription failed".to_owned();
+    }
+
+    /// Makes the experimental transcription endpoint return an HTTP error with
+    /// a caller-provided message (used for redaction assertions).
+    pub fn fail_transcription_with_message(&self, status: u16, message: &str) {
+        let mut state = lock(&self.state);
+        state.transcription_status = status;
+        state.transcription_error_message = message.to_owned();
+    }
+
+    /// Restores the default successful transcription response.
+    pub fn allow_transcription(&self) {
+        let mut state = lock(&self.state);
+        state.transcription_status = 200;
+        state.transcription_response = json!({ "data": { "text": "MOCK_TRANSCRIPT" } });
+    }
+
+    /// Returns all experimental transcription requests.
+    pub fn transcription_requests(&self) -> Vec<MockRequest> {
+        self.requests_matching("POST", |path| {
+            path == "/api/experimental/generate/transcription"
+        })
     }
 
     /// Makes `POST /api/session/{id}/model` fail with an HTTP error.
@@ -1471,6 +1513,26 @@ async fn handle_opencode(mut stream: TcpStream, state: Arc<Mutex<OpencodeMockSta
                             }
                         });
                         (200, "application/json", response.to_string().into_bytes())
+                    }
+                }
+                ("POST", ["api", "experimental", "generate", "transcription"]) => {
+                    if state.transcription_status == 200 {
+                        (
+                            200,
+                            "application/json",
+                            state.transcription_response.to_string().into_bytes(),
+                        )
+                    } else {
+                        (
+                            state.transcription_status,
+                            "application/json",
+                            json!({
+                                "_tag": "InternalError",
+                                "message": state.transcription_error_message.clone()
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
                     }
                 }
                 ("GET", ["api", "model"]) => {
