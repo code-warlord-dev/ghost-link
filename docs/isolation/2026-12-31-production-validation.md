@@ -7,7 +7,13 @@
   `ProtectHome=read-only` fixed it without relaxing the rest of the unit hardening. Interactive
   `/variant`, real-provider prompt, and permission flows passed; `ghost-linkd` was cleanly stopped
   afterwards and the local Telegram TUI bridge was restored active. This is not a full
-  production-readiness claim; remaining follow-ups are listed below.
+  production-readiness claim; remaining follow-ups are listed below. **Follow-up (later on
+  2026-12-31):** the host was updated to main `4b5f4a1` (Issue #33 image attachments; SHA256
+  `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`) with SQLite schema v9
+  migrated from v8 preserving rows, and images were live-verified in the owner's local TUI bridge
+  and GhostLink bot; see the
+  [image attachments live report](2026-12-31-image-attachments-live.md). The results below remain
+  the historical record of the earlier `53d9304`/schema v8 validation window.
 - **Environment:** Linux x86_64 target host with systemd; separate OS users `ghostlink` (daemon)
   and `agent` (OpenCode); `opencode.service` **enabled and active** with OpenCode 2.7.0 on loopback
   `127.0.0.1:4096`, the built-in OpenCode Go provider model
@@ -112,9 +118,11 @@
   would require security review and live verification.
 - **Hybrid by design:** `ghost-linkd.service` remains disabled/inactive for manual handoff starts;
   the local Telegram TUI bridge owns the bot by default.
-- **Next priority:** Issue #33 (image attachments) is prioritized next for the GhostLink daemon and
-  the owner's local TUI bridge; the optional Phase 5 Cloudflare heartbeat remains optional and not
-  implemented.
+- **Next priority (completed later on 2026-12-31):** Issue #33 (image attachments) was completed
+  and live-verified on deployed `4b5f4a1`/schema v9 in the GhostLink daemon and the owner's local
+  TUI bridge with the real OpenCode Go provider; see the
+  [image attachments live report](2026-12-31-image-attachments-live.md). The optional Phase 5
+  Cloudflare heartbeat remains optional and not implemented; no mandatory image work is pending.
 - **Validation limits:** this was a bounded validation window with synthetic probe strings; it
   confirms the listed real-provider, variant, and permission flows but does not re-exercise every
   automated-test-covered edge case or establish full production readiness. Remaining follow-ups
@@ -127,6 +135,9 @@
   repeat checks.
 - [Production configuration applied](2026-12-31-production-configuration.md) — provider, credential
   import, hybrid enablement, trusted project ACLs, and pre-validation state.
+- [Image attachments deploy and live verification](2026-12-31-image-attachments-live.md) — deployed
+  `4b5f4a1`/schema v9, local bridge images both directions, real-provider bot photo and permission
+  Once, cleanup, final state, and limits.
 - [Gate G4 live smoke](2026-12-31-gate-g4-smoke.md) — interactive mock-provider smoke, sleep/wake,
   and honest `systemd-inhibit` denial.
 - [Operator runbook](../runbook.md) — hybrid state, handoff, triage, and credential hygiene.

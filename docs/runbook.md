@@ -1,8 +1,8 @@
 # Operator runbook: "bot is silent" and laptop/systemd operations
 
 Operational guide for the laptop/systemd deployment of GhostLink. The verified target host runs the
-binary from main `53d9304` (SHA256
-`9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`) with SQLite schema v8 and the
+binary from main `4b5f4a1` (Issue #33 daemon image support; SHA256
+`32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`) with SQLite schema v9 and the
 production configuration applied on 2026-12-31: `/etc/opencode/opencode.json` uses the built-in
 OpenCode Go provider model `opencode-go/deepseek-v4.1-flash` with the mock provider removed and
 the 10-rule permission baseline unchanged; the OpenCode Go OAuth credential is imported into the
@@ -15,19 +15,29 @@ files, and non-trusted files (all other hardening lines are unchanged). Systemd 
 hybrid: `opencode.service` is **enabled at boot and active**, `ghost-linkd.service` remains
 **disabled and inactive** for manual starts with a bot-token handoff, and the owner's local
 Telegram TUI bridge is active and owns the bot by default. The 2026-12-31 final production
-validation with the real provider, `/variant`, prompt, and permission flow passed and the local
-bridge was restored active. The `systemd-inhibit` honest-denial policy is accepted (no broad
-polkit exception); Issue #80 added `SuccessExitStatus=143` to the `deploy/systemd/opencode.service`
-template, and the target host's installed unit was updated and verified on 2026-12-31 (Issue #82;
-root-only backup `/var/backups/ghostlink-4/opencode.service.pre-success-exit`: `systemd-analyze
-verify` passed, stop `inactive`/`Result=success`/`ExecMainStatus=143` without `reset-failed`,
-start `active`/`Result=success`+`enabled`, health HTTP 401), closing the Issue #80 follow-ups;
-`ghost-linkd` stays manual by hybrid design. Issue #33 daemon-side incoming image attachment
-support is implemented in the repository (schema v9; local bridge update outside this repository
-and target-host deploy/verification remain next). This document is operational guidance,
-not a production-readiness claim. See [Isolation and sandbox](isolation.md), the
+validation with the real provider, `/variant`, prompt, and permission flow passed on the earlier
+`53d9304`/schema v8 release; later on 2026-12-31 Issue #33 image attachments were deployed from
+`4b5f4a1` with the v8→v9 migration preserving rows (root-only backups
+`/var/backups/ghostlink-4/ghost-linkd.pre-4b5f4a1` and
+`/var/backups/ghostlink-4/ghost-link.db.pre-v9`) and live-verified in both the local bridge and
+the GhostLink bot with the real OpenCode Go provider (photo prompt through the durable outbox and
+a permission Once flow; metadata-only DB and logs). Final state: `opencode.service` enabled and
+active, `ghost-linkd.service` disabled and inactive (hybrid manual), local bridge active, schema
+v9. The `systemd-inhibit` honest-denial policy is accepted (no broad polkit exception); Issue #80
+added `SuccessExitStatus=143` to the `deploy/systemd/opencode.service` template, and the target
+host's installed unit was updated and verified on 2026-12-31 (Issue #82; root-only backup
+`/var/backups/ghostlink-4/opencode.service.pre-success-exit`: `systemd-analyze verify` passed,
+stop `inactive`/`Result=success`/`ExecMainStatus=143` without `reset-failed`, start
+`active`/`Result=success`+`enabled`, health HTTP 401), closing the Issue #80 follow-ups;
+`ghost-linkd` stays manual by hybrid design. Images support one photo or JPEG/PNG/WebP document
+up to 10 MiB per Telegram message (no albums, voice, PDF, or other documents; bot reports remain
+text/emoji only); the local bridge also forwards up to 4 images per message to Telegram. No
+mandatory image work remains; optional Phase 5 Cloudflare heartbeat remains optional and not
+implemented. This document is operational guidance, not a production-readiness claim. See
+[Isolation and sandbox](isolation.md), the
 [production configuration report](isolation/2026-12-31-production-configuration.md), the
-[final production validation report](isolation/2026-12-31-production-validation.md), and the
+[final production validation report](isolation/2026-12-31-production-validation.md), the
+[image attachments live report](isolation/2026-12-31-image-attachments-live.md), and the
 [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md).
 
 Run `sudo`/`pkexec` and credential or state operations from a local console, never through Telegram
@@ -259,6 +269,17 @@ attached image.` when absent). The daemon validates metadata, downloads in bound
 Bot API file endpoint, checks magic bytes against the declared MIME, and sends one transient
 base64 data URL in the OpenCode prompt `files` array. Images bypass free-text form answers and
 slash captions never run commands.
+
+The owner's local TUI bridge (outside this repository) also supports images in both directions
+and was live-verified on 2026-12-31: Telegram→TUI forwards photos (largest size) and image
+documents JPEG/PNG/WebP up to 10 MiB with caption/fallback, magic/limit checks, and a transient
+`files` data URL to the local OpenCode TUI with no echo back; TUI→Telegram sends up to 4 images
+per message (10 MiB each) via `sendPhoto` with an HTML-escaped caption plus an italic signature
+line and no echo. Both paths log no content or secrets (31 loopback bridge tests: 16 forward, 15
+reverse). Current limits: the bot daemon path handles one image per Telegram message; albums are
+not grouped and each message is processed separately; only JPEG/PNG/WebP are accepted; no voice,
+PDF, or other document types; GhostLink bot reports remain text/emoji only (no outbound bot image
+attachments).
 
 Expected non-failure refusals: `Only text and images (JPEG, PNG, WebP) are supported.` for
 non-image documents, stickers, video, voice, audio, animations and malformed metadata; `Image is
@@ -498,8 +519,9 @@ Applied on 2026-12-31 (see the
   recursive/default `agent` ACLs, `ghostlink` traversal ACL, and scoped git `safe.directory`
   entries; `--check-config` passed as `ghostlink`. Project names/paths are not listed in public
   docs.
-- **Final production validation (2026-12-31):** deployed release `ghost-linkd` from main `53d9304`
-  (SHA256 `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`; previous binary backup
+- **Final production validation (2026-12-31, historical earlier release):** deployed release
+  `ghost-linkd` from main `53d9304` (SHA256
+  `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`; previous binary backup
   `/var/backups/ghostlink-4/ghost-linkd.pre-53d9304`); the installed unit switched
   `ProtectHome=true` -> `ProtectHome=read-only` (previous unit backup
   `/var/backups/ghostlink-4/ghost-linkd.service.pre-projects-bind`); `systemd-analyze verify` and
@@ -513,7 +535,32 @@ Applied on 2026-12-31 (see the
   recorded `clean_shutdown=1`, active runs 0, runs 12 done + 10 aborted, outbox 50 rows all done,
   `queued_prompts` 0, `quick_check` ok, schema v8; `opencode.service` remains enabled and active,
   `ghost-linkd.service` disabled and inactive, the local bridge active, config still OpenCode
-  Go/no mock, and the 10-rule permission baseline, permissions, and credentials unchanged.
+  Go/no mock, and the 10-rule permission baseline, permissions, and credentials unchanged. The
+  host was later updated the same day to `4b5f4a1`/schema v9; see the next bullet.
+- **Image attachments deploy and live verification (2026-12-31, Issue #33/#84/#85):** release
+  `ghost-linkd` built from main `4b5f4a1` (SHA256
+  `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`) installed with root-only
+  backups `/var/backups/ghostlink-4/ghost-linkd.pre-4b5f4a1` and
+  `/var/backups/ghostlink-4/ghost-link.db.pre-v9`; `--check-config` as `ghostlink` passed; SQLite
+  migrated v8→v9 preserving rows (pre counts: inbox 62, chat_state 1, runs 22, pending_actions 10,
+  pending_forms 3, queued_prompts 0, outbox 50, runtime_state 3; post-start schema v9 with
+  `attachment_json` columns present, active runs 0, `quick_check` ok); startup logs clean (daemon
+  ready, outbox worker started, OpenCode event stream connected). Owner's local TUI bridge updated
+  outside the repository for images both ways (Telegram→TUI photo/image document ≤10 MiB with
+  caption/fallback and no echo; TUI→Telegram `sendPhoto` up to 4 images/10 MiB with escaped
+  caption + italic signature and no echo; 31 loopback bridge tests) and live-verified. GhostLink
+  bot live-verified with a real synthetic-caption JPEG photo through the real OpenCode Go
+  provider (`image attachment downloaded and validated` `bytes=5418`, `image prompt accepted`
+  `run_id=23`, real model answer through durable outbox `outbox_id=51 attempts=1`) and a real
+  `shell` permission card approved Once (`decision="once"`); leak scan found 0 base64/data URLs
+  in journal and attachment metadata only in SQLite (inbox count 1, pending/queued 0). Cleanup:
+  `clean_shutdown=1`, active runs 0, outbox 51 rows all done, schema v9; `opencode.service`
+  enabled+active (health 401), `ghost-linkd.service` disabled+inactive (hybrid manual), local
+  bridge active; no host config/hardening changes beyond the previous state. Limits: one image per
+  Telegram message, ≤10 MiB, JPEG/PNG/WebP only; no albums/grouping, voice/PDF/other docs, or
+  outbound bot images; bridge TUI→Telegram supports up to 4 images per message while the bot path
+  stays single-attachment. Report:
+  [image attachments live report](isolation/2026-12-31-image-attachments-live.md).
 - **Host unit verification (2026-12-31, Issue #82):** the installed
   `/etc/systemd/system/opencode.service` was updated with `SuccessExitStatus=143` (root-only
   backup `/var/backups/ghostlink-4/opencode.service.pre-success-exit`); `systemd-analyze verify`
@@ -524,20 +571,23 @@ Applied on 2026-12-31 (see the
   inactive+disabled, and the local bridge active; Issue #80 follow-ups are closed with no
   hardening changes.
 
-Remaining follow-ups (no full production-readiness claim yet; the Issue #80 host unit follow-up
-is closed):
+Remaining follow-ups (no full production-readiness claim yet; Issue #80 follow-ups and Issue #33
+image attachments are complete, no mandatory implementation work is pending):
 
 - `systemd-inhibit` policy is accepted (Issue #80): keep honest denial and do not add a broad
   polkit exception; an optional future narrow polkit exception would need security review and live
   verification;
 - keep `ghost-linkd.service` disabled/manual under the hybrid decision unless a new ownership
-  decision is made;
-- Issue #33 (image attachments, GhostLink daemon and owner's local TUI bridge) is the next
-  prioritized step; keep remaining work scoped without adding new scope.
+  decision is made, and maintain periodic hybrid health/post-change verification;
+- Issue #33 (image attachments) is complete and live-verified on `4b5f4a1`/schema v9 in the local
+  TUI bridge (both directions) and GhostLink bot; any future feature (for example voice or
+  multi-image albums) needs a new Issue/ADR and security review without scope creep; optional
+  Phase 5 Cloudflare heartbeat remains optional and not implemented.
 
 No full production-readiness claim is made; the remaining follow-ups above stay open. See [Isolation](isolation.md), [Secrets](secrets.md), the
 [production configuration report](isolation/2026-12-31-production-configuration.md), the
-[final production validation report](isolation/2026-12-31-production-validation.md), and the
+[final production validation report](isolation/2026-12-31-production-validation.md), the
+[image attachments live report](isolation/2026-12-31-image-attachments-live.md), and the
 [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md).
 
 ## 5. Safety rules
@@ -574,5 +624,6 @@ No full production-readiness claim is made; the remaining follow-ups above stay 
 - [Gate G4 live smoke](isolation/2026-12-31-gate-g4-smoke.md)
 - [Production configuration applied](isolation/2026-12-31-production-configuration.md)
 - [Final production validation](isolation/2026-12-31-production-validation.md)
+- [Image attachments deploy and live verification](isolation/2026-12-31-image-attachments-live.md)
 - [Roadmap](roadmap.md) — phases, gates, and exit criteria.
 - [Documentation index](README.md)

@@ -1,13 +1,17 @@
 # Roadmap
 
-> **Current stage:** **Phase 4.4 laptop/systemd operations complete. The live Phase 4 redeploy
+> **Current stage:** **Issue #33 image attachments are complete and live-verified (2026-12-31)
+> on the target host with deployed main `4b5f4a1` and SQLite schema v9** (deployed later the same
+> day; see the Issue #33 section below). **Phase 4.4 laptop/systemd operations complete. The live
+> Phase 4 redeploy
 > plus non-interactive Gate G4 technical smoke passed on the target host (2026-12-30, main
 > `03df7c2`, schema v8), Gate G4 live verification completed on 2026-12-31 (interactive
 > owner-driven live Telegram smoke, laptop sleep/wake recovery, and a live `systemd-inhibit` probe
 > with an honest denial under the hardened service user — no sleep lock held, hardening unchanged;
-> see the [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md)), and the final
-> production validation completed on 2026-12-31 with the deployed binary from main `53d9304`
-> (Issue #76 model variant feature; SHA256
+> see the [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md)), and the earlier
+> final production validation completed on 2026-12-31 with the then-deployed binary from main
+> `53d9304` (historical; later updated the same day to `4b5f4a1`/schema v9; Issue #76 model
+> variant feature; SHA256
 > `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`; previous binary backup
 > `/var/backups/ghostlink-4/ghost-linkd.pre-53d9304`). The production configuration applied on
 > 2026-12-31 (Issue #74) uses `/etc/opencode/opencode.json` with the built-in OpenCode Go provider
@@ -26,30 +30,40 @@
 > `/variant turbo`, `/model ...#high`), `/models` (42 models), a real prompt (`GHOSTLINK_REAL_OK`
 > via outbox), and a real permission Once flow (`printf 'ghostlink-real-permission-ok\n'` via
 > outbox); `systemd-inhibit` remained honestly denied, cleanup recorded `clean_shutdown=1`,
-> schema v8, `quick_check=ok`, runs 12 done + 10 aborted, outbox 50 rows all done, and final
-> units `opencode.service` enabled+active, `ghost-linkd.service` disabled+inactive, local bridge
-> active. Issue #80 added `SuccessExitStatus=143` to the `deploy/systemd/opencode.service`
+> schema v8 at that step, `quick_check=ok`, runs 12 done + 10 aborted, outbox 50 rows all done,
+> and final units `opencode.service` enabled+active, `ghost-linkd.service` disabled+inactive,
+> local bridge active. Issue #80 added `SuccessExitStatus=143` to the `deploy/systemd/opencode.service`
 > template, and the target host's installed unit was updated and verified on 2026-12-31 (Issue
 > #82; root-only backup `/var/backups/ghostlink-4/opencode.service.pre-success-exit`):
 > `systemd-analyze verify` passed, requested stop ended `inactive`/`Result=success`/
 > `ExecMainStatus=143` without `reset-failed`, start returned `active`/`Result=success` and
 > `enabled`, unauthenticated `127.0.0.1:4096/api/info` returned HTTP 401, and the final state is
 > `opencode.service` active+enabled, `ghost-linkd.service` inactive+disabled, local bridge active.
-> **Issue #33 daemon-side update (2026-12-31):** incoming image attachments are implemented for
-> `ghost-linkd` in the repository (schema v9): allowlisted private-chat photos and JPEG/PNG/WebP
-> image documents up to 10 MiB (one per message, optional caption as prompt text), bounded
+> **Issue #33 image attachments completed and live-verified (2026-12-31):** daemon support merged
+> in main `4b5f4a1` (PR #84; schema v9: allowlisted private-chat photos and JPEG/PNG/WebP image
+> documents up to 10 MiB, one per message, optional caption as prompt text, bounded
 > `getFile`/file-endpoint download with magic validation, transient OpenCode prompt `files` data
-> URL, polite refusals for unsupported/oversized/invalid media, stale and busy/queued metadata
-> persistence without bytes/logs, and mock end-to-end tests. Updating the owner's local TUI bridge
-> outside the repository and target-host deployment/verification remain the next Issue #33
-> follow-ups; the target host still runs the previously deployed schema v8 binary until then.
-> The `systemd-inhibit` honest-denial policy is accepted (no broad polkit exception; optional
-> future narrow change requires security review and live verification), hybrid manual
-> `ghost-linkd` is kept, and Issue #33 image attachments (daemon and owner's local TUI bridge) is
-> prioritized next; optional Phase 5 Cloudflare heartbeat remains optional and not implemented. No
-> full production-readiness claim is made. See the
+> URL, polite refusals, stale/busy/queued metadata persistence without bytes/logs) and the release
+> `ghost-linkd` built from `4b5f4a1` (SHA256
+> `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`) was deployed to the target
+> host with SQLite schema v9 migrated in place from v8 preserving rows (root-only backups
+> `/var/backups/ghostlink-4/ghost-linkd.pre-4b5f4a1` and
+> `/var/backups/ghostlink-4/ghost-link.db.pre-v9`). The owner's local TUI bridge outside the
+> repository was updated for images both ways (Telegram→TUI up to 10 MiB; TUI→Telegram `sendPhoto`
+> up to 4 images per message; 31 loopback bridge tests), and the GhostLink bot was live-verified
+> with the real OpenCode Go provider (real JPEG photo prompt through the durable outbox, real
+> `shell` permission approved Once; metadata-only SQLite and 0 base64/data URLs in the journal).
+> Final state: `opencode.service` enabled+active, `ghost-linkd.service` disabled+inactive (hybrid
+> manual), local bridge active, schema v9. Limits: one image per Telegram message, ≤10 MiB,
+> JPEG/PNG/WebP only; no albums/grouping, voice/PDF/other docs, or outbound bot images; local
+> bridge TUI→Telegram supports up to 4 images per message. The `systemd-inhibit` honest-denial
+> policy is accepted (no broad polkit exception; optional future narrow change requires security
+> review and live verification), hybrid manual `ghost-linkd` is kept, Issue #33 is complete, and
+> optional Phase 5 Cloudflare heartbeat remains optional and not implemented. No full
+> production-readiness claim is made. See the
 > [production configuration report](isolation/2026-12-31-production-configuration.md), the
-> [final production validation report](isolation/2026-12-31-production-validation.md), and the
+> [final production validation report](isolation/2026-12-31-production-validation.md), the
+> [image attachments live report](isolation/2026-12-31-image-attachments-live.md), and the
 > [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md). Phase 3.3 native draft Stop
 > and Phase 4.3 recovery remain complete (2026-12-30, mock-tested).
 > Phase 4.4 adds systemd notify/watchdog integration, graceful SIGTERM/SIGINT shutdown, best-effort
@@ -71,7 +85,8 @@
 > remains complete (schema v7 durable outbox with normalized 429 `retry_after`, bounded
 > network/5xx backoff+jitter, startup recovery, HTML/document fallbacks, and final-answer dedupe;
 > interactive UI stays direct/ephemeral) and Phase 4.1 streaming drafts remain as implemented.
-> Schema remains v8 (Phase 4.3.1, native draft Stop, and Phase 4.4 add no migration). The Phase 4
+> Schema is v9: Phase 4.3.1, native draft Stop, and Phase 4.4 added no migration, and Issue #33
+> added the v9 attachment metadata columns. The Phase 4
 > live redeploy to main `03df7c2` completed on 2026-12-30: SQLite migrated in place from v6 to v8
 > preserving existing rows, and the startup plus non-interactive Gate G4 technical smoke passed
 > (`Type=notify`/watchdog startup, `kill -9` restart with one content-free outbox crash notice,
@@ -85,15 +100,17 @@
 > verification completed on 2026-12-31 (interactive owner-driven live Telegram smoke, sleep/wake
 > recovery, and honest `systemd-inhibit` denial; Send anyway, reconciliation, and outbox HTTP 429
 > retries were not pressed individually live and remain covered by automated tests); see the
-> [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md). Final production validation
-> completed on 2026-12-31 with the deployed binary from main `53d9304`, the real OpenCode Go
-> provider, and the `ProtectHome=read-only` unit fix; see the
+> [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md). Earlier final production
+> validation completed on 2026-12-31 with the then-deployed binary from main `53d9304`, the real
+> OpenCode Go provider, and the `ProtectHome=read-only` unit fix; see the
 > [final production validation report](isolation/2026-12-31-production-validation.md). Issue #80
 > added the `SuccessExitStatus=143` template change and host apply/verify was completed the same
 > day (Issue #82; backup `/var/backups/ghostlink-4/opencode.service.pre-success-exit`; stop
 > `inactive`/`Result=success`/`ExecMainStatus=143`, start active+enabled, health 401), closing the
 > follow-ups; accepted the honest `systemd-inhibit` denial policy, kept hybrid manual
-> `ghost-linkd`, and prioritized Issue #33 image support next; see the
+> `ghost-linkd`, and Issue #33 image support was subsequently completed and live-verified on
+> 2026-12-31 on deployed `4b5f4a1`/schema v9 (see the
+> [image attachments live report](isolation/2026-12-31-image-attachments-live.md)); see the
 > [production configuration report](isolation/2026-12-31-production-configuration.md). Phase 3.4 (trusted work context and
 > models) and its live redeploy were completed on 2026-12-29: `/projects`, `/project <name>`,
 > `/sessions`, `/resume <session-id>`, `/models`, `/model <provider/model>`, selected-project
@@ -116,7 +133,9 @@
 > `/var/backups/ghostlink-4/opencode.service.pre-success-exit`; stop
 > `inactive`/`Result=success`/`ExecMainStatus=143`, start active+enabled, health 401), closing
 > the follow-ups; accepted the honest inhibit-denial policy, kept hybrid manual `ghost-linkd`, and
-> prioritized Issue #33 image support next; see the
+> Issue #33 image support was subsequently completed and live-verified on 2026-12-31 on deployed
+> `4b5f4a1`/schema v9 (see the
+> [image attachments live report](isolation/2026-12-31-image-attachments-live.md)); see the
 > [production configuration report](isolation/2026-12-31-production-configuration.md) and the
 > [final production validation report](isolation/2026-12-31-production-validation.md). Phase 3.3 is complete: basic
 > cancellation (`/cancel` / `/stop`) shipped in Phase 2.3c, and native draft Stop (`can_stop` /
@@ -143,11 +162,13 @@
 > capped, sanitized model catalog for the current trusted directory, exact enabled-model selection
 > after current-session location and active-run checks, a single `POST /api/session/{id}/model`
 > with no retries, and a model line (`provider/model[#variant]`, `none`, or `unavailable`) in
-> `/status`. The target host has the deployed `53d9304` binary (SHA256
-> `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`) and schema v8 database after
-> the 2026-12-30 live redeploy, non-interactive Gate G4 technical smoke, and 2026-12-31 final
-> production validation; Gate G4 live verification completed on 2026-12-31 (interactive live
-> Telegram smoke, sleep/wake, honest inhibit denial). The 2026-12-31 production configuration
+> `/status`. The target host runs the deployed `4b5f4a1` binary (SHA256
+> `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`) and schema v9 database after
+> the 2026-12-31 image attachment deployment/migration and live verification (the earlier
+> `53d9304`/schema v8 2026-12-31 final production validation and 2026-12-30 live redeploy /
+> non-interactive Gate G4 technical smoke remain historical); Gate G4 live verification completed
+> on 2026-12-31 (interactive live Telegram smoke, sleep/wake, honest inhibit denial). The
+> 2026-12-31 production configuration
 > applied the OpenCode Go provider model `opencode-go/deepseek-v4.1-flash` (mock removed, 10-rule
 > baseline unchanged), imported the provider OAuth credential into the agent-owned store, kept the
 > current bot token, configured 8 trusted projects with ACLs, and set hybrid enablement
@@ -160,8 +181,10 @@
 > 2026-12-31 (Issue #82; backup `/var/backups/ghostlink-4/opencode.service.pre-success-exit`;
 > stop `inactive`/`Result=success`/`ExecMainStatus=143`, start active+enabled, health 401),
 > closing the follow-ups; accepted the `systemd-inhibit` honest-denial policy, kept hybrid manual
-> `ghost-linkd`, and prioritized Issue #33 (image attachments, daemon and owner's local TUI
-> bridge) next; see the
+> `ghost-linkd`, and Issue #33 image attachments were subsequently completed and live-verified on
+> 2026-12-31 on deployed `4b5f4a1`/schema v9 (daemon + owner's local TUI bridge both directions,
+> real OpenCode Go photo prompt + permission Once); see the
+> [image attachments live report](isolation/2026-12-31-image-attachments-live.md), the
 > [production configuration report](isolation/2026-12-31-production-configuration.md) and the
 > [final production validation report](isolation/2026-12-31-production-validation.md).
 >
@@ -177,8 +200,9 @@
 > template, and host apply/verify was completed 2026-12-31 (Issue #82; backup
 > `/var/backups/ghostlink-4/opencode.service.pre-success-exit`; stop
 > `inactive`/`Result=success`/`ExecMainStatus=143`, start active+enabled, health 401), closing
-> the follow-ups; accepted honest inhibit denial, kept hybrid manual `ghost-linkd`, and
-> prioritized Issue #33 image support next.
+> the follow-ups; accepted honest inhibit denial, kept hybrid manual `ghost-linkd`, and Issue #33
+> image support was completed and live-verified on 2026-12-31 on deployed `4b5f4a1`/schema v9 (see
+> the [image attachments live report](isolation/2026-12-31-image-attachments-live.md)).
 > Phase 2.1 is complete (2026-12-29): the Telegram adapter and ingress filter (2.1a) plus the SQLite
 > inbox, single-instance lock, token loading, polling loop, offset-after-inbox ordering, and
 > duplicate suppression (2.1b) are implemented and tested against a local mock Bot API. Phase 2.2 is
@@ -220,8 +244,8 @@
 | 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | Done — Gate G1 closed; Phase 1.3 live bot run passed (mock OpenCode provider); production provider configured 2026-12-31 (OpenCode Go, mock removed); final real-provider validation passed 2026-12-31 |
 | 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | Done — Phase 2.1–2.4 complete (dialogue, busy controls/queue/`/cancel`, formatted output/documents; mock-tested) |
 | 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | Implementation done (mock-tested) — Phase 3.1 permissions, Phase 3.2 forms/questions, Phase 3.3 `/cancel` + native draft Stop, and Phase 3.4 trusted project/session/model context plus `/variant` done; target-host redeploy done, interactive live smoke and real-provider validation completed 2026-12-31 |
-| 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Implementation complete (mock-tested; schema v9) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale confirmations + >24h gap reporting, Phase 4.3.1 open-confirmation reconciliation, and Phase 4.4 systemd watchdog/notify, graceful shutdown, sleep inhibition, and crash notices done; live redeploy and non-interactive Gate G4 technical smoke passed 2026-12-30; Gate G4 live verification completed 2026-12-31 (interactive smoke, sleep/wake, accepted honest inhibit denial); production configuration applied 2026-12-31 (OpenCode Go provider, 8 trusted projects with ACLs, hybrid enablement: opencode enabled/active, ghost-linkd disabled/manual, local bridge owns bot); final production validation completed 2026-12-31 on deployed `53d9304` (real provider `/variant`, prompt, and permission flows; `ProtectHome=read-only` unit sync); Issue #80 added `SuccessExitStatus=143` to the opencode template; host apply verified 2026-12-31 (Issue #82: stop inactive/success ExecMainStatus 143, start active+enabled, health 401), accepted honest inhibit denial, and implemented daemon-side Issue #33 image attachment support in the repository (schema v9; local bridge update and host verification next); hybrid manual ghost-linkd remains by design |
-| 5. External heartbeat | S | Optional Cloudflare Worker alert when the laptop goes silent. | Optional — not implemented; Issue #33 image support prioritized before it |
+| 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Implementation complete (mock-tested; schema v9) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale confirmations + >24h gap reporting, Phase 4.3.1 open-confirmation reconciliation, and Phase 4.4 systemd watchdog/notify, graceful shutdown, sleep inhibition, and crash notices done; live redeploy and non-interactive Gate G4 technical smoke passed 2026-12-30; Gate G4 live verification completed 2026-12-31 (interactive smoke, sleep/wake, accepted honest inhibit denial); production configuration applied 2026-12-31 (OpenCode Go provider, 8 trusted projects with ACLs, hybrid enablement: opencode enabled/active, ghost-linkd disabled/manual, local bridge owns bot); final production validation completed 2026-12-31 on deployed `53d9304` (real provider `/variant`, prompt, and permission flows; `ProtectHome=read-only` unit sync); Issue #80 added `SuccessExitStatus=143` to the opencode template; host apply verified 2026-12-31 (Issue #82: stop inactive/success ExecMainStatus 143, start active+enabled, health 401), accepted honest inhibit denial; Issue #33 image attachments completed and live-verified 2026-12-31 on deployed `4b5f4a1`/schema v9 (v8→v9 migration preserving rows, local bridge images both directions, real OpenCode Go photo prompt + permission Once, metadata-only DB/logs); hybrid manual ghost-linkd remains by design |
+| 5. External heartbeat | S | Optional Cloudflare Worker alert when the laptop goes silent. | Optional — not implemented; any future work requires a scoped Issue/ADR |
 | 6. Verification and release | M | Tests, attack scenarios, checklist, runbook, first release. | Planned |
 
 ## Phase 0 — Research and decisions
@@ -747,7 +771,7 @@ including one denied permission and one cancelled run.
 Phase 4.1 streaming drafts,
 Phase 4.2 durable outbox, Phase 4.3a stale confirmation + >24h gap reporting, Phase 4.3.1
 open-confirmation reconciliation, and Phase 4.4 laptop/systemd operations are implemented and
-mock-tested. The live redeploy to current main (schema v8) and the non-interactive technical smoke
+mock-tested. The live redeploy to then-current main (schema v8) and the non-interactive technical smoke
 passed on 2026-12-30 (`Type=notify`/watchdog startup, `kill -9` and watchdog restart with one
 content-free outbox notice each, OpenCode restart reconnect, graceful stop with clean marker); see
 the [Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md). The 2026-12-31 live
@@ -805,15 +829,44 @@ completed 2026-12-31 (Issue #82; root-only backup
 `/var/backups/ghostlink-4/opencode.service.pre-success-exit`; `systemd-analyze verify` passed,
 stop `inactive`/`Result=success`/`ExecMainStatus=143` without `reset-failed`, start
 `active`/`Result=success`+`enabled`, health HTTP 401), closing the follow-ups; accepted honest
-`systemd-inhibit` denial, kept hybrid manual `ghost-linkd` by design, and prioritized Issue #33
-(image attachments, daemon and owner's local TUI bridge) next. No full production-readiness
+`systemd-inhibit` denial, kept hybrid manual `ghost-linkd` by design, and Issue #33 image support
+was subsequently completed and live-verified (next paragraph). No full production-readiness
 claim.
+
+**Issue #33 image attachments deployment and live verification (completed 2026-12-31):** daemon
+support merged in main `4b5f4a1` (PR #84; schema v9 attachment metadata columns, single photo or
+JPEG/PNG/WebP image document up to 10 MiB, optional caption, bounded download/magic validation,
+transient OpenCode prompt `files` data URL, polite refusals, stale/busy/queued metadata without
+bytes/logs). Release `ghost-linkd` built from `4b5f4a1` (SHA256
+`32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`) was installed on the target
+host; SQLite migrated in place v8→v9 preserving rows (pre counts: inbox 62, chat_state 1, runs 22,
+pending_actions 10, pending_forms 3, queued_prompts 0, outbox 50, runtime_state 3; active runs 0;
+`quick_check` ok before/after; root-only backups
+`/var/backups/ghostlink-4/ghost-linkd.pre-4b5f4a1` and
+`/var/backups/ghostlink-4/ghost-link.db.pre-v9`). The owner's local TUI bridge outside the
+repository was updated and live-verified in both directions (Telegram→TUI photos/image documents
+≤10 MiB with caption/fallback, magic/limits, no echo; TUI→Telegram `sendPhoto` up to 4 images per
+message with escaped caption + italic signature, no echo; 31 loopback bridge tests total). The
+GhostLink bot was live-verified with the real OpenCode Go provider: a real synthetic-caption JPEG
+photo was downloaded/validated (`bytes=5418`), accepted by OpenCode (`run_id=23`), answered by the
+model, and delivered through the durable outbox (`outbox_id=51`, `attempts=1`); a real-model
+`shell` permission request was gated and approved Once (`decision="once"`). Journal leak scan
+found 0 base64/data URLs; SQLite stored metadata only (inbox metadata 1, pending/queued 0).
+Cleanup: `clean_shutdown=1`, active runs 0, outbox 51 rows all done, schema v9; final state
+`opencode.service` enabled+active (health 401), `ghost-linkd.service` disabled+inactive (hybrid
+manual), local bridge active. Limits: one image per Telegram message, ≤10 MiB, JPEG/PNG/WebP
+only; no albums/grouping, voice/PDF/other docs, or outbound bot images; bridge TUI→Telegram can
+send up to 4 images per message while the bot daemon remains single-attachment. Issue #33 is
+complete; optional Phase 5 Cloudflare heartbeat remains optional and not implemented; any future
+feature requires a scoped Issue/ADR and security review. See the
+[image attachments live report](isolation/2026-12-31-image-attachments-live.md).
 
 ## Phase 5 — External heartbeat (optional)
 
 **Goal:** notice silence from outside the laptop.
 
-Optional and not implemented; the owner prioritized Issue #33 image support before Phase 5.
+Optional and not implemented; Issue #33 image support is complete, and any Phase 5 work requires
+a scoped Issue/ADR.
 
 - **5.1 Worker.** TypeScript Cloudflare Worker: `POST /heartbeat` with a shared secret; `last_seen`
   in D1.

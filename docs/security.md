@@ -66,7 +66,7 @@ Telegram servers ──Bot API over HTTPS──▶ ghost-linkd  [service OS user
 | **I10** | **Secrets are delivered by environment or systemd `LoadCredential=` and never stored in the repository or logs.** | `gitleaks`, secret scanning, log review, `docs/secrets.md` checklist. |
 | **I11** | **Logs contain identifiers and statuses only.** No message text, prompts, token values, or raw update payloads at default level. | Log-field review and redaction tests. |
 | **I12** | **Stale updates are not executed silently.** Admitted messages whose `message.date` is older than `timeouts.stale_message_secs` require a one-time TTL Send anyway / Discard confirmation showing the full original message (document before buttons when long); confirmed messages execute once through the normal fresh path, while expired/wrong-user/group/replayed callbacks never execute. After a successful poll following an offline gap strictly over 24 hours, the bot reports the gap once per incident through the durable outbox to allowlisted private chats; first start, <=24-hour gaps, and failed polls do not report. | Core freshness boundary and stale callback parser tests; store schema v9/stale-action tests; loopback mock tests for stale commands/plain text/long documents/failures/TTL/wrong user/expiry/reconcile/restart/duplicate updates, and gap first-start/boundaries/failed polls/outbox recipients/dedupe/restart/clock skew/stale-after-gap. |
-| **I13** | **Incoming image attachments are untrusted, bounded input.** Only allowlisted private-chat messages may supply one photo or one JPEG/PNG/WebP image document with optional caption; metadata is validated and bounded, unsupported/malformed media becomes a typed refusal marker, and no download happens before admission or before fresh/confirmed/queued dispatch. Downloads use validated relative paths, disabled redirects, a 30 s timeout, a hard 10 MiB streaming cap, zero-byte rejection, and magic validation matching the declared MIME; unknown/mismatched/oversized content is refused politely with no OpenCode call or automatic retry. Raw bytes and base64 exist only transiently in the loopback OpenCode request (never SQLite/logs/Debug); schema v9 stores only safe metadata JSON, logs contain only identifiers/static kinds/statuses/MIME/byte counts, and image captions never execute slash commands and bypass free-text form routing. | Core attachment bounds/magic/Debug tests; store schema v9 migration/round-trip/corrupt-metadata/Debug tests; Telegram parser/getFile/download token-redaction/cap/path tests; daemon loopback end-to-end tests for photo/documents, captions, oversized/unsupported/malformed/mismatched media, strangers/groups, stale Send anyway/Discard/expiry/failure, busy Queue/Interrupt/queued dispatch/failure, prompt failure no-retry, form bypass, and no file_id/caption/base64/token in logs or DB. |
+| **I13** | **Incoming image attachments are untrusted, bounded input.** Only allowlisted private-chat messages may supply one photo or one JPEG/PNG/WebP image document with optional caption; metadata is validated and bounded, unsupported/malformed media becomes a typed refusal marker, and no download happens before admission or before fresh/confirmed/queued dispatch. Downloads use validated relative paths, disabled redirects, a 30 s timeout, a hard 10 MiB streaming cap, zero-byte rejection, and magic validation matching the declared MIME; unknown/mismatched/oversized content is refused politely with no OpenCode call or automatic retry. Raw bytes and base64 exist only transiently in the loopback OpenCode request (never SQLite/logs/Debug); schema v9 stores only safe metadata JSON, logs contain only identifiers/static kinds/statuses/MIME/byte counts, and image captions never execute slash commands and bypass free-text form routing. | Core attachment bounds/magic/Debug tests; store schema v9 migration/round-trip/corrupt-metadata/Debug tests; Telegram parser/getFile/download token-redaction/cap/path tests; daemon loopback end-to-end tests for photo/documents, captions, oversized/unsupported/malformed/mismatched media, strangers/groups, stale Send anyway/Discard/expiry/failure, busy Queue/Interrupt/queued dispatch/failure, prompt failure no-retry, form bypass, and no file_id/caption/base64/token in logs or DB. Target-host live verification (2026-12-31, deployed main `4b5f4a1`/schema v9): real synthetic-caption JPEG photo through GhostLink bot with the OpenCode Go provider and durable outbox delivery, real permission Once flow, metadata-only SQLite (inbox metadata 1, pending/queued 0), 0 base64/data URLs in journal, and local TUI bridge images both directions (31 loopback tests); see the [image attachments live report](isolation/2026-12-31-image-attachments-live.md). |
 
 Additional limits:
 
@@ -328,6 +328,20 @@ Additional limits:
   redacted by `Debug`. Logs contain only chat/run/session IDs, MIME, byte counts, static error
   kinds/statuses, and counts — never `file_id`, filename, caption, base64, token, request URL, or
   error descriptions. Image messages are prompts and are not routed to free-text form answers.
+  Deployed and live-verified on the target host on 2026-12-31: release `ghost-linkd` built from
+  main `4b5f4a1` (SHA256
+  `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`) with schema v9 migrated
+  from v8 preserving rows (root-only backups `/var/backups/ghostlink-4/ghost-linkd.pre-4b5f4a1`
+  and `/var/backups/ghostlink-4/ghost-link.db.pre-v9`). Live checks: real synthetic-caption JPEG
+  photo downloaded/validated (`bytes=5418`) and accepted by OpenCode (`run_id=23`), real OpenCode
+  Go model answer delivered through the durable outbox (`outbox_id=51`, `attempts=1`), a real
+  `shell` permission card approved Once (`decision="once"`), no base64/data URLs in the journal,
+  SQLite metadata-only (inbox metadata rows 1, pending/queued metadata rows 0), and the owner's
+  local TUI bridge outside this repository forwarding images both directions with no echo (31
+  loopback bridge tests). Limits: one image per Telegram message up to 10 MiB, JPEG/PNG/WebP only;
+  albums/media groups are not grouped, and voice, PDF/other document attachments, outbound bot
+  image reports, and multi-image bot albums are not supported. See the
+  [image attachments live report](isolation/2026-12-31-image-attachments-live.md).
 - Durable Telegram outbox (schema v7): only informational replies/notices and final agent
   answers are persisted in `outbox`; action-bearing busy/permission/form keyboards and documents,
   `editMessageReplyMarkup` cleanup, and backend actions stay synchronous/direct with no automatic
@@ -510,6 +524,11 @@ Before connecting a production bot to real projects:
       sleep lock, runs unaffected, hardening unchanged; accepted honest-denial policy, no broad
       polkit exception). An optional future narrow polkit exception would require security review
       and live verification.
+- [x] Incoming image attachments were live-verified on the target host on 2026-12-31 (deployed
+      main `4b5f4a1`, schema v9): real OpenCode Go photo prompt with outbox delivery, real
+      permission Once flow, metadata-only SQLite, 0 base64/data URLs in the journal, and the
+      owner's local TUI bridge images both directions; see the
+      [image attachments live report](isolation/2026-12-31-image-attachments-live.md).
 - [ ] Logs were sampled and contain no message text, prompts, tokens, or real user IDs beyond what is
       operationally required.
 - [ ] OpenCode version is pinned and contract tests pass.

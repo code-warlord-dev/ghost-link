@@ -154,6 +154,11 @@ and review):
 - Only safe attachment metadata is persisted in SQLite (`file_id`, MIME, optional size, optional
   sanitized filename); bytes/base64, logs, and `Debug` never contain file IDs, filenames,
   captions, payloads, or tokens beyond existing prompt text fields.
+- Current scope limits: one image per Telegram message (albums/media groups are not grouped and
+  each message is handled separately), no voice, PDF, or other document types, and GhostLink bot
+  reports remain text/emoji only (no outbound bot image attachments). The owner's local TUI
+  bridge outside this repository also forwards up to 4 images per message to Telegram, but the
+  daemon bot path stays single-attachment.
 
 ## Laptop/systemd operations
 
@@ -201,42 +206,53 @@ owner home, SSH files, and non-trusted files (`ghostlink` has only traversal `x`
 parents/project directories, no read on contents); all other hardening lines are unchanged and no
 bind lines are used.
 
-The repository schema is v9 (attachment metadata columns); the target host was last updated to
-main `03df7c2` with these units and schema v8 on 2026-12-30; the
-startup and non-interactive Gate G4 technical smoke passed, and the Gate G4 live checks completed
-on 2026-12-31 (interactive owner-driven Telegram smoke, laptop sleep/wake recovery, and live
-`systemd-inhibit` probe with an honest denial under the hardened service user: no sleep lock held,
-hardening unchanged at that time; the later final validation made the `ProtectHome` adjustment
-above). On 2026-12-31 the production configuration was applied: `/etc/opencode/opencode.json` uses
-the built-in OpenCode Go provider model `opencode-go/deepseek-v4.1-flash` with the mock provider
-removed and the 10-rule permission baseline unchanged; the provider OAuth credential was imported
-into the agent-owned OpenCode data store; 8 trusted projects (7 from the owner's projects root plus
-the existing test project) are configured with traversal/recursive/default ACLs and scoped git
-`safe.directory` entries; `--check-config` passed as `ghostlink`; and enablement is hybrid —
-`opencode.service` is enabled at boot and active, while `ghost-linkd.service` remains disabled and
-inactive for manual starts with the local Telegram TUI bridge active and owning the bot by default.
-On 2026-12-31 the final production validation then deployed release `ghost-linkd` from main
-`53d9304` (SHA256 `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`; previous
-binary backup `/var/backups/ghostlink-4/ghost-linkd.pre-53d9304`), synced the installed unit to
+The repository schema is v9 (attachment metadata columns). The target host now runs release
+`ghost-linkd` built from main `4b5f4a1` (Issue #33 daemon image support; SHA256
+`32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`; root-only backups
+`/var/backups/ghostlink-4/ghost-linkd.pre-4b5f4a1` and
+`/var/backups/ghostlink-4/ghost-link.db.pre-v9`) with SQLite schema v9, migrated in place from
+schema v8 on 2026-12-31 preserving all rows; startup logs were clean and
+`--check-config` passed as `ghostlink`. Earlier on 2026-12-31 the production configuration was
+applied: `/etc/opencode/opencode.json` uses the built-in OpenCode Go provider model
+`opencode-go/deepseek-v4.1-flash` with the mock provider removed and the 10-rule permission
+baseline unchanged; the provider OAuth credential was imported into the agent-owned OpenCode data
+store; 8 trusted projects (7 from the owner's projects root plus the existing test project) are
+configured with traversal/recursive/default ACLs and scoped git `safe.directory` entries; and
+enablement is hybrid — `opencode.service` is enabled at boot and active, while
+`ghost-linkd.service` remains disabled and inactive for manual starts with the local Telegram TUI
+bridge active and owning the bot by default. The 2026-12-31 Gate G4 live checks passed
+(interactive owner-driven Telegram smoke, laptop sleep/wake recovery, and live `systemd-inhibit`
+probe with an honest denial under the hardened service user: no sleep lock held, hardening
+unchanged at that time). The 2026-12-31 final production validation later deployed release
+`ghost-linkd` from main `53d9304` (historical; SHA256
+`9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`; backup
+`/var/backups/ghostlink-4/ghost-linkd.pre-53d9304`), synced the installed unit to
 `ProtectHome=read-only` (backup
 `/var/backups/ghostlink-4/ghost-linkd.service.pre-projects-bind`), and completed the real-provider
 validation (`/variant`, a synthetic `GHOSTLINK_REAL_OK` prompt, and a permission Once flow for
 `printf 'ghostlink-real-permission-ok\n'` with outbox final delivery; `systemd-inhibit` still
-honestly denied, no sleep lock); after cleanup `opencode.service` is enabled and active,
-`ghost-linkd.service` is disabled and inactive, and the local bridge is active. The
-`systemd-inhibit` honest-denial policy is accepted (no broad polkit exception; unit hardening
-unchanged), Issue #80 updated the `opencode.service` template with `SuccessExitStatus=143`, and
-the target-host installed unit was updated and verified on 2026-12-31 (Issue #82; root-only backup
+honestly denied, no sleep lock). Issue #80 updated the `opencode.service` template with
+`SuccessExitStatus=143`, and the target-host installed unit was updated and verified on
+2026-12-31 (Issue #82; root-only backup
 `/var/backups/ghostlink-4/opencode.service.pre-success-exit`; `systemd-analyze verify`, stop
 `inactive`/`Result=success`/`ExecMainStatus=143` without `reset-failed`, start
-`active`/`Result=success` and `enabled`, health HTTP 401), closing the Issue #80 follow-ups.
-`ghost-linkd` remains manual by hybrid design. Issue #33 daemon-side image attachment support is
-implemented in the repository (schema v9); updating the owner's local TUI bridge outside the
-repository and deploying/verifying on the target host are the next prioritized steps. No full
-production-readiness claim. A newly configured project path can return 0 models from `/api/model` until the first
-session/provider warm-up; see the
+`active`/`Result=success` and `enabled`, health HTTP 401), closing the Issue #80 follow-ups. The
+`systemd-inhibit` honest-denial policy is accepted (no broad polkit exception; unit hardening
+unchanged). Issue #33 incoming image attachments then completed and were live-verified on
+2026-12-31: the owner's local TUI bridge (updated outside this repository) forwards images in both
+directions, and the GhostLink bot with the real OpenCode Go provider passed a real JPEG photo
+prompt (downloaded/validated, answered through the durable outbox) and a real `shell` permission
+Once flow; SQLite keeps metadata only and logs contain no base64/data URLs. Final state:
+`opencode.service` enabled and active, `ghost-linkd.service` disabled and inactive (hybrid
+manual), local bridge active, schema v9. `ghost-linkd` remains manual by hybrid design. Limits:
+one image per Telegram message up to 10 MiB, JPEG/PNG/WebP only, no album grouping, no
+voice/PDF/other documents, and bot reports remain text/emoji only. Optional Phase 5 Cloudflare
+heartbeat remains optional and not implemented; no mandatory image work is pending. No full
+production-readiness claim. A newly configured project path can return 0 models from `/api/model`
+until the first session/provider warm-up; see the
 [production configuration report](isolation/2026-12-31-production-configuration.md), the
 [final production validation report](isolation/2026-12-31-production-validation.md), the
+[image attachments live report](isolation/2026-12-31-image-attachments-live.md), the
 [Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md), the
 [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md), and the
 [operator runbook](runbook.md).
