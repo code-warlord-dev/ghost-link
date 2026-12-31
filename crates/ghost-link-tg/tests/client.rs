@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use ghost_link_core::{
     CallbackQueryUpdate, ChatKind, ImageAttachment, ImageMime, MAX_IMAGE_ATTACHMENT_BYTES,
-    MAX_IMAGE_REPORTED_FILE_SIZE, MessageAttachment, MessageUpdate, Redacted,
-    StoppedGenerationUpdate,
+    MAX_IMAGE_REPORTED_FILE_SIZE, MAX_PDF_ATTACHMENT_BYTES, MAX_PDF_REPORTED_FILE_SIZE,
+    MessageAttachment, MessageUpdate, PDF_MIME, PdfAttachment, Redacted, StoppedGenerationUpdate,
 };
 use ghost_link_tg::{
     BotCommand, DraftOptions, InlineButton, MAX_RETRY_AFTER_SECS, TelegramClient, TelegramError,
@@ -2167,10 +2167,163 @@ async fn parses_image_documents_with_caption_and_sanitized_filename() {
 }
 
 #[tokio::test]
+async fn parses_pdf_documents_with_caption_sanitized_filename_and_bounds() {
+    let oversized_size = MAX_PDF_ATTACHMENT_BYTES + 1;
+    let updates = parse_messages(vec![
+        photo_message(
+            1,
+            json!({
+                "caption": "secret pdf caption",
+                "document": {
+                    "file_id": "pdf-doc-secret",
+                    "file_size": 2048,
+                    "mime_type": "application/pdf",
+                    "file_name": "../../etc/private-report.pdf"
+                }
+            }),
+        ),
+        photo_message(
+            2,
+            json!({
+                "document": {
+                    "file_id": "pdf-uppercase",
+                    "file_size": oversized_size,
+                    "mime_type": " Application/PDF "
+                }
+            }),
+        ),
+        photo_message(
+            3,
+            json!({
+                "document": {
+                    "file_id": "pdf-bad-name",
+                    "mime_type": "application/pdf",
+                    "file_name": "bad\nname.pdf"
+                }
+            }),
+        ),
+    ])
+    .await;
+    let Update::Message(first) = &updates[0] else {
+        panic!("expected message");
+    };
+    assert_eq!(first.text.as_deref(), Some("secret pdf caption"));
+    let attachment = first
+        .attachment
+        .as_ref()
+        .and_then(MessageAttachment::pdf)
+        .expect("pdf attachment");
+    assert_eq!(
+        attachment,
+        &PdfAttachment {
+            file_id: "pdf-doc-secret".to_owned(),
+            file_size: Some(2048),
+            file_name: Some("private-report.pdf".to_owned()),
+        }
+    );
+    assert_eq!(attachment.mime(), PDF_MIME);
+    assert!(attachment.is_valid() && !attachment.is_oversized());
+    let debug = format!("{:?}", updates[0]);
+    for secret in ["pdf-doc-secret", "private-report.pdf", "secret pdf caption"] {
+        assert!(!debug.contains(secret), "leaked {secret}: {debug}");
+    }
+    assert!(debug.contains("[REDACTED]"), "{debug}");
+
+    let Update::Message(second) = &updates[1] else {
+        panic!("expected message");
+    };
+    let oversized = second
+        .attachment
+        .as_ref()
+        .and_then(MessageAttachment::pdf)
+        .expect("oversized pdf metadata retained");
+    assert_eq!(oversized.file_id, "pdf-uppercase");
+    assert_eq!(oversized.file_size, Some(oversized_size));
+    assert!(oversized.is_valid() && oversized.is_oversized());
+
+    let Update::Message(third) = &updates[2] else {
+        panic!("expected message");
+    };
+    let sanitized = third
+        .attachment
+        .as_ref()
+        .and_then(MessageAttachment::pdf)
+        .expect("pdf with rejected filename remains valid metadata");
+    assert_eq!(sanitized.file_name, None);
+    assert_eq!(sanitized.file_size, None);
+    assert!(sanitized.is_valid());
+
+    // The documented fallback is also used for the exact/trimmed MIME forms.
+    assert_eq!(PDF_MIME, "application/pdf");
+    assert_eq!(MAX_PDF_ATTACHMENT_BYTES, 10 * 1024 * 1024);
+}
+
+#[tokio::test]
+async fn pdf_in_media_group_or_combined_media_is_unsupported_without_payload_leak() {
+    let updates = parse_messages(vec![
+        photo_message(
+            1,
+            json!({
+                "media_group_id": "album-with-pdf",
+                "message_id": 10,
+                "caption": "secret album pdf caption",
+                "document": {
+                    "file_id": "secret-album-pdf-id",
+                    "mime_type": "application/pdf",
+                    "file_size": 1024,
+                    "file_name": "secret.pdf"
+                }
+            }),
+        ),
+        photo_message(
+            2,
+            json!({
+                "photo": [{ "file_id": "photo-id", "width": 10, "height": 10 }],
+                "document": { "file_id": "pdf-combined-id", "mime_type": "application/pdf" }
+            }),
+        ),
+        photo_message(
+            3,
+            json!({
+                "sticker": { "file_id": "sticker-id" },
+                "document": { "file_id": "pdf-with-sticker-id", "mime_type": "application/pdf" }
+            }),
+        ),
+    ])
+    .await;
+    for (index, update) in updates.iter().enumerate() {
+        let Update::Message(message) = update else {
+            panic!("expected message");
+        };
+        assert_eq!(
+            message.attachment,
+            Some(MessageAttachment::Unsupported),
+            "case {index}"
+        );
+    }
+    let Update::Message(album_pdf) = &updates[0] else {
+        panic!("expected message");
+    };
+    assert_eq!(album_pdf.media_group_id.as_deref(), Some("album-with-pdf"));
+    let debug = format!("{:?}", updates[0]);
+    for secret in [
+        "secret-album-pdf-id",
+        "secret.pdf",
+        "secret album pdf caption",
+    ] {
+        assert!(!debug.contains(secret), "leaked {secret}: {debug}");
+    }
+}
+
+#[tokio::test]
 async fn unsupported_and_malformed_media_become_typed_markers() {
     let valid_photo = json!([{ "file_id": "ok", "width": 10, "height": 10 }]);
     let cases = vec![
-        json!({ "document": { "file_id": "pdf", "mime_type": "application/pdf" } }),
+        json!({ "document": { "file_id": "pdf-params", "mime_type": "application/pdf; charset=binary" } }),
+        json!({ "document": { "file_id": "pdf-zero", "mime_type": "application/pdf", "file_size": 0 } }),
+        json!({ "document": { "file_id": "pdf-huge", "mime_type": "application/pdf", "file_size": MAX_PDF_REPORTED_FILE_SIZE as i64 + 1 } }),
+        json!({ "document": { "file_id": "pdf-bad\nid", "mime_type": "application/pdf" } }),
+        json!({ "document": { "file_id": "octet", "mime_type": "application/octet-stream" } }),
         json!({ "document": { "file_id": "gif", "mime_type": "image/gif", "file_name": "a.gif" } }),
         json!({ "document": { "file_id": "missing-mime" } }),
         json!({ "document": { "file_id": "bad-size", "mime_type": "image/png", "file_size": 0 } }),
@@ -2300,6 +2453,72 @@ async fn get_file_rejects_unsafe_paths_and_invalid_sizes() {
         assert_error_is_sanitized(&error, &["file-id", "passwd", "secret"]);
         assert!(finish_mock(server).await.len() == 1);
     }
+}
+
+#[tokio::test]
+async fn pdf_get_file_and_download_use_bounded_endpoint_and_scrub_secrets() {
+    let pdf = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n".to_vec();
+    let (base_url, server) = start_mock(vec![
+        MockResponse::ok(json!({
+            "file_path": "documents/private.pdf",
+            "file_size": pdf.len()
+        })),
+        MockResponse::raw_bytes(200, "application/pdf", pdf.clone()),
+    ])
+    .await;
+    let client = test_client(base_url);
+    let file = await_call(client.get_file("secret-pdf-file-id"))
+        .await
+        .expect("getFile pdf");
+    assert_eq!(file.file_path(), "documents/private.pdf");
+    assert_eq!(file.file_size(), Some(pdf.len() as u64));
+    let debug = format!("{file:?}");
+    assert!(!debug.contains("documents/private.pdf"), "{debug}");
+    assert!(!debug.contains(TEST_TOKEN), "{debug}");
+    let downloaded = await_call(client.download_file_bytes(file.file_path()))
+        .await
+        .expect("download pdf");
+    assert_eq!(downloaded, pdf);
+    assert!(downloaded.starts_with(b"%PDF-"));
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].body, json!({ "file_id": "secret-pdf-file-id" }));
+    assert_eq!(
+        requests[1].target,
+        "/file/bottest-token/documents/private.pdf"
+    );
+
+    // getFile errors scrub both the token and file_id.
+    let (base_url, server) = start_mock(vec![MockResponse::raw(
+        400,
+        "application/json",
+        r#"{"ok":false,"error_code":400,"description":"bad test-token for secret-pdf-file-id"}"#,
+    )])
+    .await;
+    let client = test_client(base_url);
+    let error = await_call(client.get_file("secret-pdf-file-id"))
+        .await
+        .expect_err("getFile error");
+    assert_error_is_sanitized(&error, &["secret-pdf-file-id", "bad test-token"]);
+    assert!(finish_mock(server).await.len() == 1);
+
+    // PDF downloads use the same 10 MiB cap and token scrubbing.
+    let oversized = vec![b'%'; usize::try_from(MAX_PDF_ATTACHMENT_BYTES).unwrap() + 1];
+    let (base_url, server) = start_mock(vec![MockResponse::raw_bytes(
+        200,
+        "application/pdf",
+        oversized,
+    )])
+    .await;
+    let client = test_client(base_url);
+    let error = await_call(
+        client.download_file_bytes_capped("documents/too_big.pdf", MAX_PDF_ATTACHMENT_BYTES),
+    )
+    .await
+    .expect_err("oversized pdf");
+    assert!(matches!(error, TelegramError::FileTooLarge), "{error:?}");
+    assert_error_is_sanitized(&error, &["documents/too_big.pdf"]);
+    assert!(finish_mock(server).await.len() == 1);
 }
 
 #[tokio::test]

@@ -1,45 +1,62 @@
 # STATE — GhostLink
 
 Обновлено: 2026-12-31
-Текущий этап: Issue #93 (`feat/93-multi-image-albums`, base main `8158e6f`) — реализована
-поддержка multi-image albums по принятому ADR-0006 (без PDF/voice/local bridge/host изменений):
-`ghost-link-core` обобщён на список метаданных (`MediaAttachment`/`MessageAttachment::Album`,
-`MAX_ALBUM_IMAGES=10`, `MAX_ALBUM_BYTES=30 MiB`, `media_group_id` 1–128 ASCII, `message_id`),
-`ghost-link-tg` парсит `media_group_id`/`message_id` и безопасный разбор album items с капитами 10 MiB/item и
-30 MiB total, `ghost-link-store` пишет `attachment_json` v2 JSON list (`version:2`,
-`attachments`) с legacy v9 single-image decode и отклонением corrupt/base64/data-URL/over-limit
-метаданных (schema остаётся v9, без SQL migration), `ghost-link-opencode` поднимает
-`MAX_PROMPT_FILES` 8→10, `ghost-linkd` собирает альбомы в памяти по `(chat_id, media_group_id)`
-с 750 ms idle / 3 s max wait, flush на 10 items и перед non-album сообщением того же чата,
-сортировкой по `message_id`, 1 s poll timeout при pending альбоме, inbox-before-ack/duplicate
-suppression/no-replay, атомарным dispatching/done всех строк и одним merged prompt либо atomic
-refusal; fresh/busy/stale/queued пути сохраняют только metadata list, stale показывает полный
-caption/placeholder и per-item metadata без file_id/filename, Send anyway перекачивает один раз,
-Discard/expiry не скачивают, failures static без retry; captions никогда не команды и обходят
-формы; логи/DB/Debug без file_id/filename/caption/base64/token. Обновлены docs (architecture
-§5.12/album flow, security I13, configuration, runbook, isolation, README, roadmap), STATE/NEXT,
-CHANGELOG. Добавлены core/tg/store/opencode/daemon тесты (всего 593 теста проходят: 60+3+26+
-48+8+5+49+47+337+9+1; fmt/clippy/test проверки зелёные). Stale-альбомы валидируют
-metadata (per-item/total/validity) до создания confirmation/pending action: oversized/invalid
-получают static refusal без pending/keyboard/download и без StoreError; unknown sizes
-подтверждаются и проверяются по decoded 30 MiB cap при dispatch. PR обновлён повторным
-commit/CI (см. ниже). PR открывается, ожидает все 5 CI и
-ревью; merge не выполнен, deploy/host/config/units не менялись. Текущий main `8158e6f`:
-смержены Issue #91/PR #92 (принятый ADR-0006), Issue #88/PR #90 (spike отчёт + 15 фикстур,
-`a0bdad6`), Issue #87/PR #89 (read-only health-check, `e8be5f4`). Деплой на целевом хосте не
-менялся: release из main `4b5f4a1` (Issue #33, schema v9), `opencode.service` enabled+active,
+Текущий этап: Issue #94 (`feat/94-pdf-documents`, base main `1a1650f`) — реализована поддержка
+одиночных PDF-документов по принятому ADR-0006 (без voice/local bridge/host/deploy изменений):
+`ghost-link-core` расширен `PdfAttachment`/`MediaAttachment::Pdf`/`MessageAttachment::Pdf`
+(kind `pdf`, фиксированный MIME `application/pdf`, bounded `file_id`, optional positive `file_size`
+≤1 GiB metadata с сохранением >10 MiB для отказа до скачивания, sanitized `file_name`, redacted
+`Debug`, константы `MAX_PDF_ATTACHMENT_BYTES=10 MiB`, `MAX_PDF_PAGES=100`,
+`MAX_PDF_TEXT_CHARS=100_000`, `PDF_EXTRACT_TIMEOUT_SECS=10`, `%PDF-` magic helper, валидаторы);
+`ghost-link-tg` парсит exact trimmed/case-insensitive `message.document` MIME `application/pdf`
+(прочие/octet-stream/other docs/photo+doc/malformed -> `Unsupported`, PDF в media group ->
+`Unsupported`, filename sanitize, oversized metadata retained), переиспользует `getFile` +
+bounded download 10 MiB/path/redirects/timeout/zero-byte/token scrubbing; `ghost-link-store`
+кодирует/декодирует v2 `attachment_json` kind `pdf` (`kind,file_id,mime,file_size,file_name`),
+сохраняет legacy v9 single-image и v2 image lists, отклоняет corrupt/unknown/base64/data-URL/
+invalid/over-count/mixed PDF metadata, schema остаётся v9 без миграции; новый модуль
+`ghost-linkd::pdf` делает локальное bounded извлечение `pdftotext` (fixed binary/argv
+`-q -enc UTF-8 -f 1 -l 100 <private temp> -`, без shell, cleared env + minimal PATH, null
+stdin/stderr, 10 s timeout с kill+reap, private temp mode 0600 с cleanup на всех путях, raw
+stdout cap 1 MiB, 100 000 chars UTF-8 boundary + fixed truncation marker, control stripping,
+typed static failures, injectable trait/fake для тестов без poppler). `ghost-linkd` интегрировал
+PDF в fresh/stale/busy/queued пути: metadata refusal до download, busy pending хранит только
+metadata+caption, fresh/idle и queued dispatch скачивают/валидируют magic/извлекают один раз до
+создания/использования prompt, prompt text = caption или fallback `Please analyze the attached
+PDF document.` + fixed delimiters с transient extracted text, `files` отсутствует, один no-retry
+prompt; stale подтверждение показывает caption/`(PDF document)` + `PDF: application/pdf (...)` без
+file_id/filename, long document-before-buttons, Discard/expiry не скачивают, Send anyway один раз;
+failures static/no retry; albums остаются image-only (PDF в альбоме atomic refusal); captions не
+команды и обходят формы; логи/Debug/DB без file_id/filename/caption/extracted text/PDF bytes/
+base64/token (кроме safe metadata в attachment_json и caption в существующих text полях).
+Обновлены docs (architecture §5.13/PDF flow, security I13/threat/checklist, configuration,
+runbook с `poppler-utils` verification, isolation, README, roadmap), STATE/NEXT, CHANGELOG.
+Добавлены core/tg/store/pdf/daemon тесты (всего 623 теста: 63+3+26+48+8+5+51+50+359+9+1;
+fmt/clippy/test проверки зелёные). PR открывается, ожидает 5 зелёных CI и ревью; merge не
+выполнен, deploy/host/config/units/local bridge не менялись; PDF на целевом хосте не
+деплоился и не live-verified, `poppler-utils` не устанавливался автоматически. Текущий main
+`1a1650f`: смержены Issue #93/PR #96 (multi-image albums), Issue #91/PR #92 (ADR-0006), Issue
+#88/PR #90 (spike), Issue #87/PR #89 (health-check). Деплой на целевом хосте не менялся:
+release из main `4b5f4a1` (Issue #33, schema v9), `opencode.service` enabled+active,
 `ghost-linkd.service` disabled/inactive (hybrid manual), локальный TUI bridge active; schema v9
-остаётся текущей и совместимой с v2 metadata list без миграции. Следующие шаги: merge Issue #93
-после зелёного CI/ревью, затем отдельные атомарные Issue/PR для PDF и voice по ADR-0006,
-затем local bridge parity и deploy/live verification (включая проверку `poppler-utils` и явный
-opt-in voice); optional Phase 5 остаётся optional/not implemented.
+совместима с v2 metadata list без миграции. Следующие шаги: merge Issue #94 после зелёного
+CI/ревью, затем отдельный атомарный Issue/PR для voice по ADR-0006, затем local bridge parity
+и deploy/live verification (включая проверку `poppler-utils` под hardening и явный opt-in
+voice); optional Phase 5 остаётся optional/not implemented.
 
 ## Сейчас
 
-- Текущий шаг — Issue #93 (`feat/93-multi-image-albums`, PR открывается/ожидает CI и ревью,
-  не смержен) — multi-image albums по ADR-0006: core/tg/store/opencode/daemon реализация и
-  тесты (590 tests), schema v9 без миграции с backward-compatible `attachment_json` v2 list,
-  документация и security I13 обновлены; host/deploy/config/PDF/voice не затронуты.
+- Текущий шаг — Issue #94 (`feat/94-pdf-documents`, PR открывается/ожидает CI и ревью,
+  не смержен) — single PDF document support с bounded local `pdftotext` extraction по
+  ADR-0006: core/tg/store/daemon реализация и тесты (623 tests), schema v9 без миграции с
+  backward-compatible v2 `attachment_json` PDF metadata, документация и security I13 обновлены;
+  host/deploy/config/units/voice/local bridge не затронуты, `poppler-utils` не устанавливался
+  автоматически, PDF на хосте не live-verified.
+
+- Предыдущий шаг — Issue #93 (`feat/93-multi-image-albums`, PR #96 смержен в main `1a1650f`) —
+  multi-image albums по ADR-0006: core/tg/store/opencode/daemon реализация и тесты (593 tests),
+  schema v9 без миграции с backward-compatible `attachment_json` v2 list, документация и
+  security I13 обновлены; host/deploy/config/PDF/voice не затронуты.
 
 - Предыдущий шаг — Issue #88 (`docs/88-media-spike`, spike PR #90 смержен в main `a0bdad6`):
   опубликован отчёт `docs/spikes/2026-12-31-opencode-media-attachments/README.md` и 15

@@ -57,11 +57,11 @@ pub struct MessageUpdate {
     pub chat_id: i64,
     /// Kind of chat the message was sent in.
     pub chat_kind: ChatKind,
-    /// Message text or image caption, when present; never included in rejection reasons.
+    /// Message text or media caption, when present; never included in rejection reasons.
     pub text: Option<String>,
     /// Telegram `message.date` value as a Unix timestamp.
     pub message_date: i64,
-    /// Optional image attachment metadata or typed unsupported-media marker.
+    /// Optional image/PDF attachment metadata or typed unsupported-media marker.
     pub attachment: Option<MessageAttachment>,
 }
 
@@ -171,6 +171,14 @@ impl AcceptedUpdate {
         }
     }
 
+    /// Returns the supported single PDF document metadata, when present.
+    pub fn pdf_attachment(&self) -> Option<&crate::attachment::PdfAttachment> {
+        match self.attachment() {
+            Some(MessageAttachment::Pdf(attachment)) => Some(attachment),
+            _ => None,
+        }
+    }
+
     /// Returns the supported image attachment metadata list for a single image
     /// or an album, when present.
     pub fn image_attachments(&self) -> Option<&[crate::attachment::ImageAttachment]> {
@@ -184,6 +192,9 @@ impl AcceptedUpdate {
                 vec![crate::attachment::MediaAttachment::Image(
                     attachment.clone(),
                 )]
+            }
+            Some(MessageAttachment::Pdf(attachment)) => {
+                vec![crate::attachment::MediaAttachment::Pdf(attachment.clone())]
             }
             Some(MessageAttachment::Album(attachments)) => attachments
                 .iter()
@@ -210,8 +221,9 @@ impl AcceptedUpdate {
     /// Parses admitted message text into a command, an invalid command, or
     /// plain text.
     ///
-    /// Messages carrying any attachment (supported image or unsupported-media
-    /// marker) always return [`CommandParse::PlainText`] so captions are never
+    /// Messages carrying any attachment (supported image, PDF, album, or
+    /// unsupported-media marker) always return [`CommandParse::PlainText`] so
+    /// captions are never
     /// executed as slash commands. This never returns raw message text in
     /// errors.
     pub fn command_parse(&self) -> CommandParse {
@@ -2936,5 +2948,59 @@ mod tests {
             panic!("owner should be admitted");
         };
         assert_eq!(accepted.media_group_id(), None);
+    }
+
+    #[test]
+    fn admitted_pdf_metadata_is_accessor_only_redacted_and_caption_is_plain_text() {
+        use crate::attachment::{MediaAttachment, MessageAttachment, PdfAttachment};
+
+        let attachment = PdfAttachment {
+            file_id: "pdf-file-id-secret".to_owned(),
+            file_size: Some(2048),
+            file_name: Some("secret-report.pdf".to_owned()),
+        };
+        let mut update = message(
+            Some(ALLOWED_USER),
+            ChatKind::Private,
+            Some("/new secret pdf caption"),
+        );
+        update.attachment = Some(MessageAttachment::Pdf(attachment.clone()));
+        let Admission::Accepted(accepted) = admit_update(&update, ALLOWED) else {
+            panic!("owner should be admitted");
+        };
+        assert_eq!(accepted.pdf_attachment(), Some(&attachment));
+        assert_eq!(accepted.attachment(), update.attachment.as_ref());
+        assert_eq!(accepted.image_attachment(), None);
+        assert_eq!(accepted.image_attachments(), None);
+        assert_eq!(
+            accepted.stored_attachments(),
+            vec![MediaAttachment::Pdf(attachment)]
+        );
+        assert_eq!(accepted.command_parse(), CommandParse::PlainText);
+        assert_eq!(accepted.command(), None);
+        for debug in [format!("{update:?}"), format!("{accepted:?}")] {
+            for secret in [
+                "pdf-file-id-secret",
+                "secret-report.pdf",
+                "/new secret pdf caption",
+            ] {
+                assert!(!debug.contains(secret), "leaked {secret}: {debug}");
+            }
+            assert!(debug.contains("[REDACTED]"), "{debug}");
+        }
+
+        // Strangers and groups are rejected before PDF metadata is exposed.
+        let mut stranger = update.clone();
+        stranger.from_id = Some(STRANGER);
+        assert_eq!(
+            admit_update(&stranger, ALLOWED),
+            Admission::Rejected(RejectReason::NotAllowlisted)
+        );
+        let mut group = update;
+        group.chat_kind = ChatKind::Group;
+        assert_eq!(
+            admit_update(&group, ALLOWED),
+            Admission::Rejected(RejectReason::NotPrivateChat)
+        );
     }
 }

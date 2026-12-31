@@ -1,8 +1,9 @@
 use std::fs;
 
 use ghost_link_core::{
-    Admission, ChatKind, ImageAttachment, ImageMime, MAX_ALBUM_IMAGES, MediaAttachment,
-    MessageAttachment, MessageUpdate, RunStatus, admit_update,
+    Admission, ChatKind, ImageAttachment, ImageMime, MAX_ALBUM_IMAGES, MAX_PDF_ATTACHMENT_BYTES,
+    MAX_PDF_REPORTED_FILE_SIZE, MediaAttachment, MessageAttachment, MessageUpdate, PDF_MIME,
+    PdfAttachment, RunStatus, admit_update,
 };
 use ghost_link_store::{
     FormCancelOutcome, FormOptionOutcome, FormStatus, FormTextOutcome, InboxEntry, InboxStatus,
@@ -4891,6 +4892,285 @@ fn legacy_v9_single_image_object_decodes_as_one_item_list() {
         })]
     );
     assert_eq!(SCHEMA_VERSION, 9);
+}
+
+#[test]
+fn pdf_attachment_metadata_round_trips_through_inbox_pending_and_queued_with_restart() {
+    let dir = tempdir().expect("create tempdir");
+    let path = dir.path().join("ghost-link.db");
+    let pdf = PdfAttachment {
+        file_id: "secret-pdf-file-id".to_owned(),
+        file_size: Some(4096),
+        file_name: Some("secret-report.pdf".to_owned()),
+    };
+    let media = vec![MediaAttachment::Pdf(pdf.clone())];
+    let accepted = accepted_with_attachment(
+        505,
+        Some("pdf caption"),
+        MessageAttachment::Pdf(pdf.clone()),
+    );
+    let new_entry = NewInboxEntry::from_accepted(&accepted, RECEIVED_AT);
+    assert_eq!(new_entry.attachments, media);
+    let new_debug = format!("{new_entry:?}");
+    for secret in ["secret-pdf-file-id", "secret-report.pdf", "pdf caption"] {
+        assert!(!new_debug.contains(secret), "leak {secret}: {new_debug}");
+    }
+
+    let pending_key = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    let queued_id = "msg_pdf_queued_1";
+    {
+        let store = Store::open(&path).expect("open store");
+        assert!(store.insert_received(&new_entry).expect("insert inbox"));
+        let stored_inbox = store.get(505).expect("get inbox").expect("row");
+        assert_eq!(stored_inbox.attachments, media);
+        assert_eq!(stored_inbox.text.as_deref(), Some("pdf caption"));
+        let inbox_debug = format!("{stored_inbox:?}");
+        for secret in ["secret-pdf-file-id", "secret-report.pdf", "pdf caption"] {
+            assert!(
+                !inbox_debug.contains(secret),
+                "leak {secret}: {inbox_debug}"
+            );
+        }
+        assert_eq!(
+            raw_attachment_json(&path, "inbox", "update_id", 505),
+            Some(
+                r#"{"version":2,"attachments":[{"kind":"pdf","file_id":"secret-pdf-file-id","mime":"application/pdf","file_size":4096,"file_name":"secret-report.pdf"}]}"#
+                    .to_owned()
+            )
+        );
+
+        let pending = store
+            .create_pending_action(&NewPendingAction {
+                key: pending_key.to_owned(),
+                kind: PENDING_ACTION_KIND_STALE_MESSAGE.to_owned(),
+                chat_id: CHAT_ID,
+                from_id: ALLOWED_ID,
+                session_id: None,
+                prompt_text: "pdf caption".to_owned(),
+                message_id: None,
+                permission: None,
+                form_id: None,
+                attachments: media.clone(),
+                created_at: 1_000,
+                expires_at: 5_000,
+            })
+            .expect("create pending pdf action");
+        assert_eq!(pending.attachments, media);
+        let pending_debug = format!("{pending:?}");
+        for secret in ["secret-pdf-file-id", "secret-report.pdf", "pdf caption"] {
+            assert!(
+                !pending_debug.contains(secret),
+                "leak {secret}: {pending_debug}"
+            );
+        }
+
+        let queued = store
+            .enqueue_prompt(&NewQueuedPrompt {
+                chat_id: CHAT_ID,
+                session_id: "ses_pdf_existing".to_owned(),
+                prompt_text: "pdf caption".to_owned(),
+                prompt_message_id: queued_id.to_owned(),
+                priority: 0,
+                created_at: 1_000,
+                attachments: media.clone(),
+            })
+            .expect("enqueue pdf prompt");
+        assert_eq!(queued.attachments, media);
+        let queued_debug = format!("{queued:?}");
+        for secret in ["secret-pdf-file-id", "secret-report.pdf", "pdf caption"] {
+            assert!(
+                !queued_debug.contains(secret),
+                "leak {secret}: {queued_debug}"
+            );
+        }
+
+        // Oversized-but-valid metadata up to 1 GiB is retained for pre-download refusal.
+        let oversized = PdfAttachment {
+            file_id: "oversized-pdf".to_owned(),
+            file_size: Some(MAX_PDF_ATTACHMENT_BYTES + 1),
+            file_name: None,
+        };
+        let oversized_entry = NewInboxEntry {
+            update_id: 506,
+            from_id: ALLOWED_ID,
+            chat_id: CHAT_ID,
+            text: None,
+            message_date: MESSAGE_DATE,
+            received_at: RECEIVED_AT,
+            attachments: vec![MediaAttachment::Pdf(oversized.clone())],
+        };
+        assert!(
+            store
+                .insert_received(&oversized_entry)
+                .expect("insert oversized pdf metadata")
+        );
+        assert_eq!(
+            store.get(506).expect("get").expect("row").attachments,
+            vec![MediaAttachment::Pdf(oversized)]
+        );
+    }
+
+    let store = Store::open(&path).expect("reopen store");
+    assert_eq!(
+        store.get(505).expect("inbox").expect("row").attachments,
+        media
+    );
+    let stored_pending = store
+        .get_pending_action(pending_key)
+        .expect("pending lookup")
+        .expect("pending row");
+    assert_eq!(stored_pending.attachments, media);
+    assert_eq!(stored_pending.prompt_text, "pdf caption");
+    let listed = store
+        .list_queued_prompts("ses_pdf_existing")
+        .expect("list queued");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].attachments, media);
+    let dequeued = store
+        .dequeue_next_prompt("ses_pdf_existing")
+        .expect("dequeue")
+        .expect("queued row");
+    assert_eq!(dequeued.prompt_message_id, queued_id);
+    assert_eq!(dequeued.attachments, media);
+    assert_eq!(SCHEMA_VERSION, 9);
+
+    let conn = Connection::open(&path).expect("open raw connection");
+    for table in ["inbox", "pending_actions", "queued_prompts"] {
+        let mut statement = conn
+            .prepare(&format!(
+                "SELECT attachment_json FROM {table} WHERE attachment_json IS NOT NULL"
+            ))
+            .expect("prepare metadata scan");
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("query metadata scan");
+        for raw in rows {
+            let raw = raw.expect("metadata row");
+            assert!(raw.contains("\"version\":2"), "{table}: {raw}");
+            let lower = raw.to_ascii_lowercase();
+            assert!(!lower.contains("data:"), "{table}: {raw}");
+            assert!(!lower.contains("base64"), "{table}: {raw}");
+        }
+    }
+}
+
+#[test]
+fn invalid_pdf_attachment_metadata_is_rejected_on_write_and_read() {
+    let store = Store::open_in_memory().expect("open store");
+    let invalid = PdfAttachment {
+        file_id: "data:application/pdf;base64,AAAA".to_owned(),
+        file_size: None,
+        file_name: None,
+    };
+    for candidate in [
+        invalid,
+        PdfAttachment {
+            file_id: "valid".to_owned(),
+            file_size: Some(0),
+            file_name: None,
+        },
+        PdfAttachment {
+            file_id: "valid".to_owned(),
+            file_size: Some(MAX_PDF_REPORTED_FILE_SIZE + 1),
+            file_name: None,
+        },
+        PdfAttachment {
+            file_id: "valid".to_owned(),
+            file_size: None,
+            file_name: Some("base64-name.pdf".to_owned()),
+        },
+    ] {
+        let error = store
+            .insert_received(&NewInboxEntry {
+                update_id: 610,
+                from_id: ALLOWED_ID,
+                chat_id: CHAT_ID,
+                text: Some("caption".to_owned()),
+                message_date: MESSAGE_DATE,
+                received_at: RECEIVED_AT,
+                attachments: vec![MediaAttachment::Pdf(candidate)],
+            })
+            .expect_err("invalid pdf metadata rejected on write");
+        assert!(matches!(error, StoreError::InvalidInput(_)), "{error:?}");
+    }
+
+    // PDFs cannot be mixed into multi-item/album metadata lists.
+    let mixed = vec![
+        MediaAttachment::Pdf(PdfAttachment {
+            file_id: "pdf-mixed".to_owned(),
+            file_size: Some(10),
+            file_name: None,
+        }),
+        MediaAttachment::Image(sample_image_attachment()),
+    ];
+    let error = store
+        .insert_received(&NewInboxEntry {
+            update_id: 611,
+            from_id: ALLOWED_ID,
+            chat_id: CHAT_ID,
+            text: Some("caption".to_owned()),
+            message_date: MESSAGE_DATE,
+            received_at: RECEIVED_AT,
+            attachments: mixed,
+        })
+        .expect_err("pdf in multi-item list rejected");
+    assert!(matches!(error, StoreError::InvalidInput(_)));
+
+    // Corrupt stored PDF metadata fails as InvalidData without echoing content.
+    let dir = tempdir().expect("create tempdir");
+    let path = dir.path().join("ghost-link.db");
+    let store = Store::open(&path).expect("open store");
+    store
+        .insert_received(&entry(612, Some("text"), RECEIVED_AT))
+        .expect("insert");
+    let valid_pdf_json = r#"{"kind":"pdf","file_id":"ok","mime":"application/pdf"}"#;
+    let cases = [
+        r#"{"kind":"pdf","file_id":"ok","mime":"image/png"}"#.to_owned(),
+        r#"{"kind":"pdf","file_id":"ok","mime":"application/pdf","file_size":0}"#.to_owned(),
+        format!(
+            r#"{{"kind":"pdf","file_id":"ok","mime":"application/pdf","file_size":{}}}"#,
+            MAX_PDF_REPORTED_FILE_SIZE + 1
+        ),
+        r#"{"kind":"pdf","file_id":"bad id","mime":"application/pdf"}"#.to_owned(),
+        r#"{"kind":"pdf","file_id":"data:application/pdf;base64,AAAA","mime":"application/pdf"}"#.to_owned(),
+        r#"{"kind":"pdf","file_id":"ok","mime":"application/pdf","file_name":"base64.pdf"}"#.to_owned(),
+        r#"{"version":2,"attachments":[{"kind":"pdf","file_id":"ok","mime":"application/pdf"},{"kind":"image","file_id":"img","mime":"image/png"}]}"#.to_owned(),
+        r#"{"version":2,"attachments":[{"kind":"pdf","file_id":"ok","mime":"application/pdf","extra":true}]}"#.to_owned(),
+    ];
+    for raw in cases {
+        let conn = Connection::open(&path).expect("open raw connection");
+        conn.execute(
+            "UPDATE inbox SET attachment_json = ?1 WHERE update_id = 612",
+            [raw.as_str()],
+        )
+        .expect("write corrupt pdf metadata");
+        drop(conn);
+        let error = store.get(612).expect_err("corrupt pdf metadata rejected");
+        assert!(
+            matches!(error, StoreError::InvalidData(_)),
+            "{raw}: {error:?}"
+        );
+        let rendered = format!("{error}");
+        assert!(!rendered.contains("base64"), "{rendered}");
+        assert!(!rendered.contains("data:application"), "{rendered}");
+    }
+
+    let conn = Connection::open(&path).expect("open raw connection");
+    conn.execute(
+        "UPDATE inbox SET attachment_json = ?1 WHERE update_id = 612",
+        [valid_pdf_json],
+    )
+    .expect("restore valid legacy pdf metadata");
+    drop(conn);
+    assert_eq!(
+        store.get(612).expect("get").expect("row").attachments,
+        vec![MediaAttachment::Pdf(PdfAttachment {
+            file_id: "ok".to_owned(),
+            file_size: None,
+            file_name: None,
+        })]
+    );
+    assert_eq!(PDF_MIME, "application/pdf");
 }
 
 #[test]

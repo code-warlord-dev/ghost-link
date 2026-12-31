@@ -9,6 +9,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Single PDF documents with bounded local extraction (2026-12-31, Issue #94): implemented
+  ADR-0006 single non-album `application/pdf` support in `ghost-link-core`, `ghost-link-tg`,
+  `ghost-link-store`, and `ghost-linkd` with no voice, local bridge, host/deploy, or schema
+  migration changes. Core adds `PdfAttachment`, `MediaAttachment::Pdf`, `MessageAttachment::Pdf`,
+  fixed `application/pdf` MIME, bounded validated `file_id`, optional positive `file_size` up to
+  1 GiB metadata with >10 MiB retained for pre-download refusal, sanitized filename, redacted
+  `Debug`, `%PDF-` magic helpers, validation helpers, and constants
+  `MAX_PDF_ATTACHMENT_BYTES = 10 MiB`, `MAX_PDF_PAGES = 100`,
+  `MAX_PDF_TEXT_CHARS = 100_000`, `PDF_EXTRACT_TIMEOUT_SECS = 10`; PDF in a media group is
+  `Unsupported` so albums remain image-only and are refused atomically. Telegram parsing accepts
+  exact trimmed/case-normalized PDF MIME documents, sanitizes filenames, rejects malformed/
+  non-PDF/combined media, and reuses bounded `getFile`/download. Store schema remains v9 with no
+  SQL migration: `attachment_json` v2 lists encode/decode kind `pdf` safe metadata alongside
+  images, legacy v9 single-image objects still decode, and corrupt/unknown/base64/data-URL/
+  invalid/over-count/mixed-PDF metadata is rejected with redacted `Debug`. New `ghost-linkd::pdf`
+  module extracts validated bytes with fixed `pdftotext -q -enc UTF-8 -f 1 -l 100 <private> -`,
+  no shell, cleared environment plus minimal `PATH`, null stdin/stderr, 10 s timeout with
+  kill+reap, unique `0600` temp file removed on every path, 1 MiB stdout read cap, 100,000-char
+  UTF-8-boundary output cap with fixed truncation marker, control stripping, typed static
+  failures (empty/whitespace, timeout, non-zero, missing binary, I/O, invalid input), and an
+  injectable test fake so CI does not require `poppler-utils`. Daemon fresh batching/queued
+  dispatch downloads, validates `%PDF-`, and extracts once before prompt/session/run; prompt text
+  is caption or `Please analyze the attached PDF document.` plus fixed
+  `----- BEGIN EXTRACTED PDF TEXT -----`/`----- END EXTRACTED PDF TEXT -----` delimiters with no
+  `files` entry; busy/stale/queued paths persist only safe metadata plus caption; stale validation
+  refuses oversized/invalid metadata before confirmation, shows caption/`(PDF document)` and
+  `PDF: application/pdf (...)`, sends long content as a document before buttons, and downloads
+  only on Send anyway; Discard/expiry never download; failures are static with no automatic retry
+  or replay; captions bypass commands/forms; logs/`Debug`/SQLite never contain file_id/filename/
+  caption in logs, extracted text, PDF bytes/base64, or tokens (metadata only in `attachment_json`;
+  existing text columns keep captions). Added core/tg/store/extractor/daemon tests (623 total
+  passing) and updated architecture (§5.13 PDF flow), security I13/threat model/deployment
+  checklist (`poppler-utils` verification), configuration, runbook (PDF limits/refusals and
+  `sudo -u ghostlink pdftotext -v` check; no automatic install), isolation, README, roadmap,
+  STATE/NEXT, and this changelog. No merge, deploy, host/config/unit changes, and PDF has not been
+  deployed or live-verified on the target host yet.
+
 - Multi-image albums (2026-12-31, Issue #93): implemented ADR-0006 album support in
   `ghost-link-core`, `ghost-link-tg`, `ghost-link-store`, `ghost-link-opencode`, and
   `ghost-linkd` with no PDF/voice/local bridge/host changes. Core generalizes attachment

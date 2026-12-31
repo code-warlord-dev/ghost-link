@@ -90,7 +90,23 @@ defense-in-depth layer and a usability contract, not the boundary.
 > stale/busy/queued paths keep only safe metadata lists and download only at dispatch. SQLite
 > schema remains v9 with no migration (`attachment_json` v2 list, legacy v9 single-image object
 > decoded as one item; metadata-only DB/logs/Debug). No host/deploy/config changes were made;
-> PDF and voice are the next atomic Issues/PRs. No full production-readiness claim is made. The production
+> PDF and voice are the next atomic Issues/PRs. No full production-readiness claim is made.
+>
+> **Issue #94 single PDF documents (2026-12-31, repository code/tests; not yet deployed):**
+> allowlisted private-chat single non-album `application/pdf` documents up to 10 MiB are
+> downloaded with the existing bounded `getFile`/file endpoint path, validated by `%PDF-` magic,
+> and extracted locally with fixed-argv no-shell `pdftotext` (cleared env + minimal `PATH`, null
+> stdin/stderr, 10 s timeout with kill+reap, service-private `0600` temp file removed on every
+> path, 1 MiB stdout cap, 100,000-char UTF-8 cap with fixed truncation marker, control stripping,
+> first 100 pages) into a transient delimiter-wrapped prompt section with no `files` entry; raw
+> PDF pass-through and PDF-in-album are rejected. Metadata-only stale/busy/queued paths download/
+> extract only at dispatch; failures are static refusals/notices with no retry; schema remains v9
+> (`attachment_json` v2 list with kind `pdf`, legacy single-image decode preserved; no extracted
+> text/PDF bytes/base64 in DB/logs/Debug). The extractor is injectable in tests so CI does not
+> require `poppler-utils`; deployment must verify `pdftotext -v` (preferably as the hardened
+> `ghostlink` service user) before enabling PDF support — no packages or host config were changed
+> automatically and a missing binary yields the static extraction refusal. Voice remains the next
+> atomic Issue/PR; no full production-readiness claim is made. The production
 > templates and the root-free bubblewrap development sandbox remain in place
 > ([bubblewrap sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md)). See
 > [Gate G1 status](#gate-g1-status).
@@ -528,8 +544,8 @@ real synthetic-caption JPEG photo through the real OpenCode Go provider with dur
 delivery and a real `shell` permission approved Once; SQLite holds metadata only and journal
 scans found 0 base64/data URLs. Final state: schema v9, `opencode.service` enabled+active
 (health 401), `ghost-linkd.service` disabled+inactive (hybrid manual), local bridge active.
-Limits: one image per Telegram message, ≤10 MiB, JPEG/PNG/WebP only; no albums/grouping,
-voice/PDF/other docs, or outbound bot images. Issue #33 is complete; no mandatory image work is
+Limits at that deployed step: one image per Telegram message, ≤10 MiB, JPEG/PNG/WebP only; no
+albums/grouping, voice/PDF/other docs, or outbound bot images. Issue #33 is complete; no mandatory image work is
 pending, and optional Phase 5 Cloudflare heartbeat remains optional/not implemented. See the
 [image attachments live report](isolation/2026-12-31-image-attachments-live.md). No full
 production-readiness claim is made. `opencode.service` can run independently for isolation

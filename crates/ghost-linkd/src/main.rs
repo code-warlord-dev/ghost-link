@@ -31,6 +31,7 @@ mod notify;
 mod outbox;
 #[cfg(test)]
 mod outbox_tests;
+mod pdf;
 mod poller;
 mod state_dir;
 mod streaming;

@@ -6,8 +6,8 @@ use std::time::Duration;
 use ghost_link_core::{
     CALLBACK_DATA_MAX_BYTES, CallbackQueryUpdate, ChatKind, ImageAttachment, ImageMime,
     MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGE_REPORTED_FILE_SIZE, MessageAttachment, MessageUpdate,
-    Redacted, StoppedGenerationUpdate, is_valid_media_group_id, is_valid_telegram_file_id,
-    sanitize_attachment_file_name,
+    PDF_MIME, PdfAttachment, Redacted, StoppedGenerationUpdate, is_valid_media_group_id,
+    is_valid_telegram_file_id, sanitize_attachment_file_name,
 };
 use reqwest::multipart::{Form, Part};
 use reqwest::redirect::Policy;
@@ -1073,15 +1073,20 @@ fn parse_update(value: &Value) -> Result<Update, TelegramError> {
     }))
 }
 
-/// Parses image attachment metadata or a typed unsupported-media marker.
+/// Parses image/PDF attachment metadata or a typed unsupported-media marker.
 ///
-/// Only one attachment kind per message is accepted: a `photo` array or an
-/// image `document` (JPEG/PNG/WebP). Presence of both, any other media key,
-/// or malformed/unsupported metadata yields [`MessageAttachment::Unsupported`]
-/// without ever downloading or retaining raw payloads.
+/// Only one attachment kind per message is accepted: a `photo` array, an
+/// image `document` (JPEG/PNG/WebP), or a single non-album `application/pdf`
+/// `document`. Presence of both, any other media key, a PDF inside a Telegram
+/// media group (`media_group_id`), or malformed/unsupported metadata yields
+/// [`MessageAttachment::Unsupported`] without ever downloading or retaining
+/// raw payloads.
 fn parse_message_attachment(message: &Map<String, Value>) -> Option<MessageAttachment> {
     let photo = message.get("photo").filter(|value| !value.is_null());
     let document = message.get("document").filter(|value| !value.is_null());
+    let has_media_group_id = message
+        .get("media_group_id")
+        .is_some_and(|value| !value.is_null());
     let other_media = UNSUPPORTED_MEDIA_KEYS
         .iter()
         .any(|key| message.get(*key).is_some_and(|value| !value.is_null()));
@@ -1091,7 +1096,14 @@ fn parse_message_attachment(message: &Map<String, Value>) -> Option<MessageAttac
     match (photo, document) {
         (Some(_), Some(_)) => Some(MessageAttachment::Unsupported),
         (Some(photo), None) => Some(parse_photo_attachment(photo)),
-        (None, Some(document)) => Some(parse_document_attachment(document)),
+        (None, Some(document)) => {
+            let attachment = parse_document_attachment(document);
+            if has_media_group_id && matches!(attachment, MessageAttachment::Pdf(_)) {
+                Some(MessageAttachment::Unsupported)
+            } else {
+                Some(attachment)
+            }
+        }
         (None, None) => None,
     }
 }
@@ -1183,11 +1195,7 @@ fn parse_document_attachment(value: &Value) -> MessageAttachment {
     else {
         return MessageAttachment::Unsupported;
     };
-    let Some(mime) = object
-        .get("mime_type")
-        .and_then(Value::as_str)
-        .and_then(ImageMime::parse)
-    else {
+    let Some(mime_type) = object.get("mime_type").and_then(Value::as_str) else {
         return MessageAttachment::Unsupported;
     };
     let Ok(file_size) = parse_optional_telegram_file_size(object) else {
@@ -1197,6 +1205,21 @@ fn parse_document_attachment(value: &Value) -> MessageAttachment {
         .get("file_name")
         .and_then(Value::as_str)
         .and_then(sanitize_attachment_file_name);
+    if mime_type.trim().eq_ignore_ascii_case(PDF_MIME) {
+        let attachment = PdfAttachment {
+            file_id: file_id.to_owned(),
+            file_size,
+            file_name,
+        };
+        return if attachment.is_valid() {
+            MessageAttachment::Pdf(attachment)
+        } else {
+            MessageAttachment::Unsupported
+        };
+    }
+    let Some(mime) = ImageMime::parse(mime_type) else {
+        return MessageAttachment::Unsupported;
+    };
     let attachment = ImageAttachment {
         file_id: file_id.to_owned(),
         mime,

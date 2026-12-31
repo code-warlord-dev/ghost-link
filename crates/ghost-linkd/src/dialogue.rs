@@ -24,10 +24,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ghost_link_core::{
     AcceptedCallback, AcceptedUpdate, Admission, AlbumValidationError, CallbackAction, ChatKind,
     Command, CommandError, CommandKind, CommandParse, DEFAULT_MODEL_VARIANT, ImageAttachment,
-    ImageMime, MAX_ALBUM_BYTES, MAX_ALBUM_IMAGES, MAX_IMAGE_ATTACHMENT_BYTES, MediaAttachment,
-    MessageAttachment, MessageUpdate, PermissionDecisionChoice, RunStatus, admit_update,
-    is_message_stale, is_valid_model_id, is_valid_model_provider_id, is_valid_model_variant,
-    is_valid_session_id, split_model_reference, validate_album_images,
+    ImageMime, MAX_ALBUM_BYTES, MAX_ALBUM_IMAGES, MAX_IMAGE_ATTACHMENT_BYTES,
+    MAX_PDF_ATTACHMENT_BYTES, MediaAttachment, MessageAttachment, MessageUpdate, PDF_MIME,
+    PdfAttachment, PermissionDecisionChoice, RunStatus, admit_update, is_message_stale,
+    is_valid_model_id, is_valid_model_provider_id, is_valid_model_variant, is_valid_session_id,
+    split_model_reference, validate_album_images,
 };
 use ghost_link_opencode::{
     CreateSessionRequest, Delivery, FormInfo, ModelInfo, ModelRef, OpencodeClient, OpencodeError,
@@ -57,6 +58,7 @@ use crate::format::{escape_html_text, utf16_len};
 use crate::outbox::{
     OutboxWake, build_final_answer_messages, build_run_notice_messages, unix_ms_now,
 };
+use crate::pdf::{LocalPdfExtractor, PdfExtractor};
 use crate::streaming::{DEFAULT_DRAFT_THROTTLE, DraftHandle};
 
 /// Maximum number of characters Telegram accepts in one text message.
@@ -357,7 +359,7 @@ pub const UNEXPECTED_ARGUMENTS_REPLY: &str =
 /// Static greeting for `/start`.
 pub const START_REPLY: &str = "GhostLink is running. Use /help to see available commands.";
 /// Static help text for `/help`.
-pub const HELP_REPLY: &str = "/start — show greeting\n/help — show this help\n/projects — list trusted projects\n/project <name> — select a trusted project\n/new — start a new OpenCode session in the current project\n/sessions — list sessions in the current project\n/resume <session-id> — resume a session from the current project\n/models — list available chat models for the current project\n/model <provider/model[#variant]> — set the model and optional variant for the current session\n/variant <name> — select a variant for the current model (default resets)\n/status — show GhostLink status\n/cancel — interrupt the active run (/stop alias)\nSend any text or a JPEG/PNG/WebP image (up to 10 MiB, one image per message; caption becomes the prompt) to prompt the current session. Images do not answer form questions; send text for free-text form answers or use option buttons or Cancel on form questions.";
+pub const HELP_REPLY: &str = "/start — show greeting\n/help — show this help\n/projects — list trusted projects\n/project <name> — select a trusted project\n/new — start a new OpenCode session in the current project\n/sessions — list sessions in the current project\n/resume <session-id> — resume a session from the current project\n/models — list available chat models for the current project\n/model <provider/model[#variant]> — set the model and optional variant for the current session\n/variant <name> — select a variant for the current model (default resets)\n/status — show GhostLink status\n/cancel — interrupt the active run (/stop alias)\nSend any text, a JPEG/PNG/WebP image or bounded image album (up to 10 MiB per image, 30 MiB total), or a single PDF document (up to 10 MiB; caption becomes the prompt) to prompt the current session. Media messages do not answer form questions; send text for free-text form answers or use option buttons or Cancel on form questions.";
 /// Confirmation after `/new` creates and stores a session.
 pub const NEW_SESSION_REPLY: &str = "New OpenCode session created.";
 /// Reply when `/new` is requested while the current session has an active run.
@@ -404,9 +406,20 @@ pub const STOP_FAILED_NOTICE: &str =
 pub const ONLY_TEXT_SUPPORTED_REPLY: &str = "Only text prompts are supported.";
 /// Static refusal for unsupported or malformed media attachments.
 pub const ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY: &str =
-    "Only text and images (JPEG, PNG, WebP) are supported.";
+    "Only text, images (JPEG, PNG, WebP), and PDF documents are supported.";
 /// Static refusal when an image exceeds the size limit.
 pub const IMAGE_TOO_LARGE_REPLY: &str = "Image is too large. The maximum size is 10 MiB.";
+/// Static refusal when a PDF document exceeds the size limit.
+pub const PDF_TOO_LARGE_REPLY: &str = "The PDF document is too large. The maximum size is 10 MiB.";
+/// Static notice when Telegram's PDF file lookup or download fails.
+pub const PDF_DOWNLOAD_FAILED_REPLY: &str =
+    "Could not download the PDF document from Telegram. It was not sent to OpenCode.";
+/// Static refusal when downloaded PDF bytes fail magic validation.
+pub const PDF_INVALID_REPLY: &str =
+    "The PDF document could not be verified as a valid PDF file. It was not sent to OpenCode.";
+/// Static refusal when local PDF text extraction fails or yields no text.
+pub const PDF_EXTRACTION_FAILED_REPLY: &str =
+    "Could not extract readable text from the PDF document. It was not sent to OpenCode.";
 /// Static refusal when an album exceeds the per-image or total size limit.
 pub const ALBUM_TOO_LARGE_REPLY: &str =
     "The album is too large. Each image must be at most 10 MiB and the total at most 30 MiB.";
@@ -421,10 +434,20 @@ pub const IMAGE_INVALID_REPLY: &str = "The image could not be verified as a supp
 pub const IMAGE_PROMPT_FALLBACK_TEXT: &str = "Please analyze the attached image.";
 /// Prompt text used when no item of an album has a caption.
 pub const ALBUM_PROMPT_FALLBACK_TEXT: &str = "Please analyze the attached images.";
+/// Prompt text used when a PDF document has no caption.
+pub const PDF_PROMPT_FALLBACK_TEXT: &str = "Please analyze the attached PDF document.";
+/// Fixed delimiter opening the transient extracted PDF text section.
+pub const PDF_TEXT_BEGIN_DELIMITER: &str = "----- BEGIN EXTRACTED PDF TEXT -----";
+/// Fixed delimiter closing the transient extracted PDF text section.
+pub const PDF_TEXT_END_DELIMITER: &str = "----- END EXTRACTED PDF TEXT -----";
 /// Placeholder shown in stale confirmations for captionless images.
 pub const STALE_IMAGE_PLACEHOLDER: &str = "(image attachment)";
+/// Placeholder shown in stale confirmations for captionless PDF documents.
+pub const STALE_PDF_PLACEHOLDER: &str = "(PDF document)";
 /// Metadata line prefix shown in stale image confirmations.
 pub const STALE_IMAGE_METADATA_PREFIX: &str = "Image: ";
+/// Metadata line prefix shown in stale PDF confirmations.
+pub const STALE_PDF_METADATA_PREFIX: &str = "PDF: ";
 /// Metadata block prefix shown in stale album confirmations.
 pub const STALE_ALBUM_METADATA_PREFIX: &str = "Images:";
 /// Notice sent when a run fails.
@@ -494,6 +517,41 @@ enum MediaPreparation {
     Refused(&'static str),
 }
 
+/// Extracted transient PDF text ready for one prompt request.
+struct PreparedPdf {
+    text: String,
+    chars: usize,
+    truncated: bool,
+    bytes: usize,
+}
+
+/// Safe PDF prompt log fields (no content or identifiers).
+#[derive(Clone, Copy)]
+struct PdfPromptLog {
+    bytes: usize,
+    chars: usize,
+    truncated: bool,
+}
+
+/// Outcome of resolving one PDF attachment before dispatch.
+enum PdfPreparation {
+    /// Download, magic validation, and bounded extraction succeeded.
+    Ready(PreparedPdf),
+    /// Static safe refusal to send to the owner.
+    Refused(&'static str),
+}
+
+/// Stale media metadata carried into confirmation rendering and persistence.
+enum StaleMedia {
+    /// A single image or a bounded image album.
+    Images {
+        attachments: Vec<ImageAttachment>,
+        is_album: bool,
+    },
+    /// A single PDF document.
+    Pdf(PdfAttachment),
+}
+
 /// Shared dialogue state used by the Telegram poller and event loop.
 pub struct Dialogue {
     telegram: Arc<TelegramClient>,
@@ -513,6 +571,7 @@ pub struct Dialogue {
     draft_throttle: Duration,
     draft_streams: Mutex<HashMap<i64, DraftHandle>>,
     outbox_wake: Arc<OutboxWake>,
+    pdf_extractor: Arc<dyn PdfExtractor>,
     #[cfg(test)]
     auto_drain_outbox: bool,
 }
@@ -549,9 +608,17 @@ impl Dialogue {
             draft_throttle: DEFAULT_DRAFT_THROTTLE,
             draft_streams: Mutex::new(HashMap::new()),
             outbox_wake: OutboxWake::new(),
+            pdf_extractor: Arc::new(LocalPdfExtractor::new()),
             #[cfg(test)]
             auto_drain_outbox: true,
         }
+    }
+
+    /// Overrides the PDF text extractor (used by deterministic tests).
+    #[cfg(test)]
+    pub(crate) fn with_pdf_extractor(mut self, extractor: Arc<dyn PdfExtractor>) -> Self {
+        self.pdf_extractor = extractor;
+        self
     }
 
     /// Overrides the age threshold after which a Telegram message is treated as
@@ -683,14 +750,24 @@ impl Dialogue {
     ) -> Result<(), RuntimeError> {
         let chat_id = accepted.chat_id();
         let from_id = accepted.from_id();
-        let media: Option<(Vec<ImageAttachment>, bool)> = match accepted.attachment() {
+        let media: Option<StaleMedia> = match accepted.attachment() {
             Some(MessageAttachment::Unsupported) => {
                 tracing::info!(chat_id, "stale unsupported media attachment refused");
                 return self
                     .reply(chat_id, ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY)
                     .await;
             }
-            Some(MessageAttachment::Image(attachment)) => Some((vec![attachment.clone()], false)),
+            Some(MessageAttachment::Image(attachment)) => Some(StaleMedia::Images {
+                attachments: vec![attachment.clone()],
+                is_album: false,
+            }),
+            Some(MessageAttachment::Pdf(attachment)) => {
+                if let Some(reply) = pdf_metadata_refusal(attachment) {
+                    tracing::info!(chat_id, "stale pdf metadata refused without confirmation");
+                    return self.reply(chat_id, reply).await;
+                }
+                Some(StaleMedia::Pdf(attachment.clone()))
+            }
             Some(MessageAttachment::Album(attachments)) => {
                 if let Some(reply) = media_metadata_refusal(attachments, true) {
                     tracing::info!(
@@ -700,7 +777,10 @@ impl Dialogue {
                     );
                     return self.reply(chat_id, reply).await;
                 }
-                Some((attachments.clone(), true))
+                Some(StaleMedia::Images {
+                    attachments: attachments.clone(),
+                    is_album: true,
+                })
             }
             None => None,
         };
@@ -713,39 +793,70 @@ impl Dialogue {
             return self.reply(chat_id, ONLY_TEXT_SUPPORTED_REPLY).await;
         }
         let key = Uuid::new_v4().simple().to_string();
-        let (prompt_text, html, full_document_text, image_stale, album_stale) = match media.as_ref()
-        {
-            Some((attachments, is_album)) if *is_album => {
-                let metadata = render_album_metadata_summary(attachments);
-                let body = text
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("(image album, {} images)", attachments.len()));
-                let html =
-                    render_stale_album_confirmation(&body, &metadata, self.stale_message_secs);
-                let full = format!("{body}\n\n{STALE_ALBUM_METADATA_PREFIX}\n{metadata}\n");
-                (text.unwrap_or("").to_owned(), html, full, true, true)
+        let (prompt_text, html, full_document_text, image_stale, album_stale, pdf_stale) =
+            match media.as_ref() {
+                Some(StaleMedia::Images {
+                    attachments,
+                    is_album: true,
+                }) => {
+                    let metadata = render_album_metadata_summary(attachments);
+                    let body = text
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("(image album, {} images)", attachments.len()));
+                    let html =
+                        render_stale_album_confirmation(&body, &metadata, self.stale_message_secs);
+                    let full = format!("{body}\n\n{STALE_ALBUM_METADATA_PREFIX}\n{metadata}\n");
+                    (text.unwrap_or("").to_owned(), html, full, true, true, false)
+                }
+                Some(StaleMedia::Images {
+                    attachments,
+                    is_album: false,
+                }) => {
+                    let attachment = attachments
+                        .first()
+                        .expect("single image metadata must contain one item");
+                    let metadata = attachment.metadata_summary();
+                    let body = text.unwrap_or(STALE_IMAGE_PLACEHOLDER);
+                    let html =
+                        render_stale_image_confirmation(body, &metadata, self.stale_message_secs);
+                    let full = format!("{body}\n\n{STALE_IMAGE_METADATA_PREFIX}{metadata}\n");
+                    (
+                        text.unwrap_or("").to_owned(),
+                        html,
+                        full,
+                        true,
+                        false,
+                        false,
+                    )
+                }
+                Some(StaleMedia::Pdf(attachment)) => {
+                    let metadata = attachment.metadata_summary();
+                    let body = text.unwrap_or(STALE_PDF_PLACEHOLDER);
+                    let html =
+                        render_stale_pdf_confirmation(body, &metadata, self.stale_message_secs);
+                    let full = format!("{body}\n\n{STALE_PDF_METADATA_PREFIX}{metadata}\n");
+                    (
+                        text.unwrap_or("").to_owned(),
+                        html,
+                        full,
+                        false,
+                        false,
+                        true,
+                    )
+                }
+                None => {
+                    let text = text.expect("text presence checked above");
+                    let html = render_stale_message_confirmation(text, self.stale_message_secs);
+                    (text.to_owned(), html, text.to_owned(), false, false, false)
+                }
+            };
+        let stored_attachments = match media.as_ref() {
+            Some(StaleMedia::Images { attachments, .. }) => stored_media_attachments(attachments),
+            Some(StaleMedia::Pdf(attachment)) => {
+                vec![MediaAttachment::Pdf(attachment.clone())]
             }
-            Some((attachments, _)) => {
-                let attachment = attachments
-                    .first()
-                    .expect("single image metadata must contain one item");
-                let metadata = attachment.metadata_summary();
-                let body = text.unwrap_or(STALE_IMAGE_PLACEHOLDER);
-                let html =
-                    render_stale_image_confirmation(body, &metadata, self.stale_message_secs);
-                let full = format!("{body}\n\n{STALE_IMAGE_METADATA_PREFIX}{metadata}\n");
-                (text.unwrap_or("").to_owned(), html, full, true, false)
-            }
-            None => {
-                let text = text.expect("text presence checked above");
-                let html = render_stale_message_confirmation(text, self.stale_message_secs);
-                (text.to_owned(), html, text.to_owned(), false, false)
-            }
+            None => Vec::new(),
         };
-        let stored_attachments = media
-            .as_ref()
-            .map(|(attachments, _)| stored_media_attachments(attachments))
-            .unwrap_or_default();
         let long = utf16_len(&html) > STALE_MESSAGE_SAFE_MESSAGE_UTF16_UNITS;
         if long {
             let filename = format!("{STALE_MESSAGE_DOCUMENT_PREFIX}{}.txt", &key[..12]);
@@ -825,6 +936,7 @@ impl Dialogue {
                     document = long,
                     image = image_stale,
                     album = album_stale,
+                    pdf = pdf_stale,
                     "stale message requires confirmation"
                 );
                 Ok(())
@@ -1572,6 +1684,9 @@ impl Dialogue {
                     .handle_media_prompt(accepted, vec![attachment.clone()], false)
                     .await;
             }
+            Some(MessageAttachment::Pdf(attachment)) => {
+                return self.handle_pdf_prompt(accepted, attachment.clone()).await;
+            }
             Some(MessageAttachment::Album(attachments)) => {
                 return self
                     .handle_media_prompt(accepted, attachments.clone(), true)
@@ -1858,6 +1973,245 @@ impl Dialogue {
                 self.reply(chat_id, PROMPT_FAILED_REPLY).await
             }
         }
+    }
+
+    async fn handle_pdf_prompt(
+        self: &Arc<Self>,
+        accepted: &AcceptedUpdate,
+        pdf: PdfAttachment,
+    ) -> Result<(), RuntimeError> {
+        let chat_id = accepted.chat_id();
+        let caption = accepted.text().unwrap_or("");
+        if let Some(reply) = pdf_metadata_refusal(&pdf) {
+            tracing::info!(chat_id, "pdf attachment metadata refused without download");
+            return self.reply(chat_id, reply).await;
+        }
+        let stored_attachments = vec![MediaAttachment::Pdf(pdf.clone())];
+        let existing_session = { lock_store(&self.store).get_session(chat_id)? };
+        if let Some(session) = existing_session.as_deref() {
+            let busy_before_download = {
+                let store = lock_store(&self.store);
+                store.active_run(session)?.is_some()
+            };
+            if busy_before_download {
+                return self
+                    .handle_busy_prompt(
+                        chat_id,
+                        accepted.from_id(),
+                        session,
+                        caption,
+                        stored_attachments,
+                    )
+                    .await;
+            }
+        }
+
+        // Download, validate magic, and extract bounded text before creating a
+        // session or run so any failure returns a static refusal without an
+        // OpenCode call or orphan session.
+        let prepared = match self.prepare_pdf_prompt(chat_id, &pdf).await {
+            PdfPreparation::Ready(prepared) => prepared,
+            PdfPreparation::Refused(reply) => return self.reply(chat_id, reply).await,
+        };
+        let session = match existing_session {
+            Some(session) => session,
+            None => match self.ensure_new_session(chat_id).await? {
+                Some(session) => session,
+                None => return self.reply(chat_id, PROMPT_SESSION_FAILED_REPLY).await,
+            },
+        };
+
+        let prompt_id = format!("msg_{}", Uuid::new_v4().simple());
+        let created_run = {
+            let _start_guard = lock_queue_start(&self.queue_start_lock);
+            let store = lock_store(&self.store);
+            if store.active_run(&session)?.is_some() {
+                None
+            } else {
+                self.mark_in_flight(&session);
+                let created = store.create_run(chat_id, &session, Some(&prompt_id), self.now());
+                match created {
+                    Ok(run) => Some(run),
+                    Err(StoreError::ActiveRunExists { .. }) => {
+                        drop(store);
+                        self.clear_in_flight(&session);
+                        None
+                    }
+                    Err(error) => {
+                        drop(store);
+                        self.clear_in_flight(&session);
+                        return Err(error.into());
+                    }
+                }
+            }
+        };
+        let Some(run) = created_run else {
+            drop(prepared);
+            return self
+                .handle_busy_prompt(
+                    chat_id,
+                    accepted.from_id(),
+                    &session,
+                    caption,
+                    stored_attachments,
+                )
+                .await;
+        };
+
+        let prompt_bytes = prepared.bytes;
+        let prompt_chars = prepared.chars;
+        let prompt_truncated = prepared.truncated;
+        let request = build_pdf_prompt_request(prompt_id, caption, &prepared);
+        drop(prepared);
+        let result = self.opencode.prompt(&session, &request).await;
+        match result {
+            Ok(_) => {
+                self.clear_in_flight(&session);
+                tracing::info!(
+                    chat_id,
+                    run_id = run.id,
+                    session_id = %session,
+                    mime = PDF_MIME,
+                    bytes = prompt_bytes,
+                    chars = prompt_chars,
+                    truncated = prompt_truncated,
+                    "pdf prompt accepted by OpenCode"
+                );
+                Ok(())
+            }
+            Err(error) => {
+                tracing::warn!(
+                    chat_id,
+                    run_id = run.id,
+                    session_id = %session,
+                    error_kind = opencode_error_kind(&error),
+                    status = opencode_error_http_status(&error),
+                    "OpenCode pdf prompt failed; run will not be retried automatically"
+                );
+                self.stop_streaming(run.id).await;
+                let transition = self.transition_run(run.id, RunStatus::Failed);
+                self.clear_in_flight(&session);
+                transition?;
+                self.reply(chat_id, PROMPT_FAILED_REPLY).await
+            }
+        }
+    }
+
+    async fn prepare_pdf_prompt(&self, chat_id: i64, pdf: &PdfAttachment) -> PdfPreparation {
+        if let Some(reply) = pdf_metadata_refusal(pdf) {
+            tracing::info!(
+                chat_id,
+                "pdf attachment metadata exceeds limits; refusing without download"
+            );
+            return PdfPreparation::Refused(reply);
+        }
+        let file = match self.telegram.get_file(&pdf.file_id).await {
+            Ok(file) => file,
+            Err(error) => {
+                tracing::warn!(
+                    chat_id,
+                    error_kind = telegram_error_kind(&error),
+                    "pdf getFile failed"
+                );
+                return PdfPreparation::Refused(PDF_DOWNLOAD_FAILED_REPLY);
+            }
+        };
+        if file
+            .file_size()
+            .is_some_and(|size| size > MAX_PDF_ATTACHMENT_BYTES)
+        {
+            tracing::info!(
+                chat_id,
+                mime = PDF_MIME,
+                "pdf getFile reports an oversized file; refusing without download"
+            );
+            return PdfPreparation::Refused(PDF_TOO_LARGE_REPLY);
+        }
+        let bytes = match self
+            .telegram
+            .download_file_bytes_capped(file.file_path(), MAX_PDF_ATTACHMENT_BYTES)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(TelegramError::FileTooLarge) => {
+                tracing::warn!(
+                    chat_id,
+                    error_kind = "file_too_large",
+                    "pdf download exceeded size limit"
+                );
+                return PdfPreparation::Refused(PDF_TOO_LARGE_REPLY);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    chat_id,
+                    error_kind = telegram_error_kind(&error),
+                    "pdf download failed"
+                );
+                return PdfPreparation::Refused(PDF_DOWNLOAD_FAILED_REPLY);
+            }
+        };
+        let byte_len = bytes.len();
+        if u64::try_from(byte_len).unwrap_or(u64::MAX) > MAX_PDF_ATTACHMENT_BYTES {
+            tracing::warn!(
+                chat_id,
+                mime = PDF_MIME,
+                bytes = byte_len,
+                "downloaded pdf exceeds size limit"
+            );
+            return PdfPreparation::Refused(PDF_TOO_LARGE_REPLY);
+        }
+        if byte_len == 0 || !PdfAttachment::matches_magic(&bytes) {
+            tracing::warn!(
+                chat_id,
+                mime = PDF_MIME,
+                bytes = byte_len,
+                "downloaded pdf failed magic validation"
+            );
+            return PdfPreparation::Refused(PDF_INVALID_REPLY);
+        }
+        let extractor = Arc::clone(&self.pdf_extractor);
+        let extraction = match tokio::task::spawn_blocking(move || extractor.extract(&bytes)).await
+        {
+            Ok(Ok(extraction)) => extraction,
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    chat_id,
+                    error_kind = error.kind(),
+                    "pdf text extraction failed"
+                );
+                return PdfPreparation::Refused(PDF_EXTRACTION_FAILED_REPLY);
+            }
+            Err(_) => {
+                tracing::warn!(
+                    chat_id,
+                    error_kind = "extract_task",
+                    "pdf text extraction task failed"
+                );
+                return PdfPreparation::Refused(PDF_EXTRACTION_FAILED_REPLY);
+            }
+        };
+        if extraction.text.trim().is_empty() {
+            tracing::warn!(
+                chat_id,
+                error_kind = "empty_output",
+                "pdf text extraction produced no readable text"
+            );
+            return PdfPreparation::Refused(PDF_EXTRACTION_FAILED_REPLY);
+        }
+        tracing::info!(
+            chat_id,
+            mime = PDF_MIME,
+            bytes = byte_len,
+            chars = extraction.chars,
+            truncated = extraction.truncated,
+            "pdf attachment downloaded and validated"
+        );
+        PdfPreparation::Ready(PreparedPdf {
+            text: extraction.text,
+            chars: extraction.chars,
+            truncated: extraction.truncated,
+            bytes: byte_len,
+        })
     }
 
     async fn prepare_media_prompt(
@@ -4755,77 +5109,133 @@ impl Dialogue {
         let QueuedStart::Started(run, queued) = started else {
             return Ok(());
         };
-        let queued = *queued;
-
-        let is_image = !queued.attachments.is_empty();
-        let request = if is_image {
-            let images: Vec<ImageAttachment> = queued
-                .attachments
-                .iter()
-                .map(|attachment| attachment.as_image().clone())
-                .collect();
-            let is_album = images.len() > 1;
-            let prepared = match self
-                .prepare_media_prompt(queued.chat_id, &images, is_album)
-                .await
-            {
-                MediaPreparation::Ready(prepared) => prepared,
-                MediaPreparation::Refused(reply) => {
-                    tracing::warn!(
-                        chat_id = queued.chat_id,
-                        run_id = run.id,
-                        session_id,
-                        error_kind = "image_refused",
-                        album = is_album,
-                        images = images.len(),
-                        "queued media prompt could not be prepared; not retried automatically"
-                    );
-                    self.stop_streaming(run.id).await;
-                    let transition = self.transition_run(run.id, RunStatus::Failed);
-                    self.clear_in_flight(session_id);
-                    transition?;
-                    if let Err(notice_error) = self.send_text(queued.chat_id, reply).await {
+        let QueuedPrompt {
+            chat_id,
+            prompt_text,
+            prompt_message_id,
+            attachments,
+            ..
+        } = *queued;
+        let is_image = is_image_attachment_list(&attachments);
+        let media = classify_queued_media(&attachments);
+        let (request, pdf_info) = match media {
+            QueuedMedia::Plain => (
+                PromptRequest {
+                    id: Some(prompt_message_id),
+                    text: prompt_text,
+                    delivery: Delivery::Queue,
+                    resume: Some(true),
+                    files: Vec::new(),
+                },
+                None,
+            ),
+            QueuedMedia::Images(images) => {
+                let is_album = images.len() > 1;
+                let prepared = match self.prepare_media_prompt(chat_id, &images, is_album).await {
+                    MediaPreparation::Ready(prepared) => prepared,
+                    MediaPreparation::Refused(reply) => {
                         tracing::warn!(
-                            chat_id = queued.chat_id,
+                            chat_id,
                             run_id = run.id,
-                            error = %notice_error,
-                            "failed to send queued media refusal notice"
+                            session_id,
+                            error_kind = "image_refused",
+                            album = is_album,
+                            images = images.len(),
+                            "queued media prompt could not be prepared; not retried automatically"
                         );
+                        self.fail_queued_media_preparation(&run, session_id, chat_id, reply)
+                            .await?;
+                        return Ok(());
                     }
-                    return Ok(());
-                }
-            };
-            build_media_prompt_request(
-                queued.prompt_message_id.clone(),
-                &queued.prompt_text,
-                &prepared,
-            )
-        } else {
-            PromptRequest {
-                id: Some(queued.prompt_message_id.clone()),
-                text: queued.prompt_text,
-                delivery: Delivery::Queue,
-                resume: Some(true),
-                files: Vec::new(),
+                };
+                (
+                    build_media_prompt_request(prompt_message_id, &prompt_text, &prepared),
+                    None,
+                )
+            }
+            QueuedMedia::Pdf(pdf) => {
+                let prepared = match self.prepare_pdf_prompt(chat_id, &pdf).await {
+                    PdfPreparation::Ready(prepared) => prepared,
+                    PdfPreparation::Refused(reply) => {
+                        tracing::warn!(
+                            chat_id,
+                            run_id = run.id,
+                            session_id,
+                            error_kind = "pdf_refused",
+                            "queued pdf prompt could not be prepared; not retried automatically"
+                        );
+                        self.fail_queued_media_preparation(&run, session_id, chat_id, reply)
+                            .await?;
+                        return Ok(());
+                    }
+                };
+                let info = PdfPromptLog {
+                    bytes: prepared.bytes,
+                    chars: prepared.chars,
+                    truncated: prepared.truncated,
+                };
+                (
+                    build_pdf_prompt_request(prompt_message_id, &prompt_text, &prepared),
+                    Some(info),
+                )
+            }
+            QueuedMedia::Unsupported => {
+                tracing::warn!(
+                    chat_id,
+                    run_id = run.id,
+                    session_id,
+                    error_kind = "unsupported_attachment",
+                    "queued prompt attachment metadata unsupported; not retried automatically"
+                );
+                self.fail_queued_media_preparation(
+                    &run,
+                    session_id,
+                    chat_id,
+                    ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY,
+                )
+                .await?;
+                return Ok(());
             }
         };
         let result = self.opencode.prompt(session_id, &request).await;
         match result {
             Ok(_) => {
                 self.clear_in_flight(session_id);
-                tracing::info!(
-                    chat_id = queued.chat_id,
-                    run_id = run.id,
-                    session_id,
-                    image = is_image,
-                    "queued prompt accepted by OpenCode"
-                );
+                if let Some(info) = pdf_info {
+                    tracing::info!(
+                        chat_id,
+                        run_id = run.id,
+                        session_id,
+                        mime = PDF_MIME,
+                        bytes = info.bytes,
+                        chars = info.chars,
+                        truncated = info.truncated,
+                        "queued pdf prompt accepted by OpenCode"
+                    );
+                } else {
+                    tracing::info!(
+                        chat_id,
+                        run_id = run.id,
+                        session_id,
+                        image = is_image,
+                        "queued prompt accepted by OpenCode"
+                    );
+                }
                 Ok(())
             }
             Err(error) => {
-                if is_image {
+                if pdf_info.is_some() {
                     tracing::warn!(
-                        chat_id = queued.chat_id,
+                        chat_id,
+                        run_id = run.id,
+                        session_id,
+                        error_kind = opencode_error_kind(&error),
+                        status = opencode_error_http_status(&error),
+                        "queued OpenCode pdf prompt failed; run will not be retried automatically"
+                    );
+                } else if is_image {
+                    tracing::warn!(
+                        chat_id,
                         run_id = run.id,
                         session_id,
                         error_kind = opencode_error_kind(&error),
@@ -4834,7 +5244,7 @@ impl Dialogue {
                     );
                 } else {
                     tracing::warn!(
-                        chat_id = queued.chat_id,
+                        chat_id,
                         run_id = run.id,
                         session_id,
                         error = %error,
@@ -4845,10 +5255,9 @@ impl Dialogue {
                 let transition = self.transition_run(run.id, RunStatus::Failed);
                 self.clear_in_flight(session_id);
                 transition?;
-                if let Err(notice_error) = self.send_text(queued.chat_id, PROMPT_FAILED_REPLY).await
-                {
+                if let Err(notice_error) = self.send_text(chat_id, PROMPT_FAILED_REPLY).await {
                     tracing::warn!(
-                        chat_id = queued.chat_id,
+                        chat_id,
                         run_id = run.id,
                         error = %notice_error,
                         "failed to send queued prompt failure notice"
@@ -4857,6 +5266,28 @@ impl Dialogue {
                 Ok(())
             }
         }
+    }
+
+    async fn fail_queued_media_preparation(
+        &self,
+        run: &RunRecord,
+        session_id: &str,
+        chat_id: i64,
+        reply: &str,
+    ) -> Result<(), RuntimeError> {
+        self.stop_streaming(run.id).await;
+        let transition = self.transition_run(run.id, RunStatus::Failed);
+        self.clear_in_flight(session_id);
+        transition?;
+        if let Err(notice_error) = self.send_text(chat_id, reply).await {
+            tracing::warn!(
+                chat_id,
+                run_id = run.id,
+                error = %notice_error,
+                "failed to send queued media refusal notice"
+            );
+        }
+        Ok(())
     }
 
     /// Handles an admitted native Telegram draft Stop update.
@@ -5755,6 +6186,36 @@ fn new_queued_prompt_from_record(queued: &QueuedPrompt) -> NewQueuedPrompt {
     }
 }
 
+enum QueuedMedia {
+    Plain,
+    Images(Vec<ImageAttachment>),
+    Pdf(PdfAttachment),
+    Unsupported,
+}
+
+fn classify_queued_media(attachments: &[MediaAttachment]) -> QueuedMedia {
+    match attachments {
+        [] => QueuedMedia::Plain,
+        [MediaAttachment::Pdf(pdf)] => QueuedMedia::Pdf(pdf.clone()),
+        items
+            if !items.is_empty()
+                && items
+                    .iter()
+                    .all(|item| matches!(item, MediaAttachment::Image(_))) =>
+        {
+            QueuedMedia::Images(items.iter().map(|item| item.as_image().clone()).collect())
+        }
+        _ => QueuedMedia::Unsupported,
+    }
+}
+
+fn is_image_attachment_list(attachments: &[MediaAttachment]) -> bool {
+    !attachments.is_empty()
+        && attachments
+            .iter()
+            .all(|item| matches!(item, MediaAttachment::Image(_)))
+}
+
 fn stored_media_attachments(images: &[ImageAttachment]) -> Vec<MediaAttachment> {
     images.iter().cloned().map(MediaAttachment::Image).collect()
 }
@@ -5763,10 +6224,28 @@ fn message_attachment_from_metadata(attachments: &[MediaAttachment]) -> Option<M
     match attachments {
         [] => None,
         [MediaAttachment::Image(single)] => Some(MessageAttachment::Image(single.clone())),
-        items => Some(MessageAttachment::Album(
-            items.iter().map(|item| item.as_image().clone()).collect(),
-        )),
+        [MediaAttachment::Pdf(pdf)] => Some(MessageAttachment::Pdf(pdf.clone())),
+        items
+            if items
+                .iter()
+                .all(|item| matches!(item, MediaAttachment::Image(_))) =>
+        {
+            Some(MessageAttachment::Album(
+                items.iter().map(|item| item.as_image().clone()).collect(),
+            ))
+        }
+        _ => Some(MessageAttachment::Unsupported),
     }
+}
+
+fn pdf_metadata_refusal(pdf: &PdfAttachment) -> Option<&'static str> {
+    if !pdf.is_valid() {
+        return Some(ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY);
+    }
+    if pdf.is_oversized() {
+        return Some(PDF_TOO_LARGE_REPLY);
+    }
+    None
 }
 
 fn media_metadata_refusal(images: &[ImageAttachment], is_album: bool) -> Option<&'static str> {
@@ -5804,6 +6283,29 @@ fn render_album_metadata_summary(images: &[ImageAttachment]) -> String {
         .map(|(index, image)| format!("Image {}: {}", index + 1, image.metadata_summary()))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn build_pdf_prompt_request(
+    prompt_id: String,
+    caption: &str,
+    prepared: &PreparedPdf,
+) -> PromptRequest {
+    let base = if caption.trim().is_empty() {
+        PDF_PROMPT_FALLBACK_TEXT
+    } else {
+        caption
+    };
+    let text = format!(
+        "{base}\n\n{PDF_TEXT_BEGIN_DELIMITER}\n{}\n{PDF_TEXT_END_DELIMITER}",
+        prepared.text
+    );
+    PromptRequest {
+        id: Some(prompt_id),
+        text,
+        delivery: Delivery::Queue,
+        resume: Some(true),
+        files: Vec::new(),
+    }
 }
 
 fn build_media_prompt_request(
@@ -6098,6 +6600,14 @@ fn render_stale_image_confirmation(
 ) -> String {
     format!(
         "<b>Stale message confirmation</b>\nThis message is older than {stale_message_secs} seconds and was not executed.\nSend it anyway?\n{STALE_IMAGE_METADATA_PREFIX}{}\n<pre>{}</pre>",
+        escape_html_text(metadata),
+        escape_html_text(caption)
+    )
+}
+
+fn render_stale_pdf_confirmation(caption: &str, metadata: &str, stale_message_secs: u64) -> String {
+    format!(
+        "<b>Stale message confirmation</b>\nThis message is older than {stale_message_secs} seconds and was not executed.\nSend it anyway?\n{STALE_PDF_METADATA_PREFIX}{}\n<pre>{}</pre>",
         escape_html_text(metadata),
         escape_html_text(caption)
     )

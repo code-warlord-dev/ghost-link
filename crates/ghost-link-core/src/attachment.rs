@@ -13,6 +13,24 @@ use std::fmt;
 /// A 10 MiB image encodes to roughly 14 MB of base64, which stays below the
 /// OpenCode prompt attachment limit (20 MB).
 pub const MAX_IMAGE_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+/// Fixed MIME type accepted for incoming PDF documents.
+pub const PDF_MIME: &str = "application/pdf";
+/// Maximum accepted size of one downloaded PDF document (10 MiB).
+pub const MAX_PDF_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+/// Upper bound for a Telegram-reported PDF `file_size` metadata value (1 GiB).
+///
+/// Values between [`MAX_PDF_ATTACHMENT_BYTES`] and this bound are retained so
+/// the daemon can refuse them as oversized without downloading; larger values
+/// are treated as malformed metadata.
+pub const MAX_PDF_REPORTED_FILE_SIZE: u64 = 1024 * 1024 * 1024;
+/// Maximum number of PDF pages processed by local text extraction.
+pub const MAX_PDF_PAGES: usize = 100;
+/// Maximum number of extracted PDF characters included in one prompt.
+pub const MAX_PDF_TEXT_CHARS: usize = 100_000;
+/// Timeout in seconds for local PDF text extraction.
+pub const PDF_EXTRACT_TIMEOUT_SECS: u64 = 10;
+/// Leading magic bytes of a PDF document.
+pub const PDF_MAGIC: &[u8] = b"%PDF-";
 /// Maximum number of images accepted in one Telegram media-group album.
 pub const MAX_ALBUM_IMAGES: usize = 10;
 /// Maximum total decoded byte size of one image album (30 MiB).
@@ -102,6 +120,11 @@ impl ImageMime {
     }
 }
 
+/// Returns whether `bytes` start with the PDF magic signature (`%PDF-`).
+pub fn has_pdf_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(PDF_MAGIC)
+}
+
 /// Safe metadata for one incoming image attachment.
 ///
 /// The manual [`fmt::Debug`] implementation redacts `file_id` and `file_name`.
@@ -156,16 +179,102 @@ impl fmt::Debug for ImageAttachment {
     }
 }
 
+/// Safe metadata for one incoming PDF document attachment.
+///
+/// The MIME type is fixed to `application/pdf`. The manual [`fmt::Debug`]
+/// implementation redacts `file_id` and `file_name`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PdfAttachment {
+    /// Telegram `file_id` used with `getFile`; never logged.
+    pub file_id: String,
+    /// Optional Telegram-reported file size in bytes.
+    pub file_size: Option<u64>,
+    /// Optional sanitized original filename; never used as a filesystem path.
+    pub file_name: Option<String>,
+}
+
+impl PdfAttachment {
+    /// Fixed MIME type for PDF documents.
+    pub const fn mime(&self) -> &'static str {
+        PDF_MIME
+    }
+
+    /// Returns whether the metadata fields satisfy all PDF bounds.
+    pub fn is_valid(&self) -> bool {
+        is_valid_telegram_file_id(&self.file_id)
+            && !contains_inline_payload_marker(&self.file_id)
+            && self
+                .file_size
+                .is_none_or(|size| size > 0 && size <= MAX_PDF_REPORTED_FILE_SIZE)
+            && self.file_name.as_deref().is_none_or(|name| {
+                is_safe_attachment_file_name(name) && !contains_inline_payload_marker(name)
+            })
+    }
+
+    /// Returns whether Telegram metadata already reports an oversized PDF.
+    pub fn is_oversized(&self) -> bool {
+        self.file_size
+            .is_some_and(|size| size > MAX_PDF_ATTACHMENT_BYTES)
+    }
+
+    /// Safe human-readable metadata summary without `file_id` or filename.
+    pub fn metadata_summary(&self) -> String {
+        match self.file_size {
+            Some(size) => format!("{PDF_MIME} ({size} bytes)"),
+            None => format!("{PDF_MIME} (size unknown)"),
+        }
+    }
+
+    /// Returns whether downloaded bytes satisfy the PDF magic signature.
+    pub fn matches_magic(bytes: &[u8]) -> bool {
+        has_pdf_magic(bytes)
+    }
+}
+
+impl fmt::Debug for PdfAttachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PdfAttachment")
+            .field("file_id", &"[REDACTED]")
+            .field("mime", &PDF_MIME)
+            .field("file_size", &self.file_size)
+            .field("file_name", &self.file_name.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// Validation failure for one media attachment metadata item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentValidationError {
+    /// The metadata is malformed or outside allowed field bounds.
+    Invalid,
+    /// The reported or downloaded size exceeds the per-item limit.
+    TooLarge,
+}
+
+/// Validates PDF attachment metadata against field and size bounds.
+pub fn validate_pdf_attachment(
+    attachment: &PdfAttachment,
+) -> Result<(), AttachmentValidationError> {
+    if !attachment.is_valid() {
+        Err(AttachmentValidationError::Invalid)
+    } else if attachment.is_oversized() {
+        Err(AttachmentValidationError::TooLarge)
+    } else {
+        Ok(())
+    }
+}
+
 /// One stored media attachment metadata item.
 ///
-/// Only images are supported in the album phase; future PDF and voice kinds
-/// can extend this enum without changing the schema v9 `attachment_json`
-/// column shape. The manual [`fmt::Debug`] implementation delegates to the
-/// redacted item formatting.
+/// Images and PDF documents are supported without changing the schema v9
+/// `attachment_json` column shape. The manual [`fmt::Debug`] implementation
+/// delegates to the redacted item formatting.
 #[derive(Clone, PartialEq, Eq)]
 pub enum MediaAttachment {
     /// A supported image item.
     Image(ImageAttachment),
+    /// A supported single PDF document item.
+    Pdf(PdfAttachment),
 }
 
 /// Backwards-friendly alias for one media attachment metadata item.
@@ -177,17 +286,49 @@ impl MediaAttachment {
         Self::Image(attachment)
     }
 
+    /// Builds a PDF metadata item.
+    pub fn pdf(attachment: PdfAttachment) -> Self {
+        Self::Pdf(attachment)
+    }
+
     /// Returns the image metadata when this item is an image.
+    ///
+    /// # Panics
+    ///
+    /// Panics when this item is a PDF document. Use [`Self::as_image_opt`] when
+    /// the item kind is not known in advance.
     pub fn as_image(&self) -> &ImageAttachment {
         match self {
             Self::Image(attachment) => attachment,
+            Self::Pdf(_) => panic!("media attachment is a PDF document, not an image"),
+        }
+    }
+
+    /// Returns the image metadata when this item is an image.
+    pub fn as_image_opt(&self) -> Option<&ImageAttachment> {
+        match self {
+            Self::Image(attachment) => Some(attachment),
+            Self::Pdf(_) => None,
+        }
+    }
+
+    /// Returns the PDF metadata when this item is a PDF document.
+    pub fn as_pdf(&self) -> Option<&PdfAttachment> {
+        match self {
+            Self::Pdf(attachment) => Some(attachment),
+            Self::Image(_) => None,
         }
     }
 
     /// Consumes the item and returns the image metadata.
+    ///
+    /// # Panics
+    ///
+    /// Panics when this item is a PDF document.
     pub fn into_image(self) -> ImageAttachment {
         match self {
             Self::Image(attachment) => attachment,
+            Self::Pdf(_) => panic!("media attachment is a PDF document, not an image"),
         }
     }
 
@@ -195,6 +336,7 @@ impl MediaAttachment {
     pub fn is_valid(&self) -> bool {
         match self {
             Self::Image(attachment) => attachment.is_valid(),
+            Self::Pdf(attachment) => attachment.is_valid(),
         }
     }
 
@@ -202,6 +344,7 @@ impl MediaAttachment {
     pub fn is_oversized(&self) -> bool {
         match self {
             Self::Image(attachment) => attachment.is_oversized(),
+            Self::Pdf(attachment) => attachment.is_oversized(),
         }
     }
 
@@ -209,6 +352,15 @@ impl MediaAttachment {
     pub fn metadata_summary(&self) -> String {
         match self {
             Self::Image(attachment) => attachment.metadata_summary(),
+            Self::Pdf(attachment) => attachment.metadata_summary(),
+        }
+    }
+
+    /// Static attachment kind used in safe metadata JSON and logs.
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Image(_) => "image",
+            Self::Pdf(_) => "pdf",
         }
     }
 }
@@ -217,7 +369,19 @@ impl fmt::Debug for MediaAttachment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Image(attachment) => f.debug_tuple("Image").field(attachment).finish(),
+            Self::Pdf(attachment) => f.debug_tuple("Pdf").field(attachment).finish(),
         }
+    }
+}
+
+/// Validates one non-album media attachment metadata item.
+pub fn validate_attachment(attachment: &MediaAttachment) -> Result<(), AttachmentValidationError> {
+    if !attachment.is_valid() {
+        Err(AttachmentValidationError::Invalid)
+    } else if attachment.is_oversized() {
+        Err(AttachmentValidationError::TooLarge)
+    } else {
+        Ok(())
     }
 }
 
@@ -269,14 +433,16 @@ pub fn validate_album_images(images: &[ImageAttachment]) -> Result<(), AlbumVali
 
 /// Attachment state carried by an admitted Telegram message.
 ///
-/// `Unsupported` is a typed marker for non-image documents, stickers, video,
-/// voice, audio, animations, and missing or invalid attachment metadata. It
-/// carries no content and lets the dialogue send a polite static refusal after
-/// admission without downloading anything.
+/// `Unsupported` is a typed marker for non-image/non-PDF documents, stickers,
+/// video, voice, audio, animations, PDF items inside media groups, and missing
+/// or invalid attachment metadata. It carries no content and lets the dialogue
+/// send a polite static refusal after admission without downloading anything.
 #[derive(Clone, PartialEq, Eq)]
 pub enum MessageAttachment {
     /// A supported single image attachment with validated metadata.
     Image(ImageAttachment),
+    /// A supported single PDF document attachment with validated metadata.
+    Pdf(PdfAttachment),
     /// A supported image album in deterministic order.
     ///
     /// Callers must enforce [`MAX_ALBUM_IMAGES`]; the daemon constructs an
@@ -290,13 +456,26 @@ pub enum MessageAttachment {
 impl MessageAttachment {
     /// Returns the supported image metadata list for an image or album.
     ///
-    /// Returns `None` for [`Self::Unsupported`].
+    /// Returns `None` for [`Self::Pdf`] and [`Self::Unsupported`].
     pub fn images(&self) -> Option<&[ImageAttachment]> {
         match self {
             Self::Image(attachment) => Some(std::slice::from_ref(attachment)),
             Self::Album(attachments) => Some(attachments),
-            Self::Unsupported => None,
+            Self::Pdf(_) | Self::Unsupported => None,
         }
+    }
+
+    /// Returns the supported single PDF document metadata, when present.
+    pub fn pdf(&self) -> Option<&PdfAttachment> {
+        match self {
+            Self::Pdf(attachment) => Some(attachment),
+            _ => None,
+        }
+    }
+
+    /// Alias for [`Self::pdf`] matching the `AcceptedUpdate` accessor name.
+    pub fn pdf_attachment(&self) -> Option<&PdfAttachment> {
+        self.pdf()
     }
 
     /// Returns whether this marker is unsupported media.
@@ -309,6 +488,7 @@ impl fmt::Debug for MessageAttachment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Image(attachment) => f.debug_tuple("Image").field(attachment).finish(),
+            Self::Pdf(attachment) => f.debug_tuple("Pdf").field(attachment).finish(),
             Self::Album(attachments) => f.debug_tuple("Album").field(attachments).finish(),
             Self::Unsupported => f.write_str("Unsupported"),
         }
@@ -576,6 +756,113 @@ mod tests {
         assert!(unknown.is_valid());
         assert!(!unknown.is_oversized());
         assert_eq!(unknown.metadata_summary(), "image/jpeg (size unknown)");
+    }
+
+    fn pdf(file_id: &str, file_size: Option<u64>) -> PdfAttachment {
+        PdfAttachment {
+            file_id: file_id.to_owned(),
+            file_size,
+            file_name: Some("private-report.pdf".to_owned()),
+        }
+    }
+
+    #[test]
+    fn pdf_magic_validation_accepts_only_pdf_prefix() {
+        assert!(has_pdf_magic(b"%PDF-1.7\n"));
+        assert!(has_pdf_magic(b"%PDF-"));
+        assert!(PdfAttachment::matches_magic(b"%PDF-1.4\nbody"));
+        assert!(!has_pdf_magic(b""));
+        assert!(!has_pdf_magic(b"%PDF"));
+        assert!(!has_pdf_magic(b" %PDF-1.4"));
+        assert!(!has_pdf_magic(b"%PDX-1.4"));
+        assert!(!has_pdf_magic(b"\xFF\xD8\xFF"));
+    }
+
+    #[test]
+    fn pdf_metadata_validation_bounds_magic_and_debug_redaction() {
+        let valid = pdf("pdf-secret-file-id", Some(2048));
+        assert!(valid.is_valid());
+        assert!(!valid.is_oversized());
+        assert_eq!(valid.mime(), PDF_MIME);
+        assert_eq!(valid.metadata_summary(), "application/pdf (2048 bytes)");
+        assert_eq!(validate_pdf_attachment(&valid), Ok(()));
+        let debug = format!("{valid:?}");
+        assert!(!debug.contains("pdf-secret-file-id"), "{debug}");
+        assert!(!debug.contains("private-report.pdf"), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+
+        let oversized = pdf("file-id", Some(MAX_PDF_ATTACHMENT_BYTES + 1));
+        assert!(oversized.is_valid());
+        assert!(oversized.is_oversized());
+        assert_eq!(
+            validate_pdf_attachment(&oversized),
+            Err(AttachmentValidationError::TooLarge)
+        );
+        let unknown = PdfAttachment {
+            file_size: None,
+            ..valid.clone()
+        };
+        assert!(unknown.is_valid());
+        assert!(!unknown.is_oversized());
+        assert_eq!(unknown.metadata_summary(), "application/pdf (size unknown)");
+
+        for bad_size in [0, MAX_PDF_REPORTED_FILE_SIZE + 1] {
+            let bad = PdfAttachment {
+                file_size: Some(bad_size),
+                ..valid.clone()
+            };
+            assert!(!bad.is_valid(), "size {bad_size}");
+            assert_eq!(
+                validate_pdf_attachment(&bad),
+                Err(AttachmentValidationError::Invalid)
+            );
+        }
+        let mut bad_id = valid.clone();
+        bad_id.file_id = "data:application/pdf;base64,AAAA".to_owned();
+        assert!(!bad_id.is_valid());
+        let mut bad_name = valid;
+        bad_name.file_name = Some("base64-payload.pdf".to_owned());
+        assert!(!bad_name.is_valid());
+
+        let media = MediaAttachment::pdf(pdf("media-pdf-secret", Some(10)));
+        assert!(media.is_valid());
+        assert_eq!(media.kind(), "pdf");
+        assert!(media.as_image_opt().is_none());
+        assert_eq!(
+            media.as_pdf().expect("pdf metadata").file_id,
+            "media-pdf-secret"
+        );
+        assert_eq!(validate_attachment(&media), Ok(()));
+        let debug = format!("{media:?}");
+        assert!(!debug.contains("media-pdf-secret"), "{debug}");
+        assert!(!debug.contains("private-report.pdf"), "{debug}");
+        assert_eq!(media.metadata_summary(), "application/pdf (10 bytes)");
+
+        let message = MessageAttachment::Pdf(pdf("message-pdf-secret", None));
+        assert_eq!(message.images(), None);
+        assert_eq!(
+            message.pdf().expect("pdf attachment").file_id,
+            "message-pdf-secret"
+        );
+        assert!(!message.is_unsupported());
+        let debug = format!("{message:?}");
+        assert!(!debug.contains("message-pdf-secret"), "{debug}");
+        assert!(!debug.contains("private-report.pdf"), "{debug}");
+        assert_eq!(
+            validate_attachment(&MediaAttachment::Pdf(PdfAttachment {
+                file_id: "bad id".to_owned(),
+                file_size: None,
+                file_name: None,
+            })),
+            Err(AttachmentValidationError::Invalid)
+        );
+        assert_eq!(
+            validate_attachment(&MediaAttachment::Pdf(pdf(
+                "valid",
+                Some(MAX_PDF_ATTACHMENT_BYTES + 1)
+            ))),
+            Err(AttachmentValidationError::TooLarge)
+        );
     }
 
     #[test]

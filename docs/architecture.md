@@ -8,9 +8,11 @@
 > lock, and concurrent Telegram long polling plus OpenCode SSE subscription with
 > reconnect/reconciliation for `/new`, `/projects`, `/project <name>`, `/sessions`,
 > `/resume <session-id>`, `/models`, `/model <provider/model[#variant]>`, `/variant <name>`,
-> text, single-image, and multi-image album prompts (photos and JPEG/PNG/WebP image documents up
-> to 10 MiB each; albums up to 10 items / 30 MiB total via `media_group_id` collection; optional
-> captions; safe metadata persisted, raw bytes/base64 transient only), `/status`,
+> text, single-image, multi-image album, and single PDF document prompts (photos and JPEG/PNG/WebP
+> image documents up to 10 MiB each; albums up to 10 items / 30 MiB total via `media_group_id`
+> collection; single `application/pdf` documents up to 10 MiB with bounded local `pdftotext`
+> extraction; optional captions; safe metadata persisted, raw bytes/base64/extracted text
+> transient only), `/status`,
 > `/cancel` (`/stop`), busy-session Queue /
 > Interrupt-and-send buttons, one-time TTL pending actions, local queued prompts, final answer
 > delivery with safe Markdown→Telegram HTML, plain fallback, UTF-16 splitting, and document
@@ -75,7 +77,10 @@
 > complete; optional Phase 5 heartbeat remains optional/not implemented. See the
 > [production configuration report](isolation/2026-12-31-production-configuration.md), the
 > [final production validation report](isolation/2026-12-31-production-validation.md), and the
-> [image attachments live report](isolation/2026-12-31-image-attachments-live.md). No full
+> [image attachments live report](isolation/2026-12-31-image-attachments-live.md). Issue #93
+> multi-image albums and Issue #94 single PDF documents are implemented in repository code/tests
+> with schema v9 unchanged; neither has been deployed or live-verified on the target host yet,
+> and PDF extraction requires `poppler-utils` (`pdftotext`) on the deployment host. No full
 > production-readiness claim. `ghost-link-core`
 > has the pure run state machine and callback/command ingress rules, and the
 > `ghost-link-opencode` HTTP/SSE adapter with session/model read, pending permission/form read,
@@ -202,9 +207,10 @@ The crates are in place as skeletons since Phase 1.1 (root `Cargo.toml`, edition
    move to `Failed`/`Aborted`; any next queued prompt starts after that notice reaches a terminal
    state.
 
-Phase 2.3c implements steps 1–8 for text commands and prompts (and Issues #33/#93 extend the same
-prompt path to single incoming images and multi-image media-group albums with optional captions,
-§5.12, while bypassing free-text form routing), including busy-session inline
+Phase 2.3c implements steps 1–8 for text commands and prompts (and Issues #33/#93/#94 extend the
+same prompt path to single incoming images, multi-image media-group albums, and single PDF
+documents with bounded local extraction and optional captions, §5.12–§5.13, while bypassing
+free-text form routing), including busy-session inline
 buttons (Queue / Interrupt and send) backed by one-time TTL `pending_actions`, separate callback
 ingress admission, and a local per-session `queued_prompts` queue. Callback updates are deliberately
 not inserted into `inbox` (which stores message text); the atomic pending-action take is their
@@ -759,14 +765,16 @@ one-interrupt claim, no immediate Telegram reply, and a static outbox notice on 
    dimensions) and `message.document` with MIME allowlist `image/jpeg`, `image/png`, `image/webp`
    into bounded `ghost-link-core` metadata. It also safely parses optional positive `message_id`
    and bounded `media_group_id` (1–128 ASCII alphanumeric, `_`, or `-`). `message.caption` becomes
-   the existing `MessageUpdate.text`; absent or empty captions are handled gracefully. Non-image
-   documents, stickers, video, voice, audio, animations, other media, both photo+document,
+   the existing `MessageUpdate.text`; absent or empty captions are handled gracefully. Non-image/
+   non-PDF documents, stickers, video, voice, audio, animations, other media, both photo+document,
    malformed group ids, and missing/invalid item metadata (empty/overlong/invalid `file_id`,
    non-positive or absurd size, invalid MIME) become the typed
    `MessageAttachment::Unsupported` marker. Album-capable core model types are
    `ImageAttachment` (safe item metadata), `MediaAttachment`/`Attachment` (extensible stored item
-   kind, image-only in this phase), and `MessageAttachment::{Image, Album, Unsupported}` with
-   `MAX_ALBUM_IMAGES = 10` and `MAX_ALBUM_BYTES = 30 MiB` decoded total. Normal allowlist by
+   kind with image and PDF metadata), and `MessageAttachment::{Image, Album, Unsupported}` with
+   `MAX_ALBUM_IMAGES = 10` and `MAX_ALBUM_BYTES = 30 MiB` decoded total; PDF documents are
+   single non-album messages (§5.13) and any PDF item in a media group is refused atomically as
+   unsupported. Normal allowlist by
    numeric `from.id` and private-chat admission still runs before any parsing/action/grouping in
    dialogue/poller and before any download; strangers and groups remain silent with no Telegram
    reply, inbox row, collection state, or backend call. Core types contain no raw bytes and redact
@@ -856,8 +864,10 @@ durable outbox plus a real `shell` permission Once flow. SQLite stores metadata 
 metadata rows 1, pending/queued metadata 0) and journal scans found 0 base64/data URLs. At that
 step the bot supported one image per message up to 10 MiB (JPEG/PNG/WebP); multi-image albums
 from Issue #93 are implemented in repository code with schema v9 unchanged and v2 metadata JSON,
-but have not been deployed to the target host yet; PDF and voice remain subsequent Issue/PR work.
-See the [image attachments live report](isolation/2026-12-31-image-attachments-live.md).
+but have not been deployed to the target host yet; single PDF documents are implemented in
+repository code/tests (§5.13) with schema v9 unchanged and are not yet deployed/live-verified;
+voice remains a subsequent atomic Issue/PR. See the
+[image attachments live report](isolation/2026-12-31-image-attachments-live.md).
 
 Read-only operational tooling (2026-12-31, Issue #87): `scripts/health-check.py` is a
 stdlib-only read-only helper that verifies hybrid systemd states, local bridge single-poller rules,
@@ -866,6 +876,69 @@ unauthenticated loopback `/api/info` (HTTP 401 JSON object), and optional `mode=
 URL pattern scan). It emits static/aggregate human or JSON output without secrets, IDs, paths, or
 host mutation; see the [operator runbook](runbook.md#read-only-hybrid-health-check) and the
 [health check report](isolation/2026-12-31-hybrid-health-check.md).
+
+### 5.13 Single PDF documents with bounded local extraction (Issue #94)
+
+1. **Transport parsing and admission.** Allowlisted private-chat `message.document` updates with
+   exact trimmed/case-normalized MIME `application/pdf` (parameters/other MIME/octet-stream/
+   non-PDF documents rejected as `MessageAttachment::Unsupported`) become bounded
+   `PdfAttachment` metadata (`file_id`, optional positive `file_size` up to 1 GiB metadata, optional
+   sanitized `file_name`; MIME fixed `application/pdf`). `file_size` above
+   `MAX_PDF_ATTACHMENT_BYTES = 10 MiB` is retained only so dispatch can refuse before download;
+   larger than 1 GiB, invalid `file_id`, inline payload markers, and malformed fields become
+   `Unsupported`. A valid `media_group_id` with a PDF document is left `Unsupported` (and the
+   poller album builder also refuses any non-image item) so the entire album is refused atomically
+   with no download; albums remain image-only. Combined photo/document or other media keys are
+   `Unsupported`. Captions become existing `MessageUpdate.text`; any attachment forces
+   `CommandParse::PlainText` and bypasses free-text form routing. Admission/allowlist checks run
+   before parsing/download; strangers and groups stay silent.
+2. **Download and magic validation.** Metadata-only paths never download. At fresh/confirmed
+   stale/queued dispatch, `getFile` and the Bot API file endpoint are reused with validated relative
+   `file_path`, disabled redirects, 30 s timeout, zero-byte rejection, hard 10 MiB streaming cap,
+   and token/`file_id`/error scrubbing. A reported `file_size` or downloaded length over 10 MiB is
+   refused as too large before extraction. The payload must be non-empty, at most 10 MiB, and
+   start with the exact `%PDF-` magic prefix; mismatch/truncated/unknown/empty bodies receive a
+   static invalid/download-failed refusal with no OpenCode call, session, or run.
+3. **Bounded local `pdftotext` extraction.** Validated bytes are written to a unique
+   service-private temporary file (mode `0600` under the environment temp directory) and processed
+   with the fixed binary `pdftotext` and fixed argv
+   `-q -enc UTF-8 -f 1 -l 100 <temp_path> -`, with no shell, cleared environment plus minimal
+   `PATH=/usr/bin:/bin`, null stdin/stderr, and a 10 s timeout with kill+reap. The temporary file
+   is removed by a guard on every success, error, timeout, or drop path. Stdout is read with a
+   raw cap (`PDF_STDOUT_READ_CAP_BYTES = 1 MiB`; exceeding it terminates the child and marks
+   truncation), decoded lossily, stripped of NUL/control characters except newline/tab, trimmed,
+   and bounded to `MAX_PDF_TEXT_CHARS = 100_000` Unicode scalar values on a UTF-8 boundary; when
+   a character/output/page cap is reached a fixed truncation marker is appended. Empty/whitespace
+   output, non-zero exit, timeout, encrypted/unreadable/corrupt input, I/O failure, and missing
+   `pdftotext` produce a typed failure and static refusal (`Could not extract readable text from
+   the PDF document. It was not sent to OpenCode.`) with no OpenCode call/run/retry. The extractor
+   is injectable in dialogue tests so CI does not require `poppler-utils`; deployment must verify
+   `pdftotext -v` under service hardening.
+4. **Prompt text and raw pass-through policy.** Extracted text is transient only. The prompt text is
+   the caption (or `Please analyze the attached PDF document.`) followed by a fixed delimiter
+   section containing the bounded text:
+   `----- BEGIN EXTRACTED PDF TEXT -----` / `----- END EXTRACTED PDF TEXT -----`. The single
+   prompt request has no `files` entry (raw PDF is never sent to OpenCode); one no-retry prompt is
+   made. Fresh idle PDFs prepare/download/extract before creating a session or run so failures
+   leave no orphan session; existing busy sessions offer Queue/Interrupt first and store only
+   metadata+caption. Prompt failures mark the run failed, clear in-flight state, send the existing
+   static prompt-failure reply, and never retry.
+5. **Stale, busy, queued, and persistence rules.** Stale PDF metadata is validated before
+   confirmation: oversized/invalid metadata is refused statically with no pending action,
+   keyboard, or download. Valid stale PDFs show the full escaped caption (or `(PDF document)`)
+   plus `PDF: application/pdf (<size> bytes)`/`(size unknown)` without file_id/filename; long
+   content is sent as a full document before buttons. Send anyway downloads/extracts once and
+   sends one prompt; Discard and expiry never download; post-confirm failures are static and
+   never retry. Busy Queue/Interrupt pending actions and queued prompts carry only safe metadata
+   and caption; queued dispatch downloads/extracts once and fails the run with a static outbox
+   notice without requeue/retry. SQLite schema remains **v9** with no migration: `attachment_json`
+   v2 lists encode kind `pdf` (`kind`, `file_id`, `mime`, optional `file_size`, optional
+   `file_name`) alongside images, while legacy v9 single-image objects and v2 image lists still
+   decode; multiple PDFs/mixed PDF+image lists and corrupt/base64/data-URL/out-of-bounds metadata
+   are rejected. Extracted text, PDF bytes/base64, captions beyond existing text columns, and
+   `file_id`/filename/caption never appear in logs or `Debug`; logs carry only IDs, static kinds,
+   statuses, MIME, byte counts, character counts, and truncation flags. `/Debug` redacts PDF
+   `file_id`/filename/caption/extracted text.
 
 ## 6. State and persistence
 
@@ -885,8 +958,9 @@ permission request context to `pending_actions`, Phase 3.2 adds `pending_forms` 
 `pending_actions.form_id`/indexes, Phase 3.4a adds `chat_state.project_name` (selected trusted
 project name; schema v6), Phase 4.2 adds `outbox` (schema v7), Phase 4.3a adds
 `runtime_state` (schema v8), and Issue #33 adds nullable `attachment_json` metadata columns to
-`inbox`, `pending_actions`, and `queued_prompts` (schema v9; Issue #93 writes v2 metadata lists in
-the same columns with legacy single-image object decoding and no schema bump); Phase 4.3.1, Phase 3.3 native draft
+`inbox`, `pending_actions`, and `queued_prompts` (schema v9; Issues #93/#94 write v2 metadata
+lists in the same columns for images/PDF with legacy single-image object decoding and no schema
+bump); Phase 4.3.1, Phase 3.3 native draft
 Stop, and Phase 4.4 add no schema
 change (Phase 4.4 uses new numeric `runtime_state` keys `clean_shutdown`/`last_started_at`;
 v1–v8 databases migrate in place without losing existing rows). The target host migrated its
