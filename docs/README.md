@@ -14,6 +14,7 @@ language of the maintainer and the orchestrator.
 | [Security model](security.md) | Assets, trust boundaries, threat controls, invariants, review triggers. |
 | [Configuration](configuration.md) | TOML schema, validation rules, CLI usage, logging policy, secret separation. |
 | [Isolation](isolation.md) | OS users, filesystem layout, systemd units, ACLs, target-host verification, Gate G1 status. |
+| [Operator runbook](runbook.md) | "Bot is silent" triage, laptop/systemd operations, credential/config hygiene, and safety rules. |
 | [Target-host Gate G1 verification](isolation/2026-12-29-target-host-verification.md) | Phase 1.2 target-host OS-user/ACL/systemd isolation evidence and Gate G1 closure. |
 | [Live Phase 3.4 redeploy](isolation/2026-12-29-live-redeploy-3.4.md) | Phase 3.4 target-host binary/unit update, schema v3→v6 migration, startup smoke, model catalog warm-up, and remaining production items. |
 | [Bubblewrap sandbox verification](isolation/2026-12-29-bubblewrap-sandbox.md) | Phase 1.2 dev-sandbox isolation and OpenCode 2.7.0 baseline evidence. |

@@ -264,6 +264,7 @@ deny.toml           cargo-deny policy for advisories, bans, licenses, and source
 | [Security model](docs/security.md) | Assets, trust boundaries, threats, and invariants. |
 | [Configuration](docs/configuration.md) | TOML schema, validation rules, CLI usage, logging policy, secret separation. |
 | [Isolation](docs/isolation.md) | OS users, filesystem layout, systemd units, ACLs, target-host verification, Gate G1. |
+| [Operator runbook](docs/runbook.md) | "Bot is silent" triage, laptop/systemd operations, credential/config hygiene, and safety rules. |
 | [Target-host Gate G1 verification](docs/isolation/2026-12-29-target-host-verification.md) | Phase 1.2 target-host OS-user/ACL/systemd isolation evidence, Gate G1 closure, and Phase 1.3 live Telegram run. |
 | [Live Phase 3.4 redeploy](docs/isolation/2026-12-29-live-redeploy-3.4.md) | Phase 3.4 target-host binary/unit update, schema v3→v6 migration, startup smoke, model catalog warm-up, and remaining production items. |
 | [Live Phase 4 redeploy and Gate G4 technical smoke](docs/isolation/2026-12-30-live-redeploy-4.md) | Phase 4 target-host binary/unit update, schema v6→v8 migration, notify/watchdog/crash/restart/graceful-stop technical smoke, and remaining production items. |
