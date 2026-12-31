@@ -65,7 +65,10 @@ NoNewPrivileges=true
 PrivateTmp=true
 PrivateDevices=true
 ProtectSystem=strict
-ProtectHome=true
+# Trusted project paths may live under /home, so startup config validation needs
+# read-only traversal. ProtectHome=read-only keeps /home non-writable while OS
+# permissions/ACLs still protect owner home, SSH, and non-trusted files.
+ProtectHome=read-only
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true

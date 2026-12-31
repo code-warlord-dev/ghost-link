@@ -1,38 +1,37 @@
 # NEXT — GhostLink
 
 Обновлено: 2026-12-31
-Production configuration применён на целевом хосте 2026-12-31 (Issue #74): provider OpenCode Go
-`opencode-go/deepseek-v4.1-flash` (mock provider удалён, 10-rule permission baseline без
-изменений), OpenCode Go OAuth credential импортирован в agent-owned
-`/var/lib/opencode/data/opencode/opencode.db` (`0600` в `0700`), текущий тестовый бот-токен
-оставлен без ротации, 8 trusted projects настроены с ACLs и scoped `safe.directory`.
-`opencode.service` enabled at boot и active, `ghost-linkd.service` disabled/inactive для ручного
-старта с handoff, локальный Telegram TUI bridge владельца active и владеет ботом по умолчанию;
-hardening не изменён. Gate G4 live verification завершена 2026-12-31; Phase 4.4, 3.3, 4.3
-(4.3a/4.3.1), 4.2, 4.1, Phase 3.4/3.1–3.2 и Phase 1–2 завершены, но full production readiness не
-заявлена. Ближайшие шаги (1–3):
+Финальная production-валидация с реальным OpenCode Go provider завершена на целевом хосте
+2026-12-31 (Issue #78): задеплоен release `ghost-linkd` из main `53d9304` (SHA256
+`9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`; backup прежнего binary
+`/var/backups/ghostlink-4/ghost-linkd.pre-53d9304`), установленный unit переключён на
+`ProtectHome=read-only` (backup прежнего unit
+`/var/backups/ghostlink-4/ghost-linkd.service.pre-projects-bind`), `/variant`/prompt/permission
+flow с реальным провайдером прошли, cleanup `clean_shutdown=1`, schema v8;
+`opencode.service` enabled+active, `ghost-linkd.service` disabled+inactive, локальный Telegram
+TUI bridge активен. Full production readiness не заявлена: остаются follow-ups ниже. Ближайшие
+шаги (1–3):
 
-1. **[Production validation] Провести bounded manual GhostLink window с реальным OpenCode Go
-   provider.** Остановить локальный Telegram TUI bridge, вручную запустить `ghost-linkd.service`
-   (unit остаётся disabled), проверить `/status`, `/models` (с учётом cold-start warm-up для
-   нового project path) и prompt/permission flow на реальных trusted projects; после окна
-   cleanly остановить `ghost-linkd` и восстановить bridge active. Готово, когда: окно выполнено
-   с handoff (одновременно работает только один poller), `/status`/`/models`/prompt/permission
-   flow подтверждены с реальным провайдером на реальных проектах, после проверки `ghost-linkd`
-   остановлен, локальный bridge восстановлен active, cleanup и permissions проверены, результаты
-   отражены в docs/STATE без секретов/приватных имён/путей, а full production readiness заявлена
-   только при отсутствии открытых замечаний (иначе оставшиеся follow-ups перечислены явно).
-
-2. **[Follow-ups / systemd] Принять решения по `opencode.service` stop exit 143 и
-   `systemd-inhibit`.** Решить, применять ли `SuccessExitStatus=143` для чистого stop
-   `opencode.service` (сейчас exit 143/`failed` до `reset-failed`), и выбрать между honest denial
-   и узким polkit-разрешением для hardened `ghostlink`; hardening не ослаблять. Готово, когда:
-   оба решения зафиксированы в docs/STATE, при изменении unit/polkit выполнены root-only backup,
+1. **[Follow-ups / systemd] Принять решения и при необходимости применить
+   `SuccessExitStatus=143` для чистого stop `opencode.service` и политику `systemd-inhibit`.**
+   Решить, добавлять ли `SuccessExitStatus=143` в `deploy/systemd/opencode.service` (сейчас
+   `systemctl stop` даёт exit 143/`failed` до `reset-failed`), и выбрать между honest denial и
+   узким polkit-разрешением для hardened `ghostlink`; hardening не ослаблять. Готово, когда: оба
+   решения зафиксированы в docs/STATE, при изменении unit/polkit выполнены root-only backup,
    `systemd-analyze verify` и проверка на целевом хосте (clean stop и manual inhibit), hardening
    сохранён, а документация согласована.
 
-3. **[Issue #33 + backlog] Держать Issue #33 и follow-ups в backlog без расширения scope.**
-   Сохранять Issue #33 (image attachments) и production-readiness follow-ups отслеживаемыми с
-   явным приоритетом; не расширять scope Phase 4/Phase 5 без отдельного Issue. Готово, когда:
-   Issue #33 и follow-ups остаются в backlog, новые задачи не добавлены в текущий этап без
-   отдельного Issue, а docs/STATE/NEXT/CHANGELOG согласованы между собой.
+2. **[Maintenance / ops] Поддерживать hybrid-режим и актуальность real-provider
+   smoke/re-validation checklist.** Мониторить состояние (`opencode.service` enabled+active,
+   `ghost-linkd.service` disabled/manual, локальный bridge active; один poller на bot token) и
+   обновлять checklist реальной проверки при изменении provider/credentials (OpenCode Go model,
+   `opencode auth import --standalone`, 10-rule baseline, 8 trusted projects/ACLs). Готово, когда:
+   состояние units/bridge и handoff-правила подтверждены, а docs/runbook/checklist отражают
+   актуальные provider/credential/unit изменения без секретов и приватных имён/путей.
+
+3. **[Issue #33 + backlog] Держать Issue #33 и оставшиеся follow-ups в backlog без расширения
+   scope.** Сохранять Issue #33 (image attachments), `SuccessExitStatus=143`, политику
+   `systemd-inhibit` и hybrid manual `ghost-linkd` отслеживаемыми с явным приоритетом; не
+   расширять scope Phase 4/Phase 5 без отдельного Issue. Готово, когда: Issue #33 и follow-ups
+   остаются в backlog, новые задачи не добавлены в текущий этап без отдельного Issue, а
+   docs/STATE/NEXT/CHANGELOG согласованы между собой.

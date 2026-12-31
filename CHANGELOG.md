@@ -9,6 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Final production validation and `ProtectHome=read-only` unit sync (2026-12-31, Issue #78):
+  recorded the completed bounded real-provider validation in
+  `docs/isolation/2026-12-31-production-validation.md` — deployed release `ghost-linkd` built from
+  main `53d9304` (Issue #76 model variant feature; SHA256
+  `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`, previous binary root-only
+  backup `/var/backups/ghostlink-4/ghost-linkd.pre-53d9304`); startup validation initially failed
+  because `ProtectHome=true` hid trusted project paths under `/home`
+  (`project <name> path must be an existing directory`), `BindReadOnlyPaths` did not help, and the
+  installed unit was switched to `ProtectHome=read-only` (no bind lines; all other hardening lines
+  unchanged; `/home` stays non-writable and OS permissions/ACLs protect owner home/SSH/non-trusted
+  files; previous unit root-only backup
+  `/var/backups/ghostlink-4/ghost-linkd.service.pre-projects-bind`), with
+  `deploy/systemd/ghost-linkd.service` synced to match. With the local Telegram TUI bridge handed
+  off and real OpenCode Go configured (8 trusted projects, 10-rule baseline unchanged), validation
+  passed `/help` (`/variant <name>`), `/projects` (8 trusted projects), `/models` (42 models
+  including `opencode-go/deepseek-v4.1-flash`), `/variant max`/`turbo`/`default`,
+  `/model opencode-go/deepseek-v4.1-flash#high`, a synthetic prompt returning `GHOSTLINK_REAL_OK`
+  through the durable outbox (`attempts=1`), and a real permission card for
+  `printf 'ghostlink-real-permission-ok\n'` approved Once (`decision="once"`) with outbox final
+  delivery (`attempts=1`); `systemd-inhibit` remained honestly denied (`exit_code=Some(1)`, no
+  sleep lock, hardening not weakened). Cleanup recorded `clean_shutdown=1`, active runs 0, runs 12
+  done + 10 aborted, outbox 50 rows all done, `queued_prompts` 0, `quick_check` ok, schema v8;
+  `opencode.service` enabled+active, `ghost-linkd.service` disabled+inactive (hybrid), local bridge
+  active, config still OpenCode Go/no mock, permissions/credentials unchanged. Remaining
+  follow-ups: optional `SuccessExitStatus=143` for clean `opencode.service` stops, the
+  `systemd-inhibit` honest-denial vs narrow-polkit decision, hybrid manual `ghost-linkd`, and Issue
+  #33 backlog; no full production-readiness claim beyond what was verified.
 - Model variant selection (2026-12-31, Issue #76): added `/variant <name>` to select an advertised
   variant for the verified current session model (`/variant default` resets the variant without
   changing the model) and extended `/model` to accept an optional `provider/model#variant` suffix
@@ -720,6 +747,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     remain.
 
 ### Changed
+
+- Updated current-status documentation for the completed 2026-12-31 final production validation
+  and `ProtectHome=read-only` unit sync (Issue #78): linked the new validation report from
+  `README.md`, `docs/README.md`, and `docs/isolation.md`; replaced stale current claims that the
+  host runs the `03df7c2` binary or that the bounded real-provider validation window remains
+  pending with deployed `53d9304`, the `ProtectHome=read-only` nuance (`/home` non-writable, OS
+  permissions/ACLs protecting owner home/SSH/non-trusted files, all other hardening unchanged),
+  completed real-provider `/variant`, prompt, and permission validation, final hybrid/bridge
+  state, and explicit remaining follow-ups across
+  `docs/isolation/2026-12-31-production-configuration.md`, `docs/isolation.md`,
+  `docs/configuration.md`, `docs/security.md`, `docs/runbook.md`, `docs/architecture.md`,
+  `docs/roadmap.md`, `README.md`, `docs/README.md`, `STATE.md`, `NEXT.md`, and `CHANGELOG.md`. No
+  Rust code, scripts, credentials, or host state changed; historical phase entries remain as
+  history.
 
 - Updated current-status documentation for the applied 2026-12-31 production configuration
   (Issue #74): replaced stale current claims that the mock provider remains or both units are

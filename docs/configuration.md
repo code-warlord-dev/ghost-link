@@ -155,25 +155,44 @@ and standard systemd-provided environment variables read only by the daemon runt
   schema migration is required from v8.
 
 `opencode.service` remains `Type=simple` with `Restart=on-failure`/`RestartSec=5` and no
-`WatchdogSec` because OpenCode 2.7.0 does not implement `sd_notify`. The target host was updated
-to main `03df7c2` with these units and schema v8 on 2026-12-30; the startup and non-interactive
-Gate G4 technical smoke passed, and the Gate G4 live checks completed on 2026-12-31 (interactive
-owner-driven Telegram smoke, laptop sleep/wake recovery, and live `systemd-inhibit` probe with an
-honest denial under the hardened service user: no sleep lock held, unit hardening unchanged). On
-2026-12-31 the production configuration was applied: `/etc/opencode/opencode.json` uses the
-built-in OpenCode Go provider model `opencode-go/deepseek-v4.1-flash` with the mock provider
+`WatchdogSec` because OpenCode 2.7.0 does not implement `sd_notify`. `ghost-linkd.service` uses
+`ProtectHome=read-only` instead of `ProtectHome=true`: trusted project paths under `/home` need
+read-only traversal for startup config validation (under `ProtectHome=true`, `/home` becomes an
+inaccessible tmpfs and validation fails with `project <name> path must be an existing directory`;
+bind mounts do not help). `/home` remains non-writable, and OS permissions/ACLs still protect the
+owner home, SSH files, and non-trusted files (`ghostlink` has only traversal `x` on shared project
+parents/project directories, no read on contents); all other hardening lines are unchanged and no
+bind lines are used.
+
+The target host was updated to main `03df7c2` with these units and schema v8 on 2026-12-30; the
+startup and non-interactive Gate G4 technical smoke passed, and the Gate G4 live checks completed
+on 2026-12-31 (interactive owner-driven Telegram smoke, laptop sleep/wake recovery, and live
+`systemd-inhibit` probe with an honest denial under the hardened service user: no sleep lock held,
+hardening unchanged at that time; the later final validation made the `ProtectHome` adjustment
+above). On 2026-12-31 the production configuration was applied: `/etc/opencode/opencode.json` uses
+the built-in OpenCode Go provider model `opencode-go/deepseek-v4.1-flash` with the mock provider
 removed and the 10-rule permission baseline unchanged; the provider OAuth credential was imported
 into the agent-owned OpenCode data store; 8 trusted projects (7 from the owner's projects root plus
 the existing test project) are configured with traversal/recursive/default ACLs and scoped git
 `safe.directory` entries; `--check-config` passed as `ghostlink`; and enablement is hybrid —
 `opencode.service` is enabled at boot and active, while `ghost-linkd.service` remains disabled and
 inactive for manual starts with the local Telegram TUI bridge active and owning the bot by default.
-Unit hardening is unchanged. Remaining follow-ups: a bounded manual GhostLink validation window
-with the real OpenCode Go provider, bridge handoff, and real trusted projects; deciding whether to
-apply `SuccessExitStatus=143` for clean `opencode.service` stops; and deciding the
-`systemd-inhibit` honest-denial vs narrow-polkit policy. A newly configured project path can return
-0 models from `/api/model` until the first session/provider warm-up; see the
+On 2026-12-31 the final production validation then deployed release `ghost-linkd` from main
+`53d9304` (SHA256 `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`; previous
+binary backup `/var/backups/ghostlink-4/ghost-linkd.pre-53d9304`), synced the installed unit to
+`ProtectHome=read-only` (backup
+`/var/backups/ghostlink-4/ghost-linkd.service.pre-projects-bind`), and completed the real-provider
+validation (`/variant`, a synthetic `GHOSTLINK_REAL_OK` prompt, and a permission Once flow for
+`printf 'ghostlink-real-permission-ok\n'` with outbox final delivery; `systemd-inhibit` still
+honestly denied, no sleep lock); after cleanup `opencode.service` is enabled and active,
+`ghost-linkd.service` is disabled and inactive, and the local bridge is active. Remaining
+follow-ups: deciding whether to apply `SuccessExitStatus=143` for clean `opencode.service` stops,
+deciding the `systemd-inhibit` honest-denial vs narrow-polkit policy without weakening hardening,
+hybrid manual `ghost-linkd` by design, and Issue #33 in the backlog; no full production-readiness
+claim. A newly configured project path can return 0 models from `/api/model` until the first
+session/provider warm-up; see the
 [production configuration report](isolation/2026-12-31-production-configuration.md), the
+[final production validation report](isolation/2026-12-31-production-validation.md), the
 [Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md), the
 [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md), and the
 [operator runbook](runbook.md).

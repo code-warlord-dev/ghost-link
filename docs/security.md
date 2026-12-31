@@ -248,13 +248,18 @@ Additional limits:
   environment contents, and never fail the daemon or a run. Notifications do not authenticate or
   authorize anything: allowlist/private-chat admission, one-time TTL confirmations, permission
   checks, and no-prompt-replay semantics are unchanged; a watchdog timeout merely lets systemd
-  restart the unit. `deploy/systemd/ghost-linkd.service` keeps every hardening directive
-  (`NoNewPrivileges`, `PrivateTmp`, `PrivateDevices`, `ProtectSystem=strict`, `ProtectHome`,
+  restart the unit. `deploy/systemd/ghost-linkd.service` keeps its hardening directives
+  (`NoNewPrivileges`, `PrivateTmp`, `PrivateDevices`, `ProtectSystem=strict`,
   kernel/control-group protections, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, empty
-  capability sets, `StateDirectory` `0700`, `UMask=0077`, `LoadCredential=` lines) and only adds
-  `Type=notify`, `NotifyAccess=main`, `WatchdogSec=60`, `TimeoutStartSec=30`, `TimeoutStopSec=20`
-  alongside existing `Restart=on-failure`/`RestartSec=5`; `opencode.service` stays `Type=simple`
-  with `Restart=on-failure` because OpenCode 2.7.0 does not send `sd_notify`. SIGTERM/SIGINT
+  capability sets, `StateDirectory` `0700`, `UMask=0077`, `LoadCredential=` lines) and uses
+  `ProtectHome=read-only` (not `ProtectHome=true`): trusted project paths under `/home` need
+  read-only traversal for startup config validation, while `/home` stays non-writable and OS
+  permissions/ACLs still protect the owner home, SSH files, and non-trusted files (`ghostlink` has
+  only `x` traversal on shared project parents/project directories, no read on contents). No bind
+  mounts are used, and all other hardening lines remain intact. The unit adds `Type=notify`,
+  `NotifyAccess=main`, `WatchdogSec=60`, `TimeoutStartSec=30`, `TimeoutStopSec=20` alongside
+  existing `Restart=on-failure`/`RestartSec=5`; `opencode.service` stays `Type=simple` with
+  `Restart=on-failure` because OpenCode 2.7.0 does not send `sd_notify`. SIGTERM/SIGINT
   cancels poll/event loops and background tasks, sends `STOPPING=1`, stops the outbox worker
   without discarding persisted pending rows, persists `runtime_state.clean_shutdown=1`, and exits
   successfully; SIGKILL/crash cannot set that marker. Startup after an unclean marker (`0`)
@@ -439,8 +444,10 @@ Before connecting a production bot to real projects:
 - [ ] Confirmation TTL and stale-message threshold are configured and tested; the >24-hour offline
       gap notice reaches only allowlisted private chats through the outbox.
 - [ ] `ghost-linkd.service` uses `Type=notify`, `NotifyAccess=main`, `WatchdogSec=60`, keeps
-      `Restart=on-failure` and all hardening lines, passes `systemd-analyze verify`, and dry/live
-      checks confirm `READY=1`/watchdog pings, graceful SIGTERM shutdown, and clean-stop no-restart.
+      `Restart=on-failure`, uses `ProtectHome=read-only` (not `true`) for trusted project paths
+      under `/home` with `/home` non-writable and owner home/SSH protected by OS permissions/ACLs,
+      keeps all other hardening lines, passes `systemd-analyze verify`, and dry/live checks confirm
+      `READY=1`/watchdog pings, graceful SIGTERM shutdown, and clean-stop no-restart.
 - [ ] Live checks confirm an unclean restart sends one content-free outbox notice to allowlisted
       private chats and a clean stop sends none; `systemd-inhibit` sleep inhibition is verified
       under the `ghostlink` service user or its sanitized denial is documented as best-effort.
