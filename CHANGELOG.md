@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Optimized GhostLink branding logos (2026-12-31, Issue #70): added transparent
+  RGBA WebP assets under `assets/branding/` — `ghostlink-logo-vertical.webp`
+  (1024×1536), `ghostlink-logo-horizontal.webp` (1600×560), and
+  `ghostlink-icon.webp` (512×512) — with source, optimization, and usage notes
+  in `assets/branding/README.md`.
 - Gate G4 live smoke evidence report (2026-12-31, Issue #68): documented the target-host live
   verification on the deployed `03df7c2` binary and schema v8 — exclusive owner-driven Telegram
   smoke (`/status`, `/projects`/`/project`, `/new`, `/models` with the known cold-start warm-up,
