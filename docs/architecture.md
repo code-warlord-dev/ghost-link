@@ -6,7 +6,8 @@
 > `runtime_state`), a single-instance
 > lock, and concurrent Telegram long polling plus OpenCode SSE subscription with
 > reconnect/reconciliation for `/new`, `/projects`, `/project <name>`, `/sessions`,
-> `/resume <session-id>`, `/models`, `/model <provider/model>`, plain-text prompts, `/status`,
+> `/resume <session-id>`, `/models`, `/model <provider/model[#variant]>`, `/variant <name>`,
+> plain-text prompts, `/status`,
 > `/cancel` (`/stop`), busy-session Queue /
 > Interrupt-and-send buttons, one-time TTL pending actions, local queued prompts, final answer
 > delivery with safe Markdown→Telegram HTML, plain fallback, UTF-16 splitting, and document
@@ -15,8 +16,9 @@
 > removal, OpenCode form/question handling with escaped HTML/document fallback, option buttons,
 > multi-field durable state, free-text answers, Cancel, expiry cancellation, and settlement-event
 > cleanup, and trusted project/session/model context with config-only project selection,
-> project-scoped session listing/resume and model catalog/selection, and richer `/status` context
-> with project/session/model/pending counts, Phase 4.1 throttled ephemeral streaming drafts
+> project-scoped session listing/resume and model catalog/selection including catalog variants,
+> and richer `/status` context with project/session/model/pending counts, Phase 4.1 throttled
+> ephemeral streaming drafts
 > (`sendMessageDraft` private chats only, with native Stop flags) and short sanitized tool-call
 > status lines, Phase 3.3 native draft Stop handling (`stopped_message_generation` allowlisted
 > private-chat admission and one-shot interrupt), and Phase
@@ -153,8 +155,9 @@ The crates are in place as skeletons since Phase 1.1 (root `Cargo.toml`, edition
 3. The update is written to `inbox` with its unique `update_id`. Only then is the Telegram offset
    confirmed, and only then is it dispatched. Duplicate `update_id` values are ignored.
 4. `core` resolves the chat's selected trusted project name (or the first sorted default) and
-   session from `chat_state`; the selected model lives in OpenCode session state (`/model` updates
-   it), and only trusted config paths are handed to OpenCode.
+   session from `chat_state`; the selected model and optional variant live in OpenCode session
+   state (`/model` and `/variant` update them), and only trusted config paths are handed to
+   OpenCode.
 5. If a run is already active for the session, the user is offered **Queue** or **Interrupt and send**
    buttons; the core never starts a second concurrent run for the session.
 6. Otherwise a run is persisted as `Running` and the prompt is sent to the OpenCode session.
@@ -330,24 +333,49 @@ leave local forms untouched (fail-safe) and never trigger a cancel or answer.
    lines; model paths/values are never logged.
 7. `/models` resolves the current trusted project and calls
    `GET /api/model?location[directory]=<trusted path>&types=chat` once (no retry; directory
-   scrubbed from errors). Returned catalog IDs/provider IDs must be safe and bounded. The reply
-   lists only enabled (`enabled != false`) chat models, deduplicated and sorted by provider ID then
-   model ID, with sanitized/truncated display names and at most 30 lines plus a count/hint when
-   truncated. When the current session belongs to the project and its session lookup succeeds, the
-   matching model is marked `(current)`. Listing is read-only and allowed during an active run;
-   empty catalogs and backend errors get concise static replies.
-8. `/model <provider/model>` accepts only the validated `provider/model` syntax (provider IDs are
-   bounded ASCII letters/digits/`.`, `_`, `-`; model IDs also allow `/`, `:`, `@`, splitting at the
-   first `/`). It requires a current trusted project and stored session mapping, blocks while the
+   scrubbed from errors). Returned catalog IDs/provider IDs must be safe and bounded. Optional
+   catalog `variants` entries are parsed tolerantly into validated, deduplicated variant IDs
+   (bounded, in catalog order); malformed entries and unrelated metadata are ignored without
+   failing catalog listing. The reply lists only enabled (`enabled != false`) chat models,
+   deduplicated and sorted by provider ID then model ID, with sanitized/truncated display names
+   and at most 30 lines plus a count/hint when truncated. When the current session belongs to the
+   project and its session lookup succeeds, the matching model is marked `(current)`. Listing is
+   read-only and allowed during an active run; empty catalogs and backend errors get concise static
+   replies.
+8. `/model <provider/model[#variant]>` accepts the validated `provider/model` syntax with an
+   optional single `#variant` suffix (provider IDs are bounded ASCII letters/digits/`.`, `_`, `-`;
+   model IDs also allow `/`, `:`, `@`, splitting at the first `/`; variants are 1–64 ASCII
+   letters/digits/`.`, `_`, `-`; the whole argument including variant is bounded by 256
+   characters). It requires a current trusted project and stored session mapping, blocks while the
    current session has an active run, fetches `GET /api/session/{id}` and requires an exact match
    between the session location and the trusted project path (missing/mismatched location fails
    closed), then fetches the project catalog and requires an exact match on enabled `providerID` +
-   `modelID`. On a match it calls `POST /api/session/{id}/model` once with
-   `{"model":{"id":<modelID>,"providerID":<providerID>}}` (no variant), expecting `204`; errors and
-   validation failures get static replies and are never retried automatically. No model state is
-   written to SQLite: the selection lives in the OpenCode session, so the schema stays v6 and
+   `modelID`. A plain reference selects no variant (keeping existing behavior); `#default` resets
+   the variant to none; a named variant must be advertised by the selected catalog model, otherwise
+   it is refused with a static reply listing the bounded, sorted available variants (when any) and
+   no backend write. On success it calls `POST /api/session/{id}/model` once with
+   `{"model":{"id":<modelID>,"providerID":<providerID>}}` or with an added `"variant":<name>` when
+   a named variant is selected, omitting `variant` for plain/default, expecting `204`; errors and
+   validation failures get static replies and are never retried automatically. The success reply
+   includes `#variant`/`#default` only when a suffix was requested.
+9. `/variant <name>` accepts a validated variant name (`default` resets the variant). It requires
+   a current trusted project and stored session mapping, blocks while the current session has an
+   active run, validates the stored session ID and fetches `GET /api/session/{id}` (404 and lookup
+   failure get static replies), and requires an exact session-location match with the trusted
+   project path. The session must have a selected model with a valid provider ID, model ID, and
+   optional valid variant; missing/invalid selection gets a static no-model reply without listing
+   the catalog. It then fetches the enabled project catalog once and requires the selected
+   provider/model to exist there (otherwise a static unavailable-model reply). `default` resets the
+   variant to none; a named variant must match a validated advertised catalog variant for that
+   model, otherwise it is refused with a static reply listing the bounded, sorted available
+   variants (or a static no-variants reply when the model advertises none) and no backend write.
+   On success it calls `POST /api/session/{id}/model` once with the same `providerID`/`modelID` and
+   the selected variant (or omits `variant` for `default`), expecting `204`, then replies
+   `Variant selected for the current session: <provider>/<model>#<name>.`; logs are static and
+   never include the raw argument, and errors are never retried automatically. No model or variant
+   state is written to SQLite: it lives in the OpenCode session, so the schema stays v8 and
    `/status` reads it back via `GET /api/session/{id}`.
-9. Confirmation reconciliation (Phase 4.3.1) reuses only already-stored session mapping IDs and
+10. Confirmation reconciliation (Phase 4.3.1) reuses only already-stored session mapping IDs and
    active-run session IDs, validates every ID as a safe path segment before building
    `/api/session/{id}/permission` or `/api/session/{id}/form` paths, and never sends project
    paths, raw user arguments, or model data on these reads. It does not change project selection,
@@ -828,8 +856,9 @@ auto-resume after a crash; `--service` auto-resume remains unverified. See
 | `/resume <session-id>` | Safe ID validation; blocked during active current run or active target; requires exact current trusted project location; fails closed if active state cannot be verified; stores the mapping only and never prompts/retries. |
 | `/sessions` | Read-only (works during active run); queries exact trusted directory, filters mismatched locations/unsafe IDs, sanitizes titles, and returns a concise error without leaking paths/titles on backend failure. |
 | `/models` | Read-only (works during active run); lists enabled chat models for the exact trusted project directory, deduplicated/sorted/capped/sanitized, marks the current model when session lookup succeeds, and returns safe none/error replies without paths or raw metadata logging. |
-| `/model <provider/model>` | Validates syntax; requires current trusted project and session mapping; blocks active runs; verifies exact session location and exact enabled catalog match for the trusted project; calls `POST /api/session/{id}/model` once with no automatic retry; unknown/disabled/mismatched models and API errors are refused with static replies and no local model persistence. |
-| `/status` model lookup | Online with session fetches `GET /api/session/{id}` for `provider/model[#variant]`; reports `none` when no session/model is reported and `unavailable` on lookup failure, offline backend, or invalid model data, without failing the other status lines or logging model values. |
+| `/model <provider/model[#variant]>` | Validates syntax (single optional `#variant`, `default` resets); requires current trusted project and session mapping; blocks active runs; verifies exact session location and exact enabled catalog match for the trusted project; validates named variants against advertised catalog variants; calls `POST /api/session/{id}/model` once with no automatic retry; unknown/disabled/mismatched models, unavailable variants, and API errors are refused with static replies and no local model persistence. |
+| `/variant <name>` | Validates syntax (`default` resets); requires current trusted project, session mapping, no active run, matching session location, and a valid selected model present in the enabled project catalog; named variants must be advertised by that model; unavailable variants get a bounded sorted available-variants reply and no backend write; calls `POST /api/session/{id}/model` once with the same model and selected/omitted variant, no automatic retry, and static logs/replies. |
+| `/status` model lookup | Online with session fetches `GET /api/session/{id}` for `provider/model[#variant]` (including `#default` when reported); reports `none` when no session/model is reported and `unavailable` on lookup failure, offline backend, or invalid model data, without failing the other status lines or logging model values. |
 | Crash after inbox write | Update is processed after restart if not yet dispatched; otherwise left for user decision. |
 | Crash or timeout during prompt dispatch | Run is not retried automatically; user is asked. |
 | SSE stream disconnect | Reconnect with backoff and jitter; reconcile run state and open permissions/forms through the API (§5.10). |

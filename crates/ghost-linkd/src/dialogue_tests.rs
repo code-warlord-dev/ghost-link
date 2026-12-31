@@ -40,10 +40,10 @@ use crate::dialogue::{
     INTERRUPT_BUTTON_TEXT, MODEL_BLOCKED_ACTIVE_RUN_REPLY, MODEL_INVALID_ARGUMENT_REPLY,
     MODEL_LIST_LIMIT, MODEL_NAME_MAX_CHARS, MODEL_NO_SESSION_REPLY, MODEL_SELECTED_PREFIX,
     MODEL_SESSION_FAILED_REPLY, MODEL_SESSION_NOT_FOUND_REPLY, MODEL_SET_FAILED_REPLY,
-    MODEL_UNKNOWN_REPLY, MODEL_USAGE_REPLY, MODEL_WRONG_PROJECT_REPLY, MODELS_ERROR_REPLY,
-    MODELS_HEADER_PREFIX, NEW_BLOCKED_ACTIVE_RUN_REPLY, NEW_SESSION_FAILED_REPLY,
-    NEW_SESSION_REPLY, NO_MODELS_PREFIX, NO_PROJECTS_REPLY, NO_SESSIONS_PREFIX,
-    ONLY_TEXT_SUPPORTED_REPLY, PERMISSION_ALWAYS_BUTTON_TEXT,
+    MODEL_UNKNOWN_REPLY, MODEL_USAGE_REPLY, MODEL_VARIANT_LIST_LIMIT, MODEL_WRONG_PROJECT_REPLY,
+    MODELS_ERROR_REPLY, MODELS_HEADER_PREFIX, NEW_BLOCKED_ACTIVE_RUN_REPLY,
+    NEW_SESSION_FAILED_REPLY, NEW_SESSION_REPLY, NO_MODELS_PREFIX, NO_PROJECTS_REPLY,
+    NO_SESSIONS_PREFIX, ONLY_TEXT_SUPPORTED_REPLY, PERMISSION_ALWAYS_BUTTON_TEXT,
     PERMISSION_CONFIRM_ALWAYS_BUTTON_TEXT, PERMISSION_CONFIRM_DENY_BUTTON_TEXT,
     PERMISSION_DENY_BUTTON_TEXT, PERMISSION_EXPIRED_NOTICE, PERMISSION_ONCE_BUTTON_TEXT,
     PERMISSION_REQUEST_DELIVERY_FAILED_DENIED_NOTICE, PERMISSION_REQUEST_DOCUMENT_CAPTION,
@@ -64,7 +64,10 @@ use crate::dialogue::{
     STALE_MESSAGE_DOCUMENT_FAILED_DISCARDED_NOTICE, STALE_MESSAGE_DOCUMENT_PREFIX,
     STALE_MESSAGE_DOCUMENT_PROMPT, STALE_MESSAGE_EXPIRED_NOTICE, STALE_MESSAGE_SEND_BUTTON_TEXT,
     START_REPLY, STOP_FAILED_NOTICE, UNEXPECTED_ARGUMENTS_REPLY, UNKNOWN_COMMAND_REPLY,
-    classify_turn, lock_store, split_message,
+    VARIANT_INVALID_ARGUMENT_REPLY, VARIANT_MODEL_UNAVAILABLE_REPLY, VARIANT_NO_MODEL_REPLY,
+    VARIANT_NONE_AVAILABLE_REPLY, VARIANT_SELECTED_PREFIX, VARIANT_SET_FAILED_REPLY,
+    VARIANT_UNKNOWN_PREFIX, VARIANT_UNKNOWN_SUFFIX, VARIANT_USAGE_REPLY, classify_turn, lock_store,
+    split_message,
 };
 use crate::format::{DOCUMENT_THRESHOLD_UTF16_UNITS, TELEGRAM_SAFE_MESSAGE_UTF16_UNITS, utf16_len};
 use crate::test_support::{
@@ -398,6 +401,7 @@ async fn start_and_help_replies_are_static_and_do_not_touch_opencode() {
         "/resume",
         "/models",
         "/model",
+        "/variant",
         "/status",
         "/cancel",
         "/stop",
@@ -405,6 +409,8 @@ async fn start_and_help_replies_are_static_and_do_not_touch_opencode() {
         assert!(HELP_REPLY.contains(command), "{HELP_REPLY}");
     }
     assert!(HELP_REPLY.contains("prompt"));
+    assert!(HELP_REPLY.contains("/model <provider/model[#variant]>"));
+    assert!(HELP_REPLY.contains("/variant <name>"));
     assert!(rig.opencode.requests().is_empty());
     assert!(rig.active_runs().is_empty());
 }
@@ -5971,6 +5977,14 @@ async fn malformed_unknown_and_extra_argument_commands_are_rejected_without_prom
         ),
         ("/model provider/../secret", MODEL_INVALID_ARGUMENT_REPLY),
         ("/model provider/model?x=1", MODEL_INVALID_ARGUMENT_REPLY),
+        ("/model provider/model#", MODEL_INVALID_ARGUMENT_REPLY),
+        ("/model provider/model#a#b", MODEL_INVALID_ARGUMENT_REPLY),
+        ("/model provider/#model", MODEL_INVALID_ARGUMENT_REPLY),
+        ("/variant", VARIANT_USAGE_REPLY),
+        ("/variant low high", VARIANT_USAGE_REPLY),
+        ("/variant ../etc", VARIANT_INVALID_ARGUMENT_REPLY),
+        ("/variant high/bad", VARIANT_INVALID_ARGUMENT_REPLY),
+        ("/variant high!", VARIANT_INVALID_ARGUMENT_REPLY),
     ];
     for (index, (text, expected)) in cases.into_iter().enumerate() {
         rig.handle(index as i64 + 1, Some(text)).await;
@@ -6007,6 +6021,7 @@ async fn empty_trusted_project_map_replies_safely_without_paths_or_backend_mutat
         "/resume ses_x",
         "/models",
         "/model mockmock/mock-model",
+        "/variant high",
     ]
     .into_iter()
     .enumerate()
@@ -6043,6 +6058,24 @@ fn mock_model(
     if let Some(enabled) = enabled {
         model["enabled"] = json!(enabled);
     }
+    model
+}
+
+fn mock_model_with_variants(
+    provider: &str,
+    model_id: &str,
+    catalog_id: &str,
+    name: Option<&str>,
+    enabled: Option<bool>,
+    variants: &[&str],
+) -> Value {
+    let mut model = mock_model(provider, model_id, catalog_id, name, enabled);
+    model["variants"] = Value::Array(
+        variants
+            .iter()
+            .map(|id| json!({ "id": id, "settings": { "ignored": true } }))
+            .collect(),
+    );
     model
 }
 
@@ -6463,6 +6496,460 @@ async fn model_blocks_and_fails_closed_without_backend_mutation() {
     assert_eq!(rig.opencode.model_list_requests().len(), lists_before);
     assert_eq!(rig.opencode.session_model_requests().len(), posts_before);
     assert_eq!(rig.session().as_deref(), Some(session_id.as_str()));
+}
+
+#[tokio::test]
+async fn variant_selects_advertised_variant_and_default_resets_current_session_model() {
+    let capture = LogCapture::start();
+    let rig = DialogueRig::with_projects(two_projects(), 300).await;
+    rig.handle(1, Some("/new")).await;
+    let session_id = rig.session().expect("session created");
+    rig.opencode.put_session(json!({
+        "id": session_id,
+        "location": { "directory": PROJECT_DIR },
+        "model": { "id": "mock-model", "providerID": "mockmock", "variant": "low" }
+    }));
+    rig.opencode.set_models(&[mock_model_with_variants(
+        "mockmock",
+        "mock-model",
+        "mockmock/mock-model",
+        Some("Mock Model"),
+        Some(true),
+        &["low", "high", "secret-variant"],
+    )]);
+
+    rig.handle(2, Some("/variant secret-variant")).await;
+    assert_eq!(
+        rig.telegram.sent_texts()[1],
+        format!("{VARIANT_SELECTED_PREFIX}mockmock/mock-model#secret-variant.")
+    );
+    let posts = rig.opencode.session_model_requests();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].path(), format!("/api/session/{session_id}/model"));
+    assert_eq!(
+        posts[0].json(),
+        json!({
+            "model": {
+                "id": "mock-model",
+                "providerID": "mockmock",
+                "variant": "secret-variant"
+            }
+        })
+    );
+    assert_eq!(rig.opencode.session_get_requests().len(), 1);
+    assert_eq!(rig.opencode.model_list_requests().len(), 1);
+    assert!(rig.opencode.prompt_requests().is_empty());
+    assert_eq!(rig.session().as_deref(), Some(session_id.as_str()));
+
+    rig.handle(3, Some("/status")).await;
+    let status = &rig.telegram.sent_texts()[2];
+    assert!(
+        status.contains(&format!(
+            "Session: {session_id}\nModel: mockmock/mock-model#secret-variant\n"
+        )),
+        "{status}"
+    );
+
+    rig.handle(4, Some("/variant default")).await;
+    assert_eq!(
+        rig.telegram.sent_texts()[3],
+        format!("{VARIANT_SELECTED_PREFIX}mockmock/mock-model#default.")
+    );
+    let posts = rig.opencode.session_model_requests();
+    assert_eq!(posts.len(), 2);
+    assert_eq!(
+        posts[1].json(),
+        json!({ "model": { "id": "mock-model", "providerID": "mockmock" } })
+    );
+    assert!(posts[1].json()["model"].get("variant").is_none());
+    assert_eq!(rig.opencode.session_get_requests().len(), 3);
+    assert_eq!(rig.opencode.model_list_requests().len(), 2);
+    assert!(rig.opencode.prompt_requests().is_empty());
+
+    // OpenCode reporting an explicit `default` variant renders #default.
+    rig.opencode.put_session(json!({
+        "id": session_id,
+        "location": { "directory": PROJECT_DIR },
+        "model": { "id": "mock-model", "providerID": "mockmock", "variant": "default" }
+    }));
+    rig.handle(5, Some("/status")).await;
+    let status = &rig.telegram.sent_texts()[4];
+    assert!(
+        status.contains("Model: mockmock/mock-model#default\n"),
+        "{status}"
+    );
+    let logs = capture.contents();
+    assert!(
+        logs.contains("model variant selected for current session"),
+        "{logs}"
+    );
+    assert!(!logs.contains("secret-variant"), "{logs}");
+    assert!(!logs.contains("mock-model"), "{logs}");
+}
+
+#[tokio::test]
+async fn model_with_optional_variant_validates_catalog_and_reports_selection() {
+    let rig = DialogueRig::with_projects(two_projects(), 300).await;
+    rig.handle(1, Some("/new")).await;
+    let session_id = rig.session().expect("session created");
+    rig.opencode.put_session(json!({
+        "id": session_id,
+        "location": { "directory": PROJECT_DIR }
+    }));
+    rig.opencode.set_models(&[
+        mock_model_with_variants(
+            "mockmock",
+            "mock-model",
+            "mockmock/mock-model",
+            Some("Mock Model"),
+            Some(true),
+            &["low", "high", "max"],
+        ),
+        mock_model(
+            "mockmock",
+            "plain",
+            "mockmock/plain",
+            Some("Plain"),
+            Some(true),
+        ),
+    ]);
+
+    rig.handle(2, Some("/model mockmock/mock-model")).await;
+    assert_eq!(
+        rig.telegram.sent_texts()[1],
+        format!("{MODEL_SELECTED_PREFIX}mockmock/mock-model.")
+    );
+    assert_eq!(
+        rig.opencode.session_model_requests()[0].json(),
+        json!({ "model": { "id": "mock-model", "providerID": "mockmock" } })
+    );
+
+    rig.handle(3, Some("/model mockmock/mock-model#max")).await;
+    assert_eq!(
+        rig.telegram.sent_texts()[2],
+        format!("{MODEL_SELECTED_PREFIX}mockmock/mock-model#max.")
+    );
+    let posts = rig.opencode.session_model_requests();
+    assert_eq!(posts.len(), 2);
+    assert_eq!(
+        posts[1].json(),
+        json!({ "model": { "id": "mock-model", "providerID": "mockmock", "variant": "max" } })
+    );
+
+    rig.handle(4, Some("/status")).await;
+    assert!(
+        rig.telegram.sent_texts()[3].contains("Model: mockmock/mock-model#max\n"),
+        "{}",
+        rig.telegram.sent_texts()[3]
+    );
+
+    rig.handle(5, Some("/model mockmock/mock-model#default"))
+        .await;
+    assert_eq!(
+        rig.telegram.sent_texts()[4],
+        format!("{MODEL_SELECTED_PREFIX}mockmock/mock-model#default.")
+    );
+    let posts = rig.opencode.session_model_requests();
+    assert_eq!(posts.len(), 3);
+    assert_eq!(
+        posts[2].json(),
+        json!({ "model": { "id": "mock-model", "providerID": "mockmock" } })
+    );
+    assert!(posts[2].json()["model"].get("variant").is_none());
+
+    rig.handle(6, Some("/model mockmock/mock-model#medium"))
+        .await;
+    assert_eq!(
+        rig.telegram.sent_texts()[5],
+        format!("{VARIANT_UNKNOWN_PREFIX}high, low, max{VARIANT_UNKNOWN_SUFFIX}")
+    );
+    assert_eq!(rig.opencode.session_model_requests().len(), 3);
+
+    rig.handle(7, Some("/model mockmock/plain#high")).await;
+    assert_eq!(rig.telegram.sent_texts()[6], VARIANT_NONE_AVAILABLE_REPLY);
+    assert_eq!(rig.opencode.session_model_requests().len(), 3);
+
+    rig.handle(8, Some("/model mockmock/plain#default")).await;
+    assert_eq!(
+        rig.telegram.sent_texts()[7],
+        format!("{MODEL_SELECTED_PREFIX}mockmock/plain#default.")
+    );
+    let posts = rig.opencode.session_model_requests();
+    assert_eq!(posts.len(), 4);
+    assert_eq!(
+        posts[3].json(),
+        json!({ "model": { "id": "plain", "providerID": "mockmock" } })
+    );
+    assert!(rig.opencode.prompt_requests().is_empty());
+}
+
+#[tokio::test]
+async fn variant_rejects_unadvertised_unknown_and_missing_catalog_models_safely() {
+    let rig = DialogueRig::with_projects(two_projects(), 300).await;
+    rig.handle(1, Some("/new")).await;
+    let session_id = rig.session().expect("session created");
+    let selected_session = |model: Value| {
+        json!({
+            "id": session_id,
+            "location": { "directory": PROJECT_DIR },
+            "model": model
+        })
+    };
+    rig.opencode.put_session(selected_session(json!({
+        "id": "mock-model",
+        "providerID": "mockmock"
+    })));
+    rig.opencode.set_models(&[
+        json!({
+            "id": "mockmock/mock-model",
+            "modelID": "mock-model",
+            "providerID": "mockmock",
+            "enabled": true,
+            "variants": [
+                { "id": "high", "settings": { "x": 1 } },
+                { "id": "low" },
+                { "id": "high" },
+                { "id": "bad id" },
+                { "id": "../etc" },
+                { "id": 7 },
+                { "settings": {} },
+                "high"
+            ]
+        }),
+        mock_model(
+            "mockmock",
+            "plain",
+            "mockmock/plain",
+            Some("Plain"),
+            Some(true),
+        ),
+        mock_model_with_variants(
+            "mockmock",
+            "disabled-model",
+            "mockmock/disabled-model",
+            Some("Disabled"),
+            Some(false),
+            &["high"],
+        ),
+    ]);
+
+    let expected_available = format!("{VARIANT_UNKNOWN_PREFIX}high, low{VARIANT_UNKNOWN_SUFFIX}");
+    rig.handle(2, Some("/variant max")).await;
+    assert_eq!(rig.telegram.sent_texts()[1], expected_available);
+    rig.handle(3, Some("/variant HIGH")).await;
+    assert_eq!(rig.telegram.sent_texts()[2], expected_available);
+    assert_eq!(rig.opencode.model_list_requests().len(), 2);
+    assert!(rig.opencode.session_model_requests().is_empty());
+
+    rig.opencode.put_session(selected_session(json!({
+        "id": "plain",
+        "providerID": "mockmock"
+    })));
+    rig.handle(4, Some("/variant high")).await;
+    assert_eq!(rig.telegram.sent_texts()[3], VARIANT_NONE_AVAILABLE_REPLY);
+    assert!(rig.opencode.session_model_requests().is_empty());
+    rig.handle(5, Some("/variant default")).await;
+    assert_eq!(
+        rig.telegram.sent_texts()[4],
+        format!("{VARIANT_SELECTED_PREFIX}mockmock/plain#default.")
+    );
+    assert_eq!(
+        rig.opencode.session_model_requests()[0].json(),
+        json!({ "model": { "id": "plain", "providerID": "mockmock" } })
+    );
+
+    rig.opencode.put_session(selected_session(json!({
+        "id": "missing",
+        "providerID": "mockmock"
+    })));
+    rig.handle(6, Some("/variant high")).await;
+    assert_eq!(
+        rig.telegram.sent_texts()[5],
+        VARIANT_MODEL_UNAVAILABLE_REPLY
+    );
+    rig.opencode.put_session(selected_session(json!({
+        "id": "disabled-model",
+        "providerID": "mockmock"
+    })));
+    rig.handle(7, Some("/variant high")).await;
+    assert_eq!(
+        rig.telegram.sent_texts()[6],
+        VARIANT_MODEL_UNAVAILABLE_REPLY
+    );
+    assert_eq!(rig.opencode.session_model_requests().len(), 1);
+
+    let lists_before = rig.opencode.model_list_requests().len();
+    rig.opencode.put_session(json!({
+        "id": session_id,
+        "location": { "directory": PROJECT_DIR }
+    }));
+    rig.handle(8, Some("/variant high")).await;
+    assert_eq!(rig.telegram.sent_texts()[7], VARIANT_NO_MODEL_REPLY);
+    for (offset, model) in [
+        json!({ "id": "bad model", "providerID": "mockmock" }),
+        json!({ "id": "mock-model", "providerID": "bad provider" }),
+        json!({
+            "id": "mock-model",
+            "providerID": "mockmock",
+            "variant": "bad variant"
+        }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rig.opencode.put_session(selected_session(model));
+        rig.handle(9 + offset as i64, Some("/variant high")).await;
+        assert_eq!(
+            rig.telegram.sent_texts().last().expect("reply"),
+            VARIANT_NO_MODEL_REPLY
+        );
+    }
+    assert_eq!(rig.opencode.model_list_requests().len(), lists_before);
+    assert_eq!(rig.opencode.session_model_requests().len(), 1);
+
+    let many: Vec<Value> = (0..20)
+        .rev()
+        .map(|index| json!({ "id": format!("variant-{index:02}") }))
+        .collect();
+    rig.opencode.set_models(&[json!({
+        "id": "mockmock/mock-model",
+        "modelID": "mock-model",
+        "providerID": "mockmock",
+        "enabled": true,
+        "variants": many
+    })]);
+    rig.opencode.put_session(selected_session(json!({
+        "id": "mock-model",
+        "providerID": "mockmock"
+    })));
+    rig.handle(20, Some("/variant nope")).await;
+    let reply = rig.telegram.sent_texts().last().cloned().expect("reply");
+    assert!(reply.starts_with(VARIANT_UNKNOWN_PREFIX), "{reply}");
+    assert!(reply.ends_with(VARIANT_UNKNOWN_SUFFIX), "{reply}");
+    let listed = reply
+        .strip_prefix(VARIANT_UNKNOWN_PREFIX)
+        .expect("prefix")
+        .strip_suffix(VARIANT_UNKNOWN_SUFFIX)
+        .expect("suffix");
+    assert_eq!(
+        listed,
+        "variant-00, variant-01, variant-02, variant-03, variant-04, variant-05, variant-06, variant-07, variant-08, variant-09, variant-10, variant-11, variant-12, variant-13, variant-14, variant-15, … (+4 more)"
+    );
+    assert_eq!(MODEL_VARIANT_LIST_LIMIT, 16);
+    assert!(!listed.contains("variant-16"));
+    assert_eq!(rig.opencode.session_model_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn variant_blocks_and_fails_closed_without_backend_mutation() {
+    let rig = DialogueRig::with_projects(two_projects(), 300).await;
+    rig.opencode.set_models(&[mock_model_with_variants(
+        "mockmock",
+        "mock-model",
+        "mockmock/mock-model",
+        Some("Mock Model"),
+        Some(true),
+        &["low", "high"],
+    )]);
+
+    rig.handle(1, Some("/variant high")).await;
+    assert_eq!(rig.telegram.sent_texts()[0], MODEL_NO_SESSION_REPLY);
+    assert!(rig.opencode.requests().is_empty());
+
+    rig.handle(2, Some("/variant")).await;
+    rig.handle(3, Some("/variant a b")).await;
+    rig.handle(4, Some("/variant ../etc")).await;
+    rig.handle(5, Some("/variant high!")).await;
+    let sent = rig.telegram.sent_texts();
+    assert_eq!(sent[1], VARIANT_USAGE_REPLY);
+    assert_eq!(sent[2], VARIANT_USAGE_REPLY);
+    assert_eq!(sent[3], VARIANT_INVALID_ARGUMENT_REPLY);
+    assert_eq!(sent[4], VARIANT_INVALID_ARGUMENT_REPLY);
+    assert!(rig.opencode.requests().is_empty());
+
+    rig.handle(6, Some("/new")).await;
+    let session_id = rig.session().expect("session created");
+    let session_with = |location: Option<&str>| {
+        let mut session = json!({
+            "id": session_id,
+            "model": { "id": "mock-model", "providerID": "mockmock" }
+        });
+        if let Some(location) = location {
+            session["location"] = json!({ "directory": location });
+        }
+        session
+    };
+
+    rig.opencode
+        .put_session(session_with(Some("/tmp/other-project")));
+    rig.handle(7, Some("/variant high")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().expect("reply"),
+        MODEL_WRONG_PROJECT_REPLY
+    );
+    rig.opencode.put_session(session_with(None));
+    rig.handle(8, Some("/variant high")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().expect("reply"),
+        MODEL_WRONG_PROJECT_REPLY
+    );
+    assert!(rig.opencode.model_list_requests().is_empty());
+    assert!(rig.opencode.session_model_requests().is_empty());
+
+    rig.opencode.put_session(session_with(Some(PROJECT_DIR)));
+    rig.opencode.set_sessions(&[]);
+    rig.handle(9, Some("/variant high")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().expect("reply"),
+        MODEL_SESSION_NOT_FOUND_REPLY
+    );
+    assert!(rig.opencode.model_list_requests().is_empty());
+    assert!(rig.opencode.session_model_requests().is_empty());
+
+    rig.opencode.put_session(session_with(Some(PROJECT_DIR)));
+    rig.opencode.fail_session_get(500);
+    rig.handle(10, Some("/variant high")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().expect("reply"),
+        MODEL_SESSION_FAILED_REPLY
+    );
+    rig.opencode.allow_session_get();
+    assert!(rig.opencode.model_list_requests().is_empty());
+    assert!(rig.opencode.session_model_requests().is_empty());
+
+    rig.opencode.fail_model_list(503);
+    rig.handle(11, Some("/variant high")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().expect("reply"),
+        MODELS_ERROR_REPLY
+    );
+    assert_eq!(rig.opencode.model_list_requests().len(), 1);
+    assert!(rig.opencode.session_model_requests().is_empty());
+    rig.opencode.allow_model_list();
+
+    rig.opencode.fail_session_model(500);
+    rig.handle(12, Some("/variant high")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().expect("reply"),
+        VARIANT_SET_FAILED_REPLY
+    );
+    assert_eq!(rig.opencode.session_model_requests().len(), 1);
+    assert_eq!(rig.opencode.model_list_requests().len(), 2);
+    rig.opencode.allow_session_model();
+    assert_eq!(rig.session().as_deref(), Some(session_id.as_str()));
+
+    let gets_before = rig.opencode.session_get_requests().len();
+    let lists_before = rig.opencode.model_list_requests().len();
+    let posts_before = rig.opencode.session_model_requests().len();
+    rig.prepare_active_run(CHAT_ID, &session_id, "msg_variant_active");
+    rig.handle(13, Some("/variant high")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().expect("reply"),
+        MODEL_BLOCKED_ACTIVE_RUN_REPLY
+    );
+    assert_eq!(rig.opencode.session_get_requests().len(), gets_before);
+    assert_eq!(rig.opencode.model_list_requests().len(), lists_before);
+    assert_eq!(rig.opencode.session_model_requests().len(), posts_before);
 }
 
 #[tokio::test]

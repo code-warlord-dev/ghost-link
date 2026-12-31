@@ -23,9 +23,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ghost_link_core::{
     AcceptedCallback, AcceptedUpdate, Admission, CallbackAction, ChatKind, Command, CommandError,
-    CommandKind, CommandParse, MessageUpdate, PermissionDecisionChoice, RunStatus, admit_update,
-    is_message_stale, is_valid_model_id, is_valid_model_provider_id, is_valid_model_variant,
-    is_valid_session_id, split_model_arg,
+    CommandKind, CommandParse, DEFAULT_MODEL_VARIANT, MessageUpdate, PermissionDecisionChoice,
+    RunStatus, admit_update, is_message_stale, is_valid_model_id, is_valid_model_provider_id,
+    is_valid_model_variant, is_valid_session_id, split_model_reference,
 };
 use ghost_link_opencode::{
     CreateSessionRequest, Delivery, FormInfo, ModelInfo, ModelRef, OpencodeClient, OpencodeError,
@@ -244,7 +244,7 @@ pub const NO_MODELS_PREFIX: &str = "No enabled chat models available for project
 pub const MODELS_ERROR_REPLY: &str = "Could not load models from OpenCode. Please try again later.";
 /// Usage reply for `/model` without a valid single argument.
 pub const MODEL_USAGE_REPLY: &str =
-    "Usage: /model <provider/model>. Use /models to list available models.";
+    "Usage: /model <provider/model[#variant]>. Use /models to list available models.";
 /// Reply when `/model` receives a syntactically invalid argument.
 pub const MODEL_INVALID_ARGUMENT_REPLY: &str =
     "Invalid model. Use /models to list available models.";
@@ -270,6 +270,32 @@ pub const MODEL_SET_FAILED_REPLY: &str =
     "Could not change the model in OpenCode. It was not retried automatically.";
 /// Reply prefix when a model is selected for the current session.
 pub const MODEL_SELECTED_PREFIX: &str = "Model selected for the current session: ";
+/// Usage reply for `/variant` without a valid single argument.
+pub const VARIANT_USAGE_REPLY: &str =
+    "Usage: /variant <name>. Use /variant default to reset the current model variant.";
+/// Reply when `/variant` receives a syntactically invalid argument.
+pub const VARIANT_INVALID_ARGUMENT_REPLY: &str =
+    "Invalid variant. Use 1-64 letters, digits, '.', '_', or '-' characters.";
+/// Reply when `/variant` is requested without a valid selected session model.
+pub const VARIANT_NO_MODEL_REPLY: &str =
+    "No model is selected for the current session. Use /model <provider/model> first.";
+/// Reply when the selected session model is absent from the enabled project catalog.
+pub const VARIANT_MODEL_UNAVAILABLE_REPLY: &str = "The current session model is not available for the current project. Use /model to select an available model.";
+/// Reply when a named variant is requested for a model with no advertised variants.
+pub const VARIANT_NONE_AVAILABLE_REPLY: &str =
+    "The current model has no variants available. Use /variant default to reset.";
+/// Prefix for the reply when a requested variant is not advertised by the model.
+pub const VARIANT_UNKNOWN_PREFIX: &str =
+    "That variant is not available for the current model. Available variants: ";
+/// Suffix appended after the bounded list of available variants.
+pub const VARIANT_UNKNOWN_SUFFIX: &str = " (use 'default' to reset).";
+/// Reply when OpenCode rejects the model variant update.
+pub const VARIANT_SET_FAILED_REPLY: &str =
+    "Could not change the model variant in OpenCode. It was not retried automatically.";
+/// Reply prefix when a model variant is selected for the current session.
+pub const VARIANT_SELECTED_PREFIX: &str = "Variant selected for the current session: ";
+/// Maximum number of advertised variant names listed in an error reply.
+pub const MODEL_VARIANT_LIST_LIMIT: usize = 16;
 /// Heading for the `/projects` reply.
 pub const PROJECTS_HEADER: &str = "Trusted projects:";
 /// Reply when no trusted projects are configured.
@@ -328,7 +354,7 @@ pub const UNEXPECTED_ARGUMENTS_REPLY: &str =
 /// Static greeting for `/start`.
 pub const START_REPLY: &str = "GhostLink is running. Use /help to see available commands.";
 /// Static help text for `/help`.
-pub const HELP_REPLY: &str = "/start — show greeting\n/help — show this help\n/projects — list trusted projects\n/project <name> — select a trusted project\n/new — start a new OpenCode session in the current project\n/sessions — list sessions in the current project\n/resume <session-id> — resume a session from the current project\n/models — list available chat models for the current project\n/model <provider/model> — set the model for the current session\n/status — show GhostLink status\n/cancel — interrupt the active run (/stop alias)\nSend any text to prompt the current session or answer a free-text form question; use option buttons or Cancel on form questions.";
+pub const HELP_REPLY: &str = "/start — show greeting\n/help — show this help\n/projects — list trusted projects\n/project <name> — select a trusted project\n/new — start a new OpenCode session in the current project\n/sessions — list sessions in the current project\n/resume <session-id> — resume a session from the current project\n/models — list available chat models for the current project\n/model <provider/model[#variant]> — set the model and optional variant for the current session\n/variant <name> — select a variant for the current model (default resets)\n/status — show GhostLink status\n/cancel — interrupt the active run (/stop alias)\nSend any text to prompt the current session or answer a free-text form question; use option buttons or Cancel on form questions.";
 /// Confirmation after `/new` creates and stores a session.
 pub const NEW_SESSION_REPLY: &str = "New OpenCode session created.";
 /// Reply when `/new` is requested while the current session has an active run.
@@ -592,6 +618,9 @@ impl Dialogue {
             CommandParse::Command(Command::Models) => self.handle_models(chat_id).await,
             CommandParse::Command(Command::Model(reference)) => {
                 self.handle_model(chat_id, &reference).await
+            }
+            CommandParse::Command(Command::Variant(name)) => {
+                self.handle_variant(chat_id, &name).await
             }
             CommandParse::Command(Command::Cancel) => self.handle_cancel(chat_id).await,
             CommandParse::Invalid(error) => self.reply(chat_id, command_error_reply(error)).await,
@@ -1050,7 +1079,7 @@ impl Dialogue {
     }
 
     async fn handle_model(&self, chat_id: i64, reference: &str) -> Result<(), RuntimeError> {
-        let Some((provider, model)) = split_model_arg(reference) else {
+        let Some((provider, model, requested_variant)) = split_model_reference(reference) else {
             return self.reply(chat_id, MODEL_INVALID_ARGUMENT_REPLY).await;
         };
         let Some((_project_name, project_path)) = self.current_project(chat_id)? else {
@@ -1107,10 +1136,17 @@ impl Dialogue {
         else {
             return self.reply(chat_id, MODEL_UNKNOWN_REPLY).await;
         };
+        let selected_variant = match requested_variant {
+            None => None,
+            Some(variant) => match validate_model_variant(selected, variant) {
+                Ok(selection) => selection,
+                Err(reply) => return self.reply(chat_id, &reply).await,
+            },
+        };
         let model_ref = ModelRef {
             id: selected.model_id.clone(),
             provider_id: selected.provider_id.clone(),
-            variant: None,
+            variant: selected_variant,
         };
         match self
             .opencode
@@ -1119,8 +1155,11 @@ impl Dialogue {
         {
             Ok(()) => {
                 tracing::info!(chat_id, "model selected for current session");
+                let variant_suffix = requested_variant
+                    .map(|variant| format!("#{variant}"))
+                    .unwrap_or_default();
                 let reply = format!(
-                    "{MODEL_SELECTED_PREFIX}{}/{}.",
+                    "{MODEL_SELECTED_PREFIX}{}/{}{variant_suffix}.",
                     selected.provider_id, selected.model_id
                 );
                 self.reply(chat_id, &reply).await
@@ -1128,6 +1167,114 @@ impl Dialogue {
             Err(_) => {
                 tracing::warn!(chat_id, "OpenCode session model update failed");
                 self.reply(chat_id, MODEL_SET_FAILED_REPLY).await
+            }
+        }
+    }
+
+    async fn handle_variant(&self, chat_id: i64, name: &str) -> Result<(), RuntimeError> {
+        if !is_valid_model_variant(name) {
+            return self.reply(chat_id, VARIANT_INVALID_ARGUMENT_REPLY).await;
+        }
+        let Some((_project_name, project_path)) = self.current_project(chat_id)? else {
+            return self.reply(chat_id, NO_PROJECTS_REPLY).await;
+        };
+        let (session, active) = {
+            let store = lock_store(&self.store);
+            let session = store.get_session(chat_id)?;
+            let active = match session.as_deref() {
+                Some(session_id) => store.active_run(session_id)?.is_some(),
+                None => false,
+            };
+            (session, active)
+        };
+        let Some(session_id) = session else {
+            return self.reply(chat_id, MODEL_NO_SESSION_REPLY).await;
+        };
+        if active {
+            return self.reply(chat_id, MODEL_BLOCKED_ACTIVE_RUN_REPLY).await;
+        }
+        if !is_valid_session_id(&session_id) {
+            tracing::warn!(
+                chat_id,
+                "stored session id is not safe for variant selection"
+            );
+            return self.reply(chat_id, MODEL_SESSION_FAILED_REPLY).await;
+        }
+        let session_info = match self.opencode.get_session(&session_id).await {
+            Ok(session) => session,
+            Err(OpencodeError::Api { status: 404, .. }) => {
+                tracing::info!(chat_id, "variant selection session not found");
+                return self.reply(chat_id, MODEL_SESSION_NOT_FOUND_REPLY).await;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    chat_id,
+                    "OpenCode session lookup failed during variant selection"
+                );
+                return self.reply(chat_id, MODEL_SESSION_FAILED_REPLY).await;
+            }
+        };
+        if !session_matches_project(&session_info, &project_path) {
+            tracing::info!(chat_id, "variant selection rejected: project mismatch");
+            return self.reply(chat_id, MODEL_WRONG_PROJECT_REPLY).await;
+        }
+        let Some(current_model) = session_info.model.as_ref().filter(|model| {
+            is_valid_model_provider_id(&model.provider_id)
+                && is_valid_model_id(&model.id)
+                && model.variant.as_deref().is_none_or(is_valid_model_variant)
+        }) else {
+            tracing::info!(
+                chat_id,
+                "variant selection rejected: no valid selected model"
+            );
+            return self.reply(chat_id, VARIANT_NO_MODEL_REPLY).await;
+        };
+        let catalog = match self.opencode.list_models(&project_path).await {
+            Ok(models) => models,
+            Err(_) => {
+                tracing::warn!(
+                    chat_id,
+                    "OpenCode model listing failed during variant selection"
+                );
+                return self.reply(chat_id, MODELS_ERROR_REPLY).await;
+            }
+        };
+        let models = enabled_catalog_models(&catalog);
+        let Some(selected) = models.iter().find(|candidate| {
+            candidate.provider_id == current_model.provider_id
+                && candidate.model_id == current_model.id
+        }) else {
+            tracing::info!(
+                chat_id,
+                "variant selection rejected: model not in enabled catalog"
+            );
+            return self.reply(chat_id, VARIANT_MODEL_UNAVAILABLE_REPLY).await;
+        };
+        let selected_variant = match validate_model_variant(selected, name) {
+            Ok(selection) => selection,
+            Err(reply) => return self.reply(chat_id, &reply).await,
+        };
+        let model_ref = ModelRef {
+            id: selected.model_id.clone(),
+            provider_id: selected.provider_id.clone(),
+            variant: selected_variant,
+        };
+        match self
+            .opencode
+            .set_session_model(&session_id, &model_ref)
+            .await
+        {
+            Ok(()) => {
+                tracing::info!(chat_id, "model variant selected for current session");
+                let reply = format!(
+                    "{VARIANT_SELECTED_PREFIX}{}/{}#{name}.",
+                    selected.provider_id, selected.model_id
+                );
+                self.reply(chat_id, &reply).await
+            }
+            Err(_) => {
+                tracing::warn!(chat_id, "OpenCode session model variant update failed");
+                self.reply(chat_id, VARIANT_SET_FAILED_REPLY).await
             }
         }
     }
@@ -5703,11 +5850,57 @@ fn command_error_reply(error: CommandError) -> &'static str {
         CommandError::UnexpectedArguments(CommandKind::Model)
         | CommandError::MissingArgument(CommandKind::Model) => MODEL_USAGE_REPLY,
         CommandError::InvalidArgument(CommandKind::Model) => MODEL_INVALID_ARGUMENT_REPLY,
+        CommandError::UnexpectedArguments(CommandKind::Variant)
+        | CommandError::MissingArgument(CommandKind::Variant) => VARIANT_USAGE_REPLY,
+        CommandError::InvalidArgument(CommandKind::Variant) => VARIANT_INVALID_ARGUMENT_REPLY,
         CommandError::UnexpectedArguments(_) => UNEXPECTED_ARGUMENTS_REPLY,
         CommandError::MissingArgument(_) | CommandError::InvalidArgument(_) => {
             UNKNOWN_COMMAND_REPLY
         }
     }
+}
+
+fn model_variant_ids(model: &ModelInfo) -> BTreeSet<&str> {
+    model
+        .variants
+        .iter()
+        .map(String::as_str)
+        .filter(|variant| is_valid_model_variant(variant))
+        .collect()
+}
+
+fn format_available_variants(variants: &BTreeSet<&str>) -> String {
+    let mut text = variants
+        .iter()
+        .take(MODEL_VARIANT_LIST_LIMIT)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let remaining = variants.len().saturating_sub(MODEL_VARIANT_LIST_LIMIT);
+    if remaining > 0 {
+        text.push_str(&format!(", … (+{remaining} more)"));
+    }
+    text
+}
+
+fn validate_model_variant(model: &ModelInfo, requested: &str) -> Result<Option<String>, String> {
+    if !is_valid_model_variant(requested) {
+        return Err(VARIANT_INVALID_ARGUMENT_REPLY.to_owned());
+    }
+    if requested == DEFAULT_MODEL_VARIANT {
+        return Ok(None);
+    }
+    let variants = model_variant_ids(model);
+    if variants.is_empty() {
+        return Err(VARIANT_NONE_AVAILABLE_REPLY.to_owned());
+    }
+    if variants.contains(requested) {
+        return Ok(Some(requested.to_owned()));
+    }
+    Err(format!(
+        "{VARIANT_UNKNOWN_PREFIX}{}{VARIANT_UNKNOWN_SUFFIX}",
+        format_available_variants(&variants)
+    ))
 }
 
 fn enabled_catalog_models(catalog: &[ModelInfo]) -> Vec<&ModelInfo> {

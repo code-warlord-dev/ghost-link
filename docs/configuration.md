@@ -31,7 +31,7 @@ single-instance lock, opens and migrates the SQLite store (schema v8), loads the
 and OpenCode password, calls `deleteWebhook` and `setMyCommands`, records lifecycle markers, starts
 the durable outbox worker and best-effort sleep inhibitor monitor, and runs Telegram long polling
 alongside an OpenCode SSE subscription with reconnect and reconciliation. Commands, prompts,
-streaming drafts, native draft Stop, permissions/forms, trusted projects/sessions/models, durable
+streaming drafts, native draft Stop, permissions/forms, trusted projects/sessions/models/variants, durable
 outbox delivery, stale-update confirmation, gap reporting, and open-confirmation reconciliation are
 implemented and mock-tested (see [Roadmap](roadmap.md)). The OpenCode backend is not required to be
 reachable at startup; honest errors are returned while it is offline. `--check-config` remains

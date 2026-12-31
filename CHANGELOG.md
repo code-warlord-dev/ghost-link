@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Model variant selection (2026-12-31, Issue #76): added `/variant <name>` to select an advertised
+  variant for the verified current session model (`/variant default` resets the variant without
+  changing the model) and extended `/model` to accept an optional `provider/model#variant` suffix
+  (`#default` resets; plain `/model provider/model` keeps its existing behavior). Catalog
+  `variants` arrays from `GET /api/model` are parsed tolerantly into validated, deduplicated,
+  bounded IDs while malformed metadata is ignored; named variants must be advertised by the
+  selected enabled catalog model, otherwise the command is refused with a safe static reply listing
+  the bounded sorted available variants (or a no-variants reply) and no backend mutation. Both
+  commands keep the preconditions and single `POST /api/session/{id}/model` call (omitting
+  `variant` for default/plain), log only static info, render `#variant`/`#default` in `/status`
+  when reported, keep schema v8, and are listed in `/help`, the Telegram command menu, `README.md`,
+  and docs.
 - Applied production configuration report (2026-12-31, Issue #74): recorded the target-host
   deployment state in `docs/isolation/2026-12-31-production-configuration.md` —
   `/etc/opencode/opencode.json` uses the built-in OpenCode Go provider model

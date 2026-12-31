@@ -330,7 +330,7 @@ async fn set_my_commands_serializes_commands() {
         names,
         [
             "start", "help", "projects", "project", "new", "sessions", "resume", "models", "model",
-            "status", "cancel"
+            "variant", "status", "cancel"
         ]
     );
     assert!(

@@ -3,6 +3,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use ghost_link_core::is_valid_model_variant;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -94,11 +95,16 @@ pub struct Session {
 /// OpenCode `Session.Info` wire type used by create/list/get session calls.
 pub type SessionInfo = Session;
 
+/// Maximum validated catalog variants retained per [`ModelInfo`].
+pub const MAX_MODEL_VARIANTS: usize = 64;
+
 /// Minimal OpenCode `Model.Info` entry returned by `GET /api/model`.
 ///
 /// Only the fields needed for listing and selection are decoded; unknown
-/// metadata fields (capabilities, variants, time, cost, limit, and future
-/// additions) are ignored for forward compatibility.
+/// metadata fields (capabilities, time, cost, limit, and future additions) are
+/// ignored for forward compatibility. Catalog `variants` entries are parsed
+/// tolerantly into validated, deduplicated variant IDs; malformed entries or
+/// unrelated metadata never fail model listing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelInfo {
     /// Catalog model ID.
@@ -118,6 +124,45 @@ pub struct ModelInfo {
     /// Lifecycle status (for example `active` or `deprecated`), when reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    /// Validated, deduplicated variant IDs advertised by the catalog, in
+    /// catalog order (bounded by [`MAX_MODEL_VARIANTS`]).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_model_variants",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub variants: Vec<String>,
+}
+
+fn deserialize_model_variants<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(parse_model_variants(&value))
+}
+
+fn parse_model_variants(value: &Value) -> Vec<String> {
+    let Some(entries) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut variants = Vec::new();
+    for entry in entries {
+        if variants.len() >= MAX_MODEL_VARIANTS {
+            break;
+        }
+        let Some(id) = entry
+            .as_object()
+            .and_then(|object| object.get("id"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        if is_valid_model_variant(id) && !variants.iter().any(|existing| existing == id) {
+            variants.push(id.to_owned());
+        }
+    }
+    variants
 }
 
 /// Millisecond timestamps reported on OpenCode records.

@@ -2042,12 +2042,15 @@ async fn list_models_encodes_trusted_directory_query_and_parses_catalog() {
     assert_eq!(models[0].name.as_deref(), Some("Mock Model"));
     assert_eq!(models[0].enabled, Some(true));
     assert_eq!(models[0].status.as_deref(), Some("active"));
+    assert_eq!(models[0].variants, vec!["low", "medium", "high"]);
     assert_eq!(models[1].id, "other/disabled");
     assert_eq!(models[1].enabled, Some(false));
     assert_eq!(models[1].status.as_deref(), Some("deprecated"));
+    assert!(models[1].variants.is_empty());
     assert_eq!(models[2].name, None);
     assert_eq!(models[2].enabled, None);
     assert_eq!(models[2].status, None);
+    assert!(models[2].variants.is_empty());
 
     let requests = finish_mock(server).await;
     assert_eq!(requests.len(), 1);

@@ -47,13 +47,14 @@ redeploy выполнен 2026-12-29 (main `33445d4`, schema v6; см.
 Статус проекта: pre-alpha; Cargo workspace, fail-fast TOML-конфигурация, редактируемое
 логирование, deploy-шаблоны sandbox/OpenCode/systemd, проверка baseline permissions в bubblewrap,
 pure ingress/парсинг команд включая `/cancel` (`/stop`), команды work context и models
-(`/models`, `/model`), token-safe Telegram Bot API клиент (включая `sendMessageDraft`,
+(`/models`, `/model`, `/variant`), token-safe Telegram Bot API клиент (включая `sendMessageDraft`,
 `can_stop`/`keep_on_stop`, `stopped_message_generation` и `retry_after` metadata), SQLite schema
 v8 (`inbox`, `chat_state` с выбранным проектом, `runs`, `pending_actions`, `pending_forms`,
 `queued_prompts`, `outbox`, `runtime_state`) с пошаговыми
 миграциями v1→v8, single-instance lock, long-polling runtime, OpenCode HTTP/SSE адаптер
-(включая list/get sessions, model catalog, выбор модели, session pending permissions/forms и
-streaming-декодеры text/tool событий), busy-кнопки/очередь, formatted output/документы через
+(включая list/get sessions, model catalog с variants, выбор модели/варианта, session pending
+permissions/forms и streaming-декодеры text/tool событий), busy-кнопки/очередь, formatted
+output/документы через
 outbox, permission confirmations (Phase 3.1), form/questions (Phase 3.2), trusted project/
 session context (Phase 3.4a), models + status model line (Phase 3.4b), streaming drafts (Phase
 4.1), native draft Stop (Phase 3.3), durable outbox worker (Phase 4.2), recovery part 1 (Phase
@@ -68,6 +69,17 @@ G4 technical smoke; см. `docs/isolation/2026-12-30-live-redeploy-4.md`). Gate 
 сохраняются.
 
 ## Сейчас
+
+- Model variant control реализован 2026-12-31 (Issue #76, ветка `feat/76-model-variant`, PR
+  готовится): добавлены команда `/variant <name>` (`/variant default` сбрасывает вариант без
+  смены модели) и опциональный суффикс `/model provider/model#variant` (`#default` сбрасывает;
+  обычный `/model provider/model` сохраняет прежнее поведение); каталог `GET /api/model` парсит
+  `variants` толерантно в валидированные дедуплицированные ID с ограничением, неизвестные
+  варианты отклоняются безопасным статическим ответом со списком доступных вариантов (или
+  сообщением об их отсутствии) без backend-мутации; `set_session_model` вызывается один раз,
+  `variant` опускается для default/plain, schema остаётся v8, логи только статические,
+  `/status` отображает `#variant`/`#default`; обновлены `/help`, меню команд Telegram, README и
+  docs. Изменение в рабочей ветке, не задеплоено; целевой хост остаётся на `03df7c2`/schema v8.
 
 - Production configuration применён на целевом хосте 2026-12-31 (Issue #74, PR #75): `/etc/opencode/opencode.json`
   переведён на built-in OpenCode Go provider model `opencode-go/deepseek-v4.1-flash`; mock provider
