@@ -9,10 +9,14 @@
 `/var/backups/ghostlink-4/ghost-linkd.service.pre-projects-bind`), `/variant`/prompt/permission
 flow с реальным провайдером прошли, cleanup `clean_shutdown=1`, schema v8;
 `opencode.service` enabled+active, `ghost-linkd.service` disabled+inactive, локальный Telegram
-TUI bridge активен. Issue #80 закрыл решения по systemd follow-ups: `SuccessExitStatus=143`
-добавлен в шаблон `deploy/systemd/opencode.service` (применение/проверка на целевом хосте ещё
-pending), политика `systemd-inhibit` принята как honest denial, а Issue #33 (image attachments)
-приоритизирован следующим. Full production readiness не заявлена. Ближайшие шаги (1–3):
+TUI bridge активен. Issue #80 follow-ups закрыты полностью: `SuccessExitStatus=143` добавлен в
+шаблон `deploy/systemd/opencode.service`, применён на целевом хосте и проверен 2026-12-31
+(Issue #82; root-only backup `/var/backups/ghostlink-4/opencode.service.pre-success-exit`;
+`systemd-analyze verify` прошёл, `systemctl stop opencode.service` → `inactive`/`Result=success`/
+`ExecMainStatus=143` без `reset-failed`, `systemctl start opencode.service` → `active`/
+`Result=success`+`enabled`, unauthenticated `/api/info` → HTTP 401), политика `systemd-inhibit`
+принята как honest denial (hardening не ослаблен), Issue #33 (image attachments) приоритизирован
+следующим. Full production readiness не заявлена. Ближайшие шаги (1–3):
 
 1. **[Issue #33 / приоритет] Поддержка входящих изображений в Telegram для GhostLink daemon и
    локального TUI bridge.** Реализовать end-to-end приём Telegram photos/image documents в
@@ -26,25 +30,25 @@ pending), политика `systemd-inhibit` принята как honest denial
    доходит до GhostLink/TUI и агент отвечает; неподдерживаемые/слишком большие изображения
    вежливо отклоняются; тесты и документация обновлены.
 
-2. **[Maintenance / ops] Применить и проверить `SuccessExitStatus=143` на целевом хосте и
-   сохранить hybrid-состояние.** Сделать root-only backup установленного
-   `/etc/systemd/system/opencode.service` (по конвенции `/var/backups/ghostlink-4`, `0700`/`0600`,
-   root-only), применить шаблон `deploy/systemd/opencode.service` с `SuccessExitStatus=143` без
-   ослабления hardening, выполнить `systemctl daemon-reload` и
-   `systemd-analyze verify /etc/systemd/system/opencode.service`, затем проверить чистый
-   `systemctl stop opencode.service` (`inactive`/`Result=success`, без `reset-failed`) и
-   `systemctl start opencode.service` (`enabled`+`active`). Сохранить hybrid-состояние
-   (`opencode.service` enabled+active, `ghost-linkd.service` disabled/manual, локальный bridge
-   active; один poller на bot token) и синхронизировать docs/STATE/CHANGELOG. Готово, когда:
-   установленный unit обновлён с backup, `systemd-analyze verify` проходит, stop даёт чистое
-   `inactive`/`Result=success`, start возвращает `enabled`+`active`, hybrid-состояние и
-   документация подтверждены без секретов и приватных имён/путей.
+2. **[Maintenance / ops] Поддерживать hybrid-состояние, health checks и post-change
+   верификацию.** Периодически проверять `opencode.service` (enabled+active, health
+   `http://127.0.0.1:4096/api/info` → HTTP 401 без авторизации), `ghost-linkd.service`
+   (disabled/inactive, ручной старт только после handoff локального bridge) и активный локальный
+   Telegram TUI bridge; после любых изменений выполнять `systemd-analyze verify`, проверять clean
+   stop/start `opencode.service` и санитизированные journal/health checks без ослабления
+   hardening. `SuccessExitStatus=143` на целевом хосте уже применён и проверен 2026-12-31
+   (backup `/var/backups/ghostlink-4/opencode.service.pre-success-exit`; stop
+   `inactive`/`Result=success`/`ExecMainStatus=143`, start active+enabled, health 401), поэтому
+   применять его заново не требуется. Готово, когда: подтверждены актуальные состояния
+   units/bridge и health, post-change проверки (если менялись units/config/binary) пройдены и
+   задокументированы без секретов/приватных данных, а hybrid-режим и hardening сохранены.
 
 3. **[Backlog / follow-ups] Держать оставшиеся follow-ups и optional-политику в backlog без
    расширения scope.** Отслеживать follow-ups Issue #33 и hybrid manual `ghost-linkd` без
    расширения scope; опциональное будущее узкое polkit-исключение для `systemd-inhibit` не
    добавлять без отдельного security review и live verification (текущая принятая политика —
-   honest denial). Phase 5 Cloudflare heartbeat остаётся optional и не реализован; не расширять
-   scope Phase 4/Phase 5 без отдельного Issue. Готово, когда: follow-ups и optional-политика
-   остаются в backlog с явным приоритетом Issue #33, новые задачи не добавлены в текущий этап без
-   отдельного Issue, а docs/STATE/NEXT/CHANGELOG согласованы между собой.
+   honest denial, hardening не ослаблять). Phase 5 Cloudflare heartbeat остаётся optional и не
+   реализован; не расширять scope Phase 4/Phase 5 без отдельного Issue. Готово, когда:
+   follow-ups и optional-политика остаются в backlog с явным приоритетом Issue #33, новые задачи
+   не добавлены в текущий этап без отдельного Issue, а docs/STATE/NEXT/CHANGELOG согласованы
+   между собой.

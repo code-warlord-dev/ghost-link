@@ -18,10 +18,14 @@
   `/var/backups/ghostlink-4/ghost-linkd.service.pre-projects-bind`). After cleanup
   `opencode.service` is enabled and active, `ghost-linkd.service` is disabled and inactive, and the
   local bridge is active. Issue #80 then added `SuccessExitStatus=143` to the repository
-  `opencode.service` template (target-host installed-unit apply/verification pending), accepted the
-  `systemd-inhibit` honest-denial policy, kept hybrid manual `ghost-linkd`, and prioritized Issue
-  #33 (image attachments, daemon and local TUI bridge) next; no full production-readiness claim is
-  made. See the
+  `opencode.service` template, and the target host's installed unit was updated and verified on
+  2026-12-31 (Issue #82; root-only backup
+  `/var/backups/ghostlink-4/opencode.service.pre-success-exit`: `systemd-analyze verify` passed,
+  stop `inactive`/`Result=success`/`ExecMainStatus=143` without `reset-failed`, start
+  `active`/`Result=success`+`enabled`, health HTTP 401), closing the Issue #80 follow-ups; the
+  `systemd-inhibit` honest-denial policy is accepted, hybrid manual `ghost-linkd` is kept, and
+  Issue #33 (image attachments, daemon and local TUI bridge) is prioritized next; no full
+  production-readiness claim is made. See the
   [final production validation report](2026-12-31-production-validation.md).
 - **Environment:** Linux x86_64 target host with systemd; separate OS users `ghostlink` (daemon)
   and `agent` (OpenCode); OpenCode 2.7.0 listening only on loopback `127.0.0.1:4096`; separate
@@ -146,6 +150,7 @@
 | `ProtectHome` fix | Installed unit switched `ProtectHome=true` -> `ProtectHome=read-only` (no bind lines; all other hardening lines unchanged) after trusted project paths under `/home` failed startup validation; backup `/var/backups/ghostlink-4/ghost-linkd.service.pre-projects-bind`; `systemd-analyze verify` and `--check-config` as `ghostlink` passed; service started with 8 projects | PASS |
 | Final production validation | Bounded manual window with real OpenCode Go provider, bridge handoff, `/variant` flow, real prompt `GHOSTLINK_REAL_OK`, real permission Once flow, and outbox delivery; cleanup `clean_shutdown=1`, active runs 0, runs 12 done + 10 aborted, outbox 50 rows all done, `quick_check` ok, schema v8 | PASS |
 | Final service/bridge state | `opencode.service` enabled and active; `ghost-linkd.service` disabled and inactive; local bridge active; config still OpenCode Go/no mock; 10-rule permission baseline, permissions, and credentials unchanged | PASS |
+| Host `opencode.service` stop-exit fix (Issue #82) | Installed unit updated with `SuccessExitStatus=143` (root-only backup `/var/backups/ghostlink-4/opencode.service.pre-success-exit`); `systemd-analyze verify` passed; requested stop ended `inactive`/`Result=success`/`ExecMainStatus=143` without `failed`/`reset-failed`; start returned `active`/`Result=success` and remained `enabled`; unauthenticated `127.0.0.1:4096/api/info` returned HTTP 401; all other lines/hardening unchanged | PASS |
 
 ## Remaining decisions and follow-ups
 
@@ -153,11 +158,18 @@
   the real OpenCode Go provider; see the
   [final production validation report](2026-12-31-production-validation.md). The
   `ProtectHome=read-only` unit fix is recorded above; no bounded validation window remains pending.
-- **`opencode.service` stop exit code:** Issue #80 added `SuccessExitStatus=143` to the repository
-  `deploy/systemd/opencode.service` template so a requested stop of OpenCode 2.7.0 is treated as
-  clean instead of failed until `reset-failed`; all other lines/hardening are unchanged. The target
-  host's installed unit has not yet been updated or verified — applying it and verifying clean
-  stop/start is pending a privileged step.
+- **`opencode.service` stop exit code (resolved later on 2026-12-31, Issue #82):** Issue #80 added
+  `SuccessExitStatus=143` to the repository `deploy/systemd/opencode.service` template so a
+  requested stop of OpenCode 2.7.0 is treated as clean instead of failed until `reset-failed`; all
+  other lines/hardening are unchanged. This report initially recorded the host update as pending;
+  the target host's installed unit was then updated and verified the same day: root-only backup
+  `/var/backups/ghostlink-4/opencode.service.pre-success-exit`, `systemd-analyze verify` passed,
+  `systemctl stop opencode.service` ended `ActiveState=inactive`/`Result=success`/
+  `ExecMainStatus=143` without `failed`/`reset-failed`, `systemctl start opencode.service` returned
+  `active`/`Result=success` and remained `enabled`, and unauthenticated
+  `http://127.0.0.1:4096/api/info` returned HTTP 401 (health/auth intact). Final state:
+  `opencode.service` active+enabled, `ghost-linkd.service` inactive+disabled, local bridge active;
+  all Issue #80 follow-ups are closed.
 - **`systemd-inhibit` policy:** accepted (Issue #80) — keep the honest denial observed in the Gate
   G4 probe and final validation (`exit_code=Some(1)`, no sleep lock, runs unaffected, hardening
   unchanged); no broad polkit exception. An optional future narrow polkit exception would require
@@ -167,8 +179,8 @@
 - **Next priority:** Issue #33 (image attachments) is prioritized next for the GhostLink daemon
   and the owner's local TUI bridge; optional Phase 5 Cloudflare heartbeat remains optional and not
   implemented.
-- **No full production-readiness claim:** the final real-provider validation step is complete, but
-  the remaining follow-ups above stay open.
+- **No full production-readiness claim:** the final real-provider validation step is complete and
+  the Issue #80 host unit follow-up is closed, but the remaining follow-ups above stay open.
 
 ## Related documents
 

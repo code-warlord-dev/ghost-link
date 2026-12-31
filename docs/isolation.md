@@ -46,14 +46,20 @@ defense-in-depth layer and a usability contract, not the boundary.
 > clean stop (`clean_shutdown=1`, schema v8, `quick_check=ok`) `opencode.service` is enabled and
 > active, `ghost-linkd.service` is disabled and inactive, and the local bridge is active. See the
 > [final production validation report](isolation/2026-12-31-production-validation.md). Issue #80
-> added `SuccessExitStatus=143` to the `deploy/systemd/opencode.service` template so a requested
-> `systemctl stop opencode.service` is clean instead of failed until `reset-failed`; the installed
-> unit on the target host has not yet been updated or verified (pending privileged apply/verify
-> step), and all other unit lines/hardening are unchanged. The `systemd-inhibit` honest-denial
-> policy is accepted (no broad polkit exception; any future narrow polkit exception would need
-> security review and live verification). `ghost-linkd.service` stays disabled/manual by hybrid
-> design, and Issue #33 (image attachments, daemon and owner's local TUI bridge) is the next
-> prioritized step. No full production-readiness claim is made. The production
+> added `SuccessExitStatus=143` to the `deploy/systemd/opencode.service` template, and the target
+> host's installed unit was updated and verified on 2026-12-31 (Issue #82; root-only backup
+> `/var/backups/ghostlink-4/opencode.service.pre-success-exit`): `systemd-analyze verify` passed,
+> a requested `systemctl stop opencode.service` ended `inactive`/`Result=success`/
+> `ExecMainStatus=143` without `failed`/`reset-failed`, `systemctl start opencode.service`
+> returned `active`/`Result=success` and remained `enabled`, and unauthenticated
+> `http://127.0.0.1:4096/api/info` returned HTTP 401 (health/auth intact); all other unit lines
+> and hardening are unchanged. Final state is `opencode.service` active+enabled,
+> `ghost-linkd.service` inactive+disabled, and the local bridge active. The `systemd-inhibit`
+> honest-denial policy is accepted (no broad polkit exception; any future narrow polkit exception
+> would need security review and live verification). Issue #80 follow-ups are closed;
+> `ghost-linkd.service` stays disabled/manual by hybrid design, and Issue #33 (image attachments,
+> daemon and owner's local TUI bridge) is the next prioritized step. No full production-readiness
+> claim is made. The production
 > templates and the root-free bubblewrap development sandbox remain in place
 > ([bubblewrap sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md)). See
 > [Gate G1 status](#gate-g1-status).
@@ -136,17 +142,20 @@ Notes:
   under `/var/lib/opencode` `0700`) because the `agent` OpenCode process must read it; unlike
   root-only `LoadCredential=` secrets, other OS users still cannot read it. Root-only backups are
   in `/var/backups/ghostlink-4` (`opencode.json.pre-opencode-free`, `opencode.json.pre-go-model`,
-  `ghost-link.toml.pre-projects-production`, `ghost-linkd.pre-53d9304`, and
-  `ghost-linkd.service.pre-projects-bind`). The installed units were updated in the 2026-12-30
-  Phase 4 redeploy and exercised by the 2026-12-31 Gate G4 live smoke; during the 2026-12-31 final
-  validation the installed `ghost-linkd.service` switched to `ProtectHome=read-only` (all other
-  hardening lines unchanged) and the deployed binary became main `53d9304` (SHA256
+  `ghost-link.toml.pre-projects-production`, `ghost-linkd.pre-53d9304`,
+  `ghost-linkd.service.pre-projects-bind`, and `opencode.service.pre-success-exit`). The installed
+  units were updated in the 2026-12-30 Phase 4 redeploy and exercised by the 2026-12-31 Gate G4
+  live smoke; during the 2026-12-31 final validation the installed `ghost-linkd.service` switched
+  to `ProtectHome=read-only` (all other hardening lines unchanged) and the deployed binary became
+  main `53d9304` (SHA256
   `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`). The repository
-  `opencode.service` template gained `SuccessExitStatus=143` in Issue #80; the installed
-  target-host `opencode.service` has not been updated/verified yet. On 2026-12-31
-  `opencode.service` is enabled at boot and active, while `ghost-linkd.service` is disabled and
-  inactive for manual starts with the local Telegram TUI bridge active and owning the bot by
-  default (hybrid decision). See the
+  `opencode.service` template gained `SuccessExitStatus=143` in Issue #80, and the installed
+  target-host `opencode.service` was updated and verified on 2026-12-31 (Issue #82; backup
+  `opencode.service.pre-success-exit`; `systemd-analyze verify` passed; stop
+  `inactive`/`Result=success`/`ExecMainStatus=143`; start `active`/`Result=success`+`enabled`;
+  health HTTP 401). On 2026-12-31 `opencode.service` is enabled at boot and active, while
+  `ghost-linkd.service` is disabled and inactive for manual starts with the local Telegram TUI
+  bridge active and owning the bot by default (hybrid decision). See the
   [production configuration report](isolation/2026-12-31-production-configuration.md) and the
   [final production validation report](isolation/2026-12-31-production-validation.md).
 - `LoadCredential=` reads source files as root and exposes a read-only copy under
@@ -246,8 +255,12 @@ Templates live under [`deploy/systemd/`](../deploy/systemd/):
   `OPENCODE_PASSWORD` before `exec`. It stays `Type=simple` with `Restart=on-failure`/`RestartSec=5`
   and no `WatchdogSec` because OpenCode 2.7.0 does not implement `sd_notify`. The template sets
   `SuccessExitStatus=143` (Issue #80) so a requested stop (OpenCode 2.7.0 exits 143 on SIGTERM)
-  ends `inactive`/`Result=success` instead of failed until `reset-failed`; the target-host
-  installed unit still needs this template applied and verified as a privileged step; after an OpenCode
+  ends `inactive`/`Result=success` instead of failed until `reset-failed`; this was applied to the
+  target-host installed unit and verified on 2026-12-31 (Issue #82; root-only backup
+  `/var/backups/ghostlink-4/opencode.service.pre-success-exit`; `systemd-analyze verify` passed,
+  stop ended `inactive`/`Result=success`/`ExecMainStatus=143` without `reset-failed`, start
+  returned `active`/`Result=success` and remained `enabled`, unauthenticated `/api/info` returned
+  HTTP 401; all other lines/hardening unchanged). After an OpenCode
   restart, `ghost-linkd` reconnects its SSE stream and reconciles active runs and open confirmations.
   It hides daemon paths with
   `InaccessiblePaths=/etc/ghostlink /var/lib/ghostlink`, uses `ProtectSystem=full` (keeps project
@@ -437,11 +450,16 @@ real-provider prompt returning `GHOSTLINK_REAL_OK`, and a real permission Once f
 (`clean_shutdown=1`, schema v8, `quick_check=ok`) `opencode.service` is enabled and active,
 `ghost-linkd.service` is disabled and inactive, and the local bridge is active (see the
 [final production validation report](isolation/2026-12-31-production-validation.md)). Issue #80
-updated the `opencode.service` template with `SuccessExitStatus=143` (target-host apply and clean
-stop/start verification pending a privileged step), accepted the `systemd-inhibit` honest-denial
-policy (no broad polkit exception), kept hybrid manual `ghost-linkd`, and prioritized Issue #33
-(image attachments, daemon and owner's local TUI bridge) next. No full production-readiness claim
-is made. `opencode.service` can run independently for isolation checks.
+updated the `opencode.service` template with `SuccessExitStatus=143`; the target host's installed
+unit was updated and verified on 2026-12-31 (Issue #82; backup
+`/var/backups/ghostlink-4/opencode.service.pre-success-exit`; `systemd-analyze verify` passed;
+stop `inactive`/`Result=success`/`ExecMainStatus=143` without `reset-failed`; start
+`active`/`Result=success`+`enabled`; health HTTP 401), closing the Issue #80 follow-ups. The
+`systemd-inhibit` honest-denial policy is accepted (no broad polkit exception; optional future
+narrow polkit change requires security review and live verification), hybrid manual
+`ghost-linkd` is kept, and Issue #33 (image attachments, daemon and owner's local TUI bridge) is
+next. No full production-readiness claim is made. `opencode.service` can run independently for
+isolation checks.
 
 The systemd templates and daemon source add no new configuration fields in `ghost-link.toml`:
 notify and watchdog are driven only by systemd's standard `NOTIFY_SOCKET`, `WATCHDOG_USEC`, and
@@ -779,10 +797,12 @@ Remaining production-readiness items (caveats, not open Phase 1 gates):
       local bridge active; bot token/password remain root-only, provider OAuth credential stays
       agent-owned `0600`, and no secrets appear in docs or logs. See the
       [final production validation report](isolation/2026-12-31-production-validation.md).
-- [ ] Apply the Issue #80 `SuccessExitStatus=143` template change to the installed
-      `opencode.service` on the target host and verify a clean stop (`inactive`/`Result=success`),
-      restart (`enabled`+`active`), and `systemd-analyze verify`, without weakening hardening;
-      template updated in the repository, host apply/verify pending.
+- [x] Applied the Issue #80 `SuccessExitStatus=143` template change to the installed
+      `opencode.service` on the target host and verified it on 2026-12-31 (Issue #82; root-only
+      backup `/var/backups/ghostlink-4/opencode.service.pre-success-exit`): `systemd-analyze
+      verify` passed, clean stop `inactive`/`Result=success`/`ExecMainStatus=143` without
+      `reset-failed`, start `active`/`Result=success`+`enabled`, health HTTP 401; hardening
+      unchanged. Issue #80 follow-ups are closed.
 - [x] Decided the `systemd-inhibit` policy (Issue #80): keep the honest denial
       (`exit_code=Some(1)`, no sleep lock, runs unaffected, hardening unchanged); no broad polkit
       exception. A future narrow polkit change would require security review and live verification.

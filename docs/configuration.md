@@ -159,10 +159,13 @@ and standard systemd-provided environment variables read only by the daemon runt
 
 `opencode.service` remains `Type=simple` with `Restart=on-failure`/`RestartSec=5` and no
 `WatchdogSec` because OpenCode 2.7.0 does not implement `sd_notify`. The repository template
-`deploy/systemd/opencode.service` adds `SuccessExitStatus=143` (Issue #80) so a requested
+`deploy/systemd/opencode.service` sets `SuccessExitStatus=143` (Issue #80) so a requested
 `systemctl stop opencode.service` is clean (`inactive`/`Result=success`) instead of failed until
-`reset-failed`; the installed unit on the target host has not yet been updated or verified, so
-applying the template and checking a clean stop/start remains a pending privileged step.
+`reset-failed`. The target host's installed unit was updated and verified on 2026-12-31
+(Issue #82; root-only backup `/var/backups/ghostlink-4/opencode.service.pre-success-exit`):
+`systemd-analyze verify` passed, stop yielded `inactive`/`Result=success`/`ExecMainStatus=143`
+without `failed`/`reset-failed`, start returned `active`/`Result=success` and remained `enabled`,
+and unauthenticated `http://127.0.0.1:4096/api/info` returned HTTP 401 (health/auth intact).
 `ghost-linkd.service` uses
 `ProtectHome=read-only` instead of `ProtectHome=true`: trusted project paths under `/home` need
 read-only traversal for startup config validation (under `ProtectHome=true`, `/home` becomes an
@@ -195,10 +198,13 @@ validation (`/variant`, a synthetic `GHOSTLINK_REAL_OK` prompt, and a permission
 honestly denied, no sleep lock); after cleanup `opencode.service` is enabled and active,
 `ghost-linkd.service` is disabled and inactive, and the local bridge is active. The
 `systemd-inhibit` honest-denial policy is accepted (no broad polkit exception; unit hardening
-unchanged), Issue #80 updated the `opencode.service` template with `SuccessExitStatus=143` (host
-installed-unit apply and clean stop/start verification pending), `ghost-linkd` remains manual by
-hybrid design, and Issue #33 (image attachments, daemon and owner's local TUI bridge) is the next
-prioritized step; no full production-readiness claim. A newly configured project path can return 0 models from `/api/model` until the first
+unchanged), Issue #80 updated the `opencode.service` template with `SuccessExitStatus=143`, and
+the target-host installed unit was updated and verified on 2026-12-31 (Issue #82; root-only backup
+`/var/backups/ghostlink-4/opencode.service.pre-success-exit`; `systemd-analyze verify`, stop
+`inactive`/`Result=success`/`ExecMainStatus=143` without `reset-failed`, start
+`active`/`Result=success` and `enabled`, health HTTP 401), closing the Issue #80 follow-ups.
+`ghost-linkd` remains manual by hybrid design, and Issue #33 (image attachments, daemon and
+owner's local TUI bridge) is the next prioritized step; no full production-readiness claim. A newly configured project path can return 0 models from `/api/model` until the first
 session/provider warm-up; see the
 [production configuration report](isolation/2026-12-31-production-configuration.md), the
 [final production validation report](isolation/2026-12-31-production-validation.md), the
