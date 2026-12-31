@@ -1,11 +1,18 @@
 # Operator runbook: "bot is silent" and laptop/systemd operations
 
 Operational guide for the laptop/systemd deployment of GhostLink. The verified target host runs the
-binary from main `03df7c2` with SQLite schema v8. After the 2026-12-31 live smoke the units are
-installed but **inactive and disabled at boot**, the mock provider and test credentials remain
-configured, and production decisions (real provider, credential rotation, boot enablement, and local
-bridge co-existence) are still open. This document is operational guidance, not a
-production-readiness claim. See [Isolation and sandbox](isolation.md) and the
+binary from main `03df7c2` with SQLite schema v8 and the production configuration applied on
+2026-12-31: `/etc/opencode/opencode.json` uses the built-in OpenCode Go provider model
+`opencode-go/deepseek-v4.1-flash` with the mock provider removed and the 10-rule permission
+baseline unchanged; the OpenCode Go OAuth credential is imported into the agent-owned OpenCode data
+store; the current bot token was kept without rotation; 8 trusted projects are configured with ACLs
+(7 from the owner's projects root plus the existing test project). Systemd enablement is hybrid:
+`opencode.service` is **enabled at boot and active**, `ghost-linkd.service` remains **disabled and
+inactive** for manual starts with a bot-token handoff, and the owner's local Telegram TUI bridge is
+active and owns the bot by default. A bounded manual GhostLink validation window with the real
+provider and bridge handoff, plus optional unit/inhibit follow-ups, remain open. This document is
+operational guidance, not a production-readiness claim. See [Isolation and sandbox](isolation.md),
+the [production configuration report](isolation/2026-12-31-production-configuration.md), and the
 [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md).
 
 Run `sudo`/`pkexec` and credential or state operations from a local console, never through Telegram
@@ -29,13 +36,13 @@ systemctl show -p Id -p ActiveState -p SubState -p Type -p MainPID -p NRestarts 
 systemctl --user is-active ghostlink-telegram-bridge.service
 ```
 
-Expected state after the smoke cleanup: `ghost-linkd.service` and `opencode.service` are `inactive`
-and `disabled` (enablement at boot is an open decision), while the owner's local Telegram TUI bridge
-may be active. `ghost-linkd.service` is `Type=notify` with `WatchdogSec=60`; `opencode.service` is
-`Type=simple`. When active, `MainPID` is non-zero and `NRestarts` counts automatic restarts. A clean
-stop reports `Result=success` and `ExecMainStatus=0`; crashes or watchdog kills report
-`Result=watchdog`, `signal`, or `exit-code` and increment `NRestarts`. Stopping
-`opencode.service` has a known exit-code quirk described in
+Expected state under the current hybrid configuration: `opencode.service` is `active` and
+`enabled` at boot, `ghost-linkd.service` is `inactive` and `disabled` (manual start only), and the
+owner's local Telegram TUI bridge is active and owns the bot by default. `ghost-linkd.service` is
+`Type=notify` with `WatchdogSec=60`; `opencode.service` is `Type=simple`. When active, `MainPID` is
+non-zero and `NRestarts` counts automatic restarts. A clean stop reports `Result=success` and
+`ExecMainStatus=0`; crashes or watchdog kills report `Result=watchdog`, `signal`, or `exit-code`
+and increment `NRestarts`. Stopping `opencode.service` has a known exit-code quirk described in
 [Service stop, start, and restart](#service-stop-start-and-restart).
 
 ### Sanitized journal review
@@ -68,9 +75,10 @@ unset OPENCODE_PASSWORD
 ```
 
 Expected: OpenCode 2.7.0 listens only on loopback `127.0.0.1:4096` when active; `127.0.0.1:14099`
-listens only while the test-only loopback mock LLM is running (it is stopped after the smoke).
-`Connection refused` on `4096` means OpenCode is not listening. Port `49374` belongs to an unrelated,
-pre-existing OpenCode instance: leave it untouched and do not kill or reconfigure it.
+was test-only loopback mock LLM traffic, is no longer part of the configured provider path, and is
+normally closed. `Connection refused` on `4096` means OpenCode is not listening. Port `49374`
+belongs to an unrelated, pre-existing OpenCode instance: leave it untouched and do not kill or
+reconfigure it.
 
 ### Runtime state markers (optional, read-only)
 
@@ -103,8 +111,9 @@ systemctl --user is-active ghostlink-telegram-bridge.service
 systemctl is-active ghost-linkd.service
 ```
 
-Only one should be `active`. If both are active, perform a coordinated handoff in a planned window:
-stop one before starting the other. Handing ownership to the daemon:
+By default the local bridge is active and `ghost-linkd.service` is inactive, so only one poller
+should be `active`. If both are active, perform a coordinated handoff in a planned window: stop one
+before starting the other. Handing ownership to the daemon:
 
 ```bash
 # Run the --user command as the owner's login user.
@@ -119,8 +128,9 @@ sudo systemctl stop ghost-linkd.service
 systemctl --user start ghostlink-telegram-bridge.service
 ```
 
-Do not start both "just to test". If neither poller is active (the current default after cleanup),
-a silent bot is expected rather than a failure.
+Do not start both "just to test". The local bridge is the default owner; if neither poller is
+active, a silent bot is expected rather than a failure. `ghost-linkd.service` intentionally stays
+disabled and inactive outside planned validation or maintenance windows.
 
 ### Check ghost-linkd service state, watchdog, and restarts
 
@@ -130,10 +140,11 @@ systemctl show -p ActiveState -p SubState -p MainPID -p NRestarts -p Result \
   -p ExecMainStatus -p WatchdogUSec ghost-linkd.service
 ```
 
-- **Inactive/dead (and disabled):** expected unless someone started it. Start only in a planned
-  window after confirming the local bridge is stopped: `sudo systemctl start ghost-linkd.service`.
-  The unit has `Wants=opencode.service` and `After=opencode.service`, so starting it also starts
-  `opencode.service` if needed; verify OpenCode separately.
+- **Inactive/dead (and disabled):** expected under the current hybrid configuration unless someone
+  started it manually. Start only in a planned window after confirming the local bridge is stopped:
+  `sudo systemctl start ghost-linkd.service`. The unit has `Wants=opencode.service` and
+  `After=opencode.service`; `opencode.service` is normally already enabled and active, but verify
+  OpenCode separately.
 - **Active and ready:** the daemon sends `READY=1` only after credentials, Telegram setup, lifecycle
   markers, the outbox worker, and background tasks are ready. Look for `daemon ready`,
   `outbox worker started`, and `OpenCode event stream connected` in the sanitized journal. If the
@@ -167,9 +178,18 @@ systemctl show -p ActiveState -p SubState -p MainPID -p NRestarts -p Result \
   above and `systemctl status opencode.service`; start `opencode.service` in a planned window if
   needed. `opencode.service` stays `Type=simple` with `Restart=on-failure`/`RestartSec=5` and no
   watchdog because OpenCode 2.7.0 does not implement `sd_notify`. Keep port `49374` untouched.
-- **Mock provider on `14099`:** relevant only while the test-only loopback mock LLM is running (for
-  example during a verification run). It is not part of production and is normally stopped with the
-  port closed.
+- **Provider/model and cold-start `/models`:** `/etc/opencode/opencode.json` is configured for the
+  built-in OpenCode Go provider model `opencode-go/deepseek-v4.1-flash`; the mock provider on
+  `14099` has been removed and its port is normally closed. For a newly configured trusted project
+  path, `/api/model` can return 0 models until the first session/provider warm-up for that project,
+  so `/models` may temporarily report no models on a cold project or fresh OpenCode start; retry
+  after opening a session. `/status` and `/models` showing model/auth errors usually point to
+  OpenCode or the provider credential: as `agent`, run `opencode auth list --standalone` without
+  printing secrets (expect `OpenCode Default stored`) and check the sanitized OpenCode journal. A
+  missing OpenCode credential previously produced `provider.free-limit` on free-tier models; the
+  OpenCode Go credential is now stored in the agent-owned OpenCode data store. See
+  [Secrets](secrets.md#opencode-go-provider-credential-agent-owned) for the re-import outline. Never
+  print or paste credential values.
 
 ### Crash-restart notice (`clean_shutdown=0`) vs clean stop (`clean_shutdown=1`)
 
@@ -250,11 +270,14 @@ sudo systemctl start opencode.service
 ```
 
 Starting `ghost-linkd.service` also pulls in `opencode.service` through `Wants=opencode.service` and
-orders after it; the daemon tolerates OpenCode being unreachable at startup and reconnects/reconciles
-once it is up. Before starting or restarting the daemon while the local TUI bridge is active, stop
-the bridge first and confirm only one bot-token poller runs. Prefer a quiet window for maintenance;
-active runs and pending confirmations are reconciled on startup, but an in-flight request can be
-interrupted (use `/cancel` in Telegram first if appropriate).
+orders after it; `opencode.service` is enabled at boot and normally already active. The daemon
+tolerates OpenCode being unreachable at startup and reconnects/reconciles once it is up. The current
+hybrid configuration keeps `ghost-linkd.service` disabled at boot; do not enable it without a new
+decision. Before starting or restarting the daemon while the local TUI bridge is active (the default
+state), stop the bridge first and confirm only one bot-token poller runs. Prefer a quiet window for
+maintenance; active runs and pending confirmations are reconciled on startup, but an in-flight
+request can be interrupted (use `/cancel` in Telegram first if appropriate). After a manual
+`ghost-linkd` window, stop the daemon cleanly and restore the local bridge active.
 
 Expected clean shutdown evidence:
 
@@ -323,7 +346,8 @@ never logs values.
 | `/etc/ghostlink/credentials/opencode_password` | `root:root 0600` (dir `0700`) | OpenCode password source for `ghost-linkd` |
 | `/etc/opencode/credentials/opencode_password` | `root:root 0600` (dir `0700`) | Same OpenCode password source for `opencode.service` |
 | `/etc/ghostlink/ghost-link.toml` | `root:ghostlink 0640` | Non-secret daemon configuration |
-| `/etc/opencode/opencode.json` | `root:root 0644` | Non-secret OpenCode provider and permission config |
+| `/etc/opencode/opencode.json` | `root:root 0644` | Non-secret OpenCode provider (`opencode-go/deepseek-v4.1-flash`) and 10-rule permission baseline |
+| `/var/lib/opencode/data/opencode/opencode.db` | `agent:agent 0600` (dir `/var/lib/opencode` `0700`) | OpenCode Go provider OAuth credential; necessarily readable by the `agent` OpenCode process, not other OS users |
 | `/var/lib/ghostlink/ghost-link.db` | `ghostlink:ghostlink 0600` (dir `0700`) | SQLite state; may contain private content |
 
 Check metadata only, never content:
@@ -333,15 +357,19 @@ stat -c '%a %U:%G %n' /etc/ghostlink /etc/ghostlink/ghost-link.toml \
   /etc/ghostlink/credentials /etc/ghostlink/credentials/telegram_bot_token \
   /etc/ghostlink/credentials/opencode_password /etc/opencode \
   /etc/opencode/opencode.json /etc/opencode/credentials \
-  /etc/opencode/credentials/opencode_password /var/lib/ghostlink \
+  /etc/opencode/credentials/opencode_password /var/lib/opencode \
+  /var/lib/opencode/data/opencode/opencode.db /var/lib/ghostlink \
   /var/lib/ghostlink/ghost-link.db
 ```
 
 Rules:
 
 - Never print, `cat`, echo, screenshot, or copy credential files or their contents into chat,
-  issues, PRs, shell history, or logs. Edit them with a root-only editor or secret manager while
-  preserving owner/mode. Never put credentials in TOML or repository `.env` files.
+  issues, PRs, shell history, or logs. Edit root-only credential files with a root-only editor or
+  secret manager while preserving owner/mode. Never put credentials in TOML or repository `.env`
+  files. The OpenCode Go OAuth credential is agent-owned in
+  `/var/lib/opencode/data/opencode/opencode.db` (`0600`); import it without printing values and
+  delete any temporary export.
 - Keep both `LoadCredential=` lines in `ghost-linkd.service` and the `LoadCredential=` line in
   `opencode.service`; missing source files make systemd refuse to start the unit.
 - The local TUI bridge uses user-local credential files outside this repository. Keep them private
@@ -351,11 +379,13 @@ Rules:
   `--check-config` is side-effect free (no network, credentials, lock, state directory, or lifecycle
   markers) and validates strict TOML keys, allowlist shape, loopback URL, project directories, and
   timeouts. Keep the config non-secret; unknown keys fail fast.
-- Back up before editing. Existing pre-upgrade and smoke backups are root-only under
-  `/var/backups/ghostlink-4` (including `ghost-link.toml.pre-stale-smoke`); keep backup directories
-  `0700` and files `0600` owned by root, outside the repository, and never attach them to chat or
-  issues. Before changing `/etc/ghostlink/ghost-link.toml` or installed units, make a fresh root-only
-  backup and verify: `--check-config` as `ghostlink` for config; after unit edits, run
+- Back up before editing. Existing pre-upgrade, smoke, and production-configuration backups are
+  root-only under `/var/backups/ghostlink-4` (including `ghost-link.toml.pre-stale-smoke`,
+  `opencode.json.pre-opencode-free`, `opencode.json.pre-go-model`, and
+  `ghost-link.toml.pre-projects-production`); keep backup directories `0700` and files `0600` owned
+  by root, outside the repository, and never attach them to chat or issues. Before changing
+  `/etc/ghostlink/ghost-link.toml`, `/etc/opencode/opencode.json`, or installed units, make a fresh
+  root-only backup and verify: `--check-config` as `ghostlink` for config; after unit edits, run
   `sudo systemd-analyze verify /etc/systemd/system/ghost-linkd.service /etc/systemd/system/opencode.service`
   and `sudo systemctl daemon-reload`. Roll back from backup if validation or start fails. Never edit
   `/etc/ghostlink` or units without a backup and verification.
@@ -375,28 +405,58 @@ Rules:
   identically (root-only `0600`, without printing). Restart `opencode.service` and
   `ghost-linkd.service` in a planned window, verify `/api/info` returns 401 with the old value and
   200 with the new one, then unset shell variables. Record the verified rotation.
+- **OpenCode Go provider OAuth credential:** when the owner's subscription or token changes, export
+  it locally from the owner's OpenCode profile (`opencode auth export`) without printing it, stage
+  it briefly in a root-only `0600` temporary file outside the repository, and import it as `agent`
+  with `opencode auth import --standalone` (without `--standalone` the CLI tries to bind port
+  `49374`, which must be left untouched). Verify `opencode auth list --standalone` as `agent` shows
+  `OpenCode Default stored`, delete the temporary export, and test a temporary session. Never print
+  or commit the value; `/etc/opencode/opencode.json` stays secret-free and keeps the 10-rule
+  baseline. See [Secrets](secrets.md#opencode-go-provider-credential-agent-owned).
 - **Local TUI bridge credentials:** user-local files outside the repository; update them in the same
   window as the shared bot token and never commit or paste them.
 
-### Open production decisions
+### Applied production configuration and remaining decisions
 
-The target deployment still uses the test-only mock provider and test credentials, and the units are
-inactive and disabled at boot. Before production use:
+Applied on 2026-12-31 (see the
+[production configuration report](isolation/2026-12-31-production-configuration.md)):
 
-- replace the mock provider in `/etc/opencode/opencode.json` with a real trusted provider while
-  preserving the 10-rule permission baseline from
-  [`deploy/opencode/opencode.json`](../deploy/opencode/opencode.json) unchanged; never add `--auto`
-  or relax rules;
-- decide whether to keep or rotate the test bot token and credentials, and rotate them if needed;
-- decide whether to enable `ghost-linkd.service` and `opencode.service` at boot;
-- decide how the local TUI bridge and `ghost-linkd` co-exist when the daemon is enabled (they share
-  the same bot token today, so only one poller can run at a time; coordinated handoff or a deliberate
-  token/ownership split is required);
-- decide the `systemd-inhibit` policy (keep honest denial or add a narrow polkit permission without
-  weakening hardening) and optionally apply `SuccessExitStatus=143` for `opencode.service`.
+- **Provider:** `/etc/opencode/opencode.json` uses the built-in OpenCode Go provider model
+  `opencode-go/deepseek-v4.1-flash`; the mock provider is removed; the 10-rule permission baseline
+  from [`deploy/opencode/opencode.json`](../deploy/opencode/opencode.json) is unchanged; no
+  `--auto` or relaxed rules. Root-only backups are under `/var/backups/ghostlink-4`.
+- **OpenCode Go credential:** imported into the agent-owned OpenCode data store
+  (`/var/lib/opencode/data/opencode/opencode.db`, `0600` under `0700`) with
+  `opencode auth import --standalone`; the real provider probe succeeded and the temporary session
+  was deleted; the temporary root-only export was deleted.
+- **Bot token:** the current test bot token is kept without rotation; it was never logged or
+  published.
+- **Hybrid enablement:** `opencode.service` is enabled at boot and active on loopback `4096`
+  (OpenCode 2.7.0); `ghost-linkd.service` stays disabled and inactive for manual starts; the local
+  Telegram TUI bridge is active and owns the bot by default. Same-token single-poller handoff rules
+  are unchanged; unit hardening is unchanged.
+- **Trusted projects:** 8 trusted projects are configured in `/etc/ghostlink/ghost-link.toml`
+  (7 from the owner's projects root plus the existing test project), with parent traversal ACLs,
+  recursive/default `agent` ACLs, `ghostlink` traversal ACL, and scoped git `safe.directory`
+  entries; `--check-config` passed as `ghostlink`. Project names/paths are not listed in public
+  docs.
 
-No production-readiness claim is made until those decisions and a live smoke with the real provider
-are complete. See [Isolation](isolation.md), [Secrets](secrets.md), and the
+Still open before a production-readiness claim:
+
+- run a bounded manual GhostLink window with the real OpenCode Go provider, local bridge handoff,
+  and real trusted projects; confirm `/status`, `/models` (allowing for the cold-start warm-up on a
+  newly used project path), and a prompt/permission flow; then stop `ghost-linkd` and restore the
+  local bridge active;
+- decide whether to apply `SuccessExitStatus=143` for clean `opencode.service` stops (currently
+  `systemctl stop` reports exit 143/`failed` until `reset-failed`);
+- decide the `systemd-inhibit` policy (keep the honest denial or add a narrow polkit permission
+  without weakening hardening);
+- keep `ghost-linkd.service` disabled under the hybrid decision unless a new ownership decision is
+  made; Issue #33 (image attachments) remains in the backlog.
+
+No full production-readiness claim is made until the real-provider validation window and remaining
+decisions are complete. See [Isolation](isolation.md), [Secrets](secrets.md), the
+[production configuration report](isolation/2026-12-31-production-configuration.md), and the
 [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md).
 
 ## 5. Safety rules
@@ -430,5 +490,6 @@ are complete. See [Isolation](isolation.md), [Secrets](secrets.md), and the
 - [Security model](security.md) — threat model and invariants.
 - [Live Phase 4 redeploy and Gate G4 technical smoke](isolation/2026-12-30-live-redeploy-4.md)
 - [Gate G4 live smoke](isolation/2026-12-31-gate-g4-smoke.md)
+- [Production configuration applied](isolation/2026-12-31-production-configuration.md)
 - [Roadmap](roadmap.md) — phases, gates, and exit criteria.
 - [Documentation index](README.md)

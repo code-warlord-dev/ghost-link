@@ -159,15 +159,24 @@ and standard systemd-provided environment variables read only by the daemon runt
 to main `03df7c2` with these units and schema v8 on 2026-12-30; the startup and non-interactive
 Gate G4 technical smoke passed, and the Gate G4 live checks completed on 2026-12-31 (interactive
 owner-driven Telegram smoke, laptop sleep/wake recovery, and live `systemd-inhibit` probe with an
-honest denial under the hardened service user: no sleep lock held, unit hardening unchanged). The
-temporary stack and mock LLM were stopped afterwards, and the units remain inactive and disabled
-at boot. Remaining production decisions: replace the mock provider in `/etc/opencode/opencode.json`
-with a real trusted provider preserving the 10-rule baseline, decide test token/credentials
-rotation, decide unit enablement at boot, write the bot-silence/laptop runbook, and optionally
-address the `opencode.service` stop exit code (`SuccessExitStatus=143`) or choose whether to keep
-the honest sleep-inhibit denial; see the
-[Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md) and the
-[Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md).
+honest denial under the hardened service user: no sleep lock held, unit hardening unchanged). On
+2026-12-31 the production configuration was applied: `/etc/opencode/opencode.json` uses the
+built-in OpenCode Go provider model `opencode-go/deepseek-v4.1-flash` with the mock provider
+removed and the 10-rule permission baseline unchanged; the provider OAuth credential was imported
+into the agent-owned OpenCode data store; 8 trusted projects (7 from the owner's projects root plus
+the existing test project) are configured with traversal/recursive/default ACLs and scoped git
+`safe.directory` entries; `--check-config` passed as `ghostlink`; and enablement is hybrid —
+`opencode.service` is enabled at boot and active, while `ghost-linkd.service` remains disabled and
+inactive for manual starts with the local Telegram TUI bridge active and owning the bot by default.
+Unit hardening is unchanged. Remaining follow-ups: a bounded manual GhostLink validation window
+with the real OpenCode Go provider, bridge handoff, and real trusted projects; deciding whether to
+apply `SuccessExitStatus=143` for clean `opencode.service` stops; and deciding the
+`systemd-inhibit` honest-denial vs narrow-polkit policy. A newly configured project path can return
+0 models from `/api/model` until the first session/provider warm-up; see the
+[production configuration report](isolation/2026-12-31-production-configuration.md), the
+[Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md), the
+[Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md), and the
+[operator runbook](runbook.md).
 
 ## Logging policy
 
@@ -188,10 +197,11 @@ otherwise it defaults to `info`. Debug verbosity is opt-in through `RUST_LOG`.
 ## Secrets
 
 This configuration file holds no secrets. The Telegram bot token and OpenCode password are delivered
-through the environment for local development or systemd `LoadCredential=` in production; see
-[Secrets](secrets.md). The daemon runtime loads the Telegram token from
-`$CREDENTIALS_DIRECTORY/telegram_bot_token` when `CREDENTIALS_DIRECTORY` is set (falling back to
-`TELEGRAM_BOT_TOKEN` for local development) and the OpenCode password from
+through the environment for local development or systemd `LoadCredential=` in production; the
+OpenCode Go provider OAuth credential is stored separately in the agent-owned OpenCode data store
+(not in TOML or `/etc/opencode/opencode.json`); see [Secrets](secrets.md). The daemon runtime loads
+the Telegram token from `$CREDENTIALS_DIRECTORY/telegram_bot_token` when `CREDENTIALS_DIRECTORY` is
+set (falling back to `TELEGRAM_BOT_TOKEN` for local development) and the OpenCode password from
 `$CREDENTIALS_DIRECTORY/opencode_password` (falling back to `OPENCODE_PASSWORD`); missing or invalid
 credentials stop startup cleanly. The configuration loader itself only reads the non-secret TOML
 file.

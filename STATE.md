@@ -1,23 +1,49 @@
 # STATE — GhostLink
 
 Обновлено: 2026-12-31
-Текущий этап: Phase 4.4 laptop/systemd operations завершён (2026-12-30, Issue #58, code/config/mock-tested);
-live redeploy current main `03df7c2` и non-interactive Gate G4 technical smoke выполнены 2026-12-30
-(Issue #60, PR #61); **Gate G4 live verification завершена 2026-12-31 (Issue #68, PR #69):** на целевом
-хосте с deployed binary `03df7c2`/schema v8 выполнены interactive owner-driven live Telegram
-smoke, laptop sleep/wake recovery и live `systemd-inhibit` probe (honest denial
+Текущий этап: production configuration применён на целевом хосте 2026-12-31 (Issue #74, PR #75):
+`/etc/opencode/opencode.json` переведён на built-in OpenCode Go provider model
+`opencode-go/deepseek-v4.1-flash`; mock provider удалён; `permissions` — ровно 10-rule baseline
+из `deploy/opencode/opencode.json` без изменений; custom `providers` block отсутствует; root-only
+backups `opencode.json.pre-opencode-free` и `opencode.json.pre-go-model` лежат в
+`/var/backups/ghostlink-4`. OAuth-credential OpenCode Go экспортирован локально из профиля
+владельца, кратко staged как root-only temp file и импортирован в изолированный `agent` OpenCode
+data store командой `opencode auth import --standalone` (без `--standalone` CLI пытается занять
+порт 49374); credential теперь в agent-owned `/var/lib/opencode/data/opencode/opencode.db`
+(`0600` в `/var/lib/opencode` `0700`), `opencode auth list --standalone` как `agent` показывает
+`OpenCode Default stored`, root-only temp export удалён, значения секретов не логировались и не
+коммитились. Реальный provider probe прошёл: `finish=stop`, ответ содержал synthetic
+`GHOSTLINK_PROBE_OK`, временная сессия удалена (204), каталог после импорта содержал 42 модели
+включая `opencode-go/deepseek-v4.1-flash` (ранее `opencode/*-free` возвращал `provider.free-limit`
+без credential). Текущий тестовый бот-токен оставлен без ротации (не логировался и не
+публиковался). Hybrid enablement: `opencode.service` enabled at boot и active
+(`127.0.0.1:4096`, OpenCode 2.7.0 health OK); `ghost-linkd.service` остаётся disabled и inactive
+(ручной старт с handoff); локальный Telegram TUI bridge владельца active и по умолчанию владеет
+ботом; unit hardening не изменён. Trusted projects: `/etc/ghostlink/ghost-link.toml` (root-only
+backup `/var/backups/ghostlink-4/ghost-link.toml.pre-projects-production`) содержит 8 trusted
+projects — все 7 директорий из корня проектов владельца плюс существующий test project
+(имена и пути в публичных доках не перечисляются); добавлены traversal (`x`) ACLs на общих
+родительских директориях для `agent` и `ghostlink`, рекурсивный `u:agent:rwX` и default ACL на
+каждой trusted project directory, `u:ghostlink:x` на директориях проектов и scoped git
+`safe.directory` в `/var/lib/opencode/.gitconfig`; команда
+`ghost-linkd --config /etc/ghostlink/ghost-link.toml --check-config` как `ghostlink` прошла.
+Известное поведение: `/api/model` для нового project path может вернуть 0 до первого
+session/provider warm-up. Отчёт: `docs/isolation/2026-12-31-production-configuration.md`.
+Gate G4 live verification завершена 2026-12-31 (Issue #68, PR #69): interactive owner-driven
+live Telegram smoke, laptop sleep/wake recovery и live `systemd-inhibit` probe (honest denial
 `exit_code=Some(1)`, sleep lock не удерживался, hardening не ослаблен); отчёт
-`docs/isolation/2026-12-31-gate-g4-smoke.md`. Временный стек и mock LLM остановлены после smoke,
-units inactive и **disabled at boot**, локальный Telegram TUI bridge владельца восстановлен
-active. Целевой хост остаётся на deployed binary из main `03df7c2`/schema v8; текущий repo main
-`99e2c0b` отличается только docs/scripts/assets изменениями (нового deployed binary нет).
-Остаются production-решения: заменить mock provider в `/etc/opencode/opencode.json` на реального
-доверенного с 10-rule baseline, решить ротацию тестового токена/credentials, enablement units при
-загрузке, runbook для «бот молчит»/laptop ops, опционально очистка stop exit-code
-`opencode.service` (`SuccessExitStatus=143`) и политика `systemd-inhibit` (оставить honest denial
-или узкое polkit-разрешение; hardening не ослаблять). Production readiness не заявлена.
-Phase 3.3/4.1/4.2/4.3a/4.3.1/4.4 реализованы и mock-tested; Phase 3.4 live redeploy выполнен
-2026-12-29 (main `33445d4`, schema v6; см. `docs/isolation/2026-12-29-live-redeploy-3.4.md`).
+`docs/isolation/2026-12-31-gate-g4-smoke.md`. Временный стек и mock LLM после smoke остановлены.
+Открыто: bounded manual GhostLink window с реальным OpenCode Go provider, handoff локального
+bridge и реальными trusted projects (финальная production-валидация: `/status`, `/models` с
+учётом cold-start warm-up, prompt/permission flow; затем остановить `ghost-linkd` и восстановить
+bridge) — до этого full production readiness не заявлена; опциональный `SuccessExitStatus=143`
+для чистого stop `opencode.service` (сейчас stop даёт exit 143/`failed` до `reset-failed`);
+политика `systemd-inhibit` (оставить honest denial или узкий polkit без ослабления hardening);
+Issue #33 остаётся в backlog. Целевой хост остаётся на deployed binary из main `03df7c2`/schema
+v8; текущий repo main `ccc4acd` отличается только docs/scripts/assets изменениями (нового
+deployed binary нет). Phase 3.3/4.1/4.2/4.3a/4.3.1/4.4 реализованы и mock-tested; Phase 3.4 live
+redeploy выполнен 2026-12-29 (main `33445d4`, schema v6; см.
+`docs/isolation/2026-12-29-live-redeploy-3.4.md`).
 Статус проекта: pre-alpha; Cargo workspace, fail-fast TOML-конфигурация, редактируемое
 логирование, deploy-шаблоны sandbox/OpenCode/systemd, проверка baseline permissions в bubblewrap,
 pure ingress/парсинг команд включая `/cancel` (`/stop`), команды work context и models
@@ -34,18 +60,49 @@ session context (Phase 3.4a), models + status model line (Phase 3.4b), streaming
 4.3a: stale confirmation + >24 ч gap), open-confirmation reconciliation (Phase 4.3.1) и laptop/
 systemd ops (Phase 4.4: notify/watchdog, graceful shutdown, sleep inhibit, crash marker/restart
 notice) готовы (mock-tested).
-Live redeploy Phase 3.4 на целевой хост выполнен 2026-12-29 (main `33445d4`, schema v6, startup
-smoke с mock provider; см. `docs/isolation/2026-12-29-live-redeploy-3.4.md`). Live redeploy
-Phase 4 выполнен 2026-12-30 (main `03df7c2`, schema v8, units `Type=notify`/`WatchdogSec=60`,
-startup + non-interactive Gate G4 technical smoke; см. `docs/isolation/2026-12-30-live-redeploy-4.md`).
-Gate G4 live verification завершена 2026-12-31: interactive owner-driven live Telegram smoke,
-sleep/wake и honest `systemd-inhibit` denial; временный стек остановлен, units inactive/disabled;
-см. `docs/isolation/2026-12-31-gate-g4-smoke.md`. Production decisions (real provider, ротация
-credentials/токена, enablement units, runbook, optional follow-ups) остаются; production readiness
-не заявлена. Gate G1 закрыт, Phase 1 завершён (включая live-run Phase 1.3 с тестовым токеном и
-mock OpenCode); production caveats сохраняются.
+Live redeploy Phase 3.4 выполнен 2026-12-29 (main `33445d4`, schema v6, startup smoke; см.
+`docs/isolation/2026-12-29-live-redeploy-3.4.md`). Live redeploy Phase 4 выполнен 2026-12-30
+(main `03df7c2`, schema v8, units `Type=notify`/`WatchdogSec=60`, startup + non-interactive Gate
+G4 technical smoke; см. `docs/isolation/2026-12-30-live-redeploy-4.md`). Gate G1 закрыт, Phase 1
+завершён (включая live-run Phase 1.3 с тестовым токеном и mock OpenCode); production caveats
+сохраняются.
 
 ## Сейчас
+
+- Production configuration применён на целевом хосте 2026-12-31 (Issue #74, PR #75): `/etc/opencode/opencode.json`
+  переведён на built-in OpenCode Go provider model `opencode-go/deepseek-v4.1-flash`; mock provider
+  удалён; `permissions` — ровно 10-rule baseline из `deploy/opencode/opencode.json` без изменений;
+  custom `providers` block отсутствует; root-only backups
+  `/var/backups/ghostlink-4/opencode.json.pre-opencode-free` и `opencode.json.pre-go-model`.
+  OAuth-credential OpenCode Go экспортирован локально из профиля владельца, кратко staged как
+  root-only temp file и импортирован в изолированный `agent` OpenCode data store через
+  `opencode auth import --standalone` (без `--standalone` CLI пытается занять порт 49374);
+  credential теперь в agent-owned `/var/lib/opencode/data/opencode/opencode.db` (`0600` в
+  `/var/lib/opencode` `0700`), `opencode auth list --standalone` как `agent` показывает
+  `OpenCode Default stored`, root-only temp export удалён, значения секретов не логировались и не
+  коммитились. Реальный provider probe прошёл: `finish=stop`, synthetic `GHOSTLINK_PROBE_OK`,
+  временная сессия удалена (204), каталог после импорта содержал 42 модели включая
+  `opencode-go/deepseek-v4.1-flash` (ранее `opencode/*-free` возвращал `provider.free-limit` без
+  credential). Текущий тестовый бот-токен оставлен без ротации (не логировался/не публиковался).
+  Hybrid enablement: `opencode.service` enabled at boot и active (`127.0.0.1:4096`, OpenCode 2.7.0
+  health OK); `ghost-linkd.service` disabled и inactive (ручной старт с handoff); локальный
+  Telegram TUI bridge владельца active и по умолчанию владеет ботом; unit hardening не изменён.
+  Trusted projects: `/etc/ghostlink/ghost-link.toml` (root-only backup
+  `/var/backups/ghostlink-4/ghost-link.toml.pre-projects-production`) содержит 8 trusted projects
+  (все 7 директорий из корня проектов владельца + существующий test project; имена/пути в
+  публичных доках не перечисляются); traversal (`x`) ACLs на общих родительских директориях для
+  `agent` и `ghostlink`, рекурсивный `u:agent:rwX` + default ACL на каждой trusted project
+  directory, `u:ghostlink:x` на директориях проектов, scoped git `safe.directory` в
+  `/var/lib/opencode/.gitconfig`; `ghost-linkd --config /etc/ghostlink/ghost-link.toml
+  --check-config` как `ghostlink` прошёл. Известное поведение: `/api/model` для нового project path
+  может вернуть 0 до первого session/provider warm-up. Отчёт:
+  `docs/isolation/2026-12-31-production-configuration.md`. Остаются: bounded manual GhostLink
+  window с реальным OpenCode Go provider + handoff локального bridge + реальными trusted projects
+  (`/status`, `/models` с cold-start warm-up, prompt/permission flow; затем остановить
+  `ghost-linkd` и восстановить bridge), решения/применение `SuccessExitStatus=143` для чистого
+  stop `opencode.service` (сейчас exit 143/`failed` до `reset-failed`) и политика
+  `systemd-inhibit` (honest denial уже наблюдался, hardening не ослаблять); Issue #33 остаётся в
+  backlog. Full production readiness не заявлена. Код, units, scripts и hardening не менялись.
 
 - Gate G4 live verification завершена 2026-12-31 (Issue #68, PR #69): на целевом хосте с deployed binary
   `03df7c2`/schema v8 и startup journal без WARN/ERROR выполнен interactive owner-driven live
@@ -703,6 +760,21 @@ mock OpenCode); production caveats сохраняются.
 
 ## Последний значимый шаг
 
+- 2026-12-31 — production configuration на целевом хосте (Issue #74, PR #75): OpenCode Go provider
+  `opencode-go/deepseek-v4.1-flash`, mock удалён, 10-rule baseline без изменений, root-only
+  backups; OAuth-credential импортирован в agent-owned
+  `/var/lib/opencode/data/opencode/opencode.db` (`0600` в `0700`) через
+  `opencode auth import --standalone`, temp export удалён, реальный probe `finish=stop` +
+  synthetic `GHOSTLINK_PROBE_OK`, временная сессия удалена, 42 модели; текущий бот-токен оставлен
+  без ротации. Hybrid: `opencode.service` enabled/active на loopback `4096` (OpenCode 2.7.0),
+  `ghost-linkd.service` disabled/inactive для ручного старта с handoff, локальный Telegram TUI
+  bridge active и владеет ботом по умолчанию; hardening не изменён. Trusted projects: 8 проектов
+  (7 из корня проектов владельца + существующий test project) с traversal/recursive/default ACLs,
+  `ghostlink:x` и scoped `safe.directory`; `--check-config` как `ghostlink` прошёл; известен
+  cold-start `/api/model` до warm-up. Остаются bounded manual GhostLink window с реальным
+  провайдером/handoff/реальными проектами, `SuccessExitStatus=143` для `opencode.service` и
+  политика `systemd-inhibit`; отчёт `docs/isolation/2026-12-31-production-configuration.md`.
+  Production readiness не заявлена.
 - 2026-12-31 — Gate G4 live smoke на целевом хосте (Issue #68, PR #69): interactive owner-driven live
   Telegram smoke (context/models с cold-start warm-up, streaming draft + outbox final, `/cancel`,
   native draft Stop, permission Once/Deny, form option/Cancel, stale Discard, >24h gap notice),
@@ -762,11 +834,24 @@ mock OpenCode); production caveats сохраняются.
     `784cb5dda571e22228457f7c579bff5ee67d3e6b0037ffe8c64763608e987d88`), units
     `ghost-linkd.service` (`Type=notify`/`WatchdogSec=60`) и `opencode.service` (`Type=simple`),
     SQLite schema v8; live redeploy + non-interactive smoke 2026-12-30 и Gate G4 live smoke
-    2026-12-31 пройдены; временный стек и mock LLM остановлены, постоянный daemon не запущен,
-    `ghost-linkd.service` и `opencode.service` inactive и disabled at boot, локальный Telegram TUI
-    bridge владельца active. Текущий repo main `99e2c0b` отличается только docs/scripts/assets
-    (нового deployed binary нет). Отчёты: `docs/isolation/2026-12-30-live-redeploy-4.md`,
-    `docs/isolation/2026-12-31-gate-g4-smoke.md`.
+    2026-12-31 пройдены; временный стек и mock LLM остановлены. Production configuration
+    применён 2026-12-31 (Issue #74, PR #75): `/etc/opencode/opencode.json` использует built-in OpenCode Go
+    model `opencode-go/deepseek-v4.1-flash`, mock provider удалён, 10-rule baseline permissions
+    без изменений; OpenCode Go OAuth credential импортирован в agent-owned
+    `/var/lib/opencode/data/opencode/opencode.db` (`0600` в `0700`) через
+    `opencode auth import --standalone`, temp export удалён, реальный probe (`finish=stop`,
+    synthetic `GHOSTLINK_PROBE_OK`, временная сессия удалена, 42 модели) прошёл; текущий
+    тестовый бот-токен оставлен без ротации. Hybrid enablement: `opencode.service` enabled at
+    boot и active (`127.0.0.1:4096`, OpenCode 2.7.0 health OK), `ghost-linkd.service` disabled и
+    inactive (ручной старт с handoff), локальный Telegram TUI bridge владельца active и по
+    умолчанию владеет ботом; hardening не изменён. Trusted projects: 8 проектов (7 директорий из
+    корня проектов владельца + существующий test project) с traversal/recursive/default ACLs,
+    `ghostlink:x` и scoped `safe.directory`; `--check-config` как `ghostlink` прошёл; известен
+    cold-start `/api/model` (0 до первого session/warm-up). Текущий repo main `ccc4acd`
+    отличается только docs/scripts/assets (нового deployed binary нет). Отчёты:
+    `docs/isolation/2026-12-30-live-redeploy-4.md`,
+    `docs/isolation/2026-12-31-gate-g4-smoke.md`,
+    `docs/isolation/2026-12-31-production-configuration.md`.
   - Gate G4 live verification завершена 2026-12-31: interactive owner-driven live Telegram smoke
     (context/models, streaming draft + outbox final, `/cancel`, native draft Stop, permission
     Once/Deny, form option/Cancel, stale Discard, >24h gap notice), sleep/wake recovery и live
@@ -774,11 +859,10 @@ mock OpenCode); production caveats сохраняются.
     ослаблен). Не нажаты live отдельно stale Send anyway, reconcile и outbox 429 retries —
     покрыты automated tests. Политика `systemd-inhibit` (оставить honest denial или узкое
     polkit-разрешение) остаётся открытой; hardening не ослаблять.
-  - Остаются production-решения: заменить mock provider в `/etc/opencode/opencode.json` на
-    реального доверенного провайдера с неизменным 10-rule baseline; решить судьбу/ротацию
-    тестового бот-токена и credentials (секреты не печатать/не коммитить); решить, включать ли
-    units при загрузке; написать runbook для «бот молчит»/laptop ops
-    (watchdog/restart/offline gap/inhibit).
+  - Остаётся финальная production-валидация: bounded manual GhostLink window с реальным OpenCode
+    Go provider, handoff локального bridge и реальными trusted projects — подтвердить `/status`,
+    `/models` (с учётом cold-start warm-up) и prompt/permission flow, затем остановить
+    `ghost-linkd` и восстановить bridge active. Issue #33 остаётся в backlog.
   - Опциональные follow-ups: убрать `ActiveState=failed`/`Result=exit-code`/`ExecMainStatus=143`
     после `systemctl stop opencode.service` (например, `SuccessExitStatus=143`) без ослабления
     hardening; принять решение по узкому polkit-разрешению для `systemd-inhibit` или сохранить
@@ -787,7 +871,10 @@ mock OpenCode); production caveats сохраняются.
 
 ## Открытые решения
 
-- Нет (D1–D4 приняты):
+- Архитектурные решения D1–D4 приняты; production-решения 2026-12-31 (провайдер, токен,
+  hybrid enablement, trusted projects) применены. Открыты только follow-ups из раздела «Блокеры»
+  (финальная bounded-валидация с реальным провайдером, `SuccessExitStatus=143`, политика
+  `systemd-inhibit`) и Issue #33 в backlog:
   - D1 — собственный Rust-демон `ghost-linkd`, без adopt/fork
     ([ADR-0003](docs/adr/0003-build-custom-rust-daemon.md)).
   - D2 — прямой OpenCode V2 HTTP API (пин 2.7.0), Open WebUI исключён

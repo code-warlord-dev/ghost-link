@@ -10,9 +10,14 @@ This document defines how secrets are handled in development, CI, and production
    messages, issue/PR bodies, or logs. Use placeholders from [`.env.example`](../.env.example).
 2. **The repository contains zero production secrets.** GitHub Actions secrets are not required for
    the current CI workflows; the only token used is the short-lived automatic `GITHUB_TOKEN`.
-3. **Production secrets live in root-managed files delivered by systemd `LoadCredential=`**, never in
-   a world-readable `.env` or inside the repository checkout.
-4. **The agent OS user can read none of them.** Isolation is verified on the real host.
+3. **Production secrets live outside the repository and are never world-readable.** The Telegram
+   bot token and OpenCode server password live in root-managed files delivered by systemd
+   `LoadCredential=`. The OpenCode Go provider OAuth credential lives in the agent-owned OpenCode
+   data store (`0600`) because the `agent` OpenCode process must read it. Never put either kind in
+   a world-readable `.env`, in the repository checkout, or in public docs/logs.
+4. **The agent OS user cannot read the bot token or the OpenCode server password.** The OpenCode
+   Go provider OAuth credential is necessarily readable by the `agent` OpenCode process/state
+   (`0600` agent-owned); other OS users cannot read it. Isolation is verified on the real host.
 5. **If a real secret ever reached Git history, a log, or a public issue, rotate it first.** Removing
    the text is not enough.
 
@@ -22,6 +27,7 @@ This document defines how secrets are handled in development, CI, and production
 | --- | --- | --- | --- | --- |
 | Telegram bot token | @BotFather | `ghost-linkd` | systemd credential `telegram_bot_token` | Restrict the bot from being added to groups in @BotFather. Revoke with `/revoke`. |
 | OpenCode server password | Generated locally (high-entropy random) | `ghost-linkd` → `opencode serve` | systemd credential `opencode_password`; password hash/config for OpenCode | Server binds `127.0.0.1` only; unique per machine. |
+| OpenCode Go provider OAuth credential | Owner's active OpenCode profile (`opencode auth export`, re-import when the subscription/token changes) | `opencode serve` (as `agent`) | Agent-owned `/var/lib/opencode/data/opencode/opencode.db` (`0600`, under `/var/lib/opencode` `0700`) | Imported with `opencode auth import --standalone`; necessarily readable by the `agent` OpenCode process, not by other OS users; never printed or committed. |
 | Heartbeat shared secret (Phase 5, optional) | Random 32+ bytes | `ghost-linkd` and Cloudflare Worker | systemd credential `heartbeat_secret`; Worker secret binding | Only authenticates heartbeat writes; never on the message path. |
 | Release/signing credentials (future) | GitHub/environment-specific | Release workflow | GitHub Environment secret with required reviewers, if releases need one | Not set at bootstrap. Prefer short-lived OIDC tokens over long-lived PATs. |
 
@@ -81,6 +87,10 @@ non-secret configuration:
 ├── opencode.json                         root:root       0644
 └── credentials/                          root:root       0700
     └── opencode_password                 root:root       0600
+
+/var/lib/opencode/                        agent:agent     0700
+└── data/opencode/opencode.db             agent:agent     0600
+    # OpenCode Go provider OAuth credential (agent-owned; readable by `agent` only)
 ```
 
 Reference the daemon credentials from the `ghost-linkd` service unit template
@@ -108,6 +118,35 @@ credential source `/etc/opencode/credentials/opencode_password` into `OPENCODE_P
 `LoadCredential=` and hides `/etc/ghostlink` and `/var/lib/ghostlink`; the password value must match
 the daemon's `opencode_password` credential and both copies must be rotated together. The production
 layout and provisioning commands are documented in [Isolation](isolation.md).
+
+### OpenCode Go provider credential (agent-owned)
+
+The built-in OpenCode Go provider (`opencode-go/deepseek-v4.1-flash`) uses an OAuth credential
+stored by OpenCode, not in `/etc/opencode/opencode.json` and not in a `LoadCredential=` file. On
+the target host it was imported into the isolated `agent` OpenCode data store with:
+
+1. export the owner's active credential locally from the owner's OpenCode profile
+   (`opencode auth export`) without printing it;
+2. stage it briefly in a root-only temporary file outside the repository (mode `0600`);
+3. import it as the `agent` service user with `opencode auth import --standalone`. The
+   `--standalone` flag is required: without it the CLI tries to bind port `49374`, which belongs
+   to the unrelated pre-existing OpenCode instance and must be left untouched;
+4. verify with `opencode auth list --standalone` as `agent` (it reports `OpenCode Default
+   stored`);
+5. delete the root-only temporary export immediately; no secret value is logged, printed, or
+   committed.
+
+The resulting credential database `/var/lib/opencode/data/opencode/opencode.db` is `0600` owned by
+`agent:agent` under `/var/lib/opencode` (`0700`). This is an explicit security nuance compared with
+root-only `LoadCredential=` secrets: the provider OAuth token is necessarily readable by the
+`agent` OpenCode process and its state, while other OS users (including `ghostlink`) cannot read
+it. The Telegram bot token and OpenCode server password remain root-only and unreadable by
+`agent`.
+
+When the owner's OpenCode subscription or token changes, repeat the same export → temporary
+root-only staging → `opencode auth import --standalone` as `agent` → verify → delete temporary
+export flow. Re-importing does not change the permission baseline in `/etc/opencode/opencode.json`.
+See [the production configuration report](isolation/2026-12-31-production-configuration.md).
 
 Non-secret configuration (allowlist, project list, backend URL, timeouts) lives in the TOML file
 documented in [Configuration](configuration.md) and
@@ -153,6 +192,7 @@ No repository secrets need to be configured for the bootstrap CI. If a future wo
 | --- | --- |
 | Telegram bot token | Revoke in @BotFather (`/revoke`) → write new token to root-only file → restart `ghost-linkd` → verify old token is rejected. |
 | OpenCode password | Generate a new random password → update OpenCode config and credential file → restart OpenCode and `ghost-linkd` → verify old password fails. |
+| OpenCode Go provider OAuth credential | In the owner's OpenCode profile run `opencode auth export` → stage the value briefly in a root-only `0600` temp file (never print or commit) → as `agent` run `opencode auth import --standalone` (without `--standalone` it tries to bind port `49374`) → verify `opencode auth list --standalone` as `agent` reports the credential stored → delete the temp export → test a temporary session and clean it up. No change to the 10-rule permission baseline. |
 | Heartbeat secret | Generate new value → update Worker secret and credential file → restart/redeploy → verify old secret is rejected. |
 
 Record the verified rotation in the release/security checklist. A rotation is complete only when the

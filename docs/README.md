@@ -17,6 +17,9 @@ language of the maintainer and the orchestrator.
 | [Operator runbook](runbook.md) | "Bot is silent" triage, laptop/systemd operations, credential/config hygiene, and safety rules. |
 | [Target-host Gate G1 verification](isolation/2026-12-29-target-host-verification.md) | Phase 1.2 target-host OS-user/ACL/systemd isolation evidence and Gate G1 closure. |
 | [Live Phase 3.4 redeploy](isolation/2026-12-29-live-redeploy-3.4.md) | Phase 3.4 target-host binary/unit update, schema v3→v6 migration, startup smoke, model catalog warm-up, and remaining production items. |
+| [Live Phase 4 redeploy and Gate G4 technical smoke](isolation/2026-12-30-live-redeploy-4.md) | Phase 4 target-host binary/unit update, schema v6→v8 migration, notify/watchdog/crash/restart/graceful-stop technical smoke, and remaining production items. |
+| [Gate G4 live smoke](isolation/2026-12-31-gate-g4-smoke.md) | Interactive owner-driven Telegram smoke, sleep/wake recovery, honest `systemd-inhibit` denial, cleanup, and remaining production decisions. |
+| [Production configuration applied](isolation/2026-12-31-production-configuration.md) | OpenCode Go provider/model, OAuth credential import, token decision, hybrid systemd enablement, trusted project ACLs, and remaining validation items. |
 | [Bubblewrap sandbox verification](isolation/2026-12-29-bubblewrap-sandbox.md) | Phase 1.2 dev-sandbox isolation and OpenCode 2.7.0 baseline evidence. |
 | [Secrets](secrets.md) | Credential inventory, local and production storage, rotation, leak response. |
 | [Repository settings](repository-settings.md) | Rulesets, required checks, merge policy, labels, security features. |

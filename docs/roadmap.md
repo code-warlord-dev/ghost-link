@@ -5,12 +5,22 @@
 > `03df7c2`, schema v8), and Gate G4 live verification completed on 2026-12-31 (interactive
 > owner-driven live Telegram smoke, laptop sleep/wake recovery, and a live `systemd-inhibit` probe
 > with an honest denial under the hardened service user — no sleep lock held, hardening unchanged;
-> see the [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md)). Remaining
-> production-readiness decisions (real trusted provider replacing the mock, test
-> credentials/token rotation, unit enablement, bot-silence/laptop runbook, optional inhibit policy
-> and `opencode.service` stop exit-code cleanup) are open; no full production-readiness claim is
-> made. Phase 3.3 native draft Stop and Phase 4.3 recovery remain complete (2026-12-30,
-> mock-tested).
+> see the [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md)). On 2026-12-31 the
+> production configuration was applied (Issue #74): `/etc/opencode/opencode.json` uses the
+> built-in OpenCode Go provider model `opencode-go/deepseek-v4.1-flash` with the mock provider
+> removed and the 10-rule permission baseline unchanged; the OpenCode Go OAuth credential is
+> stored in the agent-owned OpenCode data store; the current bot token was kept without rotation;
+> 8 trusted projects (7 from the owner's projects root plus the existing test project) are
+> configured with ACLs and scoped git `safe.directory` entries; and enablement is hybrid —
+> `opencode.service` is enabled at boot and active while `ghost-linkd.service` remains disabled
+> and inactive for manual starts with the local Telegram TUI bridge active and owning the bot by
+> default. Remaining: a bounded manual GhostLink validation window with the real provider,
+> bridge handoff, and real trusted projects; optional `opencode.service` stop exit-code
+> (`SuccessExitStatus=143`) and `systemd-inhibit` policy decisions; Issue #33 backlog. No full
+> production-readiness claim is made. See the
+> [production configuration report](isolation/2026-12-31-production-configuration.md) and the
+> [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md). Phase 3.3 native draft Stop
+> and Phase 4.3 recovery remain complete (2026-12-30, mock-tested).
 > Phase 4.4 adds systemd notify/watchdog integration, graceful SIGTERM/SIGINT shutdown, best-effort
 > sleep inhibition during active runs, a clean-shutdown crash marker with a deduplicated
 > content-free restart notice, and updated systemd unit templates (`Type=notify`, `WatchdogSec=60`)
@@ -35,15 +45,20 @@
 > preserving existing rows, and the startup plus non-interactive Gate G4 technical smoke passed
 > (`Type=notify`/watchdog startup, `kill -9` restart with one content-free outbox crash notice,
 > OpenCode restart SSE reconnect, watchdog timeout restart with notice, and graceful stop with
-> clean marker). The temporary stack was stopped after the smoke and both units remain inactive
-> and disabled at boot. Gate G4 live verification completed on 2026-12-31 (interactive
-> owner-driven live Telegram smoke, sleep/wake recovery, and honest `systemd-inhibit` denial;
-> Send anyway, reconciliation, and outbox HTTP 429 retries were not pressed individually live and
-> remain covered by automated tests); see the
-> [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md). Remaining production
-> decisions: replace the mock provider with a real trusted provider preserving the 10-rule
-> baseline, test credentials/token rotation, unit enablement at boot, bot-silence/laptop runbook,
-> and optional inhibit-policy / `opencode.service` stop exit-code cleanup. Phase 3.4 (trusted work context and
+> clean marker). The temporary stack was stopped after the smoke; the 2026-12-31 production
+> configuration then set hybrid enablement (`opencode.service` enabled/active, `ghost-linkd.service`
+> disabled/inactive for manual starts, local Telegram TUI bridge active and owning the bot by
+> default), replaced the mock provider with the built-in OpenCode Go model
+> `opencode-go/deepseek-v4.1-flash`, imported the provider credential into the agent-owned store,
+> kept the current bot token, and configured 8 trusted projects with ACLs. Gate G4 live
+> verification completed on 2026-12-31 (interactive owner-driven live Telegram smoke, sleep/wake
+> recovery, and honest `systemd-inhibit` denial; Send anyway, reconciliation, and outbox HTTP 429
+> retries were not pressed individually live and remain covered by automated tests); see the
+> [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md). Remaining items: a bounded
+> manual GhostLink validation window with the real provider, bridge handoff, and real trusted
+> projects, plus optional `opencode.service` stop exit-code and `systemd-inhibit` policy
+> decisions (see the
+> [production configuration report](isolation/2026-12-31-production-configuration.md)). Phase 3.4 (trusted work context and
 > models) and its live redeploy were completed on 2026-12-29: `/projects`, `/project <name>`,
 > `/sessions`, `/resume <session-id>`, `/models`, `/model <provider/model>`, selected-project
 > `/new` and auto-create sessions, richer `/status` with project/session/model and pending counts,
@@ -54,10 +69,14 @@
 > The Phase 4 redeploy followed on 2026-12-30 (see the
 > [Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md)), and the Gate G4 live
 > smoke completed on 2026-12-31 (see the
-> [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md)). Replacing the mock provider
-> with a real trusted provider preserving the 10-rule baseline, test credentials/token rotation,
-> unit enablement, the bot-silence/laptop runbook, and optional inhibit-policy / `opencode.service`
-> stop exit-code cleanup remain open production-readiness items. Phase 3.3 is complete: basic
+> [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md)). The production configuration
+> applied on 2026-12-31 uses the built-in OpenCode Go provider model `opencode-go/deepseek-v4.1-flash`
+> with the mock provider removed and the 10-rule baseline unchanged, keeps the current bot token,
+> enables/activates `opencode.service` while keeping `ghost-linkd.service` disabled/inactive for
+> manual starts (local bridge active and owning the bot by default), and configures 8 trusted
+> projects with ACLs; the bounded manual real-provider GhostLink validation window and optional
+> stop exit-code / inhibit-policy decisions remain open; see the
+> [production configuration report](isolation/2026-12-31-production-configuration.md). Phase 3.3 is complete: basic
 > cancellation (`/cancel` / `/stop`) shipped in Phase 2.3c, and native draft Stop (`can_stop` /
 > `keep_on_stop`, typed `stopped_message_generation` with allowlisted private `chat.id` admission,
 > one interrupt per run, draft suppression, and queue clear on success) was completed on
@@ -84,17 +103,26 @@
 > with no retries, and a model line (`provider/model[#variant]`, `none`, or `unavailable`) in
 > `/status`. The target host has the `03df7c2` binary/units and schema v8 database after the
 > 2026-12-30 live redeploy and non-interactive Gate G4 technical smoke; Gate G4 live verification
-> completed on 2026-12-31 (interactive live Telegram smoke, sleep/wake, honest inhibit denial;
-> temporary stack stopped, units inactive/disabled). Remaining production-readiness decisions
-> (real provider, credentials rotation, unit enablement, bot-silence/laptop runbook, optional
-> inhibit-policy / `opencode.service` stop exit-code cleanup) remain open. Issue #33 (image
-> attachments) remains in the backlog until prioritized.
+> completed on 2026-12-31 (interactive live Telegram smoke, sleep/wake, honest inhibit denial). The
+> 2026-12-31 production configuration applied the OpenCode Go provider model
+> `opencode-go/deepseek-v4.1-flash` (mock removed, 10-rule baseline unchanged), imported the
+> provider OAuth credential into the agent-owned store, kept the current bot token, configured 8
+> trusted projects with ACLs, and set hybrid enablement (`opencode.service` enabled/active,
+> `ghost-linkd.service` disabled/inactive for manual starts, local bridge active and owning the
+> bot by default). Remaining: bounded manual real-provider GhostLink validation window and optional
+> `opencode.service` stop exit-code / `systemd-inhibit` policy decisions; see the
+> [production configuration report](isolation/2026-12-31-production-configuration.md). Issue #33
+> (image attachments) remains in the backlog until prioritized.
 >
 > **Phase 1 is complete (2026-12-29):** Gate G1 isolation is closed and the Phase 1.3 live bot run
 > passed with a real test bot token and a mock OpenCode provider (`/start`, `/new`, `/status`,
-> plain-text prompt → mock reply). Production caveat: replace the mock provider in
-> `/etc/opencode/opencode.json` with a real trusted provider before real use, decide whether to keep
-> or rotate test credentials, and decide whether to enable the units (currently disabled at boot).
+> plain-text prompt → mock reply). The 2026-12-31 production configuration replaced the mock
+> provider with the built-in OpenCode Go model `opencode-go/deepseek-v4.1-flash` (10-rule baseline
+> unchanged), imported the provider OAuth credential into the agent-owned store, kept the current
+> bot token, configured 8 trusted projects with ACLs, enabled/activated `opencode.service`, and
+> kept `ghost-linkd.service` disabled/inactive for manual starts with the local bridge owning the
+> bot by default; a bounded manual real-provider GhostLink validation window and optional
+> stop-exit/inhibit decisions remain open.
 > Phase 2.1 is complete (2026-12-29): the Telegram adapter and ingress filter (2.1a) plus the SQLite
 > inbox, single-instance lock, token loading, polling loop, offset-after-inbox ordering, and
 > duplicate suppression (2.1b) are implemented and tested against a local mock Bot API. Phase 2.2 is
@@ -133,10 +161,10 @@
 | --- | --- | --- | --- |
 | Bootstrap | S | Public repository, governance, CI baseline, security hygiene, agent workspace. | Done |
 | 0. Research and decisions | S | Planning decisions D1–D4 accepted as ADRs; OpenCode 2.7.0 API fixtures captured. | Done — Gate G0 closed |
-| 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | Done — Gate G1 closed; Phase 1.3 live bot run passed (mock OpenCode provider); replace mock provider before production |
+| 1. Foundation and isolation | M | Workspace, CI for Rust, validated config, sandboxed agent, secrets delivery. | Done — Gate G1 closed; Phase 1.3 live bot run passed (mock OpenCode provider); production provider configured 2026-12-31 (OpenCode Go, mock removed) |
 | 2. MVP dialogue | M | Prompt and answer from the phone; stranger gets silence; restart-safe. | Done — Phase 2.1–2.4 complete (dialogue, busy controls/queue/`/cancel`, formatted output/documents; mock-tested) |
 | 3. Agent control | L | Permissions, questions, cancellation, projects, sessions, models. | Implementation done (mock-tested) — Phase 3.1 permissions, Phase 3.2 forms/questions, Phase 3.3 `/cancel` + native draft Stop, and Phase 3.4 trusted project/session/model context done; target-host redeploy done, interactive live smoke completed 2026-12-31 |
-| 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Implementation complete (mock-tested) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale confirmations + >24h gap reporting, Phase 4.3.1 open-confirmation reconciliation, and Phase 4.4 systemd watchdog/notify, graceful shutdown, sleep inhibition, and crash notices done (schema v8); live redeploy and non-interactive Gate G4 technical smoke passed 2026-12-30; Gate G4 live verification completed 2026-12-31 (interactive smoke, sleep/wake, honest inhibit denial); remaining production-readiness decisions |
+| 4. Reliability | M | Streaming, outbox, recovery after kill/sleep, systemd operation. | Implementation complete (mock-tested) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale confirmations + >24h gap reporting, Phase 4.3.1 open-confirmation reconciliation, and Phase 4.4 systemd watchdog/notify, graceful shutdown, sleep inhibition, and crash notices done (schema v8); live redeploy and non-interactive Gate G4 technical smoke passed 2026-12-30; Gate G4 live verification completed 2026-12-31 (interactive smoke, sleep/wake, honest inhibit denial); production configuration applied 2026-12-31 (OpenCode Go provider, 8 trusted projects with ACLs, hybrid enablement: opencode enabled/active, ghost-linkd disabled/manual, local bridge owns bot); remaining bounded manual real-provider validation and optional stop-exit/inhibit decisions |
 | 5. External heartbeat | S | Optional Cloudflare Worker alert when the laptop goes silent. | Optional |
 | 6. Verification and release | M | Tests, attack scenarios, checklist, runbook, first release. | Planned |
 
@@ -677,10 +705,16 @@ reconciliation, and outbox HTTP 429 retries were not pressed individually live (
 automated tests); the sleep inhibitor is best-effort and the policy choice between keeping the
 honest denial and adding a narrow polkit permission remains open (do not weaken hardening);
 `systemctl stop opencode.service` leaves `ActiveState=failed`/`Result=exit-code`/
-`ExecMainStatus=143` until `reset-failed` (optional `SuccessExitStatus=143` follow-up). Remaining
-production-readiness decisions: replace the mock provider in `/etc/opencode/opencode.json` with a
-real trusted provider preserving the 10-rule baseline, decide test token/credentials rotation,
-decide unit enablement at boot, and publish a bot-silence/laptop runbook. No full
+`ExecMainStatus=143` until `reset-failed` (optional `SuccessExitStatus=143` follow-up). The
+2026-12-31 production configuration applied the built-in OpenCode Go provider model
+`opencode-go/deepseek-v4.1-flash` (mock removed, 10-rule baseline unchanged, provider OAuth
+credential in the agent-owned store), kept the current bot token, configured 8 trusted projects
+with ACLs, and set hybrid enablement: `opencode.service` enabled/active, `ghost-linkd.service`
+disabled/inactive for manual starts, local Telegram TUI bridge active and owning the bot by default.
+Remaining: a bounded manual GhostLink validation window with the real provider, bridge handoff,
+and real trusted projects; the `opencode.service` stop exit-code and `systemd-inhibit` policy
+decisions; Issue #33 backlog. See the
+[production configuration report](isolation/2026-12-31-production-configuration.md). No full
 production-readiness claim.
 
 ## Phase 5 — External heartbeat (optional)
