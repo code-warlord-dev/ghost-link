@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- "Bot is silent" and laptop operations runbook (2026-12-31, Issue #72): added `docs/runbook.md`
+  with read-only status checks, ordered triage (single bot-token poller ownership with the local TUI
+  bridge, service/watchdog/crash markers, Telegram backoff and OpenCode SSE reconnect, stale-message
+  and >24-hour offline-gap notices, pending permissions/forms, durable outbox), graceful stop/start
+  and sleep/wake operations, `systemd-inhibit` honest denial, credential/config hygiene and rotation
+  outline, safety rules, and open production decisions; linked from `README.md` and
+  `docs/README.md`. No code, units, scripts, or credentials changed.
 - Optimized GhostLink branding logos (2026-12-31, Issue #70): added transparent
   RGBA WebP assets under `assets/branding/` — `ghostlink-logo-vertical.webp`
   (1024×1536), `ghostlink-logo-horizontal.webp` (1600×560), and
