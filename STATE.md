@@ -3,7 +3,7 @@
 Обновлено: 2026-12-31
 Текущий этап: Phase 4.4 laptop/systemd operations завершён (2026-12-30, Issue #58, code/config/mock-tested);
 live redeploy current main `03df7c2` и non-interactive Gate G4 technical smoke выполнены 2026-12-30
-(Issue #60, PR #61); **Gate G4 live verification завершена 2026-12-31 (Issue #68):** на целевом
+(Issue #60, PR #61); **Gate G4 live verification завершена 2026-12-31 (Issue #68, PR #69):** на целевом
 хосте с deployed binary `03df7c2`/schema v8 выполнены interactive owner-driven live Telegram
 smoke, laptop sleep/wake recovery и live `systemd-inhibit` probe (honest denial
 `exit_code=Some(1)`, sleep lock не удерживался, hardening не ослаблен); отчёт
@@ -47,7 +47,7 @@ mock OpenCode); production caveats сохраняются.
 
 ## Сейчас
 
-- Gate G4 live verification завершена 2026-12-31 (Issue #68): на целевом хосте с deployed binary
+- Gate G4 live verification завершена 2026-12-31 (Issue #68, PR #69): на целевом хосте с deployed binary
   `03df7c2`/schema v8 и startup journal без WARN/ERROR выполнен interactive owner-driven live
   Telegram smoke (`/status`, `/projects`/`/project`, `/new`, `/models` с известным cold-start
   warm-up, `/model`, `/sessions`, streaming draft + durable outbox final answer, `/cancel`, native
@@ -703,7 +703,7 @@ mock OpenCode); production caveats сохраняются.
 
 ## Последний значимый шаг
 
-- 2026-12-31 — Gate G4 live smoke на целевом хосте (Issue #68): interactive owner-driven live
+- 2026-12-31 — Gate G4 live smoke на целевом хосте (Issue #68, PR #69): interactive owner-driven live
   Telegram smoke (context/models с cold-start warm-up, streaming draft + outbox final, `/cancel`,
   native draft Stop, permission Once/Deny, form option/Cancel, stale Discard, >24h gap notice),
   laptop sleep/wake recovery и live `systemd-inhibit` probe (honest denial `exit_code=Some(1)`,
