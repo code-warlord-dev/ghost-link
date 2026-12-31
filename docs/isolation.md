@@ -77,8 +77,20 @@ defense-in-depth layer and a usability contract, not the boundary.
 > one image per Telegram message, ≤10 MiB, JPEG/PNG/WebP only; no albums, voice/PDF/other docs,
 > or outbound bot images. Issue #33 is complete; no mandatory image work is pending, and optional
 > Phase 5 Cloudflare heartbeat remains optional/not implemented. See the
-> [image attachments live report](isolation/2026-12-31-image-attachments-live.md). No full
-> production-readiness claim is made. The production
+> [image attachments live report](isolation/2026-12-31-image-attachments-live.md).
+>
+> **Issue #93 multi-image albums (2026-12-31, repository code/tests; not yet deployed):**
+> allowlisted private-chat Telegram media groups (`media_group_id`, 1–10 photos or
+> JPEG/PNG/WebP image documents, 10 MiB per image / 30 MiB decoded total) are collected in memory
+> across adjacent polls with 750 ms idle debounce / 3 s max wait, ordered by `message_id`, and
+> dispatched atomically as one no-retry OpenCode prompt (ordered `files`, `MAX_PROMPT_FILES = 10`,
+> combined captions or plural fallback) or one static refusal. Any unsupported item, >10 items,
+> oversized/mismatched/download-failed item refuses the whole album with no OpenCode call/run or
+> retry; strangers/groups remain silent; inbox-before-ack and duplicate/no-replay rules hold;
+> stale/busy/queued paths keep only safe metadata lists and download only at dispatch. SQLite
+> schema remains v9 with no migration (`attachment_json` v2 list, legacy v9 single-image object
+> decoded as one item; metadata-only DB/logs/Debug). No host/deploy/config changes were made;
+> PDF and voice are the next atomic Issues/PRs. No full production-readiness claim is made. The production
 > templates and the root-free bubblewrap development sandbox remain in place
 > ([bubblewrap sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md)). See
 > [Gate G1 status](#gate-g1-status).

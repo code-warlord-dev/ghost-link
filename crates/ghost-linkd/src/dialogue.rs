@@ -22,11 +22,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ghost_link_core::{
-    AcceptedCallback, AcceptedUpdate, Admission, CallbackAction, ChatKind, Command, CommandError,
-    CommandKind, CommandParse, DEFAULT_MODEL_VARIANT, ImageAttachment, ImageMime,
-    MAX_IMAGE_ATTACHMENT_BYTES, MessageAttachment, MessageUpdate, PermissionDecisionChoice,
-    RunStatus, admit_update, is_message_stale, is_valid_model_id, is_valid_model_provider_id,
-    is_valid_model_variant, is_valid_session_id, split_model_reference,
+    AcceptedCallback, AcceptedUpdate, Admission, AlbumValidationError, CallbackAction, ChatKind,
+    Command, CommandError, CommandKind, CommandParse, DEFAULT_MODEL_VARIANT, ImageAttachment,
+    ImageMime, MAX_ALBUM_BYTES, MAX_ALBUM_IMAGES, MAX_IMAGE_ATTACHMENT_BYTES, MediaAttachment,
+    MessageAttachment, MessageUpdate, PermissionDecisionChoice, RunStatus, admit_update,
+    is_message_stale, is_valid_model_id, is_valid_model_provider_id, is_valid_model_variant,
+    is_valid_session_id, split_model_reference, validate_album_images,
 };
 use ghost_link_opencode::{
     CreateSessionRequest, Delivery, FormInfo, ModelInfo, ModelRef, OpencodeClient, OpencodeError,
@@ -406,6 +407,11 @@ pub const ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY: &str =
     "Only text and images (JPEG, PNG, WebP) are supported.";
 /// Static refusal when an image exceeds the size limit.
 pub const IMAGE_TOO_LARGE_REPLY: &str = "Image is too large. The maximum size is 10 MiB.";
+/// Static refusal when an album exceeds the per-image or total size limit.
+pub const ALBUM_TOO_LARGE_REPLY: &str =
+    "The album is too large. Each image must be at most 10 MiB and the total at most 30 MiB.";
+/// Static refusal when an album contains more than the maximum item count.
+pub const ALBUM_TOO_MANY_IMAGES_REPLY: &str = "An album can contain at most 10 images.";
 /// Static notice when Telegram's file lookup or download fails.
 pub const IMAGE_DOWNLOAD_FAILED_REPLY: &str =
     "Could not download the image from Telegram. It was not sent to OpenCode.";
@@ -413,10 +419,14 @@ pub const IMAGE_DOWNLOAD_FAILED_REPLY: &str =
 pub const IMAGE_INVALID_REPLY: &str = "The image could not be verified as a supported JPEG, PNG, or WebP file. It was not sent to OpenCode.";
 /// Prompt text used when an image has no caption.
 pub const IMAGE_PROMPT_FALLBACK_TEXT: &str = "Please analyze the attached image.";
+/// Prompt text used when no item of an album has a caption.
+pub const ALBUM_PROMPT_FALLBACK_TEXT: &str = "Please analyze the attached images.";
 /// Placeholder shown in stale confirmations for captionless images.
 pub const STALE_IMAGE_PLACEHOLDER: &str = "(image attachment)";
 /// Metadata line prefix shown in stale image confirmations.
 pub const STALE_IMAGE_METADATA_PREFIX: &str = "Image: ";
+/// Metadata block prefix shown in stale album confirmations.
+pub const STALE_ALBUM_METADATA_PREFIX: &str = "Images:";
 /// Notice sent when a run fails.
 pub const RUN_FAILED_NOTICE: &str = "The OpenCode run failed.";
 /// Notice sent when a run is interrupted or aborted.
@@ -470,10 +480,16 @@ struct PreparedImage {
     bytes: Vec<u8>,
 }
 
-/// Outcome of resolving an image attachment before dispatch.
-enum ImagePreparation {
-    /// Download and magic validation succeeded.
-    Ready(PreparedImage),
+/// Downloaded, validated media bytes ready for one transient prompt request.
+struct PreparedMedia {
+    images: Vec<PreparedImage>,
+    is_album: bool,
+}
+
+/// Outcome of resolving media attachments before dispatch.
+enum MediaPreparation {
+    /// Download and magic validation succeeded for every item.
+    Ready(PreparedMedia),
     /// Static safe refusal to send to the owner.
     Refused(&'static str),
 }
@@ -667,18 +683,34 @@ impl Dialogue {
     ) -> Result<(), RuntimeError> {
         let chat_id = accepted.chat_id();
         let from_id = accepted.from_id();
-        let image = match accepted.attachment() {
+        let media: Option<(Vec<ImageAttachment>, bool)> = match accepted.attachment() {
             Some(MessageAttachment::Unsupported) => {
                 tracing::info!(chat_id, "stale unsupported media attachment refused");
                 return self
                     .reply(chat_id, ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY)
                     .await;
             }
-            Some(MessageAttachment::Image(attachment)) => Some(attachment),
+            Some(MessageAttachment::Image(attachment)) => Some((vec![attachment.clone()], false)),
+            Some(MessageAttachment::Album(attachments)) => {
+                if attachments.is_empty() {
+                    return self
+                        .reply(chat_id, ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY)
+                        .await;
+                }
+                if attachments.len() > MAX_ALBUM_IMAGES {
+                    tracing::info!(
+                        chat_id,
+                        images = attachments.len(),
+                        "stale album exceeds item limit; refused without confirmation"
+                    );
+                    return self.reply(chat_id, ALBUM_TOO_MANY_IMAGES_REPLY).await;
+                }
+                Some((attachments.clone(), true))
+            }
             None => None,
         };
         let text = accepted.text().filter(|text| !text.trim().is_empty());
-        if image.is_none() && text.is_none() {
+        if media.is_none() && text.is_none() {
             tracing::info!(
                 chat_id,
                 "stale message has no usable text; rejected without confirmation"
@@ -686,21 +718,39 @@ impl Dialogue {
             return self.reply(chat_id, ONLY_TEXT_SUPPORTED_REPLY).await;
         }
         let key = Uuid::new_v4().simple().to_string();
-        let (prompt_text, html, full_document_text, image_stale) = match image {
-            Some(attachment) => {
+        let (prompt_text, html, full_document_text, image_stale, album_stale) = match media.as_ref()
+        {
+            Some((attachments, is_album)) if *is_album => {
+                let metadata = render_album_metadata_summary(attachments);
+                let body = text
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("(image album, {} images)", attachments.len()));
+                let html =
+                    render_stale_album_confirmation(&body, &metadata, self.stale_message_secs);
+                let full = format!("{body}\n\n{STALE_ALBUM_METADATA_PREFIX}\n{metadata}\n");
+                (text.unwrap_or("").to_owned(), html, full, true, true)
+            }
+            Some((attachments, _)) => {
+                let attachment = attachments
+                    .first()
+                    .expect("single image metadata must contain one item");
                 let metadata = attachment.metadata_summary();
                 let body = text.unwrap_or(STALE_IMAGE_PLACEHOLDER);
                 let html =
                     render_stale_image_confirmation(body, &metadata, self.stale_message_secs);
                 let full = format!("{body}\n\n{STALE_IMAGE_METADATA_PREFIX}{metadata}\n");
-                (text.unwrap_or("").to_owned(), html, full, true)
+                (text.unwrap_or("").to_owned(), html, full, true, false)
             }
             None => {
                 let text = text.expect("text presence checked above");
                 let html = render_stale_message_confirmation(text, self.stale_message_secs);
-                (text.to_owned(), html, text.to_owned(), false)
+                (text.to_owned(), html, text.to_owned(), false, false)
             }
         };
+        let stored_attachments = media
+            .as_ref()
+            .map(|(attachments, _)| stored_media_attachments(attachments))
+            .unwrap_or_default();
         let long = utf16_len(&html) > STALE_MESSAGE_SAFE_MESSAGE_UTF16_UNITS;
         if long {
             let filename = format!("{STALE_MESSAGE_DOCUMENT_PREFIX}{}.txt", &key[..12]);
@@ -738,7 +788,7 @@ impl Dialogue {
             message_id: None,
             permission: None,
             form_id: None,
-            attachment: image.cloned(),
+            attachments: stored_attachments,
             created_at: now,
             expires_at: now.saturating_add(self.confirmation_ttl_secs),
         };
@@ -779,6 +829,7 @@ impl Dialogue {
                     stale_message_secs = self.stale_message_secs,
                     document = long,
                     image = image_stale,
+                    album = album_stale,
                     "stale message requires confirmation"
                 );
                 Ok(())
@@ -1522,7 +1573,14 @@ impl Dialogue {
                     .await;
             }
             Some(MessageAttachment::Image(attachment)) => {
-                return self.handle_image_prompt(accepted, attachment).await;
+                return self
+                    .handle_media_prompt(accepted, vec![attachment.clone()], false)
+                    .await;
+            }
+            Some(MessageAttachment::Album(attachments)) => {
+                return self
+                    .handle_media_prompt(accepted, attachments.clone(), true)
+                    .await;
             }
             None => {}
         }
@@ -1630,7 +1688,7 @@ impl Dialogue {
         };
         let Some(run) = created_run else {
             return self
-                .handle_busy_prompt(chat_id, accepted.from_id(), &session, text, None)
+                .handle_busy_prompt(chat_id, accepted.from_id(), &session, text, Vec::new())
                 .await;
         };
 
@@ -1671,48 +1729,56 @@ impl Dialogue {
         }
     }
 
-    async fn handle_image_prompt(
+    async fn handle_media_prompt(
         self: &Arc<Self>,
         accepted: &AcceptedUpdate,
-        attachment: &ImageAttachment,
+        images: Vec<ImageAttachment>,
+        is_album: bool,
     ) -> Result<(), RuntimeError> {
         let chat_id = accepted.chat_id();
         let caption = accepted.text().unwrap_or("");
-        if attachment.is_oversized() {
+        let item_count = images.len();
+        if let Some(reply) = media_metadata_refusal(&images, is_album) {
             tracing::info!(
                 chat_id,
-                mime = attachment.mime.as_str(),
-                "image attachment exceeds size limit; refusing without download"
+                images = item_count,
+                album = is_album,
+                "media attachment metadata refused without download"
             );
-            return self.reply(chat_id, IMAGE_TOO_LARGE_REPLY).await;
+            return self.reply(chat_id, reply).await;
         }
+        let stored_attachments = stored_media_attachments(&images);
         let existing_session = { lock_store(&self.store).get_session(chat_id)? };
+        if let Some(session) = existing_session.as_deref() {
+            let busy_before_download = {
+                let store = lock_store(&self.store);
+                store.active_run(session)?.is_some()
+            };
+            if busy_before_download {
+                return self
+                    .handle_busy_prompt(
+                        chat_id,
+                        accepted.from_id(),
+                        session,
+                        caption,
+                        stored_attachments,
+                    )
+                    .await;
+            }
+        }
+
+        // Prepare all media before creating a session or run so any failure
+        // returns the static refusal without an OpenCode call or run.
+        let prepared = match self.prepare_media_prompt(chat_id, &images, is_album).await {
+            MediaPreparation::Ready(prepared) => prepared,
+            MediaPreparation::Refused(reply) => return self.reply(chat_id, reply).await,
+        };
         let session = match existing_session {
             Some(session) => session,
             None => match self.ensure_new_session(chat_id).await? {
                 Some(session) => session,
                 None => return self.reply(chat_id, PROMPT_SESSION_FAILED_REPLY).await,
             },
-        };
-        let busy_before_download = {
-            let store = lock_store(&self.store);
-            store.active_run(&session)?.is_some()
-        };
-        if busy_before_download {
-            return self
-                .handle_busy_prompt(
-                    chat_id,
-                    accepted.from_id(),
-                    &session,
-                    caption,
-                    Some(attachment),
-                )
-                .await;
-        }
-
-        let prepared = match self.prepare_image_prompt(chat_id, attachment).await {
-            ImagePreparation::Ready(prepared) => prepared,
-            ImagePreparation::Refused(reply) => return self.reply(chat_id, reply).await,
         };
 
         let prompt_id = format!("msg_{}", Uuid::new_v4().simple());
@@ -1747,24 +1813,38 @@ impl Dialogue {
                     accepted.from_id(),
                     &session,
                     caption,
-                    Some(attachment),
+                    stored_attachments,
                 )
                 .await;
         };
 
-        let request = build_image_prompt_request(prompt_id, caption, &prepared);
+        let prepared_count = prepared.images.len();
+        let prepared_bytes: usize = prepared.images.iter().map(|image| image.bytes.len()).sum();
+        let single_mime = (!is_album).then(|| images[0].mime);
+        let request = build_media_prompt_request(prompt_id, caption, &prepared);
         drop(prepared);
         let result = self.opencode.prompt(&session, &request).await;
         match result {
             Ok(_) => {
                 self.clear_in_flight(&session);
-                tracing::info!(
-                    chat_id,
-                    run_id = run.id,
-                    session_id = %session,
-                    mime = attachment.mime.as_str(),
-                    "image prompt accepted by OpenCode"
-                );
+                if let Some(mime) = single_mime {
+                    tracing::info!(
+                        chat_id,
+                        run_id = run.id,
+                        session_id = %session,
+                        mime = mime.as_str(),
+                        "image prompt accepted by OpenCode"
+                    );
+                } else {
+                    tracing::info!(
+                        chat_id,
+                        run_id = run.id,
+                        session_id = %session,
+                        images = prepared_count,
+                        bytes = prepared_bytes,
+                        "album prompt accepted by OpenCode"
+                    );
+                }
                 Ok(())
             }
             Err(error) => {
@@ -1785,94 +1865,195 @@ impl Dialogue {
         }
     }
 
-    async fn prepare_image_prompt(
+    async fn prepare_media_prompt(
         &self,
         chat_id: i64,
-        attachment: &ImageAttachment,
-    ) -> ImagePreparation {
-        if attachment.is_oversized() {
+        images: &[ImageAttachment],
+        is_album: bool,
+    ) -> MediaPreparation {
+        if let Some(reply) = media_metadata_refusal(images, is_album) {
             tracing::info!(
                 chat_id,
-                mime = attachment.mime.as_str(),
-                "image attachment exceeds size limit; refusing without download"
+                images = images.len(),
+                album = is_album,
+                "media attachment exceeds metadata limits; refusing without download"
             );
-            return ImagePreparation::Refused(IMAGE_TOO_LARGE_REPLY);
+            return MediaPreparation::Refused(reply);
         }
-        let file = match self.telegram.get_file(&attachment.file_id).await {
-            Ok(file) => file,
-            Err(error) => {
+        let mut files = Vec::with_capacity(images.len());
+        let mut reported_total: u64 = 0;
+        for attachment in images {
+            let file = match self.telegram.get_file(&attachment.file_id).await {
+                Ok(file) => file,
+                Err(error) => {
+                    if is_album {
+                        tracing::warn!(
+                            chat_id,
+                            error_kind = telegram_error_kind(&error),
+                            "album image getFile failed"
+                        );
+                    } else {
+                        tracing::warn!(
+                            chat_id,
+                            error_kind = telegram_error_kind(&error),
+                            "image getFile failed"
+                        );
+                    }
+                    return MediaPreparation::Refused(IMAGE_DOWNLOAD_FAILED_REPLY);
+                }
+            };
+            if file
+                .file_size()
+                .is_some_and(|size| size > MAX_IMAGE_ATTACHMENT_BYTES)
+            {
+                tracing::info!(
+                    chat_id,
+                    mime = attachment.mime.as_str(),
+                    album = is_album,
+                    "image getFile reports an oversized file; refusing without download"
+                );
+                return MediaPreparation::Refused(if is_album {
+                    ALBUM_TOO_LARGE_REPLY
+                } else {
+                    IMAGE_TOO_LARGE_REPLY
+                });
+            }
+            let reported = file
+                .file_size()
+                .or(attachment.file_size)
+                .unwrap_or_default();
+            if is_album {
+                reported_total = reported_total.saturating_add(reported);
+                if reported_total > MAX_ALBUM_BYTES {
+                    tracing::info!(
+                        chat_id,
+                        images = images.len(),
+                        "album reported size exceeds total limit; refusing without download"
+                    );
+                    return MediaPreparation::Refused(ALBUM_TOO_LARGE_REPLY);
+                }
+            }
+            files.push(file);
+        }
+
+        let mut prepared = Vec::with_capacity(images.len());
+        let mut total_bytes: u64 = 0;
+        for (attachment, file) in images.iter().zip(files.iter()) {
+            let remaining = MAX_ALBUM_BYTES.saturating_sub(total_bytes);
+            if is_album && remaining == 0 {
                 tracing::warn!(
                     chat_id,
-                    error_kind = telegram_error_kind(&error),
-                    "image getFile failed"
+                    images = images.len(),
+                    "album reached total size limit before remaining items; refusing"
                 );
-                return ImagePreparation::Refused(IMAGE_DOWNLOAD_FAILED_REPLY);
+                return MediaPreparation::Refused(ALBUM_TOO_LARGE_REPLY);
             }
-        };
-        if file
-            .file_size()
-            .is_some_and(|size| size > MAX_IMAGE_ATTACHMENT_BYTES)
-        {
+            let cap = if is_album {
+                remaining.min(MAX_IMAGE_ATTACHMENT_BYTES)
+            } else {
+                MAX_IMAGE_ATTACHMENT_BYTES
+            };
+            let bytes = match self
+                .telegram
+                .download_file_bytes_capped(file.file_path(), cap)
+                .await
+            {
+                Ok(bytes) => bytes,
+                Err(TelegramError::FileTooLarge) => {
+                    tracing::warn!(
+                        chat_id,
+                        error_kind = "file_too_large",
+                        album = is_album,
+                        "image download exceeded size limit"
+                    );
+                    return MediaPreparation::Refused(if is_album {
+                        ALBUM_TOO_LARGE_REPLY
+                    } else {
+                        IMAGE_TOO_LARGE_REPLY
+                    });
+                }
+                Err(error) => {
+                    if is_album {
+                        tracing::warn!(
+                            chat_id,
+                            error_kind = telegram_error_kind(&error),
+                            "album image download failed"
+                        );
+                    } else {
+                        tracing::warn!(
+                            chat_id,
+                            error_kind = telegram_error_kind(&error),
+                            "image download failed"
+                        );
+                    }
+                    return MediaPreparation::Refused(IMAGE_DOWNLOAD_FAILED_REPLY);
+                }
+            };
+            let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            if byte_len > MAX_IMAGE_ATTACHMENT_BYTES {
+                tracing::warn!(
+                    chat_id,
+                    mime = attachment.mime.as_str(),
+                    album = is_album,
+                    "downloaded image exceeds size limit"
+                );
+                return MediaPreparation::Refused(if is_album {
+                    ALBUM_TOO_LARGE_REPLY
+                } else {
+                    IMAGE_TOO_LARGE_REPLY
+                });
+            }
+            total_bytes = total_bytes.saturating_add(byte_len);
+            if is_album && total_bytes > MAX_ALBUM_BYTES {
+                tracing::warn!(
+                    chat_id,
+                    images = images.len(),
+                    "downloaded album exceeds total size limit"
+                );
+                return MediaPreparation::Refused(ALBUM_TOO_LARGE_REPLY);
+            }
+            let Some(magic_mime) = ImageMime::from_magic(&bytes) else {
+                tracing::warn!(
+                    chat_id,
+                    expected_mime = attachment.mime.as_str(),
+                    album = is_album,
+                    "downloaded image failed magic validation"
+                );
+                return MediaPreparation::Refused(IMAGE_INVALID_REPLY);
+            };
+            if magic_mime != attachment.mime {
+                tracing::warn!(
+                    chat_id,
+                    expected_mime = attachment.mime.as_str(),
+                    actual_mime = magic_mime.as_str(),
+                    album = is_album,
+                    "downloaded image MIME does not match metadata"
+                );
+                return MediaPreparation::Refused(IMAGE_INVALID_REPLY);
+            }
+            prepared.push(PreparedImage {
+                mime: magic_mime,
+                bytes,
+            });
+        }
+        if is_album {
             tracing::info!(
                 chat_id,
-                mime = attachment.mime.as_str(),
-                "image getFile reports an oversized file; refusing without download"
+                images = prepared.len(),
+                bytes = total_bytes,
+                "album images downloaded and validated"
             );
-            return ImagePreparation::Refused(IMAGE_TOO_LARGE_REPLY);
-        }
-        let bytes = match self.telegram.download_file_bytes(file.file_path()).await {
-            Ok(bytes) => bytes,
-            Err(TelegramError::FileTooLarge) => {
-                tracing::warn!(
-                    chat_id,
-                    error_kind = "file_too_large",
-                    "image download exceeded size limit"
-                );
-                return ImagePreparation::Refused(IMAGE_TOO_LARGE_REPLY);
-            }
-            Err(error) => {
-                tracing::warn!(
-                    chat_id,
-                    error_kind = telegram_error_kind(&error),
-                    "image download failed"
-                );
-                return ImagePreparation::Refused(IMAGE_DOWNLOAD_FAILED_REPLY);
-            }
-        };
-        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_IMAGE_ATTACHMENT_BYTES {
-            tracing::warn!(
+        } else if let Some(image) = prepared.first() {
+            tracing::info!(
                 chat_id,
-                mime = attachment.mime.as_str(),
-                "downloaded image exceeds size limit"
+                mime = image.mime.as_str(),
+                bytes = image.bytes.len(),
+                "image attachment downloaded and validated"
             );
-            return ImagePreparation::Refused(IMAGE_TOO_LARGE_REPLY);
         }
-        let Some(magic_mime) = ImageMime::from_magic(&bytes) else {
-            tracing::warn!(
-                chat_id,
-                expected_mime = attachment.mime.as_str(),
-                "downloaded image failed magic validation"
-            );
-            return ImagePreparation::Refused(IMAGE_INVALID_REPLY);
-        };
-        if magic_mime != attachment.mime {
-            tracing::warn!(
-                chat_id,
-                expected_mime = attachment.mime.as_str(),
-                actual_mime = magic_mime.as_str(),
-                "downloaded image MIME does not match metadata"
-            );
-            return ImagePreparation::Refused(IMAGE_INVALID_REPLY);
-        }
-        tracing::info!(
-            chat_id,
-            mime = magic_mime.as_str(),
-            bytes = bytes.len(),
-            "image attachment downloaded and validated"
-        );
-        ImagePreparation::Ready(PreparedImage {
-            mime: magic_mime,
-            bytes,
+        MediaPreparation::Ready(PreparedMedia {
+            images: prepared,
+            is_album,
         })
     }
 
@@ -1882,7 +2063,7 @@ impl Dialogue {
         from_id: u64,
         session_id: &str,
         text: &str,
-        attachment: Option<&ImageAttachment>,
+        attachments: Vec<MediaAttachment>,
     ) -> Result<(), RuntimeError> {
         let now = self.now();
         let key = Uuid::new_v4().simple().to_string();
@@ -1902,7 +2083,7 @@ impl Dialogue {
             message_id: None,
             permission: None,
             form_id: None,
-            attachment: attachment.cloned(),
+            attachments,
             created_at: now,
             expires_at: now.saturating_add(self.confirmation_ttl_secs),
         };
@@ -2084,6 +2265,8 @@ impl Dialogue {
                 .await;
                 let update = MessageUpdate {
                     update_id: 0,
+                    message_id: None,
+                    media_group_id: None,
                     from_id: Some(action.from_id),
                     chat_id: action.chat_id,
                     chat_kind: ChatKind::Private,
@@ -2093,7 +2276,7 @@ impl Dialogue {
                         Some(action.prompt_text)
                     },
                     message_date: now,
-                    attachment: action.attachment.map(MessageAttachment::Image),
+                    attachment: message_attachment_from_metadata(&action.attachments),
                 };
                 let Admission::Accepted(replayed) = admit_update(&update, &[action.from_id]) else {
                     tracing::warn!(
@@ -2170,7 +2353,7 @@ impl Dialogue {
                     prompt_id,
                     QUEUE_PRIORITY,
                     now,
-                    action.attachment,
+                    action.attachments,
                 )?;
                 tracing::info!(
                     chat_id,
@@ -2223,7 +2406,7 @@ impl Dialogue {
                     prompt_id,
                     INTERRUPT_AND_SEND_PRIORITY,
                     now,
-                    action.attachment,
+                    action.attachments,
                 )?;
                 tracing::info!(
                     chat_id,
@@ -2442,7 +2625,7 @@ impl Dialogue {
             message_id: None,
             permission: Some(permission.clone()),
             form_id: None,
-            attachment: None,
+            attachments: Vec::new(),
             created_at: now,
             expires_at: now.saturating_add(self.confirmation_ttl_secs),
         };
@@ -3270,7 +3453,7 @@ impl Dialogue {
                 save: request.save.clone(),
             }),
             form_id: None,
-            attachment: None,
+            attachments: Vec::new(),
             created_at: now,
             expires_at,
         };
@@ -4091,7 +4274,7 @@ impl Dialogue {
                         message_id: None,
                         permission: None,
                         form_id: Some(form.form_id.clone()),
-                        attachment: None,
+                        attachments: Vec::new(),
                         created_at: now,
                         expires_at: form.expires_at,
                     };
@@ -4267,7 +4450,7 @@ impl Dialogue {
             message_id: None,
             permission: None,
             form_id: Some(form.form_id.clone()),
-            attachment: None,
+            attachments: Vec::new(),
             created_at: now,
             expires_at,
         };
@@ -4492,7 +4675,7 @@ impl Dialogue {
         prompt_message_id: String,
         priority: i64,
         created_at: i64,
-        attachment: Option<ImageAttachment>,
+        attachments: Vec<MediaAttachment>,
     ) -> Result<(), StoreError> {
         lock_store(&self.store).enqueue_prompt(&NewQueuedPrompt {
             chat_id,
@@ -4501,7 +4684,7 @@ impl Dialogue {
             prompt_message_id,
             priority,
             created_at,
-            attachment,
+            attachments,
         })?;
         Ok(())
     }
@@ -4579,17 +4762,28 @@ impl Dialogue {
         };
         let queued = *queued;
 
-        let is_image = queued.attachment.is_some();
-        let request = if let Some(attachment) = queued.attachment.as_ref() {
-            let prepared = match self.prepare_image_prompt(queued.chat_id, attachment).await {
-                ImagePreparation::Ready(prepared) => prepared,
-                ImagePreparation::Refused(reply) => {
+        let is_image = !queued.attachments.is_empty();
+        let request = if is_image {
+            let images: Vec<ImageAttachment> = queued
+                .attachments
+                .iter()
+                .map(|attachment| attachment.as_image().clone())
+                .collect();
+            let is_album = images.len() > 1;
+            let prepared = match self
+                .prepare_media_prompt(queued.chat_id, &images, is_album)
+                .await
+            {
+                MediaPreparation::Ready(prepared) => prepared,
+                MediaPreparation::Refused(reply) => {
                     tracing::warn!(
                         chat_id = queued.chat_id,
                         run_id = run.id,
                         session_id,
                         error_kind = "image_refused",
-                        "queued image prompt could not be prepared; not retried automatically"
+                        album = is_album,
+                        images = images.len(),
+                        "queued media prompt could not be prepared; not retried automatically"
                     );
                     self.stop_streaming(run.id).await;
                     let transition = self.transition_run(run.id, RunStatus::Failed);
@@ -4600,13 +4794,13 @@ impl Dialogue {
                             chat_id = queued.chat_id,
                             run_id = run.id,
                             error = %notice_error,
-                            "failed to send queued image refusal notice"
+                            "failed to send queued media refusal notice"
                         );
                     }
                     return Ok(());
                 }
             };
-            build_image_prompt_request(
+            build_media_prompt_request(
                 queued.prompt_message_id.clone(),
                 &queued.prompt_text,
                 &prepared,
@@ -5562,29 +5756,94 @@ fn new_queued_prompt_from_record(queued: &QueuedPrompt) -> NewQueuedPrompt {
         prompt_message_id: queued.prompt_message_id.clone(),
         priority: queued.priority,
         created_at: queued.created_at,
-        attachment: queued.attachment.clone(),
+        attachments: queued.attachments.clone(),
     }
 }
 
-fn build_image_prompt_request(
+fn stored_media_attachments(images: &[ImageAttachment]) -> Vec<MediaAttachment> {
+    images.iter().cloned().map(MediaAttachment::Image).collect()
+}
+
+fn message_attachment_from_metadata(attachments: &[MediaAttachment]) -> Option<MessageAttachment> {
+    match attachments {
+        [] => None,
+        [MediaAttachment::Image(single)] => Some(MessageAttachment::Image(single.clone())),
+        items => Some(MessageAttachment::Album(
+            items.iter().map(|item| item.as_image().clone()).collect(),
+        )),
+    }
+}
+
+fn media_metadata_refusal(images: &[ImageAttachment], is_album: bool) -> Option<&'static str> {
+    if is_album {
+        match validate_album_images(images) {
+            Ok(()) => None,
+            Err(AlbumValidationError::InvalidCount) => {
+                if images.len() > MAX_ALBUM_IMAGES {
+                    Some(ALBUM_TOO_MANY_IMAGES_REPLY)
+                } else {
+                    Some(ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY)
+                }
+            }
+            Err(AlbumValidationError::InvalidItem) => Some(ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY),
+            Err(AlbumValidationError::TooLarge) => Some(ALBUM_TOO_LARGE_REPLY),
+        }
+    } else {
+        let Some(attachment) = images.first() else {
+            return Some(ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY);
+        };
+        if images.len() != 1 || !attachment.is_valid() {
+            return Some(ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY);
+        }
+        if attachment.is_oversized() {
+            return Some(IMAGE_TOO_LARGE_REPLY);
+        }
+        None
+    }
+}
+
+fn render_album_metadata_summary(images: &[ImageAttachment]) -> String {
+    images
+        .iter()
+        .enumerate()
+        .map(|(index, image)| format!("Image {}: {}", index + 1, image.metadata_summary()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn build_media_prompt_request(
     prompt_id: String,
     caption: &str,
-    prepared: &PreparedImage,
+    prepared: &PreparedMedia,
 ) -> PromptRequest {
+    let fallback = if prepared.is_album {
+        ALBUM_PROMPT_FALLBACK_TEXT
+    } else {
+        IMAGE_PROMPT_FALLBACK_TEXT
+    };
     let text = if caption.trim().is_empty() {
-        IMAGE_PROMPT_FALLBACK_TEXT.to_owned()
+        fallback.to_owned()
     } else {
         caption.to_owned()
     };
+    let files = prepared
+        .images
+        .iter()
+        .enumerate()
+        .map(|(index, image)| {
+            if prepared.is_album {
+                PromptInputFile::image_from_bytes_numbered(image.mime, &image.bytes, index + 1)
+            } else {
+                PromptInputFile::image_from_bytes(image.mime, &image.bytes)
+            }
+        })
+        .collect();
     PromptRequest {
         id: Some(prompt_id),
         text,
         delivery: Delivery::Queue,
         resume: Some(true),
-        files: vec![PromptInputFile::image_from_bytes(
-            prepared.mime,
-            &prepared.bytes,
-        )],
+        files,
     }
 }
 
@@ -5844,6 +6103,18 @@ fn render_stale_image_confirmation(
 ) -> String {
     format!(
         "<b>Stale message confirmation</b>\nThis message is older than {stale_message_secs} seconds and was not executed.\nSend it anyway?\n{STALE_IMAGE_METADATA_PREFIX}{}\n<pre>{}</pre>",
+        escape_html_text(metadata),
+        escape_html_text(caption)
+    )
+}
+
+fn render_stale_album_confirmation(
+    caption: &str,
+    metadata: &str,
+    stale_message_secs: u64,
+) -> String {
+    format!(
+        "<b>Stale message confirmation</b>\nThis message is older than {stale_message_secs} seconds and was not executed.\nSend it anyway?\n{STALE_ALBUM_METADATA_PREFIX}\n<pre>{}</pre>\n<pre>{}</pre>",
         escape_html_text(metadata),
         escape_html_text(caption)
     )

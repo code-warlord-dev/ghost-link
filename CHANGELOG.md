@@ -9,6 +9,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Multi-image albums (2026-12-31, Issue #93): implemented ADR-0006 album support in
+  `ghost-link-core`, `ghost-link-tg`, `ghost-link-store`, `ghost-link-opencode`, and
+  `ghost-linkd` with no PDF/voice/local bridge/host changes. Core generalizes attachment
+  metadata to bounded lists (`MediaAttachment`/`Attachment`, `MessageAttachment::Album`,
+  `MAX_ALBUM_IMAGES = 10`, `MAX_ALBUM_BYTES = 30 MiB` decoded, validated bounded `media_group_id`,
+  positive `message_id`, redacted `Debug`); Telegram parses media-group IDs/message IDs and album
+  items atomically (any unsupported/malformed item refuses the album), keeps per-item 10 MiB and
+  total 30 MiB download caps, and reuses safe path/magic/token scrubbing; store schema remains v9
+  with no SQL migration, writes `attachment_json` v2 JSON lists (`version:2`, `attachments`
+  array), decodes legacy v9 single-image objects as one-item lists, rejects corrupt/invalid/
+  base64/data-URL/over-limit metadata, and redacts `Debug`; OpenCode `MAX_PROMPT_FILES` is raised
+  8→10 with ordered file validation/redaction preserved. The daemon collects admitted album items
+  in memory by `(chat_id, media_group_id)` across polls with 750 ms idle debounce, 3 s absolute
+  max wait, 10-item and same-chat non-album flushes, deterministic `message_id` ordering, 1 s
+  pending poll timeout, inbox-before-ack, duplicate suppression, and no replay of uncertain rows
+  after restart; flushes atomically mark all rows dispatching/done around one merged fresh/stale
+  prompt or one static refusal (direct send failure leaves rows dispatching). Fresh/confirmed/
+  queued dispatch validates/prepares every image before one ordered prompt with safe names
+  `image-1.<ext>`, ... or keeps single-image `image.<ext>`; captions join non-empty item captions
+  or use `Please analyze the attached images.`, never execute commands, and bypass forms.
+  Stale/busy/queued paths store only safe metadata lists plus captions, stale confirmations show
+  full captions or `(image album, N images)` with per-item MIME/size metadata and document-first
+  long content, Send anyway re-downloads once, Discard/expiry never download, and failures are
+  static with no retry. Logs/DB/Debug contain no file IDs, filenames, captions, base64, data URLs,
+  or tokens. Updated architecture §5.12, security invariant I13 and threat model, configuration,
+  runbook, isolation, README, roadmap, STATE/NEXT/CHANGELOG; added core/tg/store/opencode/daemon
+  tests (590 total passing) while schema remains v9. No merge, deploy, host, config, or unit
+  changes.
+
 - Media attachments architecture decision (2026-12-31, Issue #91): added accepted
   `docs/adr/0006-media-attachments-albums-pdf-voice.md` (Status Accepted, Date 2026-12-31) based
   on the OpenCode 2.7.0 media spike and explicit owner request. The decision defines bounded

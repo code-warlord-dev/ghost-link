@@ -46,11 +46,13 @@
 //! the dialogue handler: the run is marked `failed`, the user receives an
 //! honest reply, and the prompt is never retried automatically.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ghost_link_core::{
-    Admission, CallbackAdmission, StoppedGenerationAdmission, admit_callback,
+    AcceptedUpdate, Admission, CallbackAdmission, ImageAttachment, MAX_ALBUM_IMAGES,
+    MessageAttachment, MessageUpdate, StoppedGenerationAdmission, admit_callback,
     admit_stopped_generation, admit_update,
 };
 use ghost_link_store::{NewInboxEntry, NewOutboxMessage, RUNTIME_STATE_LAST_POLL_AT};
@@ -68,6 +70,12 @@ pub const DEFAULT_POLL_TIMEOUT_SECS: u64 = 25;
 pub const OFFLINE_GAP_REPORT_SECS: i64 = 24 * 60 * 60;
 /// Outbox notice text for an offline gap longer than 24 hours.
 pub const OFFLINE_GAP_NOTICE: &str = "GhostLink was offline for more than 24 hours. Telegram may have dropped updates sent during that time. Older messages that still arrive will be confirmed before running.";
+/// Album idle debounce measured from the latest item (750 ms).
+pub const ALBUM_IDLE_DEBOUNCE_MS: u64 = 750;
+/// Album absolute maximum collection wait measured from the first item (3 s).
+pub const ALBUM_MAX_WAIT_MS: u64 = 3_000;
+/// Shortened `getUpdates` timeout used while an album is pending (1 s).
+pub const ALBUM_PENDING_POLL_TIMEOUT_SECS: u64 = 1;
 
 /// Returns whether a polling contact gap is strictly longer than `threshold_secs`.
 ///
@@ -109,6 +117,46 @@ pub enum PollError {
     Store(#[from] ghost_link_store::StoreError),
 }
 
+/// One in-memory album collection keyed by chat and `media_group_id`.
+struct PendingAlbum {
+    media_group_id: String,
+    items: Vec<AcceptedUpdate>,
+    extra_update_ids: Vec<i64>,
+    first_ms: u64,
+    last_ms: u64,
+    order: u64,
+}
+
+impl PendingAlbum {
+    fn item_count(&self) -> usize {
+        self.items.len() + self.extra_update_ids.len()
+    }
+
+    fn row_update_ids(&self) -> Vec<i64> {
+        self.items
+            .iter()
+            .map(AcceptedUpdate::update_id)
+            .chain(self.extra_update_ids.iter().copied())
+            .collect()
+    }
+}
+
+/// One dispatch unit: a normal message or one synthetic merged album update.
+struct DispatchItem {
+    accepted: AcceptedUpdate,
+    row_update_ids: Vec<i64>,
+}
+
+impl DispatchItem {
+    fn single(accepted: AcceptedUpdate) -> Self {
+        let update_id = accepted.update_id();
+        Self {
+            accepted,
+            row_update_ids: vec![update_id],
+        }
+    }
+}
+
 /// Long-polling Telegram update processor backed by the SQLite inbox.
 pub struct Poller {
     client: Arc<TelegramClient>,
@@ -117,6 +165,12 @@ pub struct Poller {
     next_offset: Option<i64>,
     poll_timeout_secs: u64,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    album_clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    album_idle_debounce_ms: u64,
+    album_max_wait_ms: u64,
+    album_pending_poll_timeout_secs: u64,
+    album_order: u64,
+    pending_albums: BTreeMap<(i64, String), PendingAlbum>,
 }
 
 impl Poller {
@@ -133,6 +187,12 @@ impl Poller {
             next_offset: None,
             poll_timeout_secs: DEFAULT_POLL_TIMEOUT_SECS,
             clock: Arc::new(system_unix_now),
+            album_clock: Arc::new(system_unix_ms),
+            album_idle_debounce_ms: ALBUM_IDLE_DEBOUNCE_MS,
+            album_max_wait_ms: ALBUM_MAX_WAIT_MS,
+            album_pending_poll_timeout_secs: ALBUM_PENDING_POLL_TIMEOUT_SECS,
+            album_order: 0,
+            pending_albums: BTreeMap::new(),
         }
     }
 
@@ -141,6 +201,115 @@ impl Poller {
     pub(crate) fn with_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Overrides the monotonic album collection clock in milliseconds.
+    #[cfg(test)]
+    pub(crate) fn with_album_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        self.album_clock = clock;
+        self
+    }
+
+    /// Overrides album collection timings and the pending poll timeout.
+    #[cfg(test)]
+    pub(crate) fn with_album_timings(
+        mut self,
+        idle_debounce_ms: u64,
+        max_wait_ms: u64,
+        pending_poll_timeout_secs: u64,
+    ) -> Self {
+        self.album_idle_debounce_ms = idle_debounce_ms;
+        self.album_max_wait_ms = max_wait_ms;
+        self.album_pending_poll_timeout_secs = pending_poll_timeout_secs;
+        self
+    }
+
+    fn album_now_ms(&self) -> u64 {
+        (self.album_clock)()
+    }
+
+    fn get_updates_timeout_secs(&self) -> u64 {
+        if self.pending_albums.is_empty() {
+            self.poll_timeout_secs
+        } else {
+            self.album_pending_poll_timeout_secs
+        }
+    }
+
+    fn collect_album_item(&mut self, accepted: AcceptedUpdate, now_ms: u64) {
+        let Some(group_id) = accepted.media_group_id().map(str::to_owned) else {
+            return;
+        };
+        let key = (accepted.chat_id(), group_id.clone());
+        if !self.pending_albums.contains_key(&key) {
+            let order = self.album_order;
+            self.album_order = self.album_order.wrapping_add(1);
+            self.pending_albums.insert(
+                key.clone(),
+                PendingAlbum {
+                    media_group_id: group_id,
+                    items: Vec::new(),
+                    extra_update_ids: Vec::new(),
+                    first_ms: now_ms,
+                    last_ms: now_ms,
+                    order,
+                },
+            );
+        }
+        if let Some(album) = self.pending_albums.get_mut(&key) {
+            album.last_ms = now_ms;
+            if album.items.len() < MAX_ALBUM_IMAGES + 1 {
+                album.items.push(accepted);
+            } else {
+                album.extra_update_ids.push(accepted.update_id());
+            }
+        }
+    }
+
+    fn flush_chat_albums(&mut self, chat_id: i64, to_dispatch: &mut Vec<DispatchItem>) {
+        let keys: Vec<(i64, String)> = self
+            .pending_albums
+            .keys()
+            .filter(|(pending_chat_id, _)| *pending_chat_id == chat_id)
+            .cloned()
+            .collect();
+        let mut albums = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(album) = self.pending_albums.remove(&key) {
+                albums.push(album);
+            }
+        }
+        self.enqueue_albums(albums, to_dispatch);
+    }
+
+    fn flush_due_albums(&mut self, now_ms: u64, to_dispatch: &mut Vec<DispatchItem>) {
+        let keys: Vec<(i64, String)> = self
+            .pending_albums
+            .iter()
+            .filter(|(_, album)| {
+                let count = album.item_count();
+                count >= MAX_ALBUM_IMAGES
+                    || now_ms >= album.first_ms.saturating_add(self.album_max_wait_ms)
+                    || now_ms >= album.last_ms.saturating_add(self.album_idle_debounce_ms)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut albums = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(album) = self.pending_albums.remove(&key) {
+                albums.push(album);
+            }
+        }
+        self.enqueue_albums(albums, to_dispatch);
+    }
+
+    fn enqueue_albums(&self, mut albums: Vec<PendingAlbum>, to_dispatch: &mut Vec<DispatchItem>) {
+        albums.sort_by_key(|album| (album.order, album.media_group_id.clone()));
+        for album in albums {
+            if let Some(item) = build_album_dispatch(album) {
+                to_dispatch.push(item);
+            }
+        }
     }
 
     fn now(&self) -> i64 {
@@ -211,12 +380,14 @@ impl Poller {
     /// a direct interactive send failure leaves the message row in
     /// `dispatching`.
     pub async fn poll_once(&mut self) -> Result<PollReport, PollError> {
+        let poll_timeout_secs = self.get_updates_timeout_secs();
         let updates = self
             .client
-            .get_updates(self.next_offset, self.poll_timeout_secs, ALLOWED_UPDATES)
+            .get_updates(self.next_offset, poll_timeout_secs, ALLOWED_UPDATES)
             .await?;
         let contact_now = self.now();
         self.record_poll_contact(contact_now)?;
+        let album_now_ms = self.album_now_ms();
 
         let mut report = PollReport {
             fetched: updates.len(),
@@ -246,7 +417,12 @@ impl Poller {
                             self.acknowledge(update_id);
                             if inserted {
                                 report.inserted += 1;
-                                to_dispatch.push(accepted);
+                                if accepted.media_group_id().is_some() {
+                                    self.collect_album_item(accepted, album_now_ms);
+                                } else {
+                                    self.flush_chat_albums(accepted.chat_id(), &mut to_dispatch);
+                                    to_dispatch.push(DispatchItem::single(accepted));
+                                }
                             }
                         }
                     }
@@ -326,19 +502,33 @@ impl Poller {
             }
         }
 
-        for accepted in to_dispatch {
-            let update_id = accepted.update_id();
-            if !lock_store(self.dialogue.store()).mark_dispatching(update_id)? {
+        self.flush_due_albums(album_now_ms, &mut to_dispatch);
+
+        for item in to_dispatch {
+            let update_id = item.accepted.update_id();
+            let row_update_ids = item.row_update_ids;
+            let marked = if row_update_ids.len() == 1 {
+                lock_store(self.dialogue.store()).mark_dispatching(row_update_ids[0])?
+            } else {
+                lock_store(self.dialogue.store()).mark_dispatching_batch(&row_update_ids)?
+            };
+            if !marked {
                 continue;
             }
 
-            match self.dialogue.handle_update(&accepted).await {
+            match self.dialogue.handle_update(&item.accepted).await {
                 Ok(()) => {
-                    if lock_store(self.dialogue.store()).mark_done(update_id)? {
-                        report.dispatched += 1;
+                    let marked_done = if row_update_ids.len() == 1 {
+                        lock_store(self.dialogue.store()).mark_done(row_update_ids[0])?
+                    } else {
+                        lock_store(self.dialogue.store()).mark_done_batch(&row_update_ids)?
+                    };
+                    if marked_done {
+                        report.dispatched += row_update_ids.len();
                     } else {
                         tracing::warn!(
                             update_id,
+                            rows = row_update_ids.len(),
                             "inbox row was not dispatching while marking done"
                         );
                     }
@@ -346,7 +536,8 @@ impl Poller {
                 Err(RuntimeError::Telegram(error)) => {
                     tracing::warn!(
                         update_id,
-                        chat_id = accepted.chat_id(),
+                        chat_id = item.accepted.chat_id(),
+                        rows = row_update_ids.len(),
                         error = %error,
                         "failed to send Telegram reply; leaving inbox row dispatching"
                     );
@@ -373,16 +564,104 @@ fn system_unix_now() -> i64 {
         })
 }
 
+fn system_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+fn build_album_dispatch(album: PendingAlbum) -> Option<DispatchItem> {
+    let row_update_ids = album.row_update_ids();
+    let item_count = album.item_count();
+    let media_group_id = album.media_group_id;
+    let mut items = album.items;
+    items.sort_by_key(|item| {
+        (
+            item.message_id().unwrap_or_else(|| item.update_id()),
+            item.update_id(),
+        )
+    });
+    let first = items.first()?;
+    let mut images: Vec<ImageAttachment> = Vec::new();
+    let mut any_unsupported = false;
+    for item in &items {
+        match item.attachment() {
+            Some(MessageAttachment::Image(image)) => images.push(image.clone()),
+            Some(MessageAttachment::Album(album_images)) => {
+                images.extend(album_images.iter().cloned());
+            }
+            _ => any_unsupported = true,
+        }
+    }
+    let over_limit = item_count > MAX_ALBUM_IMAGES;
+    let attachment = if any_unsupported || images.is_empty() {
+        MessageAttachment::Unsupported
+    } else {
+        MessageAttachment::Album(images)
+    };
+    let captions: Vec<&str> = items
+        .iter()
+        .filter_map(AcceptedUpdate::text)
+        .filter(|text| !text.trim().is_empty())
+        .collect();
+    let text = if captions.is_empty() {
+        None
+    } else {
+        Some(captions.join("\n\n"))
+    };
+    let message_date = items
+        .iter()
+        .map(AcceptedUpdate::message_date)
+        .min()
+        .unwrap_or_default();
+    let update = MessageUpdate {
+        update_id: first.update_id(),
+        message_id: None,
+        media_group_id: Some(media_group_id),
+        from_id: Some(first.from_id()),
+        chat_id: first.chat_id(),
+        chat_kind: ghost_link_core::ChatKind::Private,
+        text,
+        message_date,
+        attachment: Some(attachment),
+    };
+    let Admission::Accepted(accepted) = admit_update(&update, &[first.from_id()]) else {
+        tracing::warn!(
+            chat_id = first.chat_id(),
+            rows = row_update_ids.len(),
+            "synthetic album update failed admission; dropping without prompt"
+        );
+        return None;
+    };
+    if over_limit {
+        tracing::info!(
+            chat_id = first.chat_id(),
+            items = row_update_ids.len(),
+            "album exceeds item limit; dispatching atomic refusal"
+        );
+    }
+    Some(DispatchItem {
+        accepted,
+        row_update_ids,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
-    use ghost_link_core::{ImageAttachment, ImageMime, MAX_IMAGE_ATTACHMENT_BYTES, RunStatus};
+    use ghost_link_core::{
+        ImageAttachment, ImageMime, MAX_ALBUM_BYTES, MAX_IMAGE_ATTACHMENT_BYTES, MediaAttachment,
+        RunStatus,
+    };
     use ghost_link_opencode::ServerEvent;
     use ghost_link_store::{
         InboxEntry, InboxStatus, NewInboxEntry, NewOutboxMessage, NewPendingAction,
@@ -393,14 +672,16 @@ mod tests {
 
     use super::*;
     use crate::dialogue::{
+        ALBUM_PROMPT_FALLBACK_TEXT, ALBUM_TOO_LARGE_REPLY, ALBUM_TOO_MANY_IMAGES_REPLY,
         BUSY_SESSION_REPLY, CALLBACK_FORM_SUBMITTED_REPLY, CALLBACK_INTERRUPT_FAILED_REPLY,
         CALLBACK_INTERRUPTING_REPLY, CALLBACK_PERMISSION_ONCE_ALLOWED_REPLY, CALLBACK_QUEUED_REPLY,
         CALLBACK_STALE_CONFIRMED_REPLY, CALLBACK_STALE_DISCARDED_REPLY, CALLBACK_UNAVAILABLE_REPLY,
         CANCEL_FAILED_REPLY, CANCEL_NO_ACTIVE_REPLY, CANCEL_REQUESTED_REPLY, Dialogue,
-        IMAGE_DOWNLOAD_FAILED_REPLY, IMAGE_PROMPT_FALLBACK_TEXT, IMAGE_TOO_LARGE_REPLY,
-        ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY, PROMPT_FAILED_REPLY, RUN_ABORTED_NOTICE,
-        STALE_MESSAGE_DELIVERY_FAILED_DISCARDED_NOTICE, STALE_MESSAGE_DISCARD_BUTTON_TEXT,
-        STALE_MESSAGE_SEND_BUTTON_TEXT, START_REPLY, STOP_FAILED_NOTICE,
+        IMAGE_DOWNLOAD_FAILED_REPLY, IMAGE_INVALID_REPLY, IMAGE_PROMPT_FALLBACK_TEXT,
+        IMAGE_TOO_LARGE_REPLY, ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY, PROMPT_FAILED_REPLY,
+        RUN_ABORTED_NOTICE, STALE_MESSAGE_DELIVERY_FAILED_DISCARDED_NOTICE,
+        STALE_MESSAGE_DISCARD_BUTTON_TEXT, STALE_MESSAGE_SEND_BUTTON_TEXT, START_REPLY,
+        STOP_FAILED_NOTICE,
     };
     use crate::test_support::{
         LogCapture, MockOpencode, MockTelegram, TEST_TELEGRAM_TOKEN, TestClock, drain_outbox,
@@ -423,6 +704,7 @@ mod tests {
         store: Arc<Mutex<Store>>,
         dialogue: Arc<Dialogue>,
         poller: Poller,
+        album_now: Arc<AtomicU64>,
     }
 
     impl TestRig {
@@ -448,15 +730,27 @@ mod tests {
                 .with_clock(clock.reader())
                 .with_streaming_throttle(Duration::from_millis(10)),
             );
+            let album_now = Arc::new(AtomicU64::new(1_000_000));
+            let album_clock_now = Arc::clone(&album_now);
             let poller = Poller::new(telegram_client, Arc::clone(&dialogue), allowed)
-                .with_clock(clock.reader());
+                .with_clock(clock.reader())
+                .with_album_clock(Arc::new(move || album_clock_now.load(Ordering::SeqCst)));
             Self {
                 telegram,
                 opencode,
                 store,
                 dialogue,
                 poller,
+                album_now,
             }
+        }
+
+        fn set_album_ms(&self, value: u64) {
+            self.album_now.store(value, Ordering::SeqCst);
+        }
+
+        fn advance_album_ms(&self, delta: u64) {
+            self.album_now.fetch_add(delta, Ordering::SeqCst);
         }
 
         fn row(&self, update_id: i64) -> InboxEntry {
@@ -841,7 +1135,7 @@ mod tests {
     async fn preexisting_inbox_row_is_not_dispatched_or_modified() {
         let mut rig = TestRig::new(vec![OWNER_ID]).await;
         let original = NewInboxEntry {
-            attachment: None,
+            attachments: Vec::new(),
             update_id: 141,
             from_id: OWNER_ID,
             chat_id: CHAT_ID,
@@ -958,7 +1252,7 @@ mod tests {
                 prompt_message_id: "msg_queued_native_poller".to_owned(),
                 priority: 0,
                 created_at: MESSAGE_DATE,
-                attachment: None,
+                attachments: Vec::new(),
             })
             .expect("enqueue queued prompt");
 
@@ -1193,7 +1487,7 @@ mod tests {
                 prompt_message_id: "msg_queued_failed_stop".to_owned(),
                 priority: 0,
                 created_at: MESSAGE_DATE,
-                attachment: None,
+                attachments: Vec::new(),
             })
             .expect("enqueue queued prompt");
         rig.dialogue
@@ -2189,7 +2483,7 @@ mod tests {
         let expired_key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         lock_store(&rig.store)
             .create_pending_action(&NewPendingAction {
-                attachment: None,
+                attachments: Vec::new(),
                 key: expired_key.to_owned(),
                 kind: PENDING_ACTION_KIND_BUSY_CHOICE.to_owned(),
                 chat_id: CHAT_ID,
@@ -3097,7 +3391,7 @@ mod tests {
         let expired_key = "dddddddddddddddddddddddddddddddd";
         lock_store(&rig.store)
             .create_pending_action(&NewPendingAction {
-                attachment: None,
+                attachments: Vec::new(),
                 key: expired_key.to_owned(),
                 kind: PENDING_ACTION_KIND_STALE_MESSAGE.to_owned(),
                 chat_id: CHAT_ID,
@@ -3694,13 +3988,13 @@ mod tests {
         assert_eq!(row.status, InboxStatus::Done);
         assert_eq!(row.text.as_deref(), Some(caption));
         assert_eq!(
-            row.attachment,
-            Some(ImageAttachment {
+            row.attachments,
+            vec![MediaAttachment::Image(ImageAttachment {
                 file_id: file_id.to_owned(),
                 mime: ImageMime::Jpeg,
                 file_size: Some(bytes.len() as u64),
                 file_name: None,
-            })
+            })]
         );
         let get_file = rig.telegram.get_file_requests();
         assert_eq!(get_file.len(), 1);
@@ -3801,7 +4095,11 @@ mod tests {
             assert_eq!(rig.telegram.file_download_requests().len(), 1);
             let row = rig.row(110 + index as i64);
             assert_eq!(row.status, InboxStatus::Done);
-            let attachment = row.attachment.expect("attachment metadata");
+            let attachment = row
+                .attachments
+                .first()
+                .expect("attachment metadata")
+                .as_image();
             assert_eq!(attachment.mime, mime);
             assert_eq!(attachment.file_size, Some(bytes.len() as u64));
             assert_eq!(attachment.file_name.as_deref(), Some(original_name));
@@ -3920,11 +4218,11 @@ mod tests {
             assert_eq!(rig.row(update_id).status, InboxStatus::Done);
         }
         assert_eq!(
-            rig.row(130).attachment.as_ref().map(|a| a.is_oversized()),
+            rig.row(130).attachments.first().map(|a| a.is_oversized()),
             Some(true)
         );
-        assert!(rig.row(131).attachment.is_none());
-        assert!(rig.row(132).attachment.is_none());
+        assert!(rig.row(131).attachments.is_empty());
+        assert!(rig.row(132).attachments.is_empty());
     }
 
     #[tokio::test]
@@ -4113,7 +4411,7 @@ mod tests {
         assert_eq!(rig.opencode.prompt_requests().len(), 1);
         assert_eq!(rig.row(160).status, InboxStatus::Done);
         assert_eq!(
-            rig.row(160).attachment.as_ref().map(|a| a.mime),
+            rig.row(160).attachments.first().map(|a| a.as_image().mime),
             Some(ImageMime::WebP)
         );
         let (queue_data, interrupt_data) = rig.busy_callback_data();
@@ -4144,7 +4442,7 @@ mod tests {
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].prompt_text, "busy poll image");
         assert_eq!(
-            queued[0].attachment.as_ref().map(|a| a.mime),
+            queued[0].attachments.first().map(|a| a.as_image().mime),
             Some(ImageMime::WebP)
         );
 
@@ -4241,5 +4539,770 @@ mod tests {
         rig.poll_once().await.expect("idle poll");
         assert_eq!(rig.opencode.prompt_requests().len(), 1);
         assert_eq!(rig.telegram.get_file_requests().len(), 1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn album_update(
+        update_id: i64,
+        message_id: i64,
+        from_id: u64,
+        chat_id: i64,
+        chat_type: &str,
+        media_group_id: &str,
+        caption: Option<&str>,
+        extra: Value,
+        message_date: i64,
+    ) -> Value {
+        let mut update = image_message_update(
+            update_id,
+            from_id,
+            chat_id,
+            chat_type,
+            caption,
+            extra,
+            message_date,
+        );
+        update["message"]["message_id"] = json!(message_id);
+        update["message"]["media_group_id"] = json!(media_group_id);
+        update
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn album_photo_update(
+        update_id: i64,
+        message_id: i64,
+        chat_id: i64,
+        media_group_id: &str,
+        caption: Option<&str>,
+        file_id: &str,
+        bytes: &[u8],
+        file_size: Option<u64>,
+    ) -> Value {
+        album_update(
+            update_id,
+            message_id,
+            OWNER_ID,
+            chat_id,
+            "private",
+            media_group_id,
+            caption,
+            photo_payload(file_id, 800, 600, file_size.or(Some(bytes.len() as u64))),
+            unix_now_secs(),
+        )
+    }
+
+    fn advance_album_idle(rig: &TestRig) {
+        rig.advance_album_ms(ALBUM_IDLE_DEBOUNCE_MS);
+    }
+
+    #[tokio::test]
+    async fn album_grouping_across_polls_orders_by_message_id_joins_captions_and_sends_one_prompt()
+    {
+        let capture = LogCapture::start();
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let first_file_id = "SECRET_ALBUM_FILE_1";
+        let second_file_id = "SECRET_ALBUM_FILE_2";
+        let first_bytes = image_bytes_for(ImageMime::Png);
+        let second_bytes = image_bytes_for(ImageMime::Jpeg);
+        rig.telegram.set_image_file(
+            first_file_id,
+            "photos/secret_album_1.png",
+            first_bytes.clone(),
+        );
+        rig.telegram.set_image_file(
+            second_file_id,
+            "photos/secret_album_2.jpg",
+            second_bytes.clone(),
+        );
+        let caption_1 = "first item SECRET_ALBUM_CAPTION_1";
+        let caption_2 = "second item SECRET_ALBUM_CAPTION_2";
+
+        // First poll: one item arrives and is stored/acknowledged but not dispatched.
+        rig.set_album_ms(1_000);
+        let update_1 = album_update(
+            201,
+            20,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            "AgAA-album_group_1",
+            Some(caption_1),
+            document_payload(
+                first_file_id,
+                "image/png",
+                Some(first_bytes.len() as u64),
+                Some("private-secret-1.png"),
+            ),
+            unix_now_secs(),
+        );
+        rig.telegram.push_updates(json!([update_1]));
+        let first = rig.poll_once().await.expect("first album poll");
+        assert_eq!(first.fetched, 1);
+        assert_eq!(first.inserted, 1);
+        assert_eq!(first.dispatched, 0);
+        assert_eq!(rig.row(201).status, InboxStatus::Received);
+        assert!(rig.telegram.get_file_requests().is_empty());
+        assert!(rig.opencode.prompt_requests().is_empty());
+        assert_eq!(rig.get_updates_requests()[0].json()["timeout"], json!(25));
+
+        // Second poll while pending uses the shortened timeout and receives a
+        // lower-message_id item that must sort first.
+        rig.set_album_ms(1_100);
+        let update_2 = album_photo_update(
+            202,
+            10,
+            CHAT_ID,
+            "AgAA-album_group_1",
+            Some(caption_2),
+            second_file_id,
+            &second_bytes,
+            None,
+        );
+        rig.telegram.push_updates(json!([update_2]));
+        let second = rig.poll_once().await.expect("second album poll");
+        assert_eq!(second.fetched, 1);
+        assert_eq!(second.inserted, 1);
+        assert_eq!(second.dispatched, 0);
+        let get_updates = rig.get_updates_requests();
+        assert_eq!(get_updates[1].json()["timeout"], json!(1));
+        assert_eq!(rig.row(202).status, InboxStatus::Received);
+        assert!(rig.telegram.get_file_requests().is_empty());
+        assert!(rig.opencode.prompt_requests().is_empty());
+
+        // Just below the 750 ms idle debounce: still pending, no prompt.
+        rig.set_album_ms(1_100 + ALBUM_IDLE_DEBOUNCE_MS - 1);
+        rig.telegram.push_updates(json!([]));
+        let waiting = rig.poll_once().await.expect("idle waiting poll");
+        assert_eq!(waiting.fetched, 0);
+        assert_eq!(waiting.dispatched, 0);
+        assert_eq!(rig.row(201).status, InboxStatus::Received);
+        assert!(rig.opencode.prompt_requests().is_empty());
+
+        // At 750 ms idle: flush both rows atomically as one merged prompt.
+        rig.set_album_ms(1_100 + ALBUM_IDLE_DEBOUNCE_MS);
+        rig.telegram.push_updates(json!([]));
+        let flushed = rig.poll_once().await.expect("flush poll");
+        assert_eq!(flushed.fetched, 0);
+        assert_eq!(flushed.dispatched, 2);
+        assert_eq!(rig.row(201).status, InboxStatus::Done);
+        assert_eq!(rig.row(202).status, InboxStatus::Done);
+
+        let get_file = rig.telegram.get_file_requests();
+        assert_eq!(get_file.len(), 2);
+        assert_eq!(get_file[0].json()["file_id"], json!(second_file_id));
+        assert_eq!(get_file[1].json()["file_id"], json!(first_file_id));
+        let downloads = rig.telegram.file_download_requests();
+        assert_eq!(downloads.len(), 2);
+        assert_eq!(
+            downloads[0].target,
+            "/file/bottest-token/photos/secret_album_2.jpg"
+        );
+        assert_eq!(
+            downloads[1].target,
+            "/file/bottest-token/photos/secret_album_1.png"
+        );
+
+        let prompts = rig.opencode.prompt_requests();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(rig.opencode.session_create_requests().len(), 1);
+        assert_eq!(rig.active_runs().len(), 1);
+        let body = prompts[0].json();
+        assert_eq!(body["text"], json!(format!("{caption_2}\n\n{caption_1}")));
+        assert_eq!(
+            body["files"],
+            json!([
+                {
+                    "uri": format!("data:image/jpeg;base64,{}", STANDARD.encode(&second_bytes)),
+                    "name": "image-1.jpg",
+                },
+                {
+                    "uri": format!("data:image/png;base64,{}", STANDARD.encode(&first_bytes)),
+                    "name": "image-2.png",
+                }
+            ])
+        );
+        // Next poll after flush returns to the normal long-poll timeout.
+        rig.telegram.push_updates(json!([]));
+        rig.poll_once().await.expect("post-flush poll");
+        assert_eq!(
+            rig.get_updates_requests().last().expect("request").json()["timeout"],
+            json!(25)
+        );
+        assert_eq!(rig.poller.pending_albums.len(), 0);
+
+        let logs = capture.contents();
+        for secret in [
+            first_file_id,
+            second_file_id,
+            "secret_album_1.png",
+            "secret_album_2.jpg",
+            caption_1,
+            caption_2,
+            STANDARD.encode(&first_bytes).as_str(),
+            STANDARD.encode(&second_bytes).as_str(),
+            "data:image/",
+            TEST_TELEGRAM_TOKEN,
+        ] {
+            assert!(
+                !logs.contains(secret),
+                "secret leaked in logs: {secret}\n{logs}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn album_without_captions_uses_plural_fallback_and_maps_received_rows() {
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let bytes = image_bytes_for(ImageMime::Jpeg);
+        rig.telegram
+            .set_image_file("fallback-a", "photos/a.jpg", bytes.clone());
+        rig.telegram
+            .set_image_file("fallback-b", "photos/b.jpg", bytes.clone());
+        let updates = json!([
+            album_photo_update(
+                211,
+                1,
+                CHAT_ID,
+                "group-fallback",
+                None,
+                "fallback-a",
+                &bytes,
+                None
+            ),
+            album_photo_update(
+                212,
+                2,
+                CHAT_ID,
+                "group-fallback",
+                Some("   "),
+                "fallback-b",
+                &bytes,
+                None
+            ),
+        ]);
+        rig.telegram.push_updates(updates);
+        let first = rig.poll_once().await.expect("album collect");
+        assert_eq!(first.inserted, 2);
+        assert_eq!(first.dispatched, 0);
+        advance_album_idle(&rig);
+        rig.telegram.push_updates(json!([]));
+        let flushed = rig.poll_once().await.expect("album flush");
+        assert_eq!(flushed.dispatched, 2);
+        let prompts = rig.opencode.prompt_requests();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].json()["text"], json!(ALBUM_PROMPT_FALLBACK_TEXT));
+        assert_eq!(prompts[0].json()["files"][0]["name"], json!("image-1.jpg"));
+        assert_eq!(prompts[0].json()["files"][1]["name"], json!("image-2.jpg"));
+        assert_eq!(rig.row(211).status, InboxStatus::Done);
+        assert_eq!(rig.row(212).status, InboxStatus::Done);
+    }
+
+    #[tokio::test]
+    async fn album_max_wait_and_custom_timings_flush_without_sleeping() {
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let bytes = image_bytes_for(ImageMime::Jpeg);
+        for index in 0..4 {
+            rig.telegram.set_image_file(
+                &format!("max-{index}"),
+                &format!("photos/max-{index}.jpg"),
+                bytes.clone(),
+            );
+        }
+        let arrival_times = [0u64, 1_000, 2_000, 2_900];
+        rig.set_album_ms(0);
+        for index in 0..4i64 {
+            if index > 0 {
+                rig.set_album_ms(arrival_times[index as usize]);
+            }
+            let update = album_photo_update(
+                220 + index,
+                index + 2,
+                CHAT_ID,
+                "group-max-wait",
+                Some("caption"),
+                &format!("max-{index}"),
+                &bytes,
+                None,
+            );
+            rig.telegram.push_updates(json!([update]));
+            let report = rig.poll_once().await.expect("collect");
+            assert_eq!(report.inserted, 1);
+            assert_eq!(report.dispatched, 0);
+        }
+        // Last item arrived at 2900; idle would be 3650, absolute max is 3000.
+        rig.set_album_ms(2_999);
+        rig.telegram.push_updates(json!([]));
+        assert_eq!(rig.poll_once().await.expect("before max").dispatched, 0);
+        rig.set_album_ms(3_000);
+        rig.telegram.push_updates(json!([]));
+        let flushed = rig.poll_once().await.expect("max flush");
+        assert_eq!(flushed.dispatched, 4);
+        assert_eq!(rig.opencode.prompt_requests().len(), 1);
+        lock_store(&rig.store)
+            .transition_run(1, RunStatus::Done, unix_now_secs() + 1_000)
+            .expect("finish first album run");
+
+        // Custom short timings are injectable for deterministic tests.
+        let album_now = Arc::new(AtomicU64::new(10));
+        let now = Arc::clone(&album_now);
+        rig.poller = rig
+            .poller
+            .with_album_timings(100, 500, 2)
+            .with_album_clock(Arc::new(move || now.load(Ordering::SeqCst)));
+        let update =
+            album_photo_update(230, 2, CHAT_ID, "group-short", None, "max-0", &bytes, None);
+        rig.telegram.push_updates(json!([update]));
+        rig.poll_once().await.expect("short collect");
+        album_now.store(109, Ordering::SeqCst);
+        rig.telegram.push_updates(json!([]));
+        assert_eq!(rig.poll_once().await.expect("short not due").dispatched, 0);
+        album_now.store(110, Ordering::SeqCst);
+        rig.telegram.push_updates(json!([]));
+        let flushed = rig.poll_once().await.expect("short flush");
+        assert_eq!(flushed.dispatched, 1);
+        assert_eq!(rig.opencode.prompt_requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn ten_item_album_flushes_immediately_and_eleven_items_are_refused_atomically() {
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let bytes = image_bytes_for(ImageMime::Jpeg);
+        let mut updates = Vec::new();
+        for index in 0..10i64 {
+            let file_id = format!("ten-{index}");
+            rig.telegram.set_image_file(
+                &file_id,
+                &format!("photos/ten-{index}.jpg"),
+                bytes.clone(),
+            );
+            updates.push(album_photo_update(
+                300 + index,
+                index + 1,
+                CHAT_ID,
+                "group-ten",
+                (index == 0).then_some("ten caption"),
+                &file_id,
+                &bytes,
+                None,
+            ));
+        }
+        rig.telegram.push_updates(Value::Array(updates));
+        let report = rig.poll_once().await.expect("ten poll");
+        assert_eq!(report.inserted, 10);
+        assert_eq!(report.dispatched, 10);
+        assert_eq!(rig.poller.pending_albums.len(), 0);
+        let prompts = rig.opencode.prompt_requests();
+        assert_eq!(prompts.len(), 1);
+        let files = prompts[0].json()["files"]
+            .as_array()
+            .expect("files")
+            .clone();
+        assert_eq!(files.len(), 10);
+        assert_eq!(files[0]["name"], json!("image-1.jpg"));
+        assert_eq!(files[9]["name"], json!("image-10.jpg"));
+        assert_eq!(prompts[0].json()["text"], json!("ten caption"));
+        for index in 0..10 {
+            assert_eq!(rig.row(300 + index).status, InboxStatus::Done);
+        }
+
+        let mut over = TestRig::new(vec![OWNER_ID]).await;
+        let mut updates = Vec::new();
+        for index in 0..11i64 {
+            let file_id = format!("over-{index}");
+            over.telegram.set_image_file(
+                &file_id,
+                &format!("photos/over-{index}.jpg"),
+                bytes.clone(),
+            );
+            updates.push(album_photo_update(
+                400 + index,
+                index + 1,
+                CHAT_ID,
+                "group-over",
+                Some("too many SECRET_CAPTION"),
+                &file_id,
+                &bytes,
+                None,
+            ));
+        }
+        over.telegram.push_updates(Value::Array(updates));
+        let report = over.poll_once().await.expect("eleven poll");
+        assert_eq!(report.inserted, 11);
+        assert_eq!(report.dispatched, 11);
+        assert_eq!(
+            over.telegram.sent_texts(),
+            vec![ALBUM_TOO_MANY_IMAGES_REPLY.to_owned()]
+        );
+        assert!(over.telegram.get_file_requests().is_empty());
+        assert!(over.telegram.file_download_requests().is_empty());
+        assert!(over.opencode.requests().is_empty());
+        assert!(over.active_runs().is_empty());
+        for index in 0..11 {
+            assert_eq!(over.row(400 + index).status, InboxStatus::Done);
+        }
+    }
+
+    #[tokio::test]
+    async fn non_album_message_from_same_chat_flushes_pending_album_first() {
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let bytes = image_bytes_for(ImageMime::Jpeg);
+        rig.telegram
+            .set_image_file("flush-first", "photos/flush.jpg", bytes.clone());
+        let album = album_photo_update(
+            500,
+            5,
+            CHAT_ID,
+            "group-flush",
+            Some("album caption"),
+            "flush-first",
+            &bytes,
+            None,
+        );
+        rig.telegram.push_updates(json!([album]));
+        rig.poll_once().await.expect("collect album");
+        assert!(rig.opencode.prompt_requests().is_empty());
+
+        // Same-chat text message flushes the album before dispatching the text.
+        rig.telegram.push_updates(json!([message_update(
+            501,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("later text")
+        )]));
+        rig.poll_once().await.expect("flush + text");
+        let prompts = rig.opencode.prompt_requests();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].json()["text"], json!("album caption"));
+        assert_eq!(
+            prompts[0].json()["files"].as_array().expect("files").len(),
+            1
+        );
+        // The active run makes the later text a busy prompt, but it was queued
+        // only after the album was flushed; no second album prompt appears.
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![BUSY_SESSION_REPLY.to_owned()]
+        );
+        assert_eq!(rig.row(500).status, InboxStatus::Done);
+        assert_eq!(rig.row(501).status, InboxStatus::Done);
+    }
+
+    #[tokio::test]
+    async fn album_unsupported_item_and_metadata_oversize_refuse_atomically() {
+        // Unsupported non-image item in a group -> atomic refusal, no partial prompt.
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let bytes = image_bytes_for(ImageMime::Png);
+        rig.telegram
+            .set_image_file("good-item", "photos/good.png", bytes.clone());
+        let good = album_photo_update(
+            600,
+            1,
+            CHAT_ID,
+            "group-unsupported",
+            Some("caption"),
+            "good-item",
+            &bytes,
+            None,
+        );
+        let pdf = album_update(
+            601,
+            2,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            "group-unsupported",
+            None,
+            document_payload("pdf-item", "application/pdf", Some(100), Some("doc.pdf")),
+            unix_now_secs(),
+        );
+        rig.telegram.push_updates(json!([good, pdf]));
+        let collect = rig.poll_once().await.expect("unsupported album collect");
+        assert_eq!(collect.inserted, 2);
+        assert_eq!(collect.dispatched, 0);
+        advance_album_idle(&rig);
+        rig.telegram.push_updates(json!([]));
+        let report = rig.poll_once().await.expect("unsupported album flush");
+        assert_eq!(report.dispatched, 2);
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY.to_owned()]
+        );
+        assert!(rig.telegram.get_file_requests().is_empty());
+        assert!(rig.opencode.requests().is_empty());
+        assert_eq!(rig.row(600).status, InboxStatus::Done);
+        assert_eq!(rig.row(601).status, InboxStatus::Done);
+
+        // Per-item reported oversize and total reported oversize refuse before any getFile.
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let mut updates = Vec::new();
+        let mut files = Vec::new();
+        for index in 0..4i64 {
+            let file_id = format!("total-{index}");
+            files.push(file_id.clone());
+            updates.push(album_update(
+                610 + index,
+                index + 1,
+                OWNER_ID,
+                CHAT_ID,
+                "private",
+                "group-total",
+                Some("caption"),
+                photo_payload(&file_id, 800, 600, Some(8 * 1024 * 1024)),
+                unix_now_secs(),
+            ));
+        }
+        rig.telegram.push_updates(Value::Array(updates));
+        let collect = rig.poll_once().await.expect("total oversize collect");
+        assert_eq!(collect.inserted, 4);
+        assert_eq!(collect.dispatched, 0);
+        advance_album_idle(&rig);
+        rig.telegram.push_updates(json!([]));
+        let report = rig.poll_once().await.expect("total oversize flush");
+        assert_eq!(report.dispatched, 4);
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![ALBUM_TOO_LARGE_REPLY.to_owned()]
+        );
+        assert!(rig.telegram.get_file_requests().is_empty());
+        assert!(rig.opencode.requests().is_empty());
+
+        // Single item > 10 MiB in an album also refuses before download.
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let update = album_update(
+            620,
+            1,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            "group-item-oversize",
+            None,
+            photo_payload(
+                "oversized-album-item",
+                800,
+                600,
+                Some(MAX_IMAGE_ATTACHMENT_BYTES + 1),
+            ),
+            unix_now_secs(),
+        );
+        rig.telegram.push_updates(json!([update]));
+        let collect = rig.poll_once().await.expect("item oversize collect");
+        assert_eq!(collect.inserted, 1);
+        advance_album_idle(&rig);
+        rig.telegram.push_updates(json!([]));
+        let report = rig.poll_once().await.expect("item oversize flush");
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![ALBUM_TOO_LARGE_REPLY.to_owned()]
+        );
+        assert!(rig.telegram.get_file_requests().is_empty());
+        assert!(rig.opencode.requests().is_empty());
+        let _ = MAX_ALBUM_BYTES;
+    }
+
+    #[tokio::test]
+    async fn album_magic_mismatch_and_download_failure_refuse_atomically_without_retry() {
+        // Mismatched magic on the second item after the first downloaded.
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let jpeg = image_bytes_for(ImageMime::Jpeg);
+        rig.telegram
+            .set_image_file("magic-1", "photos/magic-1.jpg", jpeg.clone());
+        rig.telegram
+            .set_image_file("magic-2", "photos/magic-2.png", jpeg.clone());
+        let updates = json!([
+            album_photo_update(700, 1, CHAT_ID, "group-magic", None, "magic-1", &jpeg, None),
+            album_update(
+                701,
+                2,
+                OWNER_ID,
+                CHAT_ID,
+                "private",
+                "group-magic",
+                None,
+                document_payload("magic-2", "image/png", Some(jpeg.len() as u64), None),
+                unix_now_secs(),
+            ),
+        ]);
+        rig.telegram.push_updates(updates);
+        let collect = rig.poll_once().await.expect("magic collect");
+        assert_eq!(collect.inserted, 2);
+        advance_album_idle(&rig);
+        rig.telegram.push_updates(json!([]));
+        let report = rig.poll_once().await.expect("magic flush");
+        assert_eq!(report.dispatched, 2);
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![IMAGE_INVALID_REPLY.to_owned()]
+        );
+        assert_eq!(rig.telegram.get_file_requests().len(), 2);
+        assert_eq!(rig.telegram.file_download_requests().len(), 2);
+        assert!(rig.opencode.requests().is_empty());
+        assert!(rig.active_runs().is_empty());
+        assert_eq!(rig.row(700).status, InboxStatus::Done);
+        assert_eq!(rig.row(701).status, InboxStatus::Done);
+
+        // Download failure on the second item -> atomic refusal, no prompt/retry.
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        rig.telegram
+            .set_image_file("dl-1", "photos/dl-1.jpg", jpeg.clone());
+        rig.telegram
+            .set_image_file("dl-2", "photos/dl-2.jpg", jpeg.clone());
+        let updates = json!([
+            album_photo_update(710, 1, CHAT_ID, "group-dl", None, "dl-1", &jpeg, None),
+            album_photo_update(711, 2, CHAT_ID, "group-dl", None, "dl-2", &jpeg, None),
+        ]);
+        rig.telegram.push_updates(updates);
+        rig.poll_once().await.expect("collect");
+        rig.telegram.fail_next_download(500);
+        advance_album_idle(&rig);
+        rig.telegram.push_updates(json!([]));
+        let report = rig.poll_once().await.expect("download fail flush");
+        assert_eq!(report.dispatched, 2);
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![IMAGE_DOWNLOAD_FAILED_REPLY.to_owned()]
+        );
+        assert_eq!(rig.telegram.file_download_requests().len(), 1);
+        assert!(rig.opencode.requests().is_empty());
+        assert!(rig.active_runs().is_empty());
+        assert_eq!(rig.row(710).status, InboxStatus::Done);
+        assert_eq!(rig.row(711).status, InboxStatus::Done);
+    }
+
+    #[tokio::test]
+    async fn album_strangers_groups_duplicates_and_restart_are_safe() {
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let bytes = image_bytes_for(ImageMime::Jpeg);
+        rig.telegram
+            .set_image_file("hidden-item", "photos/hidden.png", bytes.clone());
+        let stranger = album_update(
+            800,
+            1,
+            STRANGER_ID,
+            STRANGER_CHAT_ID,
+            "private",
+            "group-stranger",
+            Some("SECRET_STRANGER_CAPTION"),
+            photo_payload("hidden-item", 800, 600, None),
+            unix_now_secs(),
+        );
+        let group = album_update(
+            801,
+            2,
+            OWNER_ID,
+            GROUP_CHAT_ID,
+            "supergroup",
+            "group-group",
+            Some("SECRET_GROUP_CAPTION"),
+            photo_payload("hidden-item", 800, 600, None),
+            unix_now_secs(),
+        );
+        rig.telegram.push_updates(json!([stranger, group]));
+        let report = rig.poll_once().await.expect("rejected album poll");
+        assert_eq!(report.inserted, 0);
+        assert_eq!(report.rejected, 2);
+        assert!(rig.rows().is_empty());
+        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.get_file_requests().is_empty());
+        assert!(rig.opencode.requests().is_empty());
+
+        // Duplicate update_id is ignored and not re-added to collection.
+        let update = album_photo_update(
+            810,
+            1,
+            CHAT_ID,
+            "group-dup",
+            Some("dup caption"),
+            "hidden-item",
+            &bytes,
+            None,
+        );
+        rig.telegram.push_updates(json!([update.clone()]));
+        let first = rig.poll_once().await.expect("dup first");
+        assert_eq!(first.inserted, 1);
+        assert_eq!(first.dispatched, 0);
+        rig.telegram.push_updates(json!([update]));
+        let duplicate = rig.poll_once().await.expect("dup second");
+        assert_eq!(duplicate.inserted, 0);
+        assert_eq!(duplicate.dispatched, 0);
+        assert_eq!(rig.poller.pending_albums.len(), 1);
+        advance_album_idle(&rig);
+        rig.telegram.push_updates(json!([]));
+        let flushed = rig.poll_once().await.expect("dup flush");
+        assert_eq!(flushed.dispatched, 1);
+        assert_eq!(rig.opencode.prompt_requests().len(), 1);
+
+        // A restart with an uncertain pending row never auto-dispatches it.
+        let mut restart = TestRig::new(vec![OWNER_ID]).await;
+        let uncertain = album_photo_update(
+            820,
+            1,
+            CHAT_ID,
+            "group-restart",
+            Some("uncertain album"),
+            "hidden-item",
+            &bytes,
+            None,
+        );
+        restart.telegram.push_updates(json!([uncertain]));
+        let collect = restart.poll_once().await.expect("collect uncertain");
+        assert_eq!(collect.inserted, 1);
+        assert_eq!(collect.dispatched, 0);
+        // Simulate a new poller/dialogue lifetime over the same store: only the
+        // in-memory collection is lost; no replay of the received row occurs.
+        let mut restarted = TestRig::new(vec![OWNER_ID]).await;
+        restarted.store = Arc::clone(&restart.store);
+        restarted.telegram.push_updates(json!([]));
+        let after_restart = restarted.poll_once().await.expect("restart poll");
+        assert_eq!(after_restart.dispatched, 0);
+        assert_eq!(restart.row(820).status, InboxStatus::Received);
+        assert!(restarted.opencode.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn album_telegram_send_failure_leaves_all_rows_dispatching() {
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        // Start an active run so the album follows the busy Queue/Interrupt
+        // direct-keyboard path, whose send error propagates to the poller.
+        rig.start_active_run("already active").await;
+        let bytes = image_bytes_for(ImageMime::Jpeg);
+        rig.telegram
+            .set_image_file("send-fail-1", "photos/send-1.jpg", bytes.clone());
+        rig.telegram
+            .set_image_file("send-fail-2", "photos/send-2.jpg", bytes.clone());
+        let updates = json!([
+            album_photo_update(
+                830,
+                1,
+                CHAT_ID,
+                "group-send-fail",
+                Some("busy album"),
+                "send-fail-1",
+                &bytes,
+                None
+            ),
+            album_photo_update(
+                831,
+                2,
+                CHAT_ID,
+                "group-send-fail",
+                Some("busy album 2"),
+                "send-fail-2",
+                &bytes,
+                None
+            ),
+        ]);
+        rig.telegram.push_updates(updates);
+        rig.poll_once().await.expect("collect");
+        rig.telegram.fail_next_send(500, "mock send failure");
+        advance_album_idle(&rig);
+        rig.telegram.push_updates(json!([]));
+        let result = rig.poll_once().await;
+        assert!(matches!(result, Err(PollError::Telegram(_))));
+        assert_eq!(rig.row(830).status, InboxStatus::Dispatching);
+        assert_eq!(rig.row(831).status, InboxStatus::Dispatching);
+        assert_eq!(rig.opencode.prompt_requests().len(), 1);
+        assert!(rig.telegram.get_file_requests().is_empty());
     }
 }

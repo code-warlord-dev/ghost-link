@@ -2398,3 +2398,95 @@ async fn prompt_with_image_file_sends_data_url_name_and_scrubs_errors() {
     assert!(rendered.contains("[REDACTED]"), "{rendered}");
     assert_eq!(finish_mock(server).await.len(), 1);
 }
+
+#[tokio::test]
+async fn prompt_with_ten_numbered_images_preserves_order_and_rejects_eleven() {
+    use ghost_link_core::ImageMime;
+    use ghost_link_opencode::{MAX_PROMPT_FILES, PromptInputFile, PromptRequest};
+
+    assert_eq!(MAX_PROMPT_FILES, 10);
+    let mut files = Vec::new();
+    let mut payloads = Vec::new();
+    for index in 0..MAX_PROMPT_FILES {
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.push(index as u8);
+        png.extend_from_slice(&[1, 2, 3]);
+        let file = PromptInputFile::image_from_bytes_numbered(ImageMime::Png, &png, index + 1);
+        assert_eq!(
+            file.name.as_deref(),
+            Some(format!("image-{}.png", index + 1).as_str())
+        );
+        payloads.push((STANDARD.encode(&png), format!("image-{}.png", index + 1)));
+        files.push(file);
+    }
+    let request = PromptRequest {
+        id: Some("msg_album_10".to_owned()),
+        text: "compare ten images".to_owned(),
+        delivery: Delivery::Queue,
+        resume: Some(true),
+        files: files.clone(),
+    };
+    let debug = format!("{request:?}");
+    assert!(!debug.contains("compare ten images"), "{debug}");
+    assert!(
+        !debug.contains(STANDARD.encode(&files[0].uri).as_str()),
+        "{debug}"
+    );
+    for file in &files {
+        assert!(!debug.contains(file.uri.as_str()), "{debug}");
+        if let Some(name) = file.name.as_deref() {
+            assert!(!debug.contains(name), "{debug}");
+        }
+    }
+
+    let expected_files: Vec<Value> = files
+        .iter()
+        .map(|file| json!({ "uri": file.uri, "name": file.name }))
+        .collect();
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        200,
+        fixture_json("prompt-queue-response.json"),
+    )])
+    .await;
+    let client = test_client(base_url);
+    await_call(client.prompt("ses_test_1", &request))
+        .await
+        .expect("ten image prompt succeeds");
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].json()["files"], json!(expected_files));
+    for (index, (_, name)) in payloads.iter().enumerate() {
+        assert_eq!(requests[0].json()["files"][index]["name"], json!(name));
+    }
+
+    // Error responses echoing any payload/name are fully scrubbed.
+    let mut echoed = "bad prompt compare ten images".to_owned();
+    for (payload, name) in &payloads {
+        echoed.push_str(&format!(" data:image/png;base64,{payload} {name}"));
+    }
+    let error_body = json!({ "tag": "BadRequestError", "message": echoed });
+    let (base_url, server) = start_mock(vec![MockResponse::json(400, error_body)]).await;
+    let client = test_client(base_url);
+    let error = await_call(client.prompt("ses_test_1", &request))
+        .await
+        .expect_err("api error");
+    let rendered = format!("{error} {error:?}");
+    assert!(rendered.contains("[REDACTED]"), "{rendered}");
+    assert!(!rendered.contains("compare ten images"), "{rendered}");
+    for (payload, name) in &payloads {
+        assert!(!rendered.contains(payload), "base64 leaked: {rendered}");
+        assert!(!rendered.contains(name), "name leaked: {rendered}");
+    }
+    assert_eq!(finish_mock(server).await.len(), 1);
+
+    // Eleven files are rejected before any network call.
+    let mut too_many = request.clone();
+    too_many.files = vec![files[0].clone(); MAX_PROMPT_FILES + 1];
+    let (base_url, server) = start_mock(vec![]).await;
+    let client = test_client(base_url);
+    let error = await_call(client.prompt("ses_test_1", &too_many))
+        .await
+        .expect_err("eleven files rejected");
+    assert!(matches!(error, OpencodeError::InvalidRequest(_)));
+    assert!(finish_mock(server).await.is_empty());
+}

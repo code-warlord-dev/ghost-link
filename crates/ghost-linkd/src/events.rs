@@ -257,6 +257,8 @@ mod tests {
             let update = MessageUpdate {
                 attachment: None,
                 update_id: 1,
+                message_id: None,
+                media_group_id: None,
                 from_id: Some(OWNER_ID),
                 chat_id: CHAT_ID,
                 chat_kind: ChatKind::Private,

@@ -147,9 +147,11 @@
 > manual), local bridge active, schema v9. Limits: one image per Telegram message, up to 10 MiB,
 > JPEG/PNG/WebP only; albums are not grouped, no voice/PDF/other documents, and bot reports remain
 > text/emoji (no outbound bot images). See the
-> [image attachments live report](docs/isolation/2026-12-31-image-attachments-live.md). Optional
-> Phase 5 Cloudflare heartbeat remains optional/not implemented, and no mandatory image work is
-> pending. The earlier 2026-12-31 live smoke did not
+> [image attachments live report](docs/isolation/2026-12-31-image-attachments-live.md). Issue
+> #93 adds bounded multi-image album support in repository code/tests (up to 10 images / 30 MiB
+> total, schema v9 unchanged with v2 metadata list; not yet deployed to the target host); PDF and
+> voice remain the next atomic Issues/PRs. Optional Phase 5 Cloudflare heartbeat remains
+> optional/not implemented. The earlier 2026-12-31 live smoke did not
 > press Send anyway, reconciliation, or outbox HTTP 429 retries individually (covered by automated
 > tests). No full production-readiness claim. Phase 3.4 (work context
 > and models) is complete, Phase 4.1 (throttled ephemeral streaming drafts with short tool lines)
@@ -214,7 +216,7 @@ Cloudflare Worker + Cron + D1 ──▶ alert if the laptop goes silent
 | **Telegram adapter** | Long polling, allowlist filter, commands, inline confirmations, message rendering. |
 | **OpenCode adapter** | Typed HTTP client, SSE event subscription, permission and question responses. |
 | **Core** | Run state machine and ports; independent of Telegram, OpenCode, and SQLite. |
-| **SQLite store** | `chat_state` (session and selected trusted project), `inbox`, `runs`, `pending_actions`, `pending_forms`, `queued_prompts`, `outbox`, `runtime_state`; nullable attachment metadata columns store only safe image metadata, never bytes or base64. |
+| **SQLite store** | `chat_state` (session and selected trusted project), `inbox`, `runs`, `pending_actions`, `pending_forms`, `queued_prompts`, `outbox`, `runtime_state`; nullable attachment metadata columns store only safe media metadata lists (schema v9 v2 JSON with legacy decode), never bytes or base64. |
 | **Optional heartbeat** | Cloudflare Worker, Cron, and D1 for "laptop is offline" alerts without inbound ports. |
 
 More detail: [Architecture](docs/architecture.md) and [Security model](docs/security.md).
@@ -291,34 +293,50 @@ interactive live Telegram verification of these paths also completed on 2026-12-
 | `/status` | Show backend health, current project name, current session, session model (`provider/model[#variant]`, `none`, or `unavailable`), active run, and pending confirmation/form counts. |
 | `/cancel` (`/stop`) | Interrupt the active run and clear queued prompts for the session. |
 | Any text | Send a prompt to the agent (busy sessions offer Queue or Interrupt and send) or answer a free-text form question while one awaits text. Stale messages (older than `timeouts.stale_message_secs`) require Send anyway / Discard first. |
-| Any image | Send one photo or JPEG/PNG/WebP image document (up to 10 MiB) with an optional caption as the prompt text (default `Please analyze the attached image.` if omitted). Images bypass form text routing; busy sessions offer Queue or Interrupt and send with attachment metadata preserved; stale images require Send anyway / Discard first. Unsupported media and oversized/invalid images get a polite static refusal. |
+| Any image or album | Send one photo or JPEG/PNG/WebP image document (up to 10 MiB) with an optional caption (default `Please analyze the attached image.` if omitted), or a Telegram media-group album of up to 10 such images (10 MiB each, 30 MiB total; captions combined in order or default `Please analyze the attached images.`). Media messages bypass form text routing; busy sessions offer Queue or Interrupt and send with attachment metadata preserved; stale media require Send anyway / Discard first. Unsupported media, albums over 10 items, and oversized/invalid images get a polite static refusal. |
 | Inline buttons | Queue / Interrupt and send for busy sessions; permission Once / Always / Deny with Always-rule preview; form option buttons and Cancel; Send anyway / Discard for stale messages; Telegram's native draft Stop button for active streaming drafts (same interrupt/queue-clear semantics, only from the allowlisted private chat). |
 
 ## Image attachments
 
-Incoming image attachments are supported for allowlisted owners in private chats only. A message
-may carry one photo or one image document with MIME `image/jpeg`, `image/png`, or `image/webp`
-and an optional caption; albums/media groups arrive as separate messages and are never grouped.
-The adapter parses only bounded metadata (`file_id`, MIME, optional size, sanitized filename) and
-never downloads before ingress admission. For fresh idle prompts the daemon resolves the current
-session, checks the busy path, calls Telegram `getFile`, downloads the relative file path from the
-Bot API file endpoint with a hard 10 MiB streaming cap, validates the payload magic bytes
-(JPEG/PNG/WebP) against the declared MIME, and sends a single transient OpenCode prompt `files`
-entry as `data:<mime>;base64,...` with safe name `image.<ext>`; the caption is the prompt text
-(or `Please analyze the attached image.` when empty). Non-image documents, stickers, video, voice,
-audio, animations, malformed metadata, oversized reports, download failures, and unknown or
-mismatched magic are refused politely without an OpenCode call or automatic retry.
+Incoming image attachments and albums are supported for allowlisted owners in private chats only.
+A message may carry one photo or one image document with MIME `image/jpeg`, `image/png`, or
+`image/webp` and an optional caption. Telegram media-group albums (`media_group_id`, 1–10 such
+image items, up to 10 MiB each and 30 MiB decoded total) are collected in memory across adjacent
+polls with a 750 ms idle debounce and a 3 s maximum wait, flush at 10 items or before a same-chat
+non-album message, and are ordered deterministically by `message_id` ascending; while albums are
+pending the poll timeout is shortened to 1 s. Every item is inserted into the inbox before its
+offset is acknowledged, duplicate `update_id` values are ignored, and collection state is
+memory-only so a crash/restart never auto-dispatches or replays uncertain album rows.
 
-Raw bytes, base64 payloads, file IDs, filenames, and captions are never logged. SQLite schema v9
-persists only safe metadata JSON in nullable columns on `inbox`, `pending_actions`, and
-`queued_prompts` (kind, `file_id`, MIME, optional size, optional sanitized filename), never
-bytes/base64 and no caption beyond the existing prompt text fields; `Debug` output redacts the
-metadata and OpenCode request files. Stale images require the normal Send anyway / Discard
-confirmation (showing full caption or `(image attachment)` plus MIME/size metadata, with the full
-content as a document before buttons when long) and re-download only at confirmed dispatch; busy
-Queue / Interrupt pending actions and queued prompts preserve metadata and download at dispatch
-time, with safe failure notices and no automatic prompt replay. Image messages are prompts and
-bypass free-text form routing.
+The adapter parses only bounded metadata (`file_id`, MIME, optional size, sanitized filename,
+bounded `media_group_id`) and never downloads before ingress admission. Any unsupported or
+malformed item in an album (non-image document, voice, audio, video, sticker, mixed media, bad
+group id/metadata) or an album over 10 items refuses the whole album atomically with a polite
+static message and no partial prompt. For fresh idle prompts the daemon validates metadata and
+prepares/downloads all items before creating a session/run or calling OpenCode: `getFile` plus the
+Bot API file endpoint with validated relative paths, per-image 10 MiB and total 30 MiB decoded
+caps, zero-byte rejection, magic validation (JPEG/PNG/WebP) against each declared MIME, and one
+transient OpenCode prompt `files` array (up to `MAX_PROMPT_FILES = 10`). Single images keep
+`name: image.<ext>`; albums use ordered `image-1.<ext>`, `image-2.<ext>`, ... . The prompt text is
+the caption(s): single caption or `Please analyze the attached image.`; album non-empty captions
+joined in order by a blank line or `Please analyze the attached images.`. Captions never execute
+slash commands and media messages bypass free-text form routing. Non-image documents, stickers,
+video, voice, audio, animations, malformed metadata, oversized reports/downloads, download
+failures, and unknown or mismatched magic are refused politely without an OpenCode call/run or
+automatic retry.
+
+Raw bytes, base64 payloads, file IDs, filenames, and captions are never logged. SQLite schema
+remains v9 with no migration: nullable `attachment_json` columns on `inbox`, `pending_actions`,
+and `queued_prompts` store safe metadata JSON as a v2 list (`version:2`, `attachments` array)
+and decode legacy v9 single-image objects as one-item lists; corrupt/invalid/base64/data-URL or
+over-limit metadata is rejected. Captions remain only in existing prompt text fields; `Debug`
+output redacts metadata and OpenCode request files. Stale media require the normal Send anyway /
+Discard confirmation showing the full caption (or `(image attachment)` / `(image album, N images)`)
+plus per-item MIME/size metadata, with the full content as a document before buttons when long,
+and re-download only at confirmed dispatch; busy Queue / Interrupt pending actions and queued
+prompts preserve metadata and download at dispatch time, with safe failure notices and no
+automatic prompt replay. Issue #93 albums are implemented and mock-tested in repository code with
+schema v9 unchanged; they have not yet been deployed to the target host.
 
 On 2026-12-31 the daemon was deployed to the target host from main `4b5f4a1` (schema v9,
 v8→v9 migration preserving rows) and the real-provider photo live test passed end-to-end through
@@ -326,9 +344,9 @@ the durable outbox, including a real `shell` permission card approved Once. The 
 TUI bridge (outside this repository) was also updated and live-verified for images in both
 directions: Telegram photos/image documents up to 10 MiB forward to the TUI/OpenCode, and up to
 4 TUI images per message forward to Telegram via `sendPhoto` with escaped caption and italic
-signature; no echo or content logging. Current limits: one image per Telegram message, 10 MiB
-maximum, JPEG/PNG/WebP only, no album/media-group grouping, no voice/PDF/other document support,
-and GhostLink bot reports remain text/emoji only (no outbound bot image attachments). See the
+signature; no echo or content logging. At that deployment the bot supported one image per
+Telegram message (10 MiB maximum, JPEG/PNG/WebP only); no voice/PDF/other document support, and
+GhostLink bot reports remain text/emoji only (no outbound bot image attachments). See the
 [image attachments live report](docs/isolation/2026-12-31-image-attachments-live.md).
 
 ## Read-only health check

@@ -1,178 +1,41 @@
 # STATE — GhostLink
 
 Обновлено: 2026-12-31
-Текущий этап: Issue #91 (`docs/91-adr-media-attachments`, docs-only) — добавлен принятый
-ADR-0006 `docs/adr/0006-media-attachments-albums-pdf-voice.md` (Accepted 2026-12-31) для
-альбомов изображений, PDF и voice, обновлены индекс ADR (следующий номер 0007) и
-STATE/NEXT/CHANGELOG; PR ожидает CI/ревью, merge не выполнен. Текущий main `a0bdad6`:
-Issue #88 (spike, PR #90) смержен в `a0bdad6` с отчётом
-`docs/spikes/2026-12-31-opencode-media-attachments/README.md` и 15 санитизированными
-фикстурами; Issue #87 (health-check, PR #89) смержен в `e8be5f4`, read-only
-`scripts/health-check.py` операционен (owner 5/5 PASS + privileged read-only DB PASS,
-SQLite только `mode=ro`, host state не менялся). Rust-код/units/credentials/host state этим
-docs-шагом не менялись. Деплой: release из main `4b5f4a1` (PR #84 merged, Issue #33 closed) —
-`ghost-linkd` SHA256
-`32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d` установлен в
-`/usr/local/bin/ghost-linkd`, root-only backups
-`/var/backups/ghostlink-4/ghost-linkd.pre-4b5f4a1` и
-`/var/backups/ghostlink-4/ghost-link.db.pre-v9`, `--check-config` как `ghostlink` прошёл, unit
-`ProtectHome=read-only` сохранён; SQLite мигрирована v8→v9 с сохранением строк (pre counts:
-inbox 62, chat_state 1, runs 22, pending_actions 10, pending_forms 3, queued_prompts 0, outbox 50,
-runtime_state 3; active runs 0; `quick_check` ok до/после; post-start schema v9 с nullable
-`attachment_json` колонками, active runs 0, `quick_check` ok); startup logs чистые (daemon ready,
-outbox worker started, OpenCode event stream connected). Локальный TUI bridge владельца (вне
-репозитория) обновлён и live-verified в обе стороны: Telegram→TUI фото (largest) и image
-documents JPEG/PNG/WebP ≤10 MiB, caption/fallback, magic/limits, OpenCode `files` data URL с
-bottom marker, live image дошёл до TUI/OpenCode и модель его увидела, логи `image forwarded` /
-`tui_skipped_origin` (без echo), 16 loopback bridge tests; TUI→Telegram `sendPhoto` multipart с
-HTML-escaped caption + italic signature, до 4 изображений по 10 MiB, canonical image names, live
-image доставлен с caption/signature без echo, 15 reverse loopback tests (всего 31); backups
-`.bak-2026-12-31-images` и `.bak-2026-12-31-reverse-images`; bridge service active, NRestarts 0,
-perms/state сохранены, логи без content/secrets. GhostLink bot live verification с реальным
-OpenCode Go provider: local bridge остановлен на окно эксклюзивного polling; владелец отправил
-фото с synthetic caption `Опиши изображение одним предложением`; sanitized логи:
-`image attachment downloaded and validated mime="image/jpeg" bytes=5418`, `image prompt accepted
-by OpenCode run_id=23`; реальная модель ответила описанием изображения через durable outbox
-(`outbox_id=51 kind="html" purpose="final_answer" attempts=1`); реальный `shell` permission
-request прошёл через Once/Always/Deny и был одобрен Once (`decision="once" context="permission
-once callback"`); в journal 0 base64/data URL (leak scan 0); в SQLite только metadata (inbox
-metadata 1, pending/queued 0, base64/data URL pattern counts `[0,0,0]`). Cleanup и финальное
-состояние: graceful stop `clean_shutdown=1`, active runs 0, outbox 51 row all done, schema v9;
-`opencode.service` enabled+active (4096 health 401), `ghost-linkd.service` disabled+inactive
-(hybrid manual), локальный TUI bridge active; host config/hardening сверх предыдущего unit/state
-не менялись, `/etc` не менялся. Ограничения: одно изображение на Telegram-сообщение (albums/
-media groups не группируются, каждое сообщение отдельно), максимум 10 MiB, только JPEG/PNG/WebP;
-нет voice/PDF/других документов; outbound bot reports остаются text/emoji (без bot image
-attachments); локальный bridge TUI→Telegram поддерживает до 4 изображений на сообщение, bot
-daemon — один attachment; live-проверка синтетическая и ограниченная, full production readiness
-не заявлена сверх проверенного. Остаётся: maintenance/hybrid health и post-change verification;
-optional Phase 5 Cloudflare heartbeat остаётся optional/not implemented; optional future narrow
-`systemd-inhibit` polkit только с security review/live verification; Issue #33 follow-ups/backlog
-без scope creep. Обязательной незавершённой работы по изображениям нет. Предыдущий шаг:
-Issue #33 implementation PR #84 (merged main `4b5f4a1`): daemon-side image support — bounded
-metadata, magic/10 MiB limits, `getFile` + download cap/path/token scrub, OpenCode `files` data
-URL, stale/busy/queued metadata, schema v9 (`attachment_json` metadata only), I13, 562 теста +
-1 doctest; затем в тот же день выполнен deploy/live verification выше. Ранее 2026-12-31:
-Issue #82 (`docs/82-success-exit-verified`, docs-only PR) — зафиксировано применение и проверка
-`SuccessExitStatus=143` на целевом хосте (root-only backup
-`/var/backups/ghostlink-4/opencode.service.pre-success-exit`, `systemd-analyze verify` прошёл,
-stop → `inactive`/`Result=success`/`ExecMainStatus=143` без `failed`/`reset-failed`, start →
-`active`/`Result=success`+`enabled`, unauthenticated `/api/info` → HTTP 401; `opencode.service`
-active+enabled, `ghost-linkd.service` inactive+disabled hybrid manual, локальный bridge active;
-systemd follow-ups Issue #80 закрыты; `systemd-inhibit` — принятый honest denial). Ранее
-2026-12-31 (историческая запись; позже в тот же день host обновлён до `4b5f4a1`/schema v9, см.
-выше): финальная production-валидация с реальным OpenCode Go provider завершена на целевом
-хосте (Issue #78, PR #79, main `ac8570f`): установлен release `ghost-linkd` из main `53d9304`
-(Issue #76, `/variant`; SHA256
-`9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`, root-only backup прежнего
-binary `/var/backups/ghostlink-4/ghost-linkd.pre-53d9304`). При первом старте `ghost-linkd` с
-`ProtectHome=true` configuration validation упала на trusted project paths под `/home`
-(`project <name> path must be an existing directory`); `BindReadOnlyPaths` для shared projects root
-под `/home` (и родителя) не помог, потому что `/home` под `ProtectHome=true` становится
-недоступной tmpfs. Установленный unit переключён на `ProtectHome=read-only` (без bind-строк),
-остальные hardening-строки не изменены; `/home` остаётся non-writable, OS permissions/ACLs
-защищают owner home, SSH и non-trusted файлы (`ghostlink` имеет только traversal `x` ACL на общих
-родителях/project directories, без чтения содержимого). Root-only backup прежнего unit:
-`/var/backups/ghostlink-4/ghost-linkd.service.pre-projects-bind`. `systemd-analyze verify`,
-`ghost-linkd --config /etc/ghostlink/ghost-link.toml --check-config` как `ghostlink` и старт с 8
-проектами прошли; repo template `deploy/systemd/ghost-linkd.service` синхронизирован с
-установленным (`ProtectHome=read-only`). Локальный Telegram TUI bridge остановлен на окно
-эксклюзивного polling и восстановлен active после. `opencode.service` остаётся enabled+active
-(OpenCode Go provider model `opencode-go/deepseek-v4.1-flash`, 42 модели включая `opencode-go/*`,
-8 trusted projects, ACLs, 10-rule permission baseline); `ghost-linkd.service` остаётся
-disabled/manual по hybrid-режиму, запускался вручную на окно и cleanly остановлен после.
-Интерактивная валидация с реальным провайдером прошла: `/help` содержит
-`/variant <name>`, `/projects` показывает 8 trusted projects, выбран реальный trusted project и
-создана новая сессия, `/models` вернул 42 модели включая `opencode-go/deepseek-v4.1-flash`;
-`/variant max` → `/status` `opencode-go/deepseek-v4.1-flash#max`, `/variant turbo` отклонён
-bounded list `high, low, max (use 'default' to reset).`, `/variant default` → `#default`,
-`/model opencode-go/deepseek-v4.1-flash#high` → `#high`; synthetic prompt с exact reply
-`GHOSTLINK_REAL_OK` доставлен через durable outbox (`attempts=1`); synthetic permission prompt
-только на `printf 'ghostlink-real-permission-ok\n'` показал карточку (`shell`, полная команда,
-Always rule `shell printf *`, Once/Always/Deny), нажатие Once залогировало
-`decision="once" context="permission once callback"`, tool выполнился (вывод
-`ghostlink-real-permission-ok`), финальный ответ доставлен через outbox (`attempts=1`).
-`systemd-inhibit` по-прежнему честно отклонён под hardened unit (`exit_code=Some(1)`, sleep lock
-не удерживался, hardening не ослаблен). Cleanup: graceful stop, `runtime_state.clean_shutdown=1`,
-active runs 0, runs 12 done + 10 aborted, outbox 50 rows all done, `queued_prompts` 0,
-`PRAGMA quick_check=ok`, schema v8 на тот момент (историческая запись; позже в тот же день host
-обновлён до schema v9, см. выше); целевые units: `opencode.service` enabled+active,
-`ghost-linkd.service` disabled+inactive; локальный bridge active; установленный unit после этого
-PR соответствует repo template; конфигурация всё ещё OpenCode Go/no mock, 10-rule baseline,
-permissions/credentials не изменялись. Отчёт:
-`docs/isolation/2026-12-31-production-validation.md`.
-Follow-ups: `systemd-inhibit` политика принята — оставить honest denial (`exit_code=Some(1)`, без
-sleep lock, runs не затронуты, hardening не ослаблен), без широкого polkit-исключения; будущее
-опциональное узкое polkit-изменение потребует security review и live verification.
-`SuccessExitStatus=143` добавлен в repo template `deploy/systemd/opencode.service` в Issue #80
-(остальные строки/hardening без изменений), а 2026-12-31 установленный unit на целевом хосте
-обновлён и проверен (Issue #82; root-only backup
-`/var/backups/ghostlink-4/opencode.service.pre-success-exit`: `systemd-analyze verify` прошёл,
-stop дал `inactive`/`Result=success`/`ExecMainStatus=143` без `reset-failed`, start вернул
-`active`/`Result=success`+`enabled`, health `/api/info` — HTTP 401). Issue #80 follow-ups закрыты
-полностью.
-`ghost-linkd` disabled/manual по hybrid-дизайну; Issue #33 (входящие image attachments для
-daemon и локального TUI bridge) завершён, задеплоен и live-verified 2026-12-31 на main
-`4b5f4a1`/schema v9 (локальный bridge в обе стороны, bot real OpenCode Go photo prompt +
-permission Once, metadata-only DB/logs, 31 bridge loopback tests). Финальная
-production-валидация с реальным провайдером завершена ранее в тот же день; full production
-readiness не заявлена сверх проверенного, оставшиеся optional/backlog пункты перечислены явно.
-Текущая deployed schema v9; Phase 3.3/4.1/4.2/4.3a/4.3.1/4.4, `/variant` и Issue #33
-реализованы и покрыты тестами; Gate G4 live verification, final production validation и image
-live verification завершены 2026-12-31.
-Исторические этапы: production configuration применён 2026-12-31 (Issue #74, PR #75; OpenCode Go
-`opencode-go/deepseek-v4.1-flash`, mock удалён, 10-rule baseline, OAuth credential импортирован в
-agent-owned store через `opencode auth import --standalone`, 8 trusted projects с ACLs, hybrid
-enablement; отчёт `docs/isolation/2026-12-31-production-configuration.md`); Gate G4 live
-verification завершена 2026-12-31 (Issue #68, PR #69; interactive smoke, sleep/wake, honest
-`systemd-inhibit` denial; отчёт `docs/isolation/2026-12-31-gate-g4-smoke.md`); Phase 3.4 live
-redeploy выполнен 2026-12-29 (main `33445d4`, schema v6; см.
-`docs/isolation/2026-12-29-live-redeploy-3.4.md`); Phase 4 live redeploy выполнен 2026-12-30
-(main `03df7c2`, schema v8; см. `docs/isolation/2026-12-30-live-redeploy-4.md`).
-Статус проекта: pre-alpha; Cargo workspace, fail-fast TOML-конфигурация, редактируемое
-логирование, deploy-шаблоны sandbox/OpenCode/systemd, проверка baseline permissions в bubblewrap,
-pure ingress/парсинг команд включая `/cancel` (`/stop`), команды work context и models
-(`/models`, `/model`, `/variant`), token-safe Telegram Bot API клиент (включая `sendMessageDraft`,
-`can_stop`/`keep_on_stop`, `stopped_message_generation`, `retry_after` metadata, `getFile` и
-bounded file download), SQLite schema v9 (`inbox`, `chat_state` с выбранным проектом, `runs`,
-`pending_actions`, `pending_forms`, `queued_prompts`, `outbox`, `runtime_state`, nullable
-attachment metadata columns) с пошаговыми миграциями v1→v9, single-instance lock, long-polling
-runtime, OpenCode HTTP/SSE адаптер (включая list/get sessions, model catalog с variants, выбор
-модели/варианта, session pending permissions/forms, prompt `files` data URL и streaming-декодеры
-text/tool событий), busy-кнопки/очередь, incoming image attachments (photos и JPEG/PNG/WebP
-documents до 10 MiB, один attachment на сообщение, caption → prompt, stale/busy/queued metadata,
-вежливые отказы, без bytes/логов), formatted output/документы через outbox, permission
-confirmations (Phase 3.1), form/questions (Phase 3.2), trusted project/session context (Phase
-3.4a), models + status model line (Phase 3.4b), streaming drafts (Phase 4.1), native draft Stop
-(Phase 3.3), durable outbox worker (Phase 4.2), recovery part 1 (Phase 4.3a: stale confirmation +
->24 ч gap), open-confirmation reconciliation (Phase 4.3.1) и laptop/systemd ops (Phase 4.4:
-notify/watchdog, graceful shutdown, sleep inhibit, crash marker/restart notice) готовы
-(mock-tested).
-Live redeploy Phase 3.4 выполнен 2026-12-29 (main `33445d4`, schema v6, startup smoke; см.
-`docs/isolation/2026-12-29-live-redeploy-3.4.md`). Live redeploy Phase 4 выполнен 2026-12-30
-(main `03df7c2`, schema v8, units `Type=notify`/`WatchdogSec=60`, startup + non-interactive Gate
-G4 technical smoke; см. `docs/isolation/2026-12-30-live-redeploy-4.md`). Текущее состояние
-target host: main `4b5f4a1`, schema v9, image attachments live-verified в локальном bridge и
-GhostLink bot (отчёт `docs/isolation/2026-12-31-image-attachments-live.md`), `opencode.service`
-enabled+active, `ghost-linkd.service` disabled+inactive (hybrid manual), локальный bridge active.
-Gate G1 закрыт, Phase 1 завершён (включая live-run Phase 1.3 с тестовым токеном и mock OpenCode);
-production caveats сохраняются.
+Текущий этап: Issue #93 (`feat/93-multi-image-albums`, base main `8158e6f`) — реализована
+поддержка multi-image albums по принятому ADR-0006 (без PDF/voice/local bridge/host изменений):
+`ghost-link-core` обобщён на список метаданных (`MediaAttachment`/`MessageAttachment::Album`,
+`MAX_ALBUM_IMAGES=10`, `MAX_ALBUM_BYTES=30 MiB`, `media_group_id` 1–128 ASCII, `message_id`),
+`ghost-link-tg` парсит `media_group_id`/`message_id` и безопасный разбор album items с капитами 10 MiB/item и
+30 MiB total, `ghost-link-store` пишет `attachment_json` v2 JSON list (`version:2`,
+`attachments`) с legacy v9 single-image decode и отклонением corrupt/base64/data-URL/over-limit
+метаданных (schema остаётся v9, без SQL migration), `ghost-link-opencode` поднимает
+`MAX_PROMPT_FILES` 8→10, `ghost-linkd` собирает альбомы в памяти по `(chat_id, media_group_id)`
+с 750 ms idle / 3 s max wait, flush на 10 items и перед non-album сообщением того же чата,
+сортировкой по `message_id`, 1 s poll timeout при pending альбоме, inbox-before-ack/duplicate
+suppression/no-replay, атомарным dispatching/done всех строк и одним merged prompt либо atomic
+refusal; fresh/busy/stale/queued пути сохраняют только metadata list, stale показывает полный
+caption/placeholder и per-item metadata без file_id/filename, Send anyway перекачивает один раз,
+Discard/expiry не скачивают, failures static без retry; captions никогда не команды и обходят
+формы; логи/DB/Debug без file_id/filename/caption/base64/token. Обновлены docs (architecture
+§5.12/album flow, security I13, configuration, runbook, isolation, README, roadmap), STATE/NEXT,
+CHANGELOG. Добавлены core/tg/store/opencode/daemon тесты (всего 590 тестов проходят: 60+3+26+
+48+8+5+49+47+334+9+1; fmt/clippy/test проверки зелёные). PR открывается, ожидает все 5 CI и
+ревью; merge не выполнен, deploy/host/config/units не менялись. Текущий main `8158e6f`:
+смержены Issue #91/PR #92 (принятый ADR-0006), Issue #88/PR #90 (spike отчёт + 15 фикстур,
+`a0bdad6`), Issue #87/PR #89 (read-only health-check, `e8be5f4`). Деплой на целевом хосте не
+менялся: release из main `4b5f4a1` (Issue #33, schema v9), `opencode.service` enabled+active,
+`ghost-linkd.service` disabled/inactive (hybrid manual), локальный TUI bridge active; schema v9
+остаётся текущей и совместимой с v2 metadata list без миграции. Следующие шаги: merge Issue #93
+после зелёного CI/ревью, затем отдельные атомарные Issue/PR для PDF и voice по ADR-0006,
+затем local bridge parity и deploy/live verification (включая проверку `poppler-utils` и явный
+opt-in voice); optional Phase 5 остаётся optional/not implemented.
 
 ## Сейчас
 
-- Текущий шаг — Issue #91 (`docs/91-adr-media-attachments`, docs-only, PR ожидает CI/ревью, не
-  смержен): добавлен `docs/adr/0006-media-attachments-albums-pdf-voice.md` (Status Accepted,
-  Date 2026-12-31) по явному запросу владельца после spike #88/PR #90; решение фиксирует
-  albums (`media_group_id`, 1–10 изображений, 750 ms idle / 3 s max wait, 10 MiB/item, 30 MiB
-  total, `MAX_PROMPT_FILES` 8→10, ordered `files`, `attachment_json` v2 list с обратной
-  совместимостью и schema v9 без миграции), PDF (одиночный `application/pdf`, `%PDF-`,
-  локальный `pdftotext` fixed argv/no shell, 10 s, первые 100 страниц, 100 000 chars +
-  truncation marker, `poppler-utils`), voice (только Telegram `voice` Ogg/Opus,
-  `[voice] transcription_model`, location-scoped проверка audio-capable модели,
-  экспериментальный transcription endpoint, ≤20 000 chars transient, без локального STT),
-  cross-cutting безопасность, границы и out-of-scope. Обновлены `docs/adr/README.md`
-  (ADR-0006 Accepted, следующий номер 0007), STATE/NEXT/CHANGELOG. Код, config, units,
-  scripts, tests, host state не менялись. Следующий шаг: зелёный CI, ревью и merge PR.
+- Текущий шаг — Issue #93 (`feat/93-multi-image-albums`, PR открывается/ожидает CI и ревью,
+  не смержен) — multi-image albums по ADR-0006: core/tg/store/opencode/daemon реализация и
+  тесты (590 tests), schema v9 без миграции с backward-compatible `attachment_json` v2 list,
+  документация и security I13 обновлены; host/deploy/config/PDF/voice не затронуты.
 
 - Предыдущий шаг — Issue #88 (`docs/88-media-spike`, spike PR #90 смержен в main `a0bdad6`):
   опубликован отчёт `docs/spikes/2026-12-31-opencode-media-attachments/README.md` и 15

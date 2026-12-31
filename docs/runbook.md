@@ -30,10 +30,12 @@ host's installed unit was updated and verified on 2026-12-31 (Issue #82; root-on
 stop `inactive`/`Result=success`/`ExecMainStatus=143` without `reset-failed`, start
 `active`/`Result=success`+`enabled`, health HTTP 401), closing the Issue #80 follow-ups;
 `ghost-linkd` stays manual by hybrid design. Images support one photo or JPEG/PNG/WebP document
-up to 10 MiB per Telegram message (no albums, voice, PDF, or other documents; bot reports remain
-text/emoji only); the local bridge also forwards up to 4 images per message to Telegram. No
-mandatory image work remains; optional Phase 5 Cloudflare heartbeat remains optional and not
-implemented. This document is operational guidance, not a production-readiness claim. See
+up to 10 MiB per Telegram message, and Issue #93 adds bounded multi-image album support in
+repository code (up to 10 images / 30 MiB total; schema v9 unchanged with v2 metadata list;
+not yet deployed to the target host); voice, PDF, and other documents are not supported, and bot
+reports remain text/emoji only. The local bridge also forwards up to 4 images per message to
+Telegram. No mandatory image-album work remains in the repository after Issue #93; PDF/voice are
+next, and optional Phase 5 Cloudflare heartbeat remains optional and not implemented. This document is operational guidance, not a production-readiness claim. See
 [Isolation and sandbox](isolation.md), the
 [production configuration report](isolation/2026-12-31-production-configuration.md), the
 [final production validation report](isolation/2026-12-31-production-validation.md), the
@@ -327,14 +329,43 @@ Both are expected recovery behaviors, not bugs:
   incident do not duplicate it. This is expected, not a crash or missed-message error. Stale messages
   that still arrive are confirmed normally.
 
-### Incoming image attachments and polite refusals
+### Incoming image attachments and albums and polite refusals
 
 Allowlisted private-chat messages may carry one photo or one JPEG/PNG/WebP image document up to
 10 MiB with an optional caption (the caption becomes the prompt text, or `Please analyze the
-attached image.` when absent). The daemon validates metadata, downloads in bounded chunks from the
-Bot API file endpoint, checks magic bytes against the declared MIME, and sends one transient
-base64 data URL in the OpenCode prompt `files` array. Images bypass free-text form answers and
-slash captions never run commands.
+attached image.` when absent), or a Telegram media-group album of 1–10 such image items (up to
+10 MiB per image and 30 MiB decoded total) sharing `media_group_id`. Albums are collected in
+memory across adjacent polls with a 750 ms idle debounce and a 3 s maximum wait, flush at 10 items
+or before a same-chat non-album message, and are ordered by `message_id` ascending. While an album
+is pending the next `getUpdates` uses a 1 s timeout so the debounce flushes promptly. Every album
+item is inserted into `inbox` before its offset is acknowledged; duplicate `update_id` values are
+ignored, and collection state is memory-only, so a crash/restart never auto-dispatches or replays
+uncertain album rows.
+
+At dispatch the daemon validates metadata for all items first, calls `getFile` and the Bot API
+file endpoint for each item with bounded chunks, 30 s timeout, disabled redirects, validated
+relative paths, per-item 10 MiB and total 30 MiB decoded caps, zero-byte rejection, and magic-byte
+validation matching each declared MIME; only then does it send one transient OpenCode prompt
+`files` array (single images keep `name: image.<ext>`; albums use ordered `image-1.<ext>`,
+`image-2.<ext>`, ... up to `MAX_PROMPT_FILES = 10`) and one no-retry prompt call. Any item failure
+(unsupported/malformed media, >10 items, oversized metadata or download, magic mismatch, download
+failure) refuses the whole album atomically with no partial prompt, OpenCode call/run, or automatic
+retry. Album captions are non-empty item captions joined by a blank line in order, or the static
+fallback `Please analyze the attached images.`; captions bypass free-text form answers and slash
+captions never run commands.
+
+Stale images/albums show the normal Send anyway / Discard confirmation with the full caption (or
+`(image attachment)` for a single image / `(image album, N images)` for an album) plus per-item
+MIME/size metadata, use the full-document-before-buttons path when long, and re-download only
+after confirmation. Busy Queue/Interrupt pending actions and queued prompts keep only safe
+metadata lists and caption text and download at dispatch, so a failed download/preparation leaves
+a failed run/notice without prompt replay. Discard and expiry never download. Schema v9 is
+unchanged: `attachment_json` on `inbox`, `pending_actions`, and `queued_prompts` stores a v2 JSON
+list (`version:2`, `attachments` array) of safe metadata and also decodes legacy v9 single-image
+objects as one-item lists; no SQL migration is needed. Raw bytes, base64, file IDs, filenames,
+captions, and tokens are never in logs or `Debug` output (captions remain only in the existing
+prompt text fields). Never paste raw image payloads, file IDs, or captions into chat or issues
+when triaging.
 
 The owner's local TUI bridge (outside this repository) also supports images in both directions
 and was live-verified on 2026-12-31: Telegram→TUI forwards photos (largest size) and image
@@ -342,25 +373,19 @@ documents JPEG/PNG/WebP up to 10 MiB with caption/fallback, magic/limit checks, 
 `files` data URL to the local OpenCode TUI with no echo back; TUI→Telegram sends up to 4 images
 per message (10 MiB each) via `sendPhoto` with an HTML-escaped caption plus an italic signature
 line and no echo. Both paths log no content or secrets (31 loopback bridge tests: 16 forward, 15
-reverse). Current limits: the bot daemon path handles one image per Telegram message; albums are
-not grouped and each message is processed separately; only JPEG/PNG/WebP are accepted; no voice,
-PDF, or other document types; GhostLink bot reports remain text/emoji only (no outbound bot image
-attachments).
+reverse). Current limits: the bot daemon supports single images and bounded albums (1–10 images,
+10 MiB each / 30 MiB total); only JPEG/PNG/WebP are accepted; no voice, PDF, or other document
+types; GhostLink bot reports remain text/emoji only (no outbound bot image attachments). Issue #93
+albums are mock-tested in repository code and have not yet been deployed/live-verified on the
+target host.
 
 Expected non-failure refusals: `Only text and images (JPEG, PNG, WebP) are supported.` for
-non-image documents, stickers, video, voice, audio, animations and malformed metadata; `Image is
-too large. The maximum size is 10 MiB.` for oversized metadata/reports/downloads; safe static
+non-image documents, stickers, video, voice, audio, animations, malformed metadata, or an album
+containing such an item; `Image is too large. The maximum size is 10 MiB.` for a single oversized
+image; `The album is too large. Each image must be at most 10 MiB and the total at most 30 MiB.`
+for album size limits; `An album can contain at most 10 images.` for over-limit albums; safe static
 notices for `getFile`/download failures or unknown/mismatched image bytes. These paths never call
-OpenCode and are never retried automatically; the owner can resend a valid image or text manually.
-Stale images show the normal Send anyway / Discard confirmation with full caption (or
-`(image attachment)`) plus MIME/size metadata and re-download only after confirmation; busy
-Queue/Interrupt pending actions and queued prompts keep only safe metadata and download at
-dispatch, so a failed download/preparation leaves a failed run/notice without prompt replay.
-Schema v9 adds nullable attachment metadata JSON columns on `inbox`, `pending_actions`, and
-`queued_prompts` with a stepwise v8→v9 migration preserving rows; raw bytes, base64, file IDs,
-filenames, captions, and tokens are never in logs or `Debug` output (captions remain only in the
-existing prompt text fields). Never paste raw image payloads, file IDs, or captions into chat or
-issues when triaging.
+OpenCode and are never retried automatically; the owner can resend valid images/text manually.
 
 ### Pending permissions and forms can block a run
 

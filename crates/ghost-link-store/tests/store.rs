@@ -1,8 +1,8 @@
 use std::fs;
 
 use ghost_link_core::{
-    Admission, ChatKind, ImageAttachment, ImageMime, MessageAttachment, MessageUpdate, RunStatus,
-    admit_update,
+    Admission, ChatKind, ImageAttachment, ImageMime, MAX_ALBUM_IMAGES, MediaAttachment,
+    MessageAttachment, MessageUpdate, RunStatus, admit_update,
 };
 use ghost_link_store::{
     FormCancelOutcome, FormOptionOutcome, FormStatus, FormTextOutcome, InboxEntry, InboxStatus,
@@ -13,7 +13,7 @@ use ghost_link_store::{
     QueuedPrompt, RUNTIME_STATE_LAST_POLL_AT, RunRecord, SCHEMA_VERSION, Store, StoreError,
     TakePendingAction, is_form_action_kind, is_permission_action_kind,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use tempfile::tempdir;
 
 const ALLOWED_ID: u64 = 123_456_789;
@@ -37,6 +37,8 @@ CREATE TABLE inbox (
 fn accepted_update(update_id: i64, text: Option<&str>) -> ghost_link_core::AcceptedUpdate {
     let update = MessageUpdate {
         update_id,
+        message_id: None,
+        media_group_id: None,
         from_id: Some(ALLOWED_ID),
         chat_id: CHAT_ID,
         chat_kind: ChatKind::Private,
@@ -217,7 +219,7 @@ fn insert_new_returns_true_and_duplicate_returns_false_without_modifying_row() {
         text: Some("replacement text".to_owned()),
         message_date: MESSAGE_DATE + 99,
         received_at: RECEIVED_AT + 999,
-        attachment: None,
+        attachments: Vec::new(),
     };
     assert!(!store.insert_received(&duplicate).expect("duplicate insert"));
 
@@ -1112,7 +1114,7 @@ fn pending_action(key: &str, chat_id: i64, from_id: u64, expires_at: i64) -> New
         message_id: None,
         permission: None,
         form_id: None,
-        attachment: None,
+        attachments: Vec::new(),
         created_at: 1_000,
         expires_at,
     }
@@ -1139,7 +1141,7 @@ fn permission_choice_action(
             save: vec!["printf *".to_owned()],
         }),
         form_id: None,
-        attachment: None,
+        attachments: Vec::new(),
         created_at: 1_000,
         expires_at,
     }
@@ -1159,7 +1161,7 @@ fn queued_prompt(
         prompt_message_id: prompt_message_id.to_owned(),
         priority,
         created_at,
-        attachment: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -1840,7 +1842,7 @@ fn permission_pending_action_round_trips_redacts_and_enforces_context_and_unique
         form_id: new_action.form_id.clone(),
         created_at: 1_600,
         expires_at: 2_000,
-        attachment: None,
+        attachments: Vec::new(),
     };
     store
         .create_pending_action(&confirm)
@@ -2501,7 +2503,7 @@ fn form_action(
         message_id: None,
         permission: None,
         form_id: Some(form_id.to_owned()),
-        attachment: None,
+        attachments: Vec::new(),
         created_at,
         expires_at,
     }
@@ -4148,7 +4150,7 @@ fn stale_message_pending_action_is_kind_user_chat_and_ttl_bound() {
         form_id: None,
         created_at: 1_000,
         expires_at: 1_300,
-        attachment: None,
+        attachments: Vec::new(),
     };
     let debug = format!("{action:?}");
     assert!(debug.contains("[REDACTED]"), "{debug}");
@@ -4311,7 +4313,7 @@ fn stale_message_expiry_claim_clears_only_expired_stale_actions() {
         message_id: Some(77),
         permission: None,
         form_id: None,
-        attachment: None,
+        attachments: Vec::new(),
         created_at: 100,
         expires_at,
     };
@@ -4587,6 +4589,18 @@ fn sample_image_attachment() -> ImageAttachment {
     }
 }
 
+fn sample_album_attachments() -> Vec<MediaAttachment> {
+    vec![
+        MediaAttachment::Image(sample_image_attachment()),
+        MediaAttachment::Image(ImageAttachment {
+            file_id: "second-secret-file-id".to_owned(),
+            mime: ImageMime::Jpeg,
+            file_size: Some(4096),
+            file_name: Some("private-second.jpg".to_owned()),
+        }),
+    ]
+}
+
 fn accepted_with_attachment(
     update_id: i64,
     text: Option<&str>,
@@ -4594,6 +4608,8 @@ fn accepted_with_attachment(
 ) -> ghost_link_core::AcceptedUpdate {
     let update = MessageUpdate {
         update_id,
+        message_id: None,
+        media_group_id: None,
         from_id: Some(ALLOWED_ID),
         chat_id: CHAT_ID,
         chat_kind: ChatKind::Private,
@@ -4612,20 +4628,24 @@ fn attachment_metadata_round_trips_through_inbox_pending_and_queued_with_restart
     let dir = tempdir().expect("create tempdir");
     let path = dir.path().join("ghost-link.db");
     let attachment = sample_image_attachment();
+    let media = vec![MediaAttachment::Image(attachment.clone())];
+    let album = sample_album_attachments();
     let accepted = accepted_with_attachment(
         501,
         Some("caption text"),
         MessageAttachment::Image(attachment.clone()),
     );
     let new_entry = NewInboxEntry::from_accepted(&accepted, RECEIVED_AT);
-    assert_eq!(new_entry.attachment, Some(attachment.clone()));
+    assert_eq!(new_entry.attachments, media);
     let new_debug = format!("{new_entry:?}");
     assert!(!new_debug.contains("secret-file-id-value"), "{new_debug}");
     assert!(!new_debug.contains("private-screenshot.png"), "{new_debug}");
     assert!(!new_debug.contains("caption text"), "{new_debug}");
 
     let pending_key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let album_pending_key = "abababababababababababababababab";
     let queued_id = "msg_image_queued_1";
+    let album_queued_id = "msg_album_queued_1";
     {
         let store = Store::open(&path).expect("open store");
         assert!(store.insert_received(&new_entry).expect("insert inbox"));
@@ -4642,7 +4662,7 @@ fn attachment_metadata_round_trips_through_inbox_pending_and_queued_with_restart
                 .expect("duplicate ignored")
         );
         let stored_inbox = store.get(501).expect("get inbox").expect("row");
-        assert_eq!(stored_inbox.attachment, Some(attachment.clone()));
+        assert_eq!(stored_inbox.attachments, media);
         assert_eq!(stored_inbox.text.as_deref(), Some("caption text"));
         let inbox_debug = format!("{stored_inbox:?}");
         assert!(
@@ -4652,6 +4672,16 @@ fn attachment_metadata_round_trips_through_inbox_pending_and_queued_with_restart
         assert!(
             !inbox_debug.contains("private-screenshot.png"),
             "{inbox_debug}"
+        );
+
+        // The stored JSON is the v2 list representation even for one item.
+        let dir_path = path.clone();
+        assert_eq!(
+            raw_attachment_json(&dir_path, "inbox", "update_id", 501),
+            Some(
+                r#"{"version":2,"attachments":[{"kind":"image","file_id":"secret-file-id-value","mime":"image/png","file_size":2048,"file_name":"private-screenshot.png"}]}"#
+                    .to_owned()
+            )
         );
 
         let pending = store
@@ -4665,12 +4695,12 @@ fn attachment_metadata_round_trips_through_inbox_pending_and_queued_with_restart
                 message_id: None,
                 permission: None,
                 form_id: None,
-                attachment: Some(attachment.clone()),
+                attachments: media.clone(),
                 created_at: 1_000,
                 expires_at: 5_000,
             })
             .expect("create pending image action");
-        assert_eq!(pending.attachment, Some(attachment.clone()));
+        assert_eq!(pending.attachments, media);
         assert_eq!(pending.prompt_text, "");
         let pending_debug = format!("{pending:?}");
         assert!(
@@ -4682,6 +4712,24 @@ fn attachment_metadata_round_trips_through_inbox_pending_and_queued_with_restart
             "{pending_debug}"
         );
 
+        let album_pending = store
+            .create_pending_action(&NewPendingAction {
+                key: album_pending_key.to_owned(),
+                kind: PENDING_ACTION_KIND_STALE_MESSAGE.to_owned(),
+                chat_id: CHAT_ID,
+                from_id: ALLOWED_ID,
+                session_id: None,
+                prompt_text: "album caption".to_owned(),
+                message_id: None,
+                permission: None,
+                form_id: None,
+                attachments: album.clone(),
+                created_at: 1_000,
+                expires_at: 5_000,
+            })
+            .expect("create pending album action");
+        assert_eq!(album_pending.attachments, album);
+
         let queued = store
             .enqueue_prompt(&NewQueuedPrompt {
                 chat_id: CHAT_ID,
@@ -4690,10 +4738,10 @@ fn attachment_metadata_round_trips_through_inbox_pending_and_queued_with_restart
                 prompt_message_id: queued_id.to_owned(),
                 priority: 0,
                 created_at: 1_000,
-                attachment: Some(attachment.clone()),
+                attachments: media.clone(),
             })
             .expect("enqueue image prompt");
-        assert_eq!(queued.attachment, Some(attachment.clone()));
+        assert_eq!(queued.attachments, media);
         let queued_debug = format!("{queued:?}");
         assert!(
             !queued_debug.contains("secret-file-id-value"),
@@ -4703,20 +4751,38 @@ fn attachment_metadata_round_trips_through_inbox_pending_and_queued_with_restart
             !queued_debug.contains("private-screenshot.png"),
             "{queued_debug}"
         );
+
+        let album_queued = store
+            .enqueue_prompt(&NewQueuedPrompt {
+                chat_id: CHAT_ID,
+                session_id: "ses_image_existing".to_owned(),
+                prompt_text: "album caption".to_owned(),
+                prompt_message_id: album_queued_id.to_owned(),
+                priority: 0,
+                created_at: 1_001,
+                attachments: album.clone(),
+            })
+            .expect("enqueue album prompt");
+        assert_eq!(album_queued.attachments, album);
     }
 
     // Reopen to verify persistence across restart.
     let store = Store::open(&path).expect("reopen store");
     assert_eq!(
-        store.get(501).expect("inbox").expect("row").attachment,
-        Some(attachment.clone())
+        store.get(501).expect("inbox").expect("row").attachments,
+        media
     );
     let stored_pending = store
         .get_pending_action(pending_key)
         .expect("pending lookup")
         .expect("pending row");
-    assert_eq!(stored_pending.attachment, Some(attachment.clone()));
+    assert_eq!(stored_pending.attachments, media);
     assert_eq!(stored_pending.prompt_text, "");
+    let stored_album_pending = store
+        .get_pending_action(album_pending_key)
+        .expect("album pending lookup")
+        .expect("album pending row");
+    assert_eq!(stored_album_pending.attachments, album);
     let taken = store
         .take_pending_action_for_kind(
             pending_key,
@@ -4728,31 +4794,110 @@ fn attachment_metadata_round_trips_through_inbox_pending_and_queued_with_restart
         .expect("take pending");
     match taken {
         TakePendingAction::Taken(action) => {
-            assert_eq!(action.attachment, Some(attachment.clone()));
+            assert_eq!(action.attachments, media);
         }
         other => panic!("expected taken, got {other:?}"),
     }
-    assert_eq!(
-        store
-            .list_queued_prompts("ses_image_existing")
-            .expect("list queued")
-            .first()
-            .and_then(|prompt| prompt.attachment.clone()),
-        Some(attachment.clone())
-    );
+    let listed = store
+        .list_queued_prompts("ses_image_existing")
+        .expect("list queued");
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].prompt_message_id, queued_id);
+    assert_eq!(listed[0].attachments, media);
+    assert_eq!(listed[1].prompt_message_id, album_queued_id);
+    assert_eq!(listed[1].attachments, album);
     let dequeued = store
         .dequeue_next_prompt("ses_image_existing")
         .expect("dequeue")
         .expect("queued row");
     assert_eq!(dequeued.prompt_message_id, queued_id);
-    assert_eq!(dequeued.attachment, Some(attachment));
+    assert_eq!(dequeued.attachments, media);
     assert_eq!(dequeued.prompt_text, "");
+    let dequeued_album = store
+        .dequeue_next_prompt("ses_image_existing")
+        .expect("dequeue album")
+        .expect("queued album row");
+    assert_eq!(dequeued_album.prompt_message_id, album_queued_id);
+    assert_eq!(dequeued_album.attachments, album);
+
+    // All attachment columns contain only v2 metadata JSON (no bytes/base64/data URLs).
+    let conn = Connection::open(&path).expect("open raw connection");
+    for table in ["inbox", "pending_actions", "queued_prompts"] {
+        let mut statement = conn
+            .prepare(&format!(
+                "SELECT attachment_json FROM {table} WHERE attachment_json IS NOT NULL"
+            ))
+            .expect("prepare metadata scan");
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("query metadata scan");
+        for raw in rows {
+            let raw = raw.expect("metadata row");
+            assert!(raw.contains("\"version\":2"), "{table}: {raw}");
+            assert!(raw.contains("\"attachments\":["), "{table}: {raw}");
+            let lower = raw.to_ascii_lowercase();
+            assert!(!lower.contains("data:"), "{table}: {raw}");
+            assert!(!lower.contains("base64"), "{table}: {raw}");
+        }
+    }
+}
+
+fn raw_attachment_json(
+    path: &std::path::Path,
+    table: &str,
+    key_column: &str,
+    key_value: i64,
+) -> Option<String> {
+    let conn = Connection::open(path).expect("open raw connection");
+    let sql = format!("SELECT attachment_json FROM {table} WHERE {key_column} = ?1");
+    let value: Option<String> = conn
+        .query_row(&sql, [key_value], |row| row.get(0))
+        .optional()
+        .expect("query attachment_json");
+    value
+}
+
+#[test]
+fn legacy_v9_single_image_object_decodes_as_one_item_list() {
+    let dir = tempdir().expect("create tempdir");
+    let path = dir.path().join("ghost-link.db");
+    let store = Store::open(&path).expect("open store");
+    let entry = NewInboxEntry {
+        update_id: 510,
+        from_id: ALLOWED_ID,
+        chat_id: CHAT_ID,
+        text: Some("legacy caption".to_owned()),
+        message_date: MESSAGE_DATE,
+        received_at: RECEIVED_AT,
+        attachments: Vec::new(),
+    };
+    store.insert_received(&entry).expect("insert");
+    {
+        let conn = Connection::open(&path).expect("open raw connection");
+        conn.execute(
+            r#"UPDATE inbox SET attachment_json = '{"kind":"image","file_id":"legacy-file-id","mime":"image/jpeg","file_size":1234,"file_name":"legacy.jpg"}' WHERE update_id = 510"#,
+            [],
+        )
+        .expect("write legacy metadata");
+    }
+    let stored = store.get(510).expect("get").expect("row");
+    assert_eq!(
+        stored.attachments,
+        vec![MediaAttachment::Image(ImageAttachment {
+            file_id: "legacy-file-id".to_owned(),
+            mime: ImageMime::Jpeg,
+            file_size: Some(1234),
+            file_name: Some("legacy.jpg".to_owned()),
+        })]
+    );
+    assert_eq!(SCHEMA_VERSION, 9);
 }
 
 #[test]
 fn attachment_metadata_validation_rejects_invalid_and_forbidden_contexts() {
     let store = Store::open_in_memory().expect("open store");
     let attachment = sample_image_attachment();
+    let media = vec![MediaAttachment::Image(attachment.clone())];
 
     // Empty prompt text without an attachment is still rejected.
     let error = store
@@ -4766,7 +4911,7 @@ fn attachment_metadata_validation_rejects_invalid_and_forbidden_contexts() {
             message_id: None,
             permission: None,
             form_id: None,
-            attachment: None,
+            attachments: Vec::new(),
             created_at: 1_000,
             expires_at: 5_000,
         })
@@ -4781,18 +4926,18 @@ fn attachment_metadata_validation_rejects_invalid_and_forbidden_contexts() {
             prompt_message_id: "msg_empty".to_owned(),
             priority: 0,
             created_at: 1_000,
-            attachment: None,
+            attachments: Vec::new(),
         })
         .expect_err("empty queued text without attachment");
     assert!(matches!(error, StoreError::InvalidInput(_)));
 
     // Invalid image metadata is rejected on every path.
-    let invalid_attachment = ImageAttachment {
+    let invalid_attachment = MediaAttachment::Image(ImageAttachment {
         file_id: "bad id with space".to_owned(),
         mime: ImageMime::Jpeg,
         file_size: Some(10),
         file_name: None,
-    };
+    });
     let error = store
         .insert_received(&NewInboxEntry {
             update_id: 601,
@@ -4801,7 +4946,7 @@ fn attachment_metadata_validation_rejects_invalid_and_forbidden_contexts() {
             text: Some("caption".to_owned()),
             message_date: MESSAGE_DATE,
             received_at: RECEIVED_AT,
-            attachment: Some(invalid_attachment.clone()),
+            attachments: vec![invalid_attachment.clone()],
         })
         .expect_err("invalid inbox attachment");
     assert!(matches!(error, StoreError::InvalidInput(_)));
@@ -4813,9 +4958,24 @@ fn attachment_metadata_validation_rejects_invalid_and_forbidden_contexts() {
             prompt_message_id: "msg_bad_attachment".to_owned(),
             priority: 0,
             created_at: 1_000,
-            attachment: Some(invalid_attachment.clone()),
+            attachments: vec![invalid_attachment],
         })
         .expect_err("invalid queued attachment");
+    assert!(matches!(error, StoreError::InvalidInput(_)));
+
+    // Too many attachment items are rejected.
+    let too_many = vec![media[0].clone(); MAX_ALBUM_IMAGES + 1];
+    let error = store
+        .insert_received(&NewInboxEntry {
+            update_id: 602,
+            from_id: ALLOWED_ID,
+            chat_id: CHAT_ID,
+            text: Some("caption".to_owned()),
+            message_date: MESSAGE_DATE,
+            received_at: RECEIVED_AT,
+            attachments: too_many,
+        })
+        .expect_err("too many inbox attachments");
     assert!(matches!(error, StoreError::InvalidInput(_)));
 
     // Permission and form pending actions must not carry attachments.
@@ -4835,7 +4995,7 @@ fn attachment_metadata_validation_rejects_invalid_and_forbidden_contexts() {
                 save: vec!["ls".to_owned()],
             }),
             form_id: None,
-            attachment: Some(attachment.clone()),
+            attachments: media.clone(),
             created_at: 1_000,
             expires_at: 5_000,
         })
@@ -4852,7 +5012,7 @@ fn attachment_metadata_validation_rejects_invalid_and_forbidden_contexts() {
             message_id: None,
             permission: None,
             form_id: Some("frm_test".to_owned()),
-            attachment: Some(attachment),
+            attachments: media,
             created_at: 1_000,
             expires_at: 5_000,
         })
@@ -4918,19 +5078,19 @@ fn migrates_v8_database_in_place_preserving_rows_and_adds_attachment_columns() {
     let inbox = store.list_all().expect("inbox");
     assert_eq!(inbox.len(), 1);
     assert_eq!(inbox[0].text.as_deref(), Some("legacy v8 text"));
-    assert_eq!(inbox[0].attachment, None);
+    assert!(inbox[0].attachments.is_empty());
     let stale = store
         .get_pending_action(STALE_KEY)
         .expect("pending lookup")
         .expect("pending preserved");
     assert_eq!(stale.prompt_text, "legacy v8 stale prompt");
-    assert_eq!(stale.attachment, None);
+    assert!(stale.attachments.is_empty());
     let queued = store
         .list_queued_prompts("ses_v8_existing")
         .expect("queued list");
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].prompt_text, "legacy v8 queued");
-    assert_eq!(queued[0].attachment, None);
+    assert!(queued[0].attachments.is_empty());
 
     // New attachment columns are usable after the migration.
     let attachment = sample_image_attachment();
@@ -4945,8 +5105,8 @@ fn migrates_v8_database_in_place_preserving_rows_and_adds_attachment_columns() {
             .expect("insert attachment inbox after migration")
     );
     assert_eq!(
-        store.get(41).expect("inbox").expect("row").attachment,
-        Some(attachment)
+        store.get(41).expect("inbox").expect("row").attachments,
+        vec![MediaAttachment::Image(attachment)]
     );
     drop(store);
 
@@ -4978,26 +5138,79 @@ fn corrupt_stored_attachment_metadata_is_rejected_as_invalid_data() {
             .insert_received(&entry(700, Some("text"), RECEIVED_AT))
             .expect("insert")
     );
-    {
+    let cases = [
+        // Invalid legacy metadata.
+        r#"{"kind":"image","file_id":"bad id","mime":"image/png"}"#,
+        // Unknown legacy kind.
+        r#"{"kind":"other"}"#,
+        // Unknown fields/embedded payload in v2.
+        r#"{"version":2,"attachments":[{"kind":"image","file_id":"ok","mime":"image/png","base64":"AAAA"}]}"#,
+        // Data URL/base64 markers are never valid metadata.
+        r#"{"version":2,"attachments":[{"kind":"image","file_id":"data:image/png;base64,AAAA","mime":"image/png"}]}"#,
+        // Unsupported kind, MIME, bad size, empty list, wrong version, over-limit count.
+        r#"{"version":2,"attachments":[{"kind":"pdf","file_id":"ok","mime":"image/png"}]}"#,
+        r#"{"version":2,"attachments":[{"kind":"image","file_id":"ok","mime":"image/gif"}]}"#,
+        r#"{"version":2,"attachments":[{"kind":"image","file_id":"ok","mime":"image/png","file_size":0}]}"#,
+        r#"{"version":2,"attachments":[]}"#,
+        r#"{"version":1,"attachments":[{"kind":"image","file_id":"ok","mime":"image/png"}]}"#,
+        r#"not-json"#,
+    ];
+    for raw in cases {
         let conn = Connection::open(&path).expect("open raw connection");
         conn.execute(
-            "UPDATE inbox SET attachment_json = '{\"kind\":\"image\",\"file_id\":\"bad id\",\"mime\":\"image/png\"}' WHERE update_id = 700",
-            [],
+            "UPDATE inbox SET attachment_json = ?1 WHERE update_id = 700",
+            [raw],
         )
         .expect("corrupt attachment json");
+        drop(conn);
+        let error = store.get(700).expect_err("corrupt metadata rejected");
+        assert!(
+            matches!(error, StoreError::InvalidData(_)),
+            "{raw}: {error:?}"
+        );
+        let rendered = format!("{error}");
+        assert!(!rendered.contains("bad id"), "{rendered}");
+        assert!(!rendered.contains("data:image"), "{rendered}");
+        assert!(!rendered.contains("AAAA"), "{rendered}");
     }
-    let error = store.get(700).expect_err("corrupt metadata rejected");
-    assert!(matches!(error, StoreError::InvalidData(_)));
-    let rendered = format!("{error}");
-    assert!(!rendered.contains("bad id"), "{rendered}");
 
-    {
-        let conn = Connection::open(&path).expect("open raw connection");
-        conn.execute(
-            "UPDATE inbox SET attachment_json = '{\"kind\":\"other\"}' WHERE update_id = 700",
-            [],
-        )
-        .expect("corrupt kind");
-    }
+    let many = (0..MAX_ALBUM_IMAGES + 1)
+        .map(|index| format!(r#"{{"kind":"image","file_id":"file-{index}","mime":"image/png"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let too_many = format!(r#"{{"version":2,"attachments":[{many}]}}"#);
+    let conn = Connection::open(&path).expect("open raw connection");
+    conn.execute(
+        "UPDATE inbox SET attachment_json = ?1 WHERE update_id = 700",
+        [too_many],
+    )
+    .expect("write over-limit metadata");
+    drop(conn);
+    assert!(matches!(store.get(700), Err(StoreError::InvalidData(_))));
+
+    let over_total = r#"{"version":2,"attachments":[
+        {"kind":"image","file_id":"file-a","mime":"image/png","file_size":8388608},
+        {"kind":"image","file_id":"file-b","mime":"image/png","file_size":8388608},
+        {"kind":"image","file_id":"file-c","mime":"image/png","file_size":8388608},
+        {"kind":"image","file_id":"file-d","mime":"image/png","file_size":8388608}
+    ]}"#;
+    let conn = Connection::open(&path).expect("open raw connection");
+    conn.execute(
+        "UPDATE inbox SET attachment_json = ?1 WHERE update_id = 700",
+        [over_total],
+    )
+    .expect("write over-total metadata");
+    drop(conn);
+    assert!(matches!(store.get(700), Err(StoreError::InvalidData(_))));
+
+    // Overlong raw JSON is rejected without panicking.
+    let overlong = "a".repeat(70 * 1024);
+    let conn = Connection::open(&path).expect("open raw connection");
+    conn.execute(
+        "UPDATE inbox SET attachment_json = ?1 WHERE update_id = 700",
+        [overlong],
+    )
+    .expect("write overlong metadata");
+    drop(conn);
     assert!(matches!(store.get(700), Err(StoreError::InvalidData(_))));
 }

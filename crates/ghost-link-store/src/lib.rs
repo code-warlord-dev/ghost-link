@@ -28,7 +28,8 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ghost_link_core::{
-    AcceptedUpdate, ImageAttachment, ImageMime, MAX_IMAGE_REPORTED_FILE_SIZE, RunStatus,
+    AcceptedUpdate, ImageAttachment, ImageMime, MAX_ALBUM_BYTES, MAX_ALBUM_IMAGES,
+    MAX_IMAGE_REPORTED_FILE_SIZE, MediaAttachment, RunStatus,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -229,6 +230,9 @@ ALTER TABLE pending_actions ADD COLUMN attachment_json TEXT NULL;
 ALTER TABLE queued_prompts ADD COLUMN attachment_json TEXT NULL;
 ";
 
+const ATTACHMENT_JSON_VERSION: u32 = 2;
+const MAX_ATTACHMENT_JSON_BYTES: usize = 64 * 1024;
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredAttachment {
@@ -241,33 +245,58 @@ struct StoredAttachment {
     file_name: Option<String>,
 }
 
-fn encode_attachment(attachment: Option<&ImageAttachment>) -> Result<Option<String>, StoreError> {
-    let Some(attachment) = attachment else {
-        return Ok(None);
-    };
-    if !attachment.is_valid() {
-        return Err(StoreError::InvalidInput(
-            "invalid image attachment metadata",
-        ));
-    }
-    let stored = StoredAttachment {
-        kind: "image".to_owned(),
-        file_id: attachment.file_id.clone(),
-        mime: attachment.mime.as_str().to_owned(),
-        file_size: attachment.file_size,
-        file_name: attachment.file_name.clone(),
-    };
-    serde_json::to_string(&stored)
-        .map(Some)
-        .map_err(|_| StoreError::InvalidInput("invalid image attachment metadata"))
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredAttachmentList {
+    version: u32,
+    attachments: Vec<StoredAttachment>,
 }
 
-fn decode_attachment(raw: Option<String>) -> Result<Option<ImageAttachment>, StoreError> {
-    let Some(raw) = raw else {
+fn encode_attachments(attachments: &[MediaAttachment]) -> Result<Option<String>, StoreError> {
+    if attachments.is_empty() {
         return Ok(None);
+    }
+    if attachments.len() > MAX_ALBUM_IMAGES {
+        return Err(StoreError::InvalidInput(
+            "too many attachment metadata items",
+        ));
+    }
+    let mut stored = Vec::with_capacity(attachments.len());
+    for attachment in attachments {
+        if !attachment.is_valid() {
+            return Err(StoreError::InvalidInput("invalid attachment metadata"));
+        }
+        let attachment = attachment.as_image();
+        stored.push(StoredAttachment {
+            kind: "image".to_owned(),
+            file_id: attachment.file_id.clone(),
+            mime: attachment.mime.as_str().to_owned(),
+            file_size: attachment.file_size,
+            file_name: attachment.file_name.clone(),
+        });
+    }
+    if attachments.len() > 1 {
+        let mut total_reported: u64 = 0;
+        for attachment in attachments {
+            total_reported =
+                total_reported.saturating_add(attachment.as_image().file_size.unwrap_or_default());
+        }
+        if total_reported > MAX_ALBUM_BYTES {
+            return Err(StoreError::InvalidInput(
+                "attachment metadata exceeds album size limit",
+            ));
+        }
+    }
+    let list = StoredAttachmentList {
+        version: ATTACHMENT_JSON_VERSION,
+        attachments: stored,
     };
-    let stored: StoredAttachment = serde_json::from_str(&raw)
-        .map_err(|_| StoreError::InvalidData("invalid attachment metadata"))?;
+    serde_json::to_string(&list)
+        .map(Some)
+        .map_err(|_| StoreError::InvalidInput("invalid attachment metadata"))
+}
+
+fn decode_stored_attachment(stored: StoredAttachment) -> Result<MediaAttachment, StoreError> {
     if stored.kind != "image" {
         return Err(StoreError::InvalidData("unsupported attachment kind"));
     }
@@ -288,7 +317,54 @@ fn decode_attachment(raw: Option<String>) -> Result<Option<ImageAttachment>, Sto
     {
         return Err(StoreError::InvalidData("invalid attachment metadata"));
     }
-    Ok(Some(attachment))
+    Ok(MediaAttachment::Image(attachment))
+}
+
+fn decode_attachments(raw: Option<String>) -> Result<Vec<MediaAttachment>, StoreError> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    if raw.len() > MAX_ATTACHMENT_JSON_BYTES {
+        return Err(StoreError::InvalidData("invalid attachment metadata"));
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("\"data:") || lower.contains("base64") {
+        return Err(StoreError::InvalidData("invalid attachment metadata"));
+    }
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|_| StoreError::InvalidData("invalid attachment metadata"))?;
+    let is_v2 = value
+        .as_object()
+        .is_some_and(|object| object.contains_key("version") || object.contains_key("attachments"));
+    if is_v2 {
+        let list: StoredAttachmentList = serde_json::from_value(value)
+            .map_err(|_| StoreError::InvalidData("invalid attachment metadata"))?;
+        if list.version != ATTACHMENT_JSON_VERSION
+            || list.attachments.is_empty()
+            || list.attachments.len() > MAX_ALBUM_IMAGES
+        {
+            return Err(StoreError::InvalidData("invalid attachment metadata"));
+        }
+        let mut attachments = Vec::with_capacity(list.attachments.len());
+        for stored in list.attachments {
+            attachments.push(decode_stored_attachment(stored)?);
+        }
+        if attachments.len() > 1 {
+            let mut total_reported: u64 = 0;
+            for attachment in &attachments {
+                total_reported = total_reported
+                    .saturating_add(attachment.as_image().file_size.unwrap_or_default());
+            }
+            if total_reported > MAX_ALBUM_BYTES {
+                return Err(StoreError::InvalidData("invalid attachment metadata"));
+            }
+        }
+        Ok(attachments)
+    } else {
+        let stored: StoredAttachment = serde_json::from_value(value)
+            .map_err(|_| StoreError::InvalidData("invalid attachment metadata"))?;
+        Ok(vec![decode_stored_attachment(stored)?])
+    }
 }
 
 /// Durable SQLite store for GhostLink.
@@ -391,8 +467,8 @@ pub struct InboxEntry {
     pub received_at: i64,
     /// Unix timestamp (seconds) when the row was last updated.
     pub updated_at: i64,
-    /// Safe metadata for an image attachment, when present.
-    pub attachment: Option<ImageAttachment>,
+    /// Safe metadata for supported image attachments; empty when absent.
+    pub attachments: Vec<MediaAttachment>,
 }
 
 impl fmt::Debug for InboxEntry {
@@ -406,7 +482,7 @@ impl fmt::Debug for InboxEntry {
             .field("status", &self.status)
             .field("received_at", &self.received_at)
             .field("updated_at", &self.updated_at)
-            .field("attachment", &self.attachment)
+            .field("attachments", &self.attachments)
             .finish()
     }
 }
@@ -429,8 +505,8 @@ pub struct NewInboxEntry {
     pub message_date: i64,
     /// Unix timestamp (seconds) when the update was received.
     pub received_at: i64,
-    /// Safe metadata for an image attachment, when present.
-    pub attachment: Option<ImageAttachment>,
+    /// Safe metadata for supported image attachments; empty when absent.
+    pub attachments: Vec<MediaAttachment>,
 }
 
 impl NewInboxEntry {
@@ -447,7 +523,7 @@ impl NewInboxEntry {
             text: accepted.text().map(str::to_owned),
             message_date: accepted.message_date(),
             received_at,
-            attachment: accepted.image_attachment().cloned(),
+            attachments: accepted.stored_attachments(),
         }
     }
 }
@@ -461,7 +537,7 @@ impl fmt::Debug for NewInboxEntry {
             .field("text", &self.text.as_ref().map(|_| "[REDACTED]"))
             .field("message_date", &self.message_date)
             .field("received_at", &self.received_at)
-            .field("attachment", &self.attachment)
+            .field("attachments", &self.attachments)
             .finish()
     }
 }
@@ -854,8 +930,8 @@ pub struct NewPendingAction {
     pub permission: Option<PendingPermission>,
     /// Form ID for form pending actions.
     pub form_id: Option<String>,
-    /// Safe image attachment metadata held until the user chooses an action.
-    pub attachment: Option<ImageAttachment>,
+    /// Safe attachment metadata list held until the user chooses an action.
+    pub attachments: Vec<MediaAttachment>,
     /// Unix timestamp (seconds) when the action was created.
     pub created_at: i64,
     /// Unix timestamp (seconds) after which the action is expired.
@@ -874,7 +950,7 @@ impl fmt::Debug for NewPendingAction {
             .field("message_id", &self.message_id)
             .field("permission", &self.permission)
             .field("form_id", &self.form_id)
-            .field("attachment", &self.attachment)
+            .field("attachments", &self.attachments)
             .field("created_at", &self.created_at)
             .field("expires_at", &self.expires_at)
             .finish()
@@ -905,8 +981,8 @@ pub struct PendingAction {
     pub permission: Option<PendingPermission>,
     /// Form ID for form pending actions.
     pub form_id: Option<String>,
-    /// Safe image attachment metadata held until the user chooses an action.
-    pub attachment: Option<ImageAttachment>,
+    /// Safe attachment metadata list held until the user chooses an action.
+    pub attachments: Vec<MediaAttachment>,
     /// Unix timestamp (seconds) when the action was created.
     pub created_at: i64,
     /// Unix timestamp (seconds) after which the action is expired.
@@ -927,7 +1003,7 @@ impl fmt::Debug for PendingAction {
             .field("message_id", &self.message_id)
             .field("permission", &self.permission)
             .field("form_id", &self.form_id)
-            .field("attachment", &self.attachment)
+            .field("attachments", &self.attachments)
             .field("created_at", &self.created_at)
             .field("expires_at", &self.expires_at)
             .field("consumed_at", &self.consumed_at)
@@ -977,8 +1053,8 @@ pub struct NewQueuedPrompt {
     pub priority: i64,
     /// Unix timestamp (seconds) when the prompt was queued.
     pub created_at: i64,
-    /// Safe image attachment metadata for a queued image prompt.
-    pub attachment: Option<ImageAttachment>,
+    /// Safe attachment metadata list for a queued media prompt.
+    pub attachments: Vec<MediaAttachment>,
 }
 
 impl fmt::Debug for NewQueuedPrompt {
@@ -990,7 +1066,7 @@ impl fmt::Debug for NewQueuedPrompt {
             .field("prompt_message_id", &self.prompt_message_id)
             .field("priority", &self.priority)
             .field("created_at", &self.created_at)
-            .field("attachment", &self.attachment)
+            .field("attachments", &self.attachments)
             .finish()
     }
 }
@@ -1014,8 +1090,8 @@ pub struct QueuedPrompt {
     pub priority: i64,
     /// Unix timestamp (seconds) when the prompt was queued.
     pub created_at: i64,
-    /// Safe image attachment metadata for a queued image prompt.
-    pub attachment: Option<ImageAttachment>,
+    /// Safe attachment metadata list for a queued media prompt.
+    pub attachments: Vec<MediaAttachment>,
 }
 
 impl fmt::Debug for QueuedPrompt {
@@ -1028,7 +1104,7 @@ impl fmt::Debug for QueuedPrompt {
             .field("prompt_message_id", &self.prompt_message_id)
             .field("priority", &self.priority)
             .field("created_at", &self.created_at)
-            .field("attachment", &self.attachment)
+            .field("attachments", &self.attachments)
             .finish()
     }
 }
@@ -1590,7 +1666,7 @@ impl Store {
     /// integer range or the insert fails.
     pub fn insert_received(&self, entry: &NewInboxEntry) -> Result<bool, StoreError> {
         let from_id = i64::try_from(entry.from_id).map_err(|_| StoreError::SenderIdOutOfRange)?;
-        let attachment_json = encode_attachment(entry.attachment.as_ref())?;
+        let attachment_json = encode_attachments(&entry.attachments)?;
         let changed = self
             .conn
             .execute(
@@ -1661,6 +1737,70 @@ impl Store {
             )
             .map_err(StoreError::Write)?;
         Ok(changed == 1)
+    }
+
+    /// Atomically transitions all listed inbox rows from `received` to
+    /// `dispatching`.
+    ///
+    /// Returns `true` only when every row was updated; if any row is missing
+    /// or not in `received`, the transaction is rolled back and `false` is
+    /// returned.
+    pub fn mark_dispatching_batch(&self, update_ids: &[i64]) -> Result<bool, StoreError> {
+        if update_ids.is_empty() {
+            return Ok(false);
+        }
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let updated_at = unix_now();
+        for update_id in update_ids {
+            let changed = transaction
+                .execute(
+                    "UPDATE inbox
+                     SET status = 'dispatching', updated_at = ?2
+                     WHERE update_id = ?1 AND status = 'received'",
+                    params![update_id, updated_at],
+                )
+                .map_err(StoreError::Write)?;
+            if changed != 1 {
+                return Ok(false);
+            }
+        }
+        transaction.commit().map_err(StoreError::Write)?;
+        Ok(true)
+    }
+
+    /// Atomically transitions all listed inbox rows from `dispatching` to
+    /// `done`.
+    ///
+    /// Returns `true` only when every row was updated; if any row is missing
+    /// or not in `dispatching`, the transaction is rolled back and `false` is
+    /// returned.
+    pub fn mark_done_batch(&self, update_ids: &[i64]) -> Result<bool, StoreError> {
+        if update_ids.is_empty() {
+            return Ok(false);
+        }
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let updated_at = unix_now();
+        for update_id in update_ids {
+            let changed = transaction
+                .execute(
+                    "UPDATE inbox
+                     SET status = 'done', updated_at = ?2
+                     WHERE update_id = ?1 AND status = 'dispatching'",
+                    params![update_id, updated_at],
+                )
+                .map_err(StoreError::Write)?;
+            if changed != 1 {
+                return Ok(false);
+            }
+        }
+        transaction.commit().map_err(StoreError::Write)?;
+        Ok(true)
     }
 
     /// Returns one inbox row by `update_id`, if present.
@@ -2125,7 +2265,7 @@ impl Store {
                     "permission pending action must not carry form context",
                 ));
             }
-            if action.attachment.is_some() {
+            if !action.attachments.is_empty() {
                 return Err(StoreError::InvalidInput(
                     "permission pending action must not carry attachment metadata",
                 ));
@@ -2152,7 +2292,7 @@ impl Store {
                     "form pending action must not carry prompt text",
                 ));
             }
-            if action.attachment.is_some() {
+            if !action.attachments.is_empty() {
                 return Err(StoreError::InvalidInput(
                     "form pending action must not carry attachment metadata",
                 ));
@@ -2168,11 +2308,11 @@ impl Store {
                     "only form pending actions may carry form context",
                 ));
             }
-            if let Some(attachment) = action.attachment.as_ref() {
-                if !attachment.is_valid() {
-                    return Err(StoreError::InvalidInput(
-                        "invalid image attachment metadata",
-                    ));
+            if !action.attachments.is_empty() {
+                for attachment in &action.attachments {
+                    if !attachment.is_valid() {
+                        return Err(StoreError::InvalidInput("invalid attachment metadata"));
+                    }
                 }
             } else {
                 validate_non_blank(
@@ -2181,7 +2321,7 @@ impl Store {
                 )?;
             }
         }
-        let attachment_json = encode_attachment(action.attachment.as_ref())?;
+        let attachment_json = encode_attachments(&action.attachments)?;
 
         let permission_request_id = action
             .permission
@@ -2256,7 +2396,7 @@ impl Store {
                 message_id: action.message_id,
                 permission: action.permission.clone(),
                 form_id: action.form_id.clone(),
-                attachment: action.attachment.clone(),
+                attachments: action.attachments.clone(),
                 created_at: action.created_at,
                 expires_at: action.expires_at,
                 consumed_at: None,
@@ -3804,11 +3944,11 @@ impl Store {
     /// text, or prompt message ID, or [`StoreError`] if the insert fails.
     pub fn enqueue_prompt(&self, prompt: &NewQueuedPrompt) -> Result<QueuedPrompt, StoreError> {
         validate_session_id(&prompt.session_id)?;
-        if let Some(attachment) = prompt.attachment.as_ref() {
-            if !attachment.is_valid() {
-                return Err(StoreError::InvalidInput(
-                    "invalid image attachment metadata",
-                ));
+        if !prompt.attachments.is_empty() {
+            for attachment in &prompt.attachments {
+                if !attachment.is_valid() {
+                    return Err(StoreError::InvalidInput("invalid attachment metadata"));
+                }
             }
         } else {
             validate_non_blank("prompt text must not be empty", &prompt.prompt_text)?;
@@ -3817,7 +3957,7 @@ impl Store {
             "prompt message ID must not be empty",
             &prompt.prompt_message_id,
         )?;
-        let attachment_json = encode_attachment(prompt.attachment.as_ref())?;
+        let attachment_json = encode_attachments(&prompt.attachments)?;
         let inserted = self
             .conn
             .execute(
@@ -3852,7 +3992,7 @@ impl Store {
             prompt_message_id: prompt.prompt_message_id.clone(),
             priority: prompt.priority,
             created_at: prompt.created_at,
-            attachment: prompt.attachment.clone(),
+            attachments: prompt.attachments.clone(),
         })
     }
 
@@ -4523,7 +4663,7 @@ impl RawInboxRow {
             "done" => InboxStatus::Done,
             _ => return Err(StoreError::InvalidData("unknown status")),
         };
-        let attachment = decode_attachment(self.attachment_json)?;
+        let attachments = decode_attachments(self.attachment_json)?;
         Ok(InboxEntry {
             update_id: self.update_id,
             from_id,
@@ -4533,7 +4673,7 @@ impl RawInboxRow {
             status,
             received_at: self.received_at,
             updated_at: self.updated_at,
-            attachment,
+            attachments,
         })
     }
 }
@@ -4699,9 +4839,9 @@ impl RawPendingActionRow {
                 "form pending action has permission context",
             ));
         }
-        let attachment = decode_attachment(self.attachment_json)?;
+        let attachments = decode_attachments(self.attachment_json)?;
         if (is_permission_action_kind(&self.kind) || is_form_action_kind(&self.kind))
-            && attachment.is_some()
+            && !attachments.is_empty()
         {
             return Err(StoreError::InvalidData(
                 "permission or form pending action has attachment metadata",
@@ -4717,7 +4857,7 @@ impl RawPendingActionRow {
             message_id: self.message_id,
             permission,
             form_id: self.form_id,
-            attachment,
+            attachments,
             created_at: self.created_at,
             expires_at: self.expires_at,
             consumed_at: self.consumed_at,
@@ -5044,7 +5184,7 @@ impl RawQueuedPromptRow {
     }
 
     fn into_prompt(self) -> Result<QueuedPrompt, StoreError> {
-        let attachment = decode_attachment(self.attachment_json)?;
+        let attachments = decode_attachments(self.attachment_json)?;
         Ok(QueuedPrompt {
             id: self.id,
             chat_id: self.chat_id,
@@ -5053,7 +5193,7 @@ impl RawQueuedPromptRow {
             prompt_message_id: self.prompt_message_id,
             priority: self.priority,
             created_at: self.created_at,
-            attachment,
+            attachments,
         })
     }
 }
