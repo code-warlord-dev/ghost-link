@@ -21,7 +21,7 @@ binary `/var/backups/ghostlink-4/ghost-linkd.pre-53d9304`). При первом 
 (OpenCode Go provider model `opencode-go/deepseek-v4.1-flash`, 42 модели включая `opencode-go/*`,
 8 trusted projects, ACLs, 10-rule permission baseline); `ghost-linkd.service` остаётся
 disabled/manual по hybrid-режиму, запускался вручную на окно и cleanly остановлен после.
-Интерактивная валидация с реальным провайдером прошла: `/error` no error, `/help` содержит
+Интерактивная валидация с реальным провайдером прошла: `/help` содержит
 `/variant <name>`, `/projects` показывает 8 trusted projects, выбран реальный trusted project и
 создана новая сессия, `/models` вернул 42 модели включая `opencode-go/deepseek-v4.1-flash`;
 `/variant max` → `/status` `opencode-go/deepseek-v4.1-flash#max`, `/variant turbo` отклонён
@@ -93,7 +93,7 @@ G4 technical smoke; см. `docs/isolation/2026-12-30-live-redeploy-4.md`). Gate 
   только `x` traversal для `ghostlink`; backup
   `/var/backups/ghostlink-4/ghost-linkd.service.pre-projects-bind`), repo template
   синхронизирован. `systemd-analyze verify`, `--check-config` как `ghostlink` и старт с 8
-  проектами прошли. Реальная валидация: `/error` no error, `/help` содержит `/variant <name>`,
+  проектами прошли. Реальная валидация: `/help` содержит `/variant <name>`,
   `/projects` показывает 8 trusted projects, выбран реальный trusted project/создана новая сессия,
   `/models` вернул 42 модели включая `opencode-go/deepseek-v4.1-flash`; `/variant max`/`turbo`/
   `default` и `/model opencode-go/deepseek-v4.1-flash#high` обновили `/status` как ожидается;
@@ -925,7 +925,7 @@ G4 technical smoke; см. `docs/isolation/2026-12-30-live-redeploy-4.md`). Gate 
     `docs/isolation/2026-12-31-production-validation.md`.
   - Final production validation завершена 2026-12-31 (Issue #78): `systemd-analyze verify`,
     `--check-config` как `ghostlink` и старт с 8 проектами прошли; реальный OpenCode Go flow:
-    `/error` no error, `/help` с `/variant <name>`, `/projects` 8 проектов, `/models` 42 модели
+    `/help` с `/variant <name>`, `/projects` 8 проектов, `/models` 42 модели
     включая `opencode-go/deepseek-v4.1-flash`, `/variant max`/`turbo`/`default` и
     `/model ...#high`, synthetic prompt `GHOSTLINK_REAL_OK` и permission Once flow для
     `printf 'ghostlink-real-permission-ok\n'` с outbox delivery (`attempts=1`); `systemd-inhibit`

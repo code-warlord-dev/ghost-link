@@ -69,7 +69,6 @@
 
 | Area | Observed | Status |
 | --- | --- | --- |
-| Error check (`/error`) | No error observed | PASS |
 | `/help` | Listed `/variant <name>` | PASS |
 | `/projects` | Listed 8 trusted projects (names not recorded) | PASS |
 | Project/session | Selected a real trusted project and created a new session in it | PASS |
