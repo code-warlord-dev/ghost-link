@@ -112,11 +112,12 @@
 > 'default' to reset).`), a synthetic prompt returned `GHOSTLINK_REAL_OK` through the outbox, and
 > a real permission card for `printf 'ghostlink-real-permission-ok\n'` was approved Once and
 > delivered its answer through the outbox; `systemd-inhibit` remained honestly denied
-> (`exit_code=Some(1)`, no sleep lock). Cleanup: graceful stop `clean_shutdown=1`, active runs 0,
-> runs 12 done + 10 aborted, outbox 50 rows all done, `queued_prompts` 0, `quick_check` ok,
-> schema v8; `opencode.service` enabled+active, `ghost-linkd.service` disabled+inactive, and the
-> local bridge active; config still OpenCode Go/no mock and 10-rule permission baseline
-> unchanged. See the
+> (`exit_code=Some(1)`, no sleep lock). Cleanup at that step: graceful stop `clean_shutdown=1`,
+> active runs 0, runs 12 done + 10 aborted, outbox 50 rows all done, `queued_prompts` 0,
+> `quick_check` ok, schema v8 (later updated the same day to `4b5f4a1`/schema v9; see the Issue
+> #33 paragraph below); `opencode.service` enabled+active, `ghost-linkd.service`
+> disabled+inactive, and the local bridge active; config still OpenCode Go/no mock and 10-rule
+> permission baseline unchanged. See the
 > [final production validation report](docs/isolation/2026-12-31-production-validation.md).
 > Follow-up decisions and next priority (Issue #80, host verification Issue #82):
 > `SuccessExitStatus=143` is installed in the target host's `opencode.service` (root-only backup
@@ -129,10 +130,26 @@
 > manual), and the local bridge active. The `systemd-inhibit` honest-denial policy under the
 > hardened service user is accepted (no broad polkit exception; any future narrow change needs
 > security review and live verification). `ghost-linkd` remains disabled/manual by hybrid design.
-> Issue #33 incoming image attachments are implemented on the daemon side in the repository
-> (schema v9; details below); updating the owner's local TUI bridge outside the repository and
-> deploying/verifying the daemon on the host remain next. Optional Phase 5 Cloudflare heartbeat
-> remains optional/not implemented. The earlier 2026-12-31 live smoke did not
+> **Issue #33 incoming image attachments completed and live-verified (2026-12-31):** daemon
+> support merged in main `4b5f4a1` (PR #84; one photo or JPEG/PNG/WebP image document up to
+> 10 MiB with optional caption, schema v9 metadata-only storage, invariant I13), and the release
+> `ghost-linkd` built from `4b5f4a1` (SHA256
+> `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`) was deployed to the target
+> host with the v8→v9 migration preserving rows (root-only backups
+> `/var/backups/ghostlink-4/ghost-linkd.pre-4b5f4a1` and
+> `/var/backups/ghostlink-4/ghost-link.db.pre-v9`). The owner's local TUI bridge outside this
+> repository was updated for images in both directions (Telegram→TUI photos/image documents and
+> TUI→Telegram `sendPhoto` up to 4 images per message; 31 loopback bridge tests) and live-verified
+> with no echo; the GhostLink bot was live-verified with a real synthetic-caption photo, a real
+> OpenCode Go model reply delivered through the durable outbox, and a real `shell` permission
+> request approved Once; logs and SQLite contain no base64/data URLs (metadata only). Final state:
+> `opencode.service` enabled and active, `ghost-linkd.service` disabled and inactive (hybrid
+> manual), local bridge active, schema v9. Limits: one image per Telegram message, up to 10 MiB,
+> JPEG/PNG/WebP only; albums are not grouped, no voice/PDF/other documents, and bot reports remain
+> text/emoji (no outbound bot images). See the
+> [image attachments live report](docs/isolation/2026-12-31-image-attachments-live.md). Optional
+> Phase 5 Cloudflare heartbeat remains optional/not implemented, and no mandatory image work is
+> pending. The earlier 2026-12-31 live smoke did not
 > press Send anyway, reconciliation, or outbox HTTP 429 retries individually (covered by automated
 > tests). No full production-readiness claim. Phase 3.4 (work context
 > and models) is complete, Phase 4.1 (throttled ephemeral streaming drafts with short tool lines)
@@ -251,9 +268,12 @@ metadata) run once through the normal current-state path, and failed confirmatio
 If polling was unavailable for more than 24 hours, the next
 successful poll sends one notice per allowlisted private chat through the durable outbox that
 Telegram may have dropped updates; stale messages that still arrive are confirmed normally. The
-final binary from main `53d9304` is deployed on the target host with schema v8 and passed the
-2026-12-31 final production validation with the real OpenCode Go provider (see the
-[final production validation report](docs/isolation/2026-12-31-production-validation.md));
+target host now runs the binary from main `4b5f4a1` with schema v9 (image attachments deployment
+2026-12-31; see the
+[image attachments live report](docs/isolation/2026-12-31-image-attachments-live.md)); the
+earlier 2026-12-31 final production validation with the real OpenCode Go provider passed on
+`53d9304`/schema v8 (see the
+[final production validation report](docs/isolation/2026-12-31-production-validation.md)), and
 interactive live Telegram verification of these paths also completed on 2026-12-31 (see the
 [Gate G4 live smoke report](docs/isolation/2026-12-31-gate-g4-smoke.md)).
 
@@ -298,8 +318,18 @@ confirmation (showing full caption or `(image attachment)` plus MIME/size metada
 content as a document before buttons when long) and re-download only at confirmed dispatch; busy
 Queue / Interrupt pending actions and queued prompts preserve metadata and download at dispatch
 time, with safe failure notices and no automatic prompt replay. Image messages are prompts and
-bypass free-text form routing. The owner's local TUI bridge update and target-host deployment/
-verification remain follow-up work outside this repository change.
+bypass free-text form routing.
+
+On 2026-12-31 the daemon was deployed to the target host from main `4b5f4a1` (schema v9,
+v8→v9 migration preserving rows) and the real-provider photo live test passed end-to-end through
+the durable outbox, including a real `shell` permission card approved Once. The owner's local
+TUI bridge (outside this repository) was also updated and live-verified for images in both
+directions: Telegram photos/image documents up to 10 MiB forward to the TUI/OpenCode, and up to
+4 TUI images per message forward to Telegram via `sendPhoto` with escaped caption and italic
+signature; no echo or content logging. Current limits: one image per Telegram message, 10 MiB
+maximum, JPEG/PNG/WebP only, no album/media-group grouping, no voice/PDF/other document support,
+and GhostLink bot reports remain text/emoji only (no outbound bot image attachments). See the
+[image attachments live report](docs/isolation/2026-12-31-image-attachments-live.md).
 
 ## Roadmap
 
@@ -310,8 +340,8 @@ verification remain follow-up work outside this repository change.
 | **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | Done — Gate G1 closed; Phase 1.3 live bot run passed (test token + mock OpenCode provider); production provider configured 2026-12-31 (OpenCode Go, mock removed, 10-rule baseline unchanged); final real-provider validation passed 2026-12-31 |
 | **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | Done — Phase 2.1–2.4 complete (dialogue, busy controls, formatted output/documents; mock-tested) |
 | **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | Implementation done (mock-tested) — Phase 3.1 permissions, Phase 3.2 forms/questions, Phase 3.3 `/cancel` + native draft Stop, and Phase 3.4 trusted project/session/model context plus `/variant` done; target-host redeploy done, interactive live smoke and real-provider validation completed 2026-12-31 |
-| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Implementation complete (mock-tested; schema v9) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale-message confirmation + >24h offline gap reporting, Phase 4.3.1 confirmation reconciliation, and Phase 4.4 laptop/systemd operations (watchdog/notify, graceful shutdown, sleep inhibition, crash notices); live redeploy and non-interactive Gate G4 technical smoke passed 2026-12-30; Gate G4 live verification completed 2026-12-31 (interactive smoke, sleep/wake, accepted honest inhibit denial); production configuration applied 2026-12-31 (OpenCode Go provider, 8 trusted projects with ACLs, hybrid enablement: opencode enabled/active, ghost-linkd disabled/manual, local bridge owns bot); final production validation completed 2026-12-31 on deployed `53d9304` (real provider `/variant`, prompt, and permission flows; `ProtectHome=read-only` unit sync); Issue #80 added `SuccessExitStatus=143` to the opencode template; host apply verified 2026-12-31 (Issue #82: stop inactive/success ExecMainStatus 143, start active+enabled, health 401), accepted honest inhibit denial, and implemented daemon-side Issue #33 image attachment support in the repository (schema v9; local TUI bridge update and host verification next); hybrid manual ghost-linkd remains by design |
-| **5. Heartbeat (optional)** | External offline alert via Cloudflare Worker, Cron, D1. | Optional — not implemented; Issue #33 follow-up (local bridge/host verification) remains prioritized before it |
+| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Implementation complete (mock-tested; schema v9) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale-message confirmation + >24h offline gap reporting, Phase 4.3.1 confirmation reconciliation, and Phase 4.4 laptop/systemd operations (watchdog/notify, graceful shutdown, sleep inhibition, crash notices); live redeploy and non-interactive Gate G4 technical smoke passed 2026-12-30; Gate G4 live verification completed 2026-12-31 (interactive smoke, sleep/wake, accepted honest inhibit denial); production configuration applied 2026-12-31 (OpenCode Go provider, 8 trusted projects with ACLs, hybrid enablement: opencode enabled/active, ghost-linkd disabled/manual, local bridge owns bot); final production validation completed 2026-12-31 on deployed `53d9304` (real provider `/variant`, prompt, and permission flows; `ProtectHome=read-only` unit sync); Issue #80 added `SuccessExitStatus=143` to the opencode template; host apply verified 2026-12-31 (Issue #82: stop inactive/success ExecMainStatus 143, start active+enabled, health 401), accepted honest inhibit denial; Issue #33 image attachments completed and live-verified 2026-12-31 on deployed `4b5f4a1`/schema v9 (daemon + local bridge both directions, real OpenCode Go photo prompt + permission Once, metadata-only DB/logs); hybrid manual ghost-linkd remains by design |
+| **5. Heartbeat (optional)** | External offline alert via Cloudflare Worker, Cron, D1. | Optional — not implemented; any future work requires a scoped Issue/ADR |
 | **6. Verification & release** | Tests, attack scenarios, security checklist, runbook, release. | Planned |
 
 The MVP is Phases 0–3: without confirmations the bot is either useless or dangerous. Details and exit
@@ -353,7 +383,8 @@ deny.toml           cargo-deny policy for advisories, bans, licenses, and source
 | [Live Phase 4 redeploy and Gate G4 technical smoke](docs/isolation/2026-12-30-live-redeploy-4.md) | Phase 4 target-host binary/unit update, schema v6→v8 migration, notify/watchdog/crash/restart/graceful-stop technical smoke, and remaining production items. |
 | [Gate G4 live smoke](docs/isolation/2026-12-31-gate-g4-smoke.md) | Interactive owner-driven Telegram smoke, sleep/wake recovery, honest `systemd-inhibit` denial, cleanup, and follow-up status. |
 | [Production configuration applied](docs/isolation/2026-12-31-production-configuration.md) | OpenCode Go provider/model, OAuth credential import, token decision, hybrid systemd enablement, trusted project ACLs, and follow-up status. |
-| [Final production validation](docs/isolation/2026-12-31-production-validation.md) | Deployed `53d9304` binary, `ProtectHome=read-only` unit fix, real-provider `/variant`, prompt, and permission validation, cleanup, and follow-up status. |
+| [Final production validation](docs/isolation/2026-12-31-production-validation.md) | Deployed `53d9304` binary, `ProtectHome=read-only` unit fix, real-provider `/variant`, prompt, and permission validation, cleanup, and follow-up status (earlier state; later updated to `4b5f4a1`/schema v9). |
+| [Image attachments deploy and live verification](docs/isolation/2026-12-31-image-attachments-live.md) | Deployed `4b5f4a1` binary/schema v9, v8→v9 migration, local TUI bridge images both directions, real-provider bot photo + permission Once, metadata-only DB/logs, cleanup, final state, and limits. |
 | [Secrets](docs/secrets.md) | How credentials are stored, delivered, rotated, and redacted. |
 | [Repository settings](docs/repository-settings.md) | Rulesets, required checks, merge policy, labels, security features. |
 | [ADRs](docs/adr/README.md) | Accepted decisions and the template for new records. |

@@ -24,9 +24,20 @@
   stop `inactive`/`Result=success`/`ExecMainStatus=143` without `reset-failed`, start
   `active`/`Result=success`+`enabled`, health HTTP 401), closing the Issue #80 follow-ups; the
   `systemd-inhibit` honest-denial policy is accepted, hybrid manual `ghost-linkd` is kept, and
-  Issue #33 (image attachments, daemon and local TUI bridge) is prioritized next; no full
-  production-readiness claim is made. See the
+  at that step Issue #33 (image attachments, daemon and local TUI bridge) was the next priority;
+  no full production-readiness claim is made. See the
   [final production validation report](2026-12-31-production-validation.md).
+  **Follow-up (later on 2026-12-31):** Issue #33 image attachments were completed and
+  live-verified. The host was updated to main `4b5f4a1` (SHA256
+  `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`; root-only backups
+  `/var/backups/ghostlink-4/ghost-linkd.pre-4b5f4a1` and
+  `/var/backups/ghostlink-4/ghost-link.db.pre-v9`) with SQLite migrated from schema v8 to v9
+  preserving rows; the owner's local TUI bridge was updated for images both directions and the
+  GhostLink bot passed a real OpenCode Go photo prompt through the outbox plus a permission Once
+  flow, with metadata-only SQLite and no base64/data URLs in the journal. Final state remains
+  `opencode.service` enabled+active, `ghost-linkd.service` disabled+inactive (hybrid manual), local
+  bridge active, now with schema v9. See the
+  [image attachments live report](2026-12-31-image-attachments-live.md).
 - **Environment:** Linux x86_64 target host with systemd; separate OS users `ghostlink` (daemon)
   and `agent` (OpenCode); OpenCode 2.7.0 listening only on loopback `127.0.0.1:4096`; separate
   systemd units `opencode.service` and `ghost-linkd.service` (unit hardening unchanged at this
@@ -104,7 +115,8 @@
   bridge is restored active.
 - Unit hardening and unit files were unchanged by the configuration step itself; only the
   enablement state of `opencode.service` was applied then.
-- Update from the 2026-12-31 final validation: the deployed binary is now main `53d9304` (SHA256
+- Update from the 2026-12-31 final validation: the deployed binary at that step was main `53d9304`
+  (historical; later the same day updated to `4b5f4a1`/schema v9; SHA256
   `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`; previous binary backup
   `/var/backups/ghostlink-4/ghost-linkd.pre-53d9304`). The installed `ghost-linkd.service` now uses
   `ProtectHome=read-only` instead of `ProtectHome=true`, with no bind lines, because trusted
@@ -146,7 +158,7 @@
 | Hybrid enablement | `opencode.service` enabled and active on loopback `4096` (OpenCode 2.7.0 health OK); `ghost-linkd.service` disabled and inactive for manual handoff start; local bridge active and owns the bot by default | PASS |
 | Trusted projects | 8 trusted projects configured (7 from owner's projects root + existing test project); traversal/recursive/default ACLs and scoped `safe.directory` entries applied; `--check-config` passed as `ghostlink` | PASS |
 | Cold-start behavior | Newly configured project paths may return 0 models from `/api/model` until the first session/warm-up; documented in runbook | KNOWN |
-| Deployed artifact (final validation) | `ghost-linkd` built from main `53d9304` and installed; SHA256 `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`; previous binary backup `/var/backups/ghostlink-4/ghost-linkd.pre-53d9304` | PASS |
+| Deployed artifact (final validation, historical; later updated to `4b5f4a1`/schema v9) | `ghost-linkd` built from main `53d9304` and installed; SHA256 `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`; previous binary backup `/var/backups/ghostlink-4/ghost-linkd.pre-53d9304` | PASS |
 | `ProtectHome` fix | Installed unit switched `ProtectHome=true` -> `ProtectHome=read-only` (no bind lines; all other hardening lines unchanged) after trusted project paths under `/home` failed startup validation; backup `/var/backups/ghostlink-4/ghost-linkd.service.pre-projects-bind`; `systemd-analyze verify` and `--check-config` as `ghostlink` passed; service started with 8 projects | PASS |
 | Final production validation | Bounded manual window with real OpenCode Go provider, bridge handoff, `/variant` flow, real prompt `GHOSTLINK_REAL_OK`, real permission Once flow, and outbox delivery; cleanup `clean_shutdown=1`, active runs 0, runs 12 done + 10 aborted, outbox 50 rows all done, `quick_check` ok, schema v8 | PASS |
 | Final service/bridge state | `opencode.service` enabled and active; `ghost-linkd.service` disabled and inactive; local bridge active; config still OpenCode Go/no mock; 10-rule permission baseline, permissions, and credentials unchanged | PASS |
@@ -155,7 +167,8 @@
 ## Remaining decisions and follow-ups
 
 - **Final production validation:** completed on 2026-12-31 with the deployed `53d9304` binary and
-  the real OpenCode Go provider; see the
+  the real OpenCode Go provider (historical; host later updated to `4b5f4a1`/schema v9, see the
+  follow-up note in Status); see the
   [final production validation report](2026-12-31-production-validation.md). The
   `ProtectHome=read-only` unit fix is recorded above; no bounded validation window remains pending.
 - **`opencode.service` stop exit code (resolved later on 2026-12-31, Issue #82):** Issue #80 added
@@ -176,9 +189,11 @@
   security review and live verification.
 - **Hybrid by design:** `ghost-linkd.service` stays disabled and inactive unless a later decision
   changes the single-poller ownership model.
-- **Next priority:** Issue #33 (image attachments) is prioritized next for the GhostLink daemon
-  and the owner's local TUI bridge; optional Phase 5 Cloudflare heartbeat remains optional and not
-  implemented.
+- **Follow-up completed later on 2026-12-31:** Issue #33 (image attachments) was completed/deployed
+  on main `4b5f4a1`/schema v9 and live-verified in the GhostLink daemon and the owner's local TUI
+  bridge; see the [image attachments live report](2026-12-31-image-attachments-live.md). Optional
+  Phase 5 Cloudflare heartbeat remains optional and not implemented; no mandatory image work is
+  pending.
 - **No full production-readiness claim:** the final real-provider validation step is complete and
   the Issue #80 host unit follow-up is closed, but the remaining follow-ups above stay open.
 
@@ -190,7 +205,11 @@
   leak response.
 - [Configuration](../configuration.md) — TOML and systemd operational behavior.
 - [Final production validation](2026-12-31-production-validation.md) — deployed `53d9304`,
-  `ProtectHome=read-only` fix, real-provider variant/prompt/permission validation, and cleanup.
+  `ProtectHome=read-only` fix, real-provider variant/prompt/permission validation, and cleanup
+  (historical earlier release; host later updated to `4b5f4a1`/schema v9).
+- [Image attachments deploy and live verification](2026-12-31-image-attachments-live.md) — deployed
+  `4b5f4a1`/schema v9, local bridge both directions, real-provider bot photo and permission Once,
+  metadata-only DB/logs, cleanup, final state, and limits.
 - [Gate G4 live smoke](2026-12-31-gate-g4-smoke.md) — interactive smoke, sleep/wake, and honest
   `systemd-inhibit` denial.
 - [Live Phase 4 redeploy and Gate G4 technical smoke](2026-12-30-live-redeploy-4.md) — target-host

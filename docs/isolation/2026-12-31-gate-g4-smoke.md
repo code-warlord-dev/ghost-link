@@ -8,7 +8,13 @@
   (no sleep lock held, unit hardening unchanged); this is the sanitized honest-denial outcome
   allowed by Gate G4, and the honest-denial policy was later accepted in Issue #80 (no broad
   polkit exception). Temporary stack and mock LLM were stopped afterwards, and the units remain
-  **inactive and disabled at boot**. This is not a full production-readiness claim.
+  **inactive and disabled at boot** at the time of this smoke. This is not a full
+  production-readiness claim. **Follow-up (later on 2026-12-31):** the host was subsequently
+  configured for production (OpenCode Go provider, hybrid enablement) and updated through
+  `53d9304` to main `4b5f4a1` with SQLite schema v9; Issue #33 image attachments were deployed and
+  live-verified in the local bridge and GhostLink bot; see the
+  [image attachments live report](2026-12-31-image-attachments-live.md). The smoke results below
+  remain the historical record of the earlier `03df7c2`/schema v8 mock-provider step.
 - **Environment:** Linux x86_64 target host with systemd; separate OS users `ghostlink` (daemon)
   and `agent` (OpenCode); loopback mock LLM on `127.0.0.1:14099`; OpenCode 2.7.0 on
   `127.0.0.1:4096`; `ghost-linkd.service` (`Type=notify`, inactive after cleanup) and
@@ -116,8 +122,10 @@ worker started`, and `OpenCode event stream connected`, with no `WARN`/`ERROR` l
   host apply/verify was completed later on 2026-12-31 (Issue #82; backup
   `/var/backups/ghostlink-4/opencode.service.pre-success-exit`; stop
   `inactive`/`Result=success`/`ExecMainStatus=143`, start `active`+`enabled`, health HTTP 401),
-  closing the follow-ups; the honest inhibit-denial policy was accepted and Issue #33 was
-  prioritized next.
+  closing the follow-ups; the honest inhibit-denial policy was accepted and Issue #33 image
+  attachments were subsequently completed, deployed on main `4b5f4a1`/schema v9, and live-verified
+  later on 2026-12-31 (see the
+  [image attachments live report](2026-12-31-image-attachments-live.md)).
 - **Not individually exercised live:** stale-message Send anyway, open-confirmation
   reconciliation on startup/reconnect, and outbox HTTP 429 `retry_after` retries were not pressed
   separately in this smoke (covered by automated tests). Interactive smoke used a mock provider
@@ -130,6 +138,8 @@ worker started`, and `OpenCode event stream connected`, with no `WARN`/`ERROR` l
 ## Related documents
 
 - [Isolation and sandbox](../isolation.md) — production model, provisioning, and repeat checks.
+- [Image attachments deploy and live verification](2026-12-31-image-attachments-live.md) — later
+  `4b5f4a1`/schema v9 deploy and live image verification in the local bridge and GhostLink bot.
 - [Live Phase 4 redeploy and Gate G4 technical smoke](2026-12-30-live-redeploy-4.md) — previous
   target-host redeploy, schema v6→v8 migration, and non-interactive Gate G4 technical smoke.
 - [Live Phase 3.4 redeploy](2026-12-29-live-redeploy-3.4.md) — earlier target-host redeploy and

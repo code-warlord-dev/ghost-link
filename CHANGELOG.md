@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Image attachments deploy and live verification recorded (2026-12-31, Issue #33/#84/#85, docs):
+  release `ghost-linkd` built from main `4b5f4a1` (SHA256
+  `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`; root-only backups
+  `/var/backups/ghostlink-4/ghost-linkd.pre-4b5f4a1` and
+  `/var/backups/ghostlink-4/ghost-link.db.pre-v9`) was deployed to the target host with SQLite
+  schema v9 migrated in place from v8 preserving rows (`quick_check` ok before/after, active runs
+  0, metadata-only attachment columns and no base64/data URLs in journal/DB; pre counts inbox 62,
+  chat_state 1, runs 22, pending_actions 10, pending_forms 3, queued_prompts 0, outbox 50,
+  runtime_state 3). The owner's local TUI bridge outside the repository was live-verified for
+  images both directions (Telegram→TUI photos/image documents JPEG/PNG/WebP ≤10 MiB with
+  caption/fallback and no echo; TUI→Telegram `sendPhoto` up to 4 images per message with escaped
+  caption + italic signature and no echo; 16 forward + 15 reverse = 31 loopback bridge tests), and
+  the GhostLink bot was live-verified with a real synthetic-caption JPEG photo through the real
+  OpenCode Go provider (download/validation `bytes=5418`, durable outbox final answer
+  `outbox_id=51`, real `shell` permission Once flow, 0 base64/data URLs in journal, SQLite
+  metadata only). Cleanup recorded `clean_shutdown=1`, active runs 0, outbox 51 rows all done,
+  schema v9; final state `opencode.service` enabled+active (health 401), `ghost-linkd.service`
+  disabled+inactive (hybrid manual), local bridge active; no host config/hardening changes.
+  Limits: one image per Telegram message, ≤10 MiB, JPEG/PNG/WebP only; no albums/grouping,
+  voice/PDF/other documents, or outbound bot image attachments; the local bridge TUI→Telegram
+  supports up to 4 images per message while the bot daemon stays single-attachment. Report:
+  `docs/isolation/2026-12-31-image-attachments-live.md`.
 - Incoming Telegram image attachments in the daemon (2026-12-31, Issue #33): allowlisted owners
   in private chats can send one photo or one JPEG/PNG/WebP image document (up to 10 MiB) with an
   optional caption. `ghost-link-core` adds bounded `ImageAttachment`/`ImageMime`/`MessageAttachment`
@@ -42,7 +64,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   download caps/path/token redaction, v8→v9 migration/round-trips, daemon end-to-end image
   documents/photo, captions/fallback, refusals, stranger/group silence, stale/busy/queued paths,
   download/prompt failures, form bypass, and log redaction; target host, units, credentials, and
-  local TUI bridge are unchanged (bridge update and host deploy/verification remain next).
+  local TUI bridge were unchanged at this repository step (the bridge update and host
+  deploy/verification were completed and live-verified later on 2026-12-31; see the entry above
+  and `docs/isolation/2026-12-31-image-attachments-live.md`).
 - `SuccessExitStatus=143` in `deploy/systemd/opencode.service` (2026-12-31, Issue #80): added the
   directive with a concise comment so a requested `systemctl stop opencode.service` (OpenCode
   2.7.0 exits 143 on SIGTERM) ends `inactive`/`Result=success` instead of failed until

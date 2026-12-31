@@ -44,7 +44,8 @@
 > are configured with ACLs and scoped git `safe.directory` entries; and enablement is hybrid —
 > `opencode.service` is enabled at boot and active while `ghost-linkd.service` remains disabled
 > and inactive for manual starts with the local Telegram TUI bridge active and owning the bot by
-> default. The 2026-12-31 final production validation then deployed the release `ghost-linkd` from
+> default. The 2026-12-31 final production validation (earlier state; later updated the same day
+> to `4b5f4a1`/schema v9) then deployed the release `ghost-linkd` from
 > main `53d9304` (SHA256
 > `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`) with real OpenCode Go and
 > passed `/variant`, `/models` (42 models), a synthetic prompt (`GHOSTLINK_REAL_OK`), and a real
@@ -59,13 +60,21 @@
 > `reset-failed`, start returned `active`/`Result=success` and `enabled`, unauthenticated
 > `127.0.0.1:4096/api/info` returned HTTP 401), closing the Issue #80 follow-ups. The
 > `systemd-inhibit` honest-denial policy is accepted (no broad polkit exception; any future narrow
-> change needs security review and live verification), hybrid manual `ghost-linkd` remains, and
-> daemon-side Issue #33 incoming image attachment support is implemented in the repository (schema
-> v9; §5.12); updating the owner's local TUI bridge outside the repository and target-host
-> deployment/verification remain next. Optional Phase 5 heartbeat remains optional/not implemented.
-> See the
-> [production configuration report](isolation/2026-12-31-production-configuration.md) and the
-> [final production validation report](isolation/2026-12-31-production-validation.md). No full
+> change needs security review and live verification), and hybrid manual `ghost-linkd` remains.
+> Issue #33 incoming image attachment support (§5.12) was deployed to the target host from main
+> `4b5f4a1` (SHA256
+> `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`) with SQLite schema v9
+> (v8→v9 migration preserving rows; root-only backups
+> `/var/backups/ghostlink-4/ghost-linkd.pre-4b5f4a1` and
+> `/var/backups/ghostlink-4/ghost-link.db.pre-v9`) and live-verified on 2026-12-31 in both the
+> owner's local TUI bridge (images both directions, no echo, 31 loopback tests) and the GhostLink
+> bot (real OpenCode Go photo prompt through the durable outbox plus real permission Once;
+> metadata-only SQLite/logs). Limits: one image per Telegram message up to 10 MiB, JPEG/PNG/WebP
+> only; no album grouping, voice/PDF/other documents, or outbound bot images. Issue #33 is
+> complete; optional Phase 5 heartbeat remains optional/not implemented. See the
+> [production configuration report](isolation/2026-12-31-production-configuration.md), the
+> [final production validation report](isolation/2026-12-31-production-validation.md), and the
+> [image attachments live report](isolation/2026-12-31-image-attachments-live.md). No full
 > production-readiness claim. `ghost-link-core`
 > has the pure run state machine and callback/command ingress rules, and the
 > `ghost-link-opencode` HTTP/SSE adapter with session/model read, pending permission/form read,
@@ -798,6 +807,20 @@ one-interrupt claim, no immediate Telegram reply, and a static outbox notice on 
    session IDs, static error kinds/statuses, MIME, and byte counts (never `file_id`, filename,
    caption, base64, token, or error descriptions).
 
+Deployment and live verification (2026-12-31): release `ghost-linkd` built from main `4b5f4a1`
+(SHA256 `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`) was installed on the
+target host and SQLite migrated from schema v8 to v9 preserving rows (pre counts: inbox 62,
+chat_state 1, runs 22, pending_actions 10, pending_forms 3, queued_prompts 0, outbox 50,
+runtime_state 3; active runs 0; `quick_check` ok before/after). The owner's local TUI bridge
+(outside this repository) was updated and live-verified for Telegram→TUI photos/image documents
+up to 10 MiB and TUI→Telegram `sendPhoto` up to 4 images per message (no echo; 31 loopback bridge
+tests), and the GhostLink bot passed a real OpenCode Go photo prompt delivered through the
+durable outbox plus a real `shell` permission Once flow. SQLite stores metadata only (inbox
+metadata rows 1, pending/queued metadata 0) and journal scans found 0 base64/data URLs. Current
+bot limits: one image per message, 10 MiB maximum, JPEG/PNG/WebP only; albums/media groups are
+not grouped; no voice, PDF, or other documents; outbound bot reports remain text/emoji only.
+See the [image attachments live report](isolation/2026-12-31-image-attachments-live.md).
+
 ## 6. State and persistence
 
 Run state machine:
@@ -819,7 +842,11 @@ project name; schema v6), Phase 4.2 adds `outbox` (schema v7), Phase 4.3a adds
 `inbox`, `pending_actions`, and `queued_prompts` (schema v9); Phase 4.3.1, Phase 3.3 native draft
 Stop, and Phase 4.4 add no schema
 change (Phase 4.4 uses new numeric `runtime_state` keys `clean_shutdown`/`last_started_at`;
-v1–v8 databases migrate in place without losing existing rows):
+v1–v8 databases migrate in place without losing existing rows). The target host migrated its
+database from schema v8 to v9 in place on 2026-12-31 preserving rows (root-only backup
+`/var/backups/ghostlink-4/ghost-link.db.pre-v9`), and schema v9 is the current deployed host
+schema; see the
+[image attachments live report](isolation/2026-12-31-image-attachments-live.md).
 
 | Table | Purpose |
 | --- | --- |
