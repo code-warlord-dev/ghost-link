@@ -21,8 +21,10 @@ Telegram-сообщение, ≤10 MiB, только JPEG/PNG/WebP; albums не 
 ревью) добавил read-only `scripts/health-check.py` (systemd/hybrid bridge/OpenCode 401 JSON и
 опциональные read-only SQLite checks) и отчёт
 `docs/isolation/2026-12-31-hybrid-health-check.md`; на целевом хосте owner read-only проверка
-прошла 5/5 PASS (exit 0), DB-проверки покрыты unit-тестами (live host DB check не выполнялся),
-host state не менялся. Ближайшие шаги (1–3):
+прошла 5/5 PASS (exit 0); privileged read-only DB check из local admin контекста также прошёл
+(`mode=ro`, exit 0): schema 9, `quick_check` ok, `clean_shutdown` consistent, active runs 0,
+outbox pending/sending 0, attachment metadata rows 1 / base64-data URL patterns 0; без записи в БД
+и изменений host state; DB failure/leak сценарии покрыты unit-тестами. Ближайшие шаги (1–3):
 
 1. **[Maintenance / ops] Поддерживать hybrid-состояние, health checks и post-change
    верификацию.** Read-only tool `scripts/health-check.py` добавлен и операционен (Issue #87,
@@ -34,8 +36,11 @@ host state не менялся. Ближайшие шаги (1–3):
    только read-only через
    `sudo python3 scripts/health-check.py --skip-bridge --db /var/lib/ghostlink/ghost-link.db`
    (schema 9, `PRAGMA quick_check`, `clean_shutdown`, агрегатные counts, отсутствие base64/data
-   URL в metadata); live host DB check пока не выполнялся, эти проверки покрыты unit-тестами.
-   После любых изменений units/config/binary выполнять `systemd-analyze verify`, handoff, clean
+   URL в metadata); DB check выполнен read-only на хосте 2026-12-31 (все PASS/SKIP, exit 0;
+   schema 9, `quick_check` ok, `clean_shutdown` consistent, active runs 0, outbox pending/sending
+   0, metadata rows 1 / base64-data URL patterns 0; SQLite только `mode=ro`, host state не
+   менялся), failure/leak сценарии покрыты unit-тестами. После любых изменений
+   units/config/binary выполнять `systemd-analyze verify`, handoff, clean
    stop/start `opencode.service` и санитизированные journal/health checks без ослабления
    hardening. **Готово, когда:** подтверждены актуальные состояния units/bridge и health,
    schema v9 проверена read-only/SQLite checks (где применимо), post-change проверки (если

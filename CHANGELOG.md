@@ -26,10 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or raw exception text, and never mutates host state. Added 35 stdlib tests in
   `tests/test_health_check.py` (loopback HTTP mock + temporary SQLite fixtures), runbook/report
   `docs/isolation/2026-12-31-hybrid-health-check.md` (owner read-only host run: 5/5 PASS, exit
-  0; optional DB checks were unit-tested only and not run live against the host database),
-  README/configuration/architecture/isolation/docs index updates, and `scripts/check-repo.sh`
-  required-file entry. No Rust code, installed units, credentials, database, or host state
-  changed.
+  0; privileged read-only DB check from a local admin context with `--skip-bridge --db`: schema 9,
+  `quick_check` ok, `clean_shutdown` consistent, active runs 0, outbox pending/sending 0,
+  attachment metadata rows 1 with 0 base64/data URL patterns, exit 0; SQLite opened with
+  `mode=ro` only and failure/leak DB cases covered by unit tests), README/configuration/
+  architecture/isolation/docs index updates, and `scripts/check-repo.sh` required-file entry. No
+  Rust code, installed units, credentials, database content, or host state changed.
 
 - Image attachments deploy and live verification recorded (2026-12-31, Issue #33/#84/#85, docs):
   release `ghost-linkd` built from main `4b5f4a1` (SHA256

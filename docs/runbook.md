@@ -148,6 +148,13 @@ sudo python3 scripts/health-check.py --skip-bridge \
   --db /var/lib/ghostlink/ghost-link.db
 ```
 
+This optional database check was also verified read-only on the target host on 2026-12-31 from a
+local admin context: schema 9, `quick_check` ok, `clean_shutdown` consistent with the
+inactive/disabled daemon, active runs 0, outbox pending/sending 0, and attachment metadata rows 1
+with 0 base64/data URL patterns (exit 0; see the
+[host verification report](isolation/2026-12-31-hybrid-health-check.md)). SQLite was opened with
+`mode=ro` only; no database writes, service changes, or host configuration changes were made.
+
 Options: `--base-url` (default `http://127.0.0.1:4096`; loopback `http/https` only, URLs with
 credentials/query/fragment are rejected), `--db PATH` (optional), `--expected-schema` (default
 `9`), `--skip-systemd`, `--skip-bridge`, `--skip-db` (explicit no-op when `--db` is omitted),

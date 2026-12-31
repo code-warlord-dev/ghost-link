@@ -168,8 +168,12 @@ production caveats сохраняются.
   `docs/isolation/2026-12-31-hybrid-health-check.md`, обновлены runbook/README/docs/
   configuration/architecture/isolation/check-repo/STATE/NEXT/CHANGELOG. На целевом хосте как
   owner выполнена read-only проверка (`--skip-db`): все 5 проверок PASS, exit 0, host state не
-  изменялся; DB-проверки покрыты unit-тестами, live host DB check не выполнялся (sudo/root не
-  запускались). Следующий шаг: зелёный CI, ревью и merge PR.
+  изменялся. Дополнительно выполнен privileged read-only DB check из local admin контекста
+  (`--skip-bridge --db /var/lib/ghostlink/ghost-link.db`, SQLite только `mode=ro`): все
+  проверки PASS/SKIP, exit 0 — schema 9, `quick_check` ok, `clean_shutdown` consistent, active
+  runs 0, outbox pending/sending 0, attachment metadata rows 1 / base64-data URL patterns 0; без
+  записи в БД, изменений services/config/units и без секретов/ID/содержимого. DB failure/leak
+  сценарии покрыты unit-тестами. Следующий шаг: зелёный CI, ревью и merge PR.
 
 - Предыдущий шаг — Issue #85 (`docs/85-image-live`, docs-only PR): зафиксирован выполненный
   2026-12-31 деплой Issue #33 (`ghost-linkd` из main `4b5f4a1`, SHA256
@@ -960,8 +964,11 @@ production caveats сохраняются.
   `--json` и exit codes 0/1/2, только статический/агрегатный вывод без секретов/ID/строк/путей/
   тел ответов/исключений. Добавлены 35 stdlib-тестов `tests/test_health_check.py` (loopback
   HTTP + временные SQLite), отчёт `docs/isolation/2026-12-31-hybrid-health-check.md` (owner
-  read-only host run: 5/5 PASS, exit 0; DB-проверки только unit-tested, live host DB check не
-  выполнялся), обновлены runbook/README/docs/configuration/architecture/isolation/docs index и
+  read-only host run: 5/5 PASS, exit 0; privileged read-only DB run из local admin контекста:
+  schema 9, `quick_check` ok, `clean_shutdown` consistent, active runs 0, outbox pending/sending
+  0, metadata rows 1 / base64-data URL patterns 0, exit 0; SQLite только `mode=ro`, без записи
+  и изменений host state; DB failure/leak сценарии покрыты unit-тестами), обновлены
+  runbook/README/docs/configuration/architecture/isolation/docs index и
   `scripts/check-repo.sh`. Host state, units, credentials, БД и Rust-код не менялись; merge не
   выполнен.
 
@@ -1193,7 +1200,7 @@ production caveats сохраняются.
     прошёл, stop `inactive`/`Result=success`/`ExecMainStatus=143`, start active+enabled, health
     HTTP 401); Issue #80 follow-ups закрыты полностью. `ghost-linkd` disabled/manual по
     hybrid-дизайну. Issue #33 завершён и закрыт; обязательной работы по изображениям нет;
-    maintenance/hybrid health и post-change verification — регулярная практика (read-only `scripts/health-check.py` добавлен в Issue #87, PR ожидает CI/ревью; DB-проверки покрыты unit-тестами, live host DB check не выполнялся); optional Phase 5
+    maintenance/hybrid health и post-change verification — регулярная практика (read-only `scripts/health-check.py` добавлен в Issue #87, PR #89 ожидает ревью/merge; owner + privileged read-only host checks прошли, SQLite открывалась только `mode=ro`, host state не менялся; DB failure/leak сценарии покрыты unit-тестами); optional Phase 5
     Cloudflare heartbeat остаётся optional/not implemented; любые новые features (voice,
     multi-image albums, outbound bot images и т.п.) требуют отдельного Issue/ADR + security
     review без scope creep. Полная production readiness не заявлена сверх проверенного.
