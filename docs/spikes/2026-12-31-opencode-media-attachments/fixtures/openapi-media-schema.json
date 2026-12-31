@@ -1,0 +1,235 @@
+{
+  "source": "GET http://127.0.0.1:14096/openapi.json",
+  "openapi": "3.1.0",
+  "info": {
+    "title": "opencode HttpApi",
+    "version": "0.0.1",
+    "description": "Experimental HttpApi surface for selected instance routes."
+  },
+  "path_count": 175,
+  "prompt_post": {
+    "path": "/api/session/{sessionID}/prompt",
+    "request_schema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/Session.Message.ID"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Sending the same ID again returns the original item instead of adding a second one, so retries are safe. Reusing it in another session or for another kind of item fails with 409."
+        },
+        "text": {
+          "type": "string"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/PromptInput.FileAttachment"
+          }
+        },
+        "agents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/Prompt.AgentAttachment"
+          }
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/PromptInput.SkillAttachment"
+          }
+        },
+        "metadata": {
+          "type": "object",
+          "description": "Stored on the message. The model doesn't see it."
+        },
+        "delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/components/schemas/Session.Inbox.Delivery"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resume": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "false adds the message to the inbox without starting the agent; it is delivered the next time the session runs."
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "files_item_schema": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string",
+          "description": "A file: URL on the server (a file, a directory, or ?start=N&end=M for lines of a text file), a data: URL, or a media: ref from a message. Up to 20 MB."
+        },
+        "source": {
+          "$ref": "#/components/schemas/Prompt.FileSource"
+        },
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "mention": {
+          "$ref": "#/components/schemas/Prompt.Mention"
+        }
+      },
+      "required": [
+        "uri"
+      ],
+      "additionalProperties": false
+    },
+    "file_source_schema": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "inline"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "uri"
+              ]
+            },
+            "uri": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "uri"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "base64_schema": {
+      "type": "string",
+      "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"
+    }
+  },
+  "transcription_post": {
+    "path": "/api/experimental/generate/transcription",
+    "summary": "Transcribe audio",
+    "description": "Transcribe base64 audio, such as audio/wav, audio/mpeg or audio/webm, with a transcription model or an audio-capable chat model using the server's base configuration and return the text. Dedicated transcription models also accept timestamps; chat-based models do not. Optional images are accepted by audio-capable chat models that also support image input. Stateless: nothing is stored. Experimental: may change without compatibility guarantees.",
+    "request_schema": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "$ref": "#/components/schemas/Model.Ref"
+        },
+        "audio": {
+          "$ref": "#/components/schemas/Generate.File"
+        },
+        "images": {
+          "type": "array",
+          "items": {
+            "$ref": "#/components/schemas/Generate.ImageFile"
+          }
+        },
+        "language": {
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "timestamps": {
+          "type": "string",
+          "enum": [
+            "segment",
+            "word"
+          ]
+        }
+      },
+      "required": [
+        "model",
+        "audio"
+      ],
+      "additionalProperties": false
+    },
+    "file_schema": {
+      "type": "object",
+      "properties": {
+        "data": {
+          "$ref": "#/components/schemas/Prompt.Base64"
+        },
+        "mime": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "data",
+        "mime"
+      ],
+      "additionalProperties": false
+    },
+    "model_ref_schema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "providerID": {
+          "$ref": "#/components/schemas/Provider.ID"
+        },
+        "variant": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "providerID"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "voice_models": {
+    "path": "/api/experimental/voice/models",
+    "summary": "List voice models",
+    "description": "List supported voice models, their transports, and whether the server has a usable API key for each provider."
+  },
+  "schema_notes": [
+    "files is an optional array; no minItems or maxItems constraint is declared.",
+    "PromptInput.FileAttachment requires only uri; name, description, source and mention are optional.",
+    "uri has no pattern, minLength, maxLength or MIME allowlist in the schema; the description says file: URL, data: URL, or media: ref, up to 20 MB.",
+    "No request schema declares an accepted MIME allowlist, image count limit, or filename constraint."
+  ]
+}

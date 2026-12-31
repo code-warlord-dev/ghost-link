@@ -1,0 +1,64 @@
+{
+  "size": {
+    "schema_description": "Up to 20 MB",
+    "runtime_limit_decoded_bytes": 20971520,
+    "runtime_limit_text": "20 MiB (20,971,520 bytes) of decoded attachment bytes",
+    "uri_length_probes_resume_false": {
+      "15MiB": {
+        "uri_bytes": 15728640,
+        "status": 200
+      },
+      "20MBdec": {
+        "uri_bytes": 20000000,
+        "status": 200
+      },
+      "20MiB": {
+        "uri_bytes": 20971520,
+        "status": 200
+      },
+      "20MiB_plus4": {
+        "uri_bytes": 20971524,
+        "status": 200
+      },
+      "21MiB": {
+        "uri_bytes": 22020096,
+        "status": 200
+      },
+      "26MiB_uri": {
+        "uri_bytes": 27262976,
+        "status": 200
+      }
+    },
+    "decoded_20MiB_exact": {
+      "uri_bytes": 27962056,
+      "decoded_bytes": 20971520,
+      "status": 200
+    },
+    "decoded_20MiB_plus_1": {
+      "uri_len": 27962056,
+      "decoded_bytes": 20971521,
+      "status": 400,
+      "body": {
+        "_tag": "InvalidRequestError",
+        "message": "Attachment exceeds the 20971520 byte limit: big.pdf",
+        "field": "files"
+      }
+    },
+    "note": "The limit is applied to decoded bytes, not the serialized URI length; a 26 MiB URI whose decoded bytes were below 20 MiB was accepted."
+  },
+  "count": {
+    "schema_maxItems": null,
+    "runtime_max_observed_accepted": 50,
+    "statuses": {
+      "1": 200,
+      "2": 200,
+      "8": 200,
+      "9": 200,
+      "10": 200,
+      "16": 200,
+      "20": 200,
+      "21": 200,
+      "50": 200
+    }
+  }
+}

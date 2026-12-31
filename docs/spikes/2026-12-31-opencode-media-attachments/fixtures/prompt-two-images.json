@@ -1,0 +1,95 @@
+{
+  "session": "ses_test_album",
+  "request": {
+    "id": "msg_test_album",
+    "text": "Compare the two images.",
+    "delivery": "queue",
+    "resume": true,
+    "files": [
+      {
+        "uri": "data:image/png;base64,<omitted>",
+        "name": "album-1.png",
+        "decoded_bytes": 73
+      },
+      {
+        "uri": "data:image/png;base64,<omitted>",
+        "name": "album-2.png",
+        "decoded_bytes": 72
+      }
+    ]
+  },
+  "prompt_response": {
+    "status": 200,
+    "body": {
+      "data": {
+        "id": "msg_test_album",
+        "sessionID": "ses_test_album",
+        "time": {
+          "created": 1798724651505
+        },
+        "type": "user",
+        "payload": {
+          "text": "Compare the two images.",
+          "files": [
+            {
+              "data": "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR42mP4z8AARAwQCgAf7gP9Y167WwAAAABJRU5ErkJggg==",
+              "mime": "image/png",
+              "source": {
+                "type": "inline"
+              },
+              "name": "album-1.png"
+            },
+            {
+              "data": "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAD0lEQVR42mNg+M8AQhAKABvyA/3ULwSAAAAAAElFTkSuQmCC",
+              "mime": "image/png",
+              "source": {
+                "type": "inline"
+              },
+              "name": "album-2.png"
+            }
+          ]
+        },
+        "delivery": "queue"
+      }
+    }
+  },
+  "messages": [
+    {
+      "id": "msg_test_album",
+      "type": "user",
+      "text": "Compare the two images.",
+      "files": [
+        {
+          "mime": "image/png",
+          "source": {
+            "type": "inline"
+          },
+          "name": "album-1.png",
+          "data_len": 100
+        },
+        {
+          "mime": "image/png",
+          "source": {
+            "type": "inline"
+          },
+          "name": "album-2.png",
+          "data_len": 96
+        }
+      ]
+    },
+    {
+      "type": "assistant",
+      "finish": "stop",
+      "content": [
+        {
+          "type": "text",
+          "text": "MOCK_OK"
+        }
+      ]
+    },
+    {
+      "type": "idle",
+      "outcome": "succeeded"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "version": "2.7.0",
+  "pid": "<redacted>",
+  "hostname": "test-host",
+  "urls": [
+    "http://127.0.0.1:14096"
+  ],
+  "capabilities": {
+    "persistentPty": true
+  }
+}

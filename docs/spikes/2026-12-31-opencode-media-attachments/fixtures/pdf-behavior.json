@@ -1,0 +1,85 @@
+{
+  "capable_model_with_pdf_input": {
+    "model_config": "mock-model: type chat, capabilities.input includes pdf",
+    "prompt_status": 200,
+    "provider_last_user_content": [
+      {
+        "type": "text",
+        "text": "What is in the PDF?"
+      },
+      {
+        "type": "file",
+        "file": {
+          "filename": "tiny.pdf",
+          "file_data": "data:application/pdf;base64,<820 chars; see mock-provider-pdf.json>"
+        }
+      }
+    ],
+    "note": "Raw PDF bytes are forwarded; OpenCode did not extract text."
+  },
+  "basic_model_without_pdf_input": {
+    "model_config": "mock-model-basic: type chat, capabilities.input text+image only",
+    "prompt_status": 200,
+    "provider_last_user_content": "What is in the PDF?ERROR: Cannot read \"tiny.pdf\" (this model does not support pdf input). Inform the user."
+  },
+  "invalid_and_edge_cases": [
+    {
+      "case": "declared application/pdf but ASCII text bytes",
+      "name": "bad.pdf",
+      "prompt_status": 200,
+      "provider_last_user_content": "Read bad pdf.\n\nAttached file: bad.pdf\n\nthis is not a pdf",
+      "observation": "Treated as inline text attachment; no validation error."
+    },
+    {
+      "case": "declared application/pdf but binary non-PDF bytes",
+      "name": "binary.pdf",
+      "prompt_status": 200,
+      "provider_last_user_content": "Read binary pdf.",
+      "observation": "No attachment content or error reached the provider in the captured message."
+    },
+    {
+      "case": "empty data URL payload",
+      "name": "empty.pdf",
+      "prompt_status": 200,
+      "provider_last_user_content": "Read empty pdf.\n\nAttached file: empty.pdf\n\n",
+      "observation": "Accepted as an empty inline text attachment."
+    },
+    {
+      "case": "malformed base64",
+      "name": "badb64.pdf",
+      "prompt_status": 400,
+      "body": {
+        "_tag": "InvalidRequestError",
+        "message": "Invalid attachment data URL: badb64.pdf",
+        "field": "files"
+      }
+    },
+    {
+      "case": "valid PDF without name",
+      "prompt_status": 200,
+      "provider_file_part": {
+        "type": "file",
+        "file": {
+          "filename": "document.pdf",
+          "file_data_len": 820,
+          "file_data_prefix": "data:application/pdf;base64,JVBERi0xLjQKMSAwIG9iago8PCAvVHlw"
+        }
+      },
+      "observation": "Default server-side filename is document.pdf."
+    },
+    {
+      "case": "declared application/zip",
+      "name": "archive.zip",
+      "prompt_status": 200,
+      "provider_last_user_content": "Read zip.\n\nAttached file: archive.zip\n\nPK\u0003\u0004synthetic-zip",
+      "observation": "Treated as inline text; MIME allowlist is not enforced."
+    },
+    {
+      "case": "declared text/plain",
+      "name": "note.txt",
+      "prompt_status": 200,
+      "provider_last_user_content": "Read text.\n\nAttached file: note.txt\n\nhello plain text",
+      "observation": "Inlined as text with Attached file marker."
+    }
+  ]
+}
