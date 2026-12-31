@@ -16,10 +16,12 @@ hybrid: `opencode.service` is **enabled at boot and active**, `ghost-linkd.servi
 **disabled and inactive** for manual starts with a bot-token handoff, and the owner's local
 Telegram TUI bridge is active and owns the bot by default. The 2026-12-31 final production
 validation with the real provider, `/variant`, prompt, and permission flow passed and the local
-bridge was restored active; remaining follow-ups are the optional `opencode.service` stop exit
-code (`SuccessExitStatus=143`) and `systemd-inhibit` policy decisions, hybrid manual
-`ghost-linkd` by design, and Issue #33. This document is operational guidance, not a
-production-readiness claim. See [Isolation and sandbox](isolation.md), the
+bridge was restored active. The `systemd-inhibit` honest-denial policy is accepted (no broad
+polkit exception); Issue #80 added `SuccessExitStatus=143` to the `deploy/systemd/opencode.service`
+template, while applying and verifying it on the target host's installed unit is still pending a
+privileged step; `ghost-linkd` stays manual by hybrid design, and Issue #33 (image attachments,
+daemon and local TUI bridge) is the next prioritized step. This document is operational guidance,
+not a production-readiness claim. See [Isolation and sandbox](isolation.md), the
 [production configuration report](isolation/2026-12-31-production-configuration.md), the
 [final production validation report](isolation/2026-12-31-production-validation.md), and the
 [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md).
@@ -51,8 +53,10 @@ owner's local Telegram TUI bridge is active and owns the bot by default. `ghost-
 `Type=notify` with `WatchdogSec=60`; `opencode.service` is `Type=simple`. When active, `MainPID` is
 non-zero and `NRestarts` counts automatic restarts. A clean stop reports `Result=success` and
 `ExecMainStatus=0`; crashes or watchdog kills report `Result=watchdog`, `signal`, or `exit-code`
-and increment `NRestarts`. Stopping `opencode.service` has a known exit-code quirk described in
-[Service stop, start, and restart](#service-stop-start-and-restart).
+and increment `NRestarts`. For `opencode.service`, the repository template now includes
+`SuccessExitStatus=143` (Issue #80) so a requested stop is treated as clean; applying that
+template to the target host's installed unit is still pending (see
+[Service stop, start, and restart](#service-stop-start-and-restart)).
 
 ### Sanitized journal review
 
@@ -300,11 +304,17 @@ If the process is killed or hangs instead, `clean_shutdown` remains `0`, systemd
 after `RestartSec=5`, and the next startup emits the crash notice. Do not use `kill -9` for normal
 maintenance.
 
-**Known `opencode.service` stop quirk:** `systemctl stop opencode.service` can leave the unit with
-`ActiveState=failed`, `Result=exit-code`, and `ExecMainStatus=143` (SIGTERM exit) until cleared. This
-is a known minor unit issue, not a GhostLink crash. After a requested stop, clear it with
-`sudo systemctl reset-failed opencode.service`. The optional follow-up `SuccessExitStatus=143` in
-`deploy/systemd/opencode.service` has not been applied; do not weaken hardening to address it.
+**`opencode.service` stop behavior:** OpenCode 2.7.0 exits 143 on SIGTERM (a requested stop). The
+repository template `deploy/systemd/opencode.service` now sets `SuccessExitStatus=143` (Issue #80),
+so after the template is applied a requested `systemctl stop opencode.service` should end
+`inactive` with `Result=success` instead of `failed` until `reset-failed`. The target host's
+installed unit has **not** yet been updated or verified (privileged apply/verify pending); until
+then, a requested stop may still show `ActiveState=failed`, `Result=exit-code`, and
+`ExecMainStatus=143` and can be cleared with `sudo systemctl reset-failed opencode.service`. This
+is not a GhostLink crash; do not weaken hardening to address it. When applying, take a root-only
+backup under `/var/backups/ghostlink-4` first, install the template, run `systemctl daemon-reload`
+and `sudo systemd-analyze verify /etc/systemd/system/opencode.service`, then verify clean
+stop/start (`inactive`/`Result=success`, then enabled+active).
 
 ### Sleep/wake and `systemd-inhibit`
 
@@ -336,9 +346,10 @@ sudo -u ghostlink timeout 3 systemd-inhibit --what=sleep --who=GhostLink \
 
 Do **not** weaken unit hardening (for example `User=ghostlink`, `ProtectSystem`,
 `ProtectHome=read-only` (do not relax it), `NoNewPrivileges`, capability restrictions, or broad
-polkit rights) to force the sleep lock. Whether to keep the honest denial or add a narrow polkit
-permission without weakening hardening is an open policy decision; any change requires a narrow
-unit/polkit review, root-only backup, `systemd-analyze verify`, and a fresh live check.
+polkit rights) to force the sleep lock. The accepted policy is to keep this honest denial
+(`exit_code=Some(1)`, no sleep lock, runs unaffected, unit hardening unchanged); do not add a
+broad polkit exception. Any optional future narrow polkit change would require security review,
+a narrow unit/polkit review, root-only backup, `systemd-analyze verify`, and a fresh live check.
 
 ## 4. Credential and configuration hygiene
 
@@ -472,16 +483,19 @@ Applied on 2026-12-31 (see the
 
 Remaining follow-ups (no full production-readiness claim yet):
 
-- decide whether to apply `SuccessExitStatus=143` for clean `opencode.service` stops (currently
-  `systemctl stop` reports exit 143/`failed` until `reset-failed`);
-- decide the `systemd-inhibit` policy (keep the honest denial or add a narrow polkit permission
-  without weakening hardening);
+- apply the Issue #80 `SuccessExitStatus=143` change to the target host's installed
+  `opencode.service` (root-only backup under `/var/backups/ghostlink-4` first) and verify clean
+  stop (`inactive`/`Result=success`), restart (`enabled`+`active`), and `systemd-analyze verify`;
+  the repository template is updated, host verification is pending;
+- `systemd-inhibit` policy is accepted (Issue #80): keep honest denial and do not add a broad
+  polkit exception; an optional future narrow polkit exception would need security review and live
+  verification;
 - keep `ghost-linkd.service` disabled/manual under the hybrid decision unless a new ownership
   decision is made;
-- Issue #33 (image attachments) remains in the backlog.
+- Issue #33 (image attachments, GhostLink daemon and owner's local TUI bridge) is the next
+  prioritized step; keep remaining work scoped without adding new scope.
 
-No full production-readiness claim is made; the remaining decisions and follow-ups above stay
-open. See [Isolation](isolation.md), [Secrets](secrets.md), the
+No full production-readiness claim is made; the remaining follow-ups above stay open. See [Isolation](isolation.md), [Secrets](secrets.md), the
 [production configuration report](isolation/2026-12-31-production-configuration.md), the
 [final production validation report](isolation/2026-12-31-production-validation.md), and the
 [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md).

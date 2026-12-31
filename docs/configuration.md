@@ -150,12 +150,20 @@ and standard systemd-provided environment variables read only by the daemon runt
 - While `store.active_runs()` is non-empty, the daemon attempts a best-effort
   `systemd-inhibit --what=sleep --who=GhostLink --why=Active OpenCode run --mode=block cat` lock. It
   may be denied by polkit under the hardened service user; denial/failure is logged with a static
-  warning and never blocks runs. Verify manually on the target host before relying on it.
+  warning and never blocks runs. The accepted policy is to keep the honest denial observed live
+  (`exit_code=Some(1)`, no sleep lock, runs unaffected, hardening unchanged) and not add a broad
+  polkit exception; any future narrow polkit exception would require security review and live
+  verification. Verify manually on the target host before relying on it.
 - `runtime_state` (schema v8) adds only numeric `clean_shutdown` and `last_started_at` keys; no
   schema migration is required from v8.
 
 `opencode.service` remains `Type=simple` with `Restart=on-failure`/`RestartSec=5` and no
-`WatchdogSec` because OpenCode 2.7.0 does not implement `sd_notify`. `ghost-linkd.service` uses
+`WatchdogSec` because OpenCode 2.7.0 does not implement `sd_notify`. The repository template
+`deploy/systemd/opencode.service` adds `SuccessExitStatus=143` (Issue #80) so a requested
+`systemctl stop opencode.service` is clean (`inactive`/`Result=success`) instead of failed until
+`reset-failed`; the installed unit on the target host has not yet been updated or verified, so
+applying the template and checking a clean stop/start remains a pending privileged step.
+`ghost-linkd.service` uses
 `ProtectHome=read-only` instead of `ProtectHome=true`: trusted project paths under `/home` need
 read-only traversal for startup config validation (under `ProtectHome=true`, `/home` becomes an
 inaccessible tmpfs and validation fails with `project <name> path must be an existing directory`;
@@ -185,11 +193,12 @@ binary backup `/var/backups/ghostlink-4/ghost-linkd.pre-53d9304`), synced the in
 validation (`/variant`, a synthetic `GHOSTLINK_REAL_OK` prompt, and a permission Once flow for
 `printf 'ghostlink-real-permission-ok\n'` with outbox final delivery; `systemd-inhibit` still
 honestly denied, no sleep lock); after cleanup `opencode.service` is enabled and active,
-`ghost-linkd.service` is disabled and inactive, and the local bridge is active. Remaining
-follow-ups: deciding whether to apply `SuccessExitStatus=143` for clean `opencode.service` stops,
-deciding the `systemd-inhibit` honest-denial vs narrow-polkit policy without weakening hardening,
-hybrid manual `ghost-linkd` by design, and Issue #33 in the backlog; no full production-readiness
-claim. A newly configured project path can return 0 models from `/api/model` until the first
+`ghost-linkd.service` is disabled and inactive, and the local bridge is active. The
+`systemd-inhibit` honest-denial policy is accepted (no broad polkit exception; unit hardening
+unchanged), Issue #80 updated the `opencode.service` template with `SuccessExitStatus=143` (host
+installed-unit apply and clean stop/start verification pending), `ghost-linkd` remains manual by
+hybrid design, and Issue #33 (image attachments, daemon and owner's local TUI bridge) is the next
+prioritized step; no full production-readiness claim. A newly configured project path can return 0 models from `/api/model` until the first
 session/provider warm-up; see the
 [production configuration report](isolation/2026-12-31-production-configuration.md), the
 [final production validation report](isolation/2026-12-31-production-validation.md), the

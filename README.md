@@ -117,11 +117,16 @@
 > local bridge active; config still OpenCode Go/no mock and 10-rule permission baseline
 > unchanged. See the
 > [final production validation report](docs/isolation/2026-12-31-production-validation.md).
-> Remaining follow-ups: decide/apply `SuccessExitStatus=143` for clean `opencode.service` stops,
-> decide the `systemd-inhibit` honest-denial vs narrow-polkit policy without weakening hardening,
-> keep `ghost-linkd` disabled/manual by hybrid design, and keep Issue #33 in the backlog; the
-> earlier 2026-12-31 live smoke did not press Send anyway, reconciliation, or outbox HTTP 429
-> retries individually (covered by automated tests). No full production-readiness claim. Phase 3.4 (work context
+> Follow-up decisions and next priority (Issue #80): `SuccessExitStatus=143` is added to the
+> `deploy/systemd/opencode.service` template for clean requested stops (target-host installed-unit
+> apply and clean stop/start verification pending a privileged step; host not yet updated/
+> verified), and the `systemd-inhibit` honest-denial policy under the hardened service user is
+> accepted (no broad polkit exception; any future narrow change needs security review and live
+> verification). `ghost-linkd` remains disabled/manual by hybrid design, Issue #33 (image
+> attachments, daemon and owner's local TUI bridge) is prioritized next, and optional Phase 5
+> Cloudflare heartbeat remains optional/not implemented. The earlier 2026-12-31 live smoke did not
+> press Send anyway, reconciliation, or outbox HTTP 429 retries individually (covered by automated
+> tests). No full production-readiness claim. Phase 3.4 (work context
 > and models) is complete, Phase 4.1 (throttled ephemeral streaming drafts with short tool lines)
 > is complete and mock-tested, Phase 4.2 (durable delivery/outbox with `retry_after`, network
 > retries, startup recovery, and payload scrubbing; schema v7) is complete and mock-tested,
@@ -266,8 +271,8 @@ interactive live Telegram verification of these paths also completed on 2026-12-
 | **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | Done — Gate G1 closed; Phase 1.3 live bot run passed (test token + mock OpenCode provider); production provider configured 2026-12-31 (OpenCode Go, mock removed, 10-rule baseline unchanged); final real-provider validation passed 2026-12-31 |
 | **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | Done — Phase 2.1–2.4 complete (dialogue, busy controls, formatted output/documents; mock-tested) |
 | **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | Implementation done (mock-tested) — Phase 3.1 permissions, Phase 3.2 forms/questions, Phase 3.3 `/cancel` + native draft Stop, and Phase 3.4 trusted project/session/model context plus `/variant` done; target-host redeploy done, interactive live smoke and real-provider validation completed 2026-12-31 |
-| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Implementation complete (mock-tested; schema v8) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale-message confirmation + >24h offline gap reporting, Phase 4.3.1 confirmation reconciliation, and Phase 4.4 laptop/systemd operations (watchdog/notify, graceful shutdown, sleep inhibition, crash notices); live redeploy and non-interactive Gate G4 technical smoke passed 2026-12-30; Gate G4 live verification completed 2026-12-31 (interactive smoke, sleep/wake, honest inhibit denial); production configuration applied 2026-12-31 (OpenCode Go provider, 8 trusted projects with ACLs, hybrid enablement: opencode enabled/active, ghost-linkd disabled/manual, local bridge owns bot); final production validation completed 2026-12-31 on deployed `53d9304` (real provider `/variant`, prompt, and permission flows; `ProtectHome=read-only` unit sync); remaining optional stop-exit/inhibit decisions, hybrid manual ghost-linkd, and Issue #33 backlog |
-| **5. Heartbeat (optional)** | External offline alert via Cloudflare Worker, Cron, D1. | Optional |
+| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Implementation complete (mock-tested; schema v8) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale-message confirmation + >24h offline gap reporting, Phase 4.3.1 confirmation reconciliation, and Phase 4.4 laptop/systemd operations (watchdog/notify, graceful shutdown, sleep inhibition, crash notices); live redeploy and non-interactive Gate G4 technical smoke passed 2026-12-30; Gate G4 live verification completed 2026-12-31 (interactive smoke, sleep/wake, accepted honest inhibit denial); production configuration applied 2026-12-31 (OpenCode Go provider, 8 trusted projects with ACLs, hybrid enablement: opencode enabled/active, ghost-linkd disabled/manual, local bridge owns bot); final production validation completed 2026-12-31 on deployed `53d9304` (real provider `/variant`, prompt, and permission flows; `ProtectHome=read-only` unit sync); Issue #80 added `SuccessExitStatus=143` to the opencode template (host apply/verify pending), accepted honest inhibit denial, and prioritized Issue #33 image support (daemon + local TUI bridge) next; hybrid manual ghost-linkd remains by design |
+| **5. Heartbeat (optional)** | External offline alert via Cloudflare Worker, Cron, D1. | Optional — not implemented; Issue #33 image support prioritized before it |
 | **6. Verification & release** | Tests, attack scenarios, security checklist, runbook, release. | Planned |
 
 The MVP is Phases 0–3: without confirmations the bot is either useless or dangerous. Details and exit
@@ -307,9 +312,9 @@ deny.toml           cargo-deny policy for advisories, bans, licenses, and source
 | [Target-host Gate G1 verification](docs/isolation/2026-12-29-target-host-verification.md) | Phase 1.2 target-host OS-user/ACL/systemd isolation evidence, Gate G1 closure, and Phase 1.3 live Telegram run. |
 | [Live Phase 3.4 redeploy](docs/isolation/2026-12-29-live-redeploy-3.4.md) | Phase 3.4 target-host binary/unit update, schema v3→v6 migration, startup smoke, model catalog warm-up, and remaining production items. |
 | [Live Phase 4 redeploy and Gate G4 technical smoke](docs/isolation/2026-12-30-live-redeploy-4.md) | Phase 4 target-host binary/unit update, schema v6→v8 migration, notify/watchdog/crash/restart/graceful-stop technical smoke, and remaining production items. |
-| [Gate G4 live smoke](docs/isolation/2026-12-31-gate-g4-smoke.md) | Interactive owner-driven Telegram smoke, sleep/wake recovery, honest `systemd-inhibit` denial, cleanup, and remaining production decisions. |
-| [Production configuration applied](docs/isolation/2026-12-31-production-configuration.md) | OpenCode Go provider/model, OAuth credential import, token decision, hybrid systemd enablement, trusted project ACLs, and remaining follow-ups. |
-| [Final production validation](docs/isolation/2026-12-31-production-validation.md) | Deployed `53d9304` binary, `ProtectHome=read-only` unit fix, real-provider `/variant`, prompt, and permission validation, cleanup, and remaining follow-ups. |
+| [Gate G4 live smoke](docs/isolation/2026-12-31-gate-g4-smoke.md) | Interactive owner-driven Telegram smoke, sleep/wake recovery, honest `systemd-inhibit` denial, cleanup, and follow-up status. |
+| [Production configuration applied](docs/isolation/2026-12-31-production-configuration.md) | OpenCode Go provider/model, OAuth credential import, token decision, hybrid systemd enablement, trusted project ACLs, and follow-up status. |
+| [Final production validation](docs/isolation/2026-12-31-production-validation.md) | Deployed `53d9304` binary, `ProtectHome=read-only` unit fix, real-provider `/variant`, prompt, and permission validation, cleanup, and follow-up status. |
 | [Secrets](docs/secrets.md) | How credentials are stored, delivered, rotated, and redacted. |
 | [Repository settings](docs/repository-settings.md) | Rulesets, required checks, merge policy, labels, security features. |
 | [ADRs](docs/adr/README.md) | Accepted decisions and the template for new records. |

@@ -94,15 +94,20 @@
 
 ## Remaining follow-ups and limits
 
-- **`opencode.service` stop quirk:** `systemctl stop opencode.service` still returns exit 143 and
-  leaves the unit failed until `reset-failed`; optional follow-up is `SuccessExitStatus=143`
-  without weakening hardening.
-- **`systemd-inhibit` policy:** decide whether to keep the honest sleep-inhibit denial observed
-  here or add a narrow polkit permission for the hardened service user without weakening unit
-  hardening.
+- **`opencode.service` stop exit code:** `systemctl stop opencode.service` returned exit 143 and
+  left the unit failed until `reset-failed`. Issue #80 added `SuccessExitStatus=143` to the
+  repository `deploy/systemd/opencode.service` template (all other lines/hardening unchanged);
+  applying the template to the target host's installed unit and verifying clean stop/start is
+  pending a privileged step, so the host is not claimed updated/verified yet.
+- **`systemd-inhibit` policy:** accepted as honest denial (Issue #80) — keep the observed outcome
+  under the hardened service user (`exit_code=Some(1)`, no sleep lock, runs unaffected, unit
+  hardening unchanged), with no broad polkit exception. An optional future narrow polkit exception
+  would require security review and live verification.
 - **Hybrid by design:** `ghost-linkd.service` remains disabled/inactive for manual handoff starts;
   the local Telegram TUI bridge owns the bot by default.
-- **Backlog:** Issue #33 remains in the backlog.
+- **Next priority:** Issue #33 (image attachments) is prioritized next for the GhostLink daemon and
+  the owner's local TUI bridge; the optional Phase 5 Cloudflare heartbeat remains optional and not
+  implemented.
 - **Validation limits:** this was a bounded validation window with synthetic probe strings; it
   confirms the listed real-provider, variant, and permission flows but does not re-exercise every
   automated-test-covered edge case or establish full production readiness. Remaining follow-ups

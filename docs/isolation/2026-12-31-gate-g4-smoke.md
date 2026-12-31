@@ -6,8 +6,8 @@
   smoke, laptop sleep/wake recovery, and live `systemd-inhibit` probe were exercised together.
   The `systemd-inhibit` request was honestly denied under the hardened `ghostlink` service user
   (no sleep lock held, unit hardening unchanged); this is the sanitized honest-denial outcome
-  allowed by Gate G4, and whether to keep it or add a narrow polkit permission remains an open
-  policy decision. Temporary stack and mock LLM were stopped afterwards, and the units remain
+  allowed by Gate G4, and the honest-denial policy was later accepted in Issue #80 (no broad
+  polkit exception). Temporary stack and mock LLM were stopped afterwards, and the units remain
   **inactive and disabled at boot**. This is not a full production-readiness claim.
 - **Environment:** Linux x86_64 target host with systemd; separate OS users `ghostlink` (daemon)
   and `agent` (OpenCode); loopback mock LLM on `127.0.0.1:14099`; OpenCode 2.7.0 on
@@ -94,25 +94,29 @@ worker started`, and `OpenCode event stream connected`, with no `WARN`/`ERROR` l
   `systemd-inhibit` outcome.
 - **Sleep inhibitor remains best-effort:** under the hardened `ghostlink` service user the
   `systemd-inhibit` child exits with code 1 and no sleep lock is held; the daemon logs a sanitized
-  warning and runs continue. Policy decision open: keep the honest failure or add a narrow polkit
-  permission for `systemd-inhibit`, without weakening unit hardening.
-- **Minor OpenCode unit finding:** `systemctl stop opencode.service` leaves systemd state
+  warning and runs continue. Issue #80 accepted keeping this honest denial (no broad polkit
+  exception; any future narrow polkit change would require security review and live verification).
+- **Minor OpenCode unit finding:** `systemctl stop opencode.service` left systemd state
   `ActiveState=failed`/`Result=exit-code`/`ExecMainStatus=143` until `systemctl reset-failed`
-  (because the service process exits 143/SIGTERM). Optional follow-up: `SuccessExitStatus=143` in
-  `deploy/systemd/opencode.service`; not changed here.
-- **Remaining production-readiness decisions:** replace the mock provider in
-  `/etc/opencode/opencode.json` with a real trusted provider while preserving the 10-rule
-  permission baseline unchanged; decide test bot-token/credentials rotation; decide whether to
-  enable the units at boot; write a runbook for "bot is silent" and laptop operations
-  (watchdog/restart/offline gap/inhibit); optional `opencode.service` stop exit-code cleanup and
-  optional narrow `systemd-inhibit` policy.
+  (because the service process exits 143/SIGTERM). Issue #80 added `SuccessExitStatus=143` to the
+  repository `deploy/systemd/opencode.service` template; applying and verifying it on the target
+  host's installed unit remains pending.
+- **Production-readiness decisions at the time of this smoke (subsequently resolved):** replace
+  the mock provider in `/etc/opencode/opencode.json` with a real trusted provider while preserving
+  the 10-rule permission baseline unchanged; decide test bot-token/credentials rotation; decide
+  whether to enable the units at boot; write a runbook for "bot is silent" and laptop operations
+  (watchdog/restart/offline gap/inhibit). Those production configuration/validation decisions were
+  completed later on 2026-12-31; Issue #80 added the `SuccessExitStatus=143` template (host
+  apply/verify pending), accepted the honest inhibit-denial policy, and prioritized Issue #33
+  next.
 - **Not individually exercised live:** stale-message Send anyway, open-confirmation
   reconciliation on startup/reconnect, and outbox HTTP 429 `retry_after` retries were not pressed
   separately in this smoke (covered by automated tests). Interactive smoke used a mock provider
   and synthetic prompts only.
-- **No full production-readiness claim:** the temporary stack was stopped, units remain disabled
-  at boot, and mock provider/test credentials remain configured. Re-run a live Telegram smoke
-  with the real provider configuration before enabling the units for production.
+- **No full production-readiness claim:** at the time of this smoke the temporary stack was
+  stopped, units remained disabled at boot, and the mock provider/test credentials remained
+  configured; later 2026-12-31 steps applied the production configuration and completed the real
+  provider validation. This report is not a full production-readiness claim.
 
 ## Related documents
 
