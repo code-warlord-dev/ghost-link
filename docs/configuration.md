@@ -172,10 +172,15 @@ and review):
   endpoint download (validated relative path, disabled redirects, 30 s timeout, zero-byte
   rejection, 10 MiB cap), requires the `%PDF-` magic prefix, then writes validated bytes to a
   unique service-private temporary file (mode `0600`, removed on every path) and runs fixed
-  `pdftotext -q -enc UTF-8 -f 1 -l 100 <temp> -` with no shell, cleared environment plus minimal
-  `PATH`, null stdin/stderr, and a 10 s kill+reap timeout. Output is stripped of control
-  characters (except newline/tab), trimmed, capped at 100,000 Unicode scalar values (raw stdout
-  read cap 1 MiB) with a fixed truncation marker when truncated. Empty/whitespace output,
+  `pdftotext -q -enc UTF-8 -f 1 -l 101 <temp> -` with no shell, cleared environment plus minimal
+  `PATH`, null stdin/stderr, and a 10 s kill+reap timeout. The `-l 101` limit is a bounded page
+  probe for the first 100 pages plus one extra: poppler emits one form-feed (`\x0c`) separator
+  per page including the last, so stdout is split on form feeds, the single trailing empty
+  segment after the final separator is dropped, only the first 100 pages are kept/joined, and a
+  detected 101st page (even empty) marks truncation. Output is stripped of control characters
+  (except newline/tab), trimmed, capped at 100,000 Unicode scalar values (raw stdout read cap
+  1 MiB) with a fixed truncation marker appended once when a page/character/output cap is
+  reached. Empty/whitespace output,
   timeout, non-zero exit, encrypted/unreadable/corrupt input, or missing `pdftotext` produce the
   static refusal `Could not extract readable text from the PDF document. It was not sent to
   OpenCode.` with no OpenCode call/run/retry. Caption (or fallback `Please analyze the attached

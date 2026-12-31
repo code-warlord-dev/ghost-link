@@ -902,18 +902,23 @@ host mutation; see the [operator runbook](runbook.md#read-only-hybrid-health-che
 3. **Bounded local `pdftotext` extraction.** Validated bytes are written to a unique
    service-private temporary file (mode `0600` under the environment temp directory) and processed
    with the fixed binary `pdftotext` and fixed argv
-   `-q -enc UTF-8 -f 1 -l 100 <temp_path> -`, with no shell, cleared environment plus minimal
+   `-q -enc UTF-8 -f 1 -l 101 <temp_path> -`, with no shell, cleared environment plus minimal
    `PATH=/usr/bin:/bin`, null stdin/stderr, and a 10 s timeout with kill+reap. The temporary file
    is removed by a guard on every success, error, timeout, or drop path. Stdout is read with a
    raw cap (`PDF_STDOUT_READ_CAP_BYTES = 1 MiB`; exceeding it terminates the child and marks
-   truncation), decoded lossily, stripped of NUL/control characters except newline/tab, trimmed,
+   truncation). The `-l 101` bound is a page probe over the first 100 pages plus one extra page;
+   poppler emits one form-feed (`\x0c`) page separator per page including the last, so raw stdout
+   is split on form feeds (dropping only the single trailing empty segment after the final
+   separator, while counting an empty interior/101st page), used to detect more than 100 pages,
+   and only the first `MAX_PDF_PAGES = 100` pages are joined and kept. Page text is joined with
+   blank lines, decoded lossily, stripped of NUL/control characters except newline/tab, trimmed,
    and bounded to `MAX_PDF_TEXT_CHARS = 100_000` Unicode scalar values on a UTF-8 boundary; when
-   a character/output/page cap is reached a fixed truncation marker is appended. Empty/whitespace
-   output, non-zero exit, timeout, encrypted/unreadable/corrupt input, I/O failure, and missing
-   `pdftotext` produce a typed failure and static refusal (`Could not extract readable text from
-   the PDF document. It was not sent to OpenCode.`) with no OpenCode call/run/retry. The extractor
-   is injectable in dialogue tests so CI does not require `poppler-utils`; deployment must verify
-   `pdftotext -v` under service hardening.
+   a page/character/output cap is reached a fixed truncation marker is appended once. Empty/
+   whitespace output, non-zero exit, timeout, encrypted/unreadable/corrupt input, I/O failure, and
+   missing `pdftotext` produce a typed failure and static refusal (`Could not extract readable
+   text from the PDF document. It was not sent to OpenCode.`) with no OpenCode call/run/retry.
+   The extractor is injectable in dialogue tests so CI does not require `poppler-utils`;
+   deployment must verify `pdftotext -v` under service hardening.
 4. **Prompt text and raw pass-through policy.** Extracted text is transient only. The prompt text is
    the caption (or `Please analyze the attached PDF document.`) followed by a fixed delimiter
    section containing the bounded text:

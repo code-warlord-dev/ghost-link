@@ -16,9 +16,11 @@ bounded download 10 MiB/path/redirects/timeout/zero-byte/token scrubbing; `ghost
 сохраняет legacy v9 single-image и v2 image lists, отклоняет corrupt/unknown/base64/data-URL/
 invalid/over-count/mixed PDF metadata, schema остаётся v9 без миграции; новый модуль
 `ghost-linkd::pdf` делает локальное bounded извлечение `pdftotext` (fixed binary/argv
-`-q -enc UTF-8 -f 1 -l 100 <private temp> -`, без shell, cleared env + minimal PATH, null
-stdin/stderr, 10 s timeout с kill+reap, private temp mode 0600 с cleanup на всех путях, raw
-stdout cap 1 MiB, 100 000 chars UTF-8 boundary + fixed truncation marker, control stripping,
+`-q -enc UTF-8 -f 1 -l 101 <private temp> -` bounded page probe, без shell, cleared env +
+minimal PATH, null stdin/stderr, 10 s timeout с kill+reap, private temp mode 0600 с cleanup на
+всех путях, form-feed page splitting с сохранением первых 100 страниц и детектом 101-й
+(включая пустую) с marker, raw stdout cap 1 MiB, 100 000 chars UTF-8 boundary + fixed
+truncation marker (однократно), control stripping,
 typed static failures, injectable trait/fake для тестов без poppler). `ghost-linkd` интегрировал
 PDF в fresh/stale/busy/queued пути: metadata refusal до download, busy pending хранит только
 metadata+caption, fresh/idle и queued dispatch скачивают/валидируют magic/извлекают один раз до
@@ -31,7 +33,7 @@ failures static/no retry; albums остаются image-only (PDF в альбо�
 base64/token (кроме safe metadata в attachment_json и caption в существующих text полях).
 Обновлены docs (architecture §5.13/PDF flow, security I13/threat/checklist, configuration,
 runbook с `poppler-utils` verification, isolation, README, roadmap), STATE/NEXT, CHANGELOG.
-Добавлены core/tg/store/pdf/daemon тесты (всего 623 теста: 63+3+26+48+8+5+51+50+359+9+1;
+Добавлены core/tg/store/pdf/daemon тесты (всего 628 тестов: 63+3+26+48+8+5+51+50+364+9+1;
 fmt/clippy/test проверки зелёные). PR открывается, ожидает 5 зелёных CI и ревью; merge не
 выполнен, deploy/host/config/units/local bridge не менялись; PDF на целевом хосте не
 деплоился и не live-verified, `poppler-utils` не устанавливался автоматически. Текущий main
@@ -48,7 +50,7 @@ voice); optional Phase 5 остаётся optional/not implemented.
 
 - Текущий шаг — Issue #94 (`feat/94-pdf-documents`, PR открывается/ожидает CI и ревью,
   не смержен) — single PDF document support с bounded local `pdftotext` extraction по
-  ADR-0006: core/tg/store/daemon реализация и тесты (623 tests), schema v9 без миграции с
+  ADR-0006: core/tg/store/daemon реализация и тесты (628 tests), schema v9 без миграции с
   backward-compatible v2 `attachment_json` PDF metadata, документация и security I13 обновлены;
   host/deploy/config/units/voice/local bridge не затронуты, `poppler-utils` не устанавливался
   автоматически, PDF на хосте не live-verified.

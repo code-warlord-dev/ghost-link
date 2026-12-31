@@ -24,10 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SQL migration: `attachment_json` v2 lists encode/decode kind `pdf` safe metadata alongside
   images, legacy v9 single-image objects still decode, and corrupt/unknown/base64/data-URL/
   invalid/over-count/mixed-PDF metadata is rejected with redacted `Debug`. New `ghost-linkd::pdf`
-  module extracts validated bytes with fixed `pdftotext -q -enc UTF-8 -f 1 -l 100 <private> -`,
-  no shell, cleared environment plus minimal `PATH`, null stdin/stderr, 10 s timeout with
-  kill+reap, unique `0600` temp file removed on every path, 1 MiB stdout read cap, 100,000-char
-  UTF-8-boundary output cap with fixed truncation marker, control stripping, typed static
+  module extracts validated bytes with fixed `pdftotext -q -enc UTF-8 -f 1 -l 101 <private> -`
+  (bounded probe for the first 100 pages plus one extra), no shell, cleared environment plus
+  minimal `PATH`, null stdin/stderr, 10 s timeout with kill+reap, unique `0600` temp file removed
+  on every path. Raw stdout is split on poppler form-feed page separators, the trailing empty
+  segment after the final separator is dropped, only the first 100 pages are kept/joined, and a
+  detected 101st page (including an empty page) sets truncation; output has a 1 MiB raw read cap,
+  a 100,000-char UTF-8-boundary cap, and a single fixed truncation marker, control stripping,
+  typed static
   failures (empty/whitespace, timeout, non-zero, missing binary, I/O, invalid input), and an
   injectable test fake so CI does not require `poppler-utils`. Daemon fresh batching/queued
   dispatch downloads, validates `%PDF-`, and extracts once before prompt/session/run; prompt text
@@ -39,8 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only on Send anyway; Discard/expiry never download; failures are static with no automatic retry
   or replay; captions bypass commands/forms; logs/`Debug`/SQLite never contain file_id/filename/
   caption in logs, extracted text, PDF bytes/base64, or tokens (metadata only in `attachment_json`;
-  existing text columns keep captions). Added core/tg/store/extractor/daemon tests (623 total
-  passing) and updated architecture (§5.13 PDF flow), security I13/threat model/deployment
+  existing text columns keep captions). Added core/tg/store/extractor/daemon tests (628 total
+  passing, including 100/101-page probe, empty 101st page, page separation, and single-marker
+  tests) and updated architecture (§5.13 PDF flow), security I13/threat model/deployment
   checklist (`poppler-utils` verification), configuration, runbook (PDF limits/refusals and
   `sudo -u ghostlink pdftotext -v` check; no automatic install), isolation, README, roadmap,
   STATE/NEXT, and this changelog. No merge, deploy, host/config/unit changes, and PDF has not been

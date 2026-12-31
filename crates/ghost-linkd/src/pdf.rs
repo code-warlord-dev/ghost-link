@@ -5,10 +5,13 @@
 //! subprocess is launched with a fixed binary and fixed argument vector, no
 //! shell, a cleared environment containing only a minimal `PATH`, null stdin
 //! and stderr, a 10 second timeout with kill+reap, and a bounded stdout read.
-//! Output is sanitized, trimmed, capped at
+//! The fixed argv probes at most [`PDF_PAGE_PROBE_PAGES`] (101) pages, splits
+//! page chunks on form-feed separators, keeps only the first
+//! [`MAX_PDF_PAGES`] (100) pages, and marks truncation when an extra page was
+//! detected. Output is sanitized, trimmed, capped at
 //! [`ghost_link_core::MAX_PDF_TEXT_CHARS`] characters on a UTF-8 boundary, and
-//! annotated with a fixed truncation marker when any output/page/character cap
-//! is reached. Errors are static and never include PDF text or raw errors.
+//! annotated once with a fixed truncation marker when any output/page/character
+//! cap is reached. Errors are static and never include PDF text or raw errors.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -32,10 +35,13 @@ use uuid::Uuid;
 pub const PDFTOTEXT_PROGRAM: &str = "pdftotext";
 /// Minimal `PATH` exposed to the extractor subprocess.
 pub const PDFTOTEXT_MINIMAL_PATH: &str = "/usr/bin:/bin";
-/// Marker appended when extracted text is truncated by a character or output cap.
+/// Marker appended when extracted text is truncated by a page, character, or output cap.
 pub const PDF_TRUNCATION_MARKER: &str = "[... PDF text truncated ...]";
+/// Upper page bound passed to `pdftotext` as a bounded page probe (100 kept + 1 probe page).
+pub const PDF_PAGE_PROBE_PAGES: usize = MAX_PDF_PAGES + 1;
 /// Raw stdout read cap before the child is terminated and output truncated.
 pub const PDF_STDOUT_READ_CAP_BYTES: usize = 1024 * 1024;
+const PDF_FORM_FEED: u8 = 0x0C;
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Bounded extracted PDF text ready for one transient prompt.
@@ -170,7 +176,7 @@ pub(crate) fn pdftotext_command(program: &OsStr, pdf_path: &Path) -> Command {
         .arg("-f")
         .arg("1")
         .arg("-l")
-        .arg(MAX_PDF_PAGES.to_string())
+        .arg(PDF_PAGE_PROBE_PAGES.to_string())
         .arg(pdf_path)
         .arg("-")
         .env_clear()
@@ -348,11 +354,36 @@ fn read_bounded_stdout(
     (buffer, overflow.load(Ordering::SeqCst))
 }
 
+fn join_bounded_pdf_pages(raw: &[u8]) -> (String, bool) {
+    let mut pages: Vec<&[u8]> = raw.split(|byte| *byte == PDF_FORM_FEED).collect();
+    // Poppler emits one form feed per page including the last, so the final
+    // empty segment after the trailing separator is not an extra page. Every
+    // other segment (including an interior/trailing empty page before that
+    // separator) is counted, so an empty 101st page is still detected.
+    if pages.last().is_some_and(|page| page.is_empty()) {
+        pages.pop();
+    }
+    let page_truncated = pages.len() > MAX_PDF_PAGES;
+    let mut joined = String::new();
+    for page in pages.into_iter().take(MAX_PDF_PAGES) {
+        let page = String::from_utf8_lossy(page);
+        let page = page.trim();
+        if page.is_empty() {
+            continue;
+        }
+        if !joined.is_empty() {
+            joined.push_str("\n\n");
+        }
+        joined.push_str(page);
+    }
+    (joined, page_truncated)
+}
+
 fn process_pdf_output(
     raw: &[u8],
     forced_truncated: bool,
 ) -> Result<PdfExtraction, PdfExtractError> {
-    let decoded = String::from_utf8_lossy(raw);
+    let (decoded, page_truncated) = join_bounded_pdf_pages(raw);
     let sanitized: String = decoded
         .chars()
         .filter(|character| *character == '\n' || *character == '\t' || !character.is_control())
@@ -363,7 +394,7 @@ fn process_pdf_output(
     }
     let total_chars = trimmed.chars().count();
     let by_chars = total_chars > MAX_PDF_TEXT_CHARS;
-    let truncated = forced_truncated || by_chars;
+    let truncated = forced_truncated || page_truncated || by_chars;
     let mut text = if by_chars {
         trimmed.chars().take(MAX_PDF_TEXT_CHARS).collect::<String>()
     } else {
@@ -475,7 +506,7 @@ mod tests {
                 "-f",
                 "1",
                 "-l",
-                "100",
+                "101",
                 "/tmp/private-input.pdf",
                 "-"
             ]
@@ -496,6 +527,7 @@ mod tests {
         assert!(!args.iter().any(|arg| arg == "sh" || arg == "-c"));
         assert!(!command.get_program().to_string_lossy().contains("sh"));
         assert_eq!(MAX_PDF_PAGES, 100);
+        assert_eq!(PDF_PAGE_PROBE_PAGES, 101);
         assert_eq!(MAX_PDF_TEXT_CHARS, 100_000);
         assert_eq!(PDF_EXTRACT_TIMEOUT_SECS, 10);
     }
@@ -567,6 +599,7 @@ mod tests {
                 .text
                 .ends_with(&format!("\n\n{PDF_TRUNCATION_MARKER}"))
         );
+        assert_eq!(extraction.text.matches(PDF_TRUNCATION_MARKER).count(), 1);
         let body = extraction
             .text
             .split_once("\n\n")
@@ -601,7 +634,121 @@ mod tests {
                 .text
                 .ends_with(&format!("\n\n{PDF_TRUNCATION_MARKER}"))
         );
+        assert_eq!(extraction.text.matches(PDF_TRUNCATION_MARKER).count(), 1);
         assert_dir_empty(&input_dir);
+    }
+
+    fn paged_raw(pages: &[&str], trailing_form_feed: bool) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for (index, page) in pages.iter().enumerate() {
+            if index > 0 {
+                raw.push(PDF_FORM_FEED);
+            }
+            raw.extend_from_slice(page.as_bytes());
+        }
+        if trailing_form_feed {
+            raw.push(PDF_FORM_FEED);
+        }
+        raw
+    }
+
+    #[test]
+    fn exactly_100_pages_has_no_truncation_marker() {
+        let pages: Vec<String> = (1..=MAX_PDF_PAGES)
+            .map(|index| format!("Page {index} content"))
+            .collect();
+        let page_refs: Vec<&str> = pages.iter().map(String::as_str).collect();
+        for trailing in [true, false] {
+            let raw = paged_raw(&page_refs, trailing);
+            let extraction = process_pdf_output(&raw, false).expect("100 pages");
+            assert!(!extraction.truncated, "trailing={trailing}");
+            assert!(!extraction.text.contains(PDF_TRUNCATION_MARKER));
+            assert!(!extraction.text.contains('\u{c}'));
+            assert!(extraction.text.contains("Page 1 content"));
+            assert!(extraction.text.contains("Page 100 content"));
+            assert!(extraction.text.contains("Page 1 content\n\nPage 2 content"));
+        }
+    }
+
+    #[test]
+    fn page_101_is_excluded_and_marks_truncation_once() {
+        let mut pages: Vec<String> = (1..=MAX_PDF_PAGES)
+            .map(|index| format!("Page {index} content"))
+            .collect();
+        pages.push("SECRET_PAGE_101_TEXT".to_owned());
+        pages.push("SECRET_PAGE_102_TEXT".to_owned());
+        let page_refs: Vec<&str> = pages.iter().map(String::as_str).collect();
+        let raw = paged_raw(&page_refs, true);
+        let extraction = process_pdf_output(&raw, false).expect("truncated pages");
+        assert!(extraction.truncated);
+        assert_eq!(extraction.text.matches(PDF_TRUNCATION_MARKER).count(), 1);
+        assert!(extraction.text.contains("Page 100 content"));
+        assert!(!extraction.text.contains("SECRET_PAGE_101_TEXT"));
+        assert!(!extraction.text.contains("SECRET_PAGE_102_TEXT"));
+        assert!(!extraction.text.contains('\u{c}'));
+        assert!(
+            extraction
+                .text
+                .ends_with(&format!("\n\n{PDF_TRUNCATION_MARKER}"))
+        );
+        assert_eq!(
+            extraction.chars,
+            extraction
+                .text
+                .trim_end_matches(&format!("\n\n{PDF_TRUNCATION_MARKER}"))
+                .chars()
+                .count()
+        );
+    }
+
+    #[test]
+    fn empty_101st_page_is_detected_and_marks_truncation() {
+        let pages: Vec<String> = (1..=MAX_PDF_PAGES)
+            .map(|index| format!("Page {index} content"))
+            .collect();
+        let mut page_refs: Vec<&str> = pages.iter().map(String::as_str).collect();
+        page_refs.push(""); // 101st page exists but has no extracted text
+        let raw = paged_raw(&page_refs, true);
+        let extraction = process_pdf_output(&raw, false).expect("empty 101st page");
+        assert!(extraction.truncated);
+        assert_eq!(extraction.text.matches(PDF_TRUNCATION_MARKER).count(), 1);
+        assert!(extraction.text.contains("Page 100 content"));
+        assert!(
+            extraction
+                .text
+                .ends_with(&format!("\n\n{PDF_TRUNCATION_MARKER}"))
+        );
+    }
+
+    #[test]
+    fn page_separation_and_controls_are_sanitized_without_form_feeds() {
+        let raw = paged_raw(&["First\0 page\r", "Second\u{7} page\ttext"], true);
+        let extraction = process_pdf_output(&raw, false).expect("two pages");
+        assert_eq!(extraction.text, "First page\n\nSecond page\ttext");
+        assert!(!extraction.truncated);
+        assert!(!extraction.text.contains('\u{c}'));
+        assert!(!extraction.text.contains('\0'));
+        assert!(!extraction.text.contains('\r'));
+    }
+
+    #[test]
+    fn page_and_character_caps_append_marker_once() {
+        let blocks: Vec<String> = (1..=MAX_PDF_PAGES)
+            .map(|index| format!("p{index}:{}", "x".repeat(1_500)))
+            .collect();
+        let mut page_refs: Vec<&str> = blocks.iter().map(String::as_str).collect();
+        page_refs.push("SECRET_PAGE_101");
+        let raw = paged_raw(&page_refs, true);
+        let extraction = process_pdf_output(&raw, false).expect("page+char cap");
+        assert!(extraction.truncated);
+        assert_eq!(extraction.chars, MAX_PDF_TEXT_CHARS);
+        assert_eq!(extraction.text.matches(PDF_TRUNCATION_MARKER).count(), 1);
+        assert!(!extraction.text.contains("SECRET_PAGE_101"));
+        assert!(
+            extraction
+                .text
+                .ends_with(&format!("\n\n{PDF_TRUNCATION_MARKER}"))
+        );
     }
 
     #[test]

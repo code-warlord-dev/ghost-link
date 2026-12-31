@@ -412,11 +412,15 @@ daemon reuses the validated `getFile`/Bot API file endpoint download (disabled r
 timeout, zero-byte rejection, hard 10 MiB streaming cap), requires the `%PDF-` magic prefix, and
 writes validated bytes to a unique service-private temporary file (mode `0600`, removed on every
 success/error/timeout/drop path). It then runs fixed `pdftotext` with fixed argv
-`-q -enc UTF-8 -f 1 -l 100 <temp_path> -`, no shell, cleared environment plus minimal
-`PATH=/usr/bin:/bin`, null stdin/stderr, and a 10 s timeout with kill+reap. Stdout is capped at a
-1 MiB raw read and 100,000 Unicode characters (UTF-8 boundary) with a fixed truncation marker;
-NUL/control characters except newline/tab are dropped, text is trimmed, and empty/whitespace
-output fails. Extracted text is transient: the prompt text is the caption (or `Please analyze the
+`-q -enc UTF-8 -f 1 -l 101 <temp_path> -`, no shell, cleared environment plus minimal
+`PATH=/usr/bin:/bin`, null stdin/stderr, and a 10 s timeout with kill+reap. The `-l 101` bound is
+a bounded page probe for the first 100 pages plus one extra: poppler emits one form-feed
+(`\x0c`) separator per page including the last, so stdout is split on form feeds, the single
+trailing empty segment after the final separator is dropped, only the first 100 pages are joined
+and kept, and an extra 101st page (including an empty page) marks truncation. Stdout is capped at
+a 1 MiB raw read and 100,000 Unicode characters (UTF-8 boundary) with a fixed truncation marker
+appended once; NUL/control characters except newline/tab are dropped, text is trimmed, and
+empty/whitespace output fails. Extracted text is transient: the prompt text is the caption (or `Please analyze the
 attached PDF document.`) followed by fixed `----- BEGIN EXTRACTED PDF TEXT -----` /
 `----- END EXTRACTED PDF TEXT -----` delimiters. Extracted text, PDF bytes/base64, `file_id`,
 filename, and caption never appear in logs/`Debug`; SQLite schema remains v9 storing only safe

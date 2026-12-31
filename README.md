@@ -352,9 +352,10 @@ for pre-download refusal). At fresh/confirmed/queued dispatch the daemon downloa
 validated relative path/disabled redirects/30 s timeout/zero-byte rejection/10 MiB streaming cap,
 requires the `%PDF-` magic prefix, writes bytes to a unique service-private `0600` temp file
 removed on every path, and extracts locally with fixed `pdftotext` argv
-(`-q -enc UTF-8 -f 1 -l 100 <temp> -`, no shell, cleared env plus minimal `PATH`, null stdin/
-stderr, 10 s timeout kill+reap), a 1 MiB stdout cap, and a 100,000-character UTF-8-boundary cap
-with a fixed truncation marker. Controls except newline/tab are stripped; empty/whitespace,
+(`-q -enc UTF-8 -f 1 -l 101 <temp> -` bounded page probe, no shell, cleared env plus minimal
+`PATH`, null stdin/stderr, 10 s timeout kill+reap), splitting form-feed page separators to keep
+only the first 100 pages and mark an extra 101st page as truncated, a 1 MiB stdout cap, and a
+100,000-character UTF-8-boundary cap with a fixed truncation marker appended once. Controls except newline/tab are stripped; empty/whitespace,
 timeout, non-zero, unreadable/encrypted, I/O, or missing-binary results give a static refusal with
 no OpenCode call/run/retry. The prompt text is the caption (or `Please analyze the attached PDF
 document.`) plus fixed `----- BEGIN EXTRACTED PDF TEXT -----` / `----- END EXTRACTED PDF TEXT -----`
