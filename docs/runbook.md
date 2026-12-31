@@ -18,9 +18,12 @@ Telegram TUI bridge is active and owns the bot by default. The 2026-12-31 final 
 validation with the real provider, `/variant`, prompt, and permission flow passed and the local
 bridge was restored active. The `systemd-inhibit` honest-denial policy is accepted (no broad
 polkit exception); Issue #80 added `SuccessExitStatus=143` to the `deploy/systemd/opencode.service`
-template, while applying and verifying it on the target host's installed unit is still pending a
-privileged step; `ghost-linkd` stays manual by hybrid design, and Issue #33 (image attachments,
-daemon and local TUI bridge) is the next prioritized step. This document is operational guidance,
+template, and the target host's installed unit was updated and verified on 2026-12-31 (Issue #82;
+root-only backup `/var/backups/ghostlink-4/opencode.service.pre-success-exit`: `systemd-analyze
+verify` passed, stop `inactive`/`Result=success`/`ExecMainStatus=143` without `reset-failed`,
+start `active`/`Result=success`+`enabled`, health HTTP 401), closing the Issue #80 follow-ups;
+`ghost-linkd` stays manual by hybrid design, and Issue #33 (image attachments, daemon and local
+TUI bridge) is the next prioritized step. This document is operational guidance,
 not a production-readiness claim. See [Isolation and sandbox](isolation.md), the
 [production configuration report](isolation/2026-12-31-production-configuration.md), the
 [final production validation report](isolation/2026-12-31-production-validation.md), and the
@@ -50,13 +53,15 @@ systemctl --user is-active ghostlink-telegram-bridge.service
 Expected state under the current hybrid configuration: `opencode.service` is `active` and
 `enabled` at boot, `ghost-linkd.service` is `inactive` and `disabled` (manual start only), and the
 owner's local Telegram TUI bridge is active and owns the bot by default. `ghost-linkd.service` is
-`Type=notify` with `WatchdogSec=60`; `opencode.service` is `Type=simple`. When active, `MainPID` is
-non-zero and `NRestarts` counts automatic restarts. A clean stop reports `Result=success` and
-`ExecMainStatus=0`; crashes or watchdog kills report `Result=watchdog`, `signal`, or `exit-code`
-and increment `NRestarts`. For `opencode.service`, the repository template now includes
-`SuccessExitStatus=143` (Issue #80) so a requested stop is treated as clean; applying that
-template to the target host's installed unit is still pending (see
-[Service stop, start, and restart](#service-stop-start-and-restart)).
+`Type=notify` with `WatchdogSec=60`; `opencode.service` is `Type=simple` with
+`SuccessExitStatus=143` installed and verified on the target host on 2026-12-31 (Issue #82;
+root-only backup `/var/backups/ghostlink-4/opencode.service.pre-success-exit`). When active,
+`MainPID` is non-zero and `NRestarts` counts automatic restarts. A clean `ghost-linkd.service`
+stop reports `Result=success` and `ExecMainStatus=0`; a requested `opencode.service` stop reports
+`Result=success` and `ExecMainStatus=143` (OpenCode 2.7.0 exits 143 on SIGTERM; systemd treats it
+as success). Crashes or watchdog kills report `Result=watchdog`, `signal`, or `exit-code` and
+increment `NRestarts`. See
+[Service stop, start, and restart](#service-stop-start-and-restart).
 
 ### Sanitized journal review
 
@@ -189,8 +194,9 @@ systemctl show -p ActiveState -p SubState -p MainPID -p NRestarts -p Result \
   logs SSE errors followed by `waiting to reconnect OpenCode event stream` with `backoff_ms`; after
   reconnecting it reconciles active runs and open confirmations. Check the 401/200 health endpoints
   above and `systemctl status opencode.service`; start `opencode.service` in a planned window if
-  needed. `opencode.service` stays `Type=simple` with `Restart=on-failure`/`RestartSec=5` and no
-  watchdog because OpenCode 2.7.0 does not implement `sd_notify`. Keep port `49374` untouched.
+  needed. `opencode.service` stays `Type=simple` with `Restart=on-failure`/`RestartSec=5`,
+  `SuccessExitStatus=143`, and no watchdog because OpenCode 2.7.0 does not implement `sd_notify`.
+  Keep port `49374` untouched.
 - **Provider/model and cold-start `/models`:** `/etc/opencode/opencode.json` is configured for the
   built-in OpenCode Go provider model `opencode-go/deepseek-v4.1-flash`; the mock provider on
   `14099` has been removed and its port is normally closed. For a newly configured trusted project
@@ -304,17 +310,20 @@ If the process is killed or hangs instead, `clean_shutdown` remains `0`, systemd
 after `RestartSec=5`, and the next startup emits the crash notice. Do not use `kill -9` for normal
 maintenance.
 
-**`opencode.service` stop behavior:** OpenCode 2.7.0 exits 143 on SIGTERM (a requested stop). The
-repository template `deploy/systemd/opencode.service` now sets `SuccessExitStatus=143` (Issue #80),
-so after the template is applied a requested `systemctl stop opencode.service` should end
-`inactive` with `Result=success` instead of `failed` until `reset-failed`. The target host's
-installed unit has **not** yet been updated or verified (privileged apply/verify pending); until
-then, a requested stop may still show `ActiveState=failed`, `Result=exit-code`, and
-`ExecMainStatus=143` and can be cleared with `sudo systemctl reset-failed opencode.service`. This
-is not a GhostLink crash; do not weaken hardening to address it. When applying, take a root-only
-backup under `/var/backups/ghostlink-4` first, install the template, run `systemctl daemon-reload`
-and `sudo systemd-analyze verify /etc/systemd/system/opencode.service`, then verify clean
-stop/start (`inactive`/`Result=success`, then enabled+active).
+**`opencode.service` stop behavior (resolved 2026-12-31):** OpenCode 2.7.0 exits 143 on SIGTERM
+(a requested stop). The repository template `deploy/systemd/opencode.service` sets
+`SuccessExitStatus=143` (Issue #80), and the target host's installed unit was updated and verified
+on 2026-12-31 (Issue #82; root-only backup
+`/var/backups/ghostlink-4/opencode.service.pre-success-exit`): `systemd-analyze verify` passed, a
+requested `systemctl stop opencode.service` ended `ActiveState=inactive`, `Result=success`,
+`ExecMainStatus=143` with no `failed` state and no `reset-failed` needed, and `systemctl start
+opencode.service` returned `active`/`Result=success` while remaining `enabled`; unauthenticated
+`http://127.0.0.1:4096/api/info` returned HTTP 401 (health/auth intact). If an older unit without
+this directive is ever restored, a requested stop can show `failed`/`exit-code`/143 until
+`reset-failed`; that is not a GhostLink crash and does not justify weakening hardening. For any
+future unit change, keep the root-only backup convention under `/var/backups/ghostlink-4`, run
+`systemctl daemon-reload` and `systemd-analyze verify /etc/systemd/system/opencode.service`, then
+verify clean stop/start.
 
 ### Sleep/wake and `systemd-inhibit`
 
@@ -480,13 +489,19 @@ Applied on 2026-12-31 (see the
   `queued_prompts` 0, `quick_check` ok, schema v8; `opencode.service` remains enabled and active,
   `ghost-linkd.service` disabled and inactive, the local bridge active, config still OpenCode
   Go/no mock, and the 10-rule permission baseline, permissions, and credentials unchanged.
+- **Host unit verification (2026-12-31, Issue #82):** the installed
+  `/etc/systemd/system/opencode.service` was updated with `SuccessExitStatus=143` (root-only
+  backup `/var/backups/ghostlink-4/opencode.service.pre-success-exit`); `systemd-analyze verify`
+  passed; `systemctl stop opencode.service` ended `inactive`/`Result=success`/`ExecMainStatus=143`
+  without `failed`/`reset-failed`; `systemctl start opencode.service` returned `active`/
+  `Result=success` and remained `enabled`; unauthenticated `http://127.0.0.1:4096/api/info`
+  returned HTTP 401; final state is `opencode.service` active+enabled, `ghost-linkd.service`
+  inactive+disabled, and the local bridge active; Issue #80 follow-ups are closed with no
+  hardening changes.
 
-Remaining follow-ups (no full production-readiness claim yet):
+Remaining follow-ups (no full production-readiness claim yet; the Issue #80 host unit follow-up
+is closed):
 
-- apply the Issue #80 `SuccessExitStatus=143` change to the target host's installed
-  `opencode.service` (root-only backup under `/var/backups/ghostlink-4` first) and verify clean
-  stop (`inactive`/`Result=success`), restart (`enabled`+`active`), and `systemd-analyze verify`;
-  the repository template is updated, host verification is pending;
 - `systemd-inhibit` policy is accepted (Issue #80): keep honest denial and do not add a broad
   polkit exception; an optional future narrow polkit exception would need security review and live
   verification;

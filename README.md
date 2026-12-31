@@ -117,14 +117,19 @@
 > local bridge active; config still OpenCode Go/no mock and 10-rule permission baseline
 > unchanged. See the
 > [final production validation report](docs/isolation/2026-12-31-production-validation.md).
-> Follow-up decisions and next priority (Issue #80): `SuccessExitStatus=143` is added to the
-> `deploy/systemd/opencode.service` template for clean requested stops (target-host installed-unit
-> apply and clean stop/start verification pending a privileged step; host not yet updated/
-> verified), and the `systemd-inhibit` honest-denial policy under the hardened service user is
-> accepted (no broad polkit exception; any future narrow change needs security review and live
-> verification). `ghost-linkd` remains disabled/manual by hybrid design, Issue #33 (image
-> attachments, daemon and owner's local TUI bridge) is prioritized next, and optional Phase 5
-> Cloudflare heartbeat remains optional/not implemented. The earlier 2026-12-31 live smoke did not
+> Follow-up decisions and next priority (Issue #80, host verification Issue #82):
+> `SuccessExitStatus=143` is installed in the target host's `opencode.service` (root-only backup
+> `/var/backups/ghostlink-4/opencode.service.pre-success-exit`), closing the Issue #80 systemd
+> follow-ups: `systemd-analyze verify` passed, a requested `systemctl stop opencode.service` ended
+> `inactive`/`Result=success`/`ExecMainStatus=143` without `failed`/`reset-failed`, `systemctl
+> start opencode.service` returned `active`/`Result=success` and remained `enabled`, and
+> unauthenticated `http://127.0.0.1:4096/api/info` returned HTTP 401 (health/auth intact); final
+> state is `opencode.service` active+enabled, `ghost-linkd.service` inactive+disabled (hybrid
+> manual), and the local bridge active. The `systemd-inhibit` honest-denial policy under the
+> hardened service user is accepted (no broad polkit exception; any future narrow change needs
+> security review and live verification). `ghost-linkd` remains disabled/manual by hybrid design,
+> Issue #33 (image attachments, daemon and owner's local TUI bridge) is prioritized next, and
+> optional Phase 5 Cloudflare heartbeat remains optional/not implemented. The earlier 2026-12-31 live smoke did not
 > press Send anyway, reconciliation, or outbox HTTP 429 retries individually (covered by automated
 > tests). No full production-readiness claim. Phase 3.4 (work context
 > and models) is complete, Phase 4.1 (throttled ephemeral streaming drafts with short tool lines)
@@ -271,7 +276,7 @@ interactive live Telegram verification of these paths also completed on 2026-12-
 | **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | Done — Gate G1 closed; Phase 1.3 live bot run passed (test token + mock OpenCode provider); production provider configured 2026-12-31 (OpenCode Go, mock removed, 10-rule baseline unchanged); final real-provider validation passed 2026-12-31 |
 | **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | Done — Phase 2.1–2.4 complete (dialogue, busy controls, formatted output/documents; mock-tested) |
 | **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | Implementation done (mock-tested) — Phase 3.1 permissions, Phase 3.2 forms/questions, Phase 3.3 `/cancel` + native draft Stop, and Phase 3.4 trusted project/session/model context plus `/variant` done; target-host redeploy done, interactive live smoke and real-provider validation completed 2026-12-31 |
-| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Implementation complete (mock-tested; schema v8) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale-message confirmation + >24h offline gap reporting, Phase 4.3.1 confirmation reconciliation, and Phase 4.4 laptop/systemd operations (watchdog/notify, graceful shutdown, sleep inhibition, crash notices); live redeploy and non-interactive Gate G4 technical smoke passed 2026-12-30; Gate G4 live verification completed 2026-12-31 (interactive smoke, sleep/wake, accepted honest inhibit denial); production configuration applied 2026-12-31 (OpenCode Go provider, 8 trusted projects with ACLs, hybrid enablement: opencode enabled/active, ghost-linkd disabled/manual, local bridge owns bot); final production validation completed 2026-12-31 on deployed `53d9304` (real provider `/variant`, prompt, and permission flows; `ProtectHome=read-only` unit sync); Issue #80 added `SuccessExitStatus=143` to the opencode template (host apply/verify pending), accepted honest inhibit denial, and prioritized Issue #33 image support (daemon + local TUI bridge) next; hybrid manual ghost-linkd remains by design |
+| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Implementation complete (mock-tested; schema v8) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale-message confirmation + >24h offline gap reporting, Phase 4.3.1 confirmation reconciliation, and Phase 4.4 laptop/systemd operations (watchdog/notify, graceful shutdown, sleep inhibition, crash notices); live redeploy and non-interactive Gate G4 technical smoke passed 2026-12-30; Gate G4 live verification completed 2026-12-31 (interactive smoke, sleep/wake, accepted honest inhibit denial); production configuration applied 2026-12-31 (OpenCode Go provider, 8 trusted projects with ACLs, hybrid enablement: opencode enabled/active, ghost-linkd disabled/manual, local bridge owns bot); final production validation completed 2026-12-31 on deployed `53d9304` (real provider `/variant`, prompt, and permission flows; `ProtectHome=read-only` unit sync); Issue #80 added `SuccessExitStatus=143` to the opencode template; host apply verified 2026-12-31 (Issue #82: stop inactive/success ExecMainStatus 143, start active+enabled, health 401), accepted honest inhibit denial, and prioritized Issue #33 image support (daemon + local TUI bridge) next; hybrid manual ghost-linkd remains by design |
 | **5. Heartbeat (optional)** | External offline alert via Cloudflare Worker, Cron, D1. | Optional — not implemented; Issue #33 image support prioritized before it |
 | **6. Verification & release** | Tests, attack scenarios, security checklist, runbook, release. | Planned |
 

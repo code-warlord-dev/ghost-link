@@ -96,19 +96,28 @@ worker started`, and `OpenCode event stream connected`, with no `WARN`/`ERROR` l
   `systemd-inhibit` child exits with code 1 and no sleep lock is held; the daemon logs a sanitized
   warning and runs continue. Issue #80 accepted keeping this honest denial (no broad polkit
   exception; any future narrow polkit change would require security review and live verification).
-- **Minor OpenCode unit finding:** `systemctl stop opencode.service` left systemd state
-  `ActiveState=failed`/`Result=exit-code`/`ExecMainStatus=143` until `systemctl reset-failed`
-  (because the service process exits 143/SIGTERM). Issue #80 added `SuccessExitStatus=143` to the
-  repository `deploy/systemd/opencode.service` template; applying and verifying it on the target
-  host's installed unit remains pending.
+- **Minor OpenCode unit finding (resolved 2026-12-31, Issue #82):** `systemctl stop
+  opencode.service` left systemd state `ActiveState=failed`/`Result=exit-code`/`ExecMainStatus=143`
+  until `systemctl reset-failed` (because the service process exits 143/SIGTERM). Issue #80 added
+  `SuccessExitStatus=143` to the repository `deploy/systemd/opencode.service` template, and the
+  target host's installed unit was updated and verified later the same day (root-only backup
+  `/var/backups/ghostlink-4/opencode.service.pre-success-exit`): `systemd-analyze verify` passed,
+  `systemctl stop opencode.service` resulted `ActiveState=inactive`/`Result=success`/
+  `ExecMainStatus=143` without `failed`/`reset-failed`, `systemctl start opencode.service`
+  returned `active`/`Result=success` and remained `enabled`, and unauthenticated
+  `http://127.0.0.1:4096/api/info` returned HTTP 401 (health/auth intact); all other unit lines
+  and hardening are unchanged.
 - **Production-readiness decisions at the time of this smoke (subsequently resolved):** replace
   the mock provider in `/etc/opencode/opencode.json` with a real trusted provider while preserving
   the 10-rule permission baseline unchanged; decide test bot-token/credentials rotation; decide
   whether to enable the units at boot; write a runbook for "bot is silent" and laptop operations
   (watchdog/restart/offline gap/inhibit). Those production configuration/validation decisions were
-  completed later on 2026-12-31; Issue #80 added the `SuccessExitStatus=143` template (host
-  apply/verify pending), accepted the honest inhibit-denial policy, and prioritized Issue #33
-  next.
+  completed later on 2026-12-31; Issue #80 added the `SuccessExitStatus=143` template and its
+  host apply/verify was completed later on 2026-12-31 (Issue #82; backup
+  `/var/backups/ghostlink-4/opencode.service.pre-success-exit`; stop
+  `inactive`/`Result=success`/`ExecMainStatus=143`, start `active`+`enabled`, health HTTP 401),
+  closing the follow-ups; the honest inhibit-denial policy was accepted and Issue #33 was
+  prioritized next.
 - **Not individually exercised live:** stale-message Send anyway, open-confirmation
   reconciliation on startup/reconnect, and outbox HTTP 429 `retry_after` retries were not pressed
   separately in this smoke (covered by automated tests). Interactive smoke used a mock provider

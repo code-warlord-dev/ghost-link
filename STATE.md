@@ -1,11 +1,19 @@
 # STATE — GhostLink
 
 Обновлено: 2026-12-31
-Текущий этап: Issue #80 (`fix/80-followups`, docs/unit-template-only PR) — systemd follow-ups
-закрыты: `SuccessExitStatus=143` добавлен в шаблон `deploy/systemd/opencode.service` (применение
-и проверка на целевом хосте pending), политика `systemd-inhibit` принята как honest denial, а
-NEXT приоритизирован на Issue #33 (входящие image attachments: `ghost-linkd` + локальный TUI
-bridge владельца). Предыдущий шаг: финальная production-валидация с реальным OpenCode Go provider
+Текущий этап: Issue #82 (`docs/82-success-exit-verified`, docs-only PR) — зафиксировано
+применение и проверка `SuccessExitStatus=143` на целевом хосте 2026-12-31: установленный
+`/etc/systemd/system/opencode.service` обновлён (root-only backup
+`/var/backups/ghostlink-4/opencode.service.pre-success-exit`), `systemd-analyze verify` прошёл,
+`systemctl stop opencode.service` дал `inactive`/`Result=success`/`ExecMainStatus=143` без
+`failed`/`reset-failed`, `systemctl start opencode.service` вернул `active`/`Result=success` с
+сохранением `enabled`, unauthenticated `http://127.0.0.1:4096/api/info` вернул HTTP 401;
+`opencode.service` остаётся active+enabled, `ghost-linkd.service` — inactive+disabled (hybrid
+manual), локальный Telegram TUI bridge владельца active; hardening не ослаблен. Systemd
+follow-ups Issue #80 закрыты полностью (включая host unit apply/verify); политика
+`systemd-inhibit` остаётся принятым honest denial, а следующий приоритет — Issue #33 (входящие
+image attachments: `ghost-linkd` + локальный TUI bridge владельца). Предыдущий шаг: финальная
+production-валидация с реальным OpenCode Go provider
 завершена на целевом хосте 2026-12-31 (Issue #78, PR #79, main `ac8570f`): установлен
 release `ghost-linkd` из main `53d9304` (Issue #76, `/variant`; SHA256
 `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`, root-only backup прежнего
@@ -48,8 +56,12 @@ Follow-ups: `systemd-inhibit` политика принята — оставит
 sleep lock, runs не затронуты, hardening не ослаблен), без широкого polkit-исключения; будущее
 опциональное узкое polkit-изменение потребует security review и live verification.
 `SuccessExitStatus=143` добавлен в repo template `deploy/systemd/opencode.service` в Issue #80
-(остальные строки/hardening без изменений), но установленный unit на целевом хосте ещё не
-обновлён/не проверен — apply + clean stop/start verification pending privileged шага.
+(остальные строки/hardening без изменений), а 2026-12-31 установленный unit на целевом хосте
+обновлён и проверен (Issue #82; root-only backup
+`/var/backups/ghostlink-4/opencode.service.pre-success-exit`: `systemd-analyze verify` прошёл,
+stop дал `inactive`/`Result=success`/`ExecMainStatus=143` без `reset-failed`, start вернул
+`active`/`Result=success`+`enabled`, health `/api/info` — HTTP 401). Issue #80 follow-ups закрыты
+полностью.
 `ghost-linkd` disabled/manual по hybrid-дизайну; Issue #33 (image attachments для daemon и
 локального TUI bridge) приоритизирован следующим. Финальная production-валидация с реальным
 провайдером завершена; full production readiness не заявлена сверх проверенного, оставшиеся
@@ -90,21 +102,23 @@ G4 technical smoke; см. `docs/isolation/2026-12-30-live-redeploy-4.md`). Gate 
 
 ## Сейчас
 
-- Текущий шаг — Issue #80 (`fix/80-followups`, docs/unit-template-only PR): в
-  `deploy/systemd/opencode.service` добавлен `SuccessExitStatus=143` с комментарием про OpenCode
-  2.7.0/SIGTERM (остальные строки и hardening не изменены), чтобы запрошенный
-  `systemctl stop opencode.service` завершался чисто (`inactive`/`Result=success`) вместо failed
-  до `reset-failed`; установленный unit на целевом хосте **ещё не обновлён и не проверен** —
-  применение шаблона (root-only backup по конвенции `/var/backups/ghostlink-4`) и проверка clean
-  stop/start + `systemd-analyze verify` остаются pending privileged шагом. Политика
-  `systemd-inhibit` принята: оставить honest denial (`exit_code=Some(1)`, без sleep lock, runs не
-  затронуты, hardening не ослаблен), без широкого polkit-исключения; опциональное будущее узкое
-  polkit-изменение потребует security review + live verification. NEXT (3 шага) приоритизирует
-  Issue #33 (Telegram photos/image documents в `ghost-linkd` end-to-end + локальный TUI bridge
-  владельца вне репозитория), затем host apply/verify `SuccessExitStatus=143` и backlog без
-  scope creep; Phase 5 Cloudflare heartbeat остаётся optional/not implemented. Изменены только
-  docs/unit-template/STATE/NEXT/CHANGELOG; Rust-код, тесты, скрипты, credentials и локальный
-  bridge не менялись, host state не трогался.
+- Текущий шаг — Issue #82 (`docs/82-success-exit-verified`, docs-only PR): зафиксировано
+  выполненное на целевом хосте обновление установленного `/etc/systemd/system/opencode.service`
+  с `SuccessExitStatus=143` (root-only backup
+  `/var/backups/ghostlink-4/opencode.service.pre-success-exit`); `systemd-analyze verify` прошёл,
+  `systemctl stop opencode.service` завершился `inactive`/`Result=success`/`ExecMainStatus=143`
+  (чисто, без `failed`/`reset-failed`), `systemctl start opencode.service` вернул `active`/
+  `Result=success` с сохранением `enabled`, unauthenticated `http://127.0.0.1:4096/api/info`
+  вернул HTTP 401 (health/auth intact). Итоговые состояния: `opencode.service` active+enabled,
+  `ghost-linkd.service` inactive+disabled (hybrid manual), локальный Telegram TUI bridge
+  владельца active; hardening не ослаблен. Политика `systemd-inhibit` остаётся принятым honest
+  denial (`exit_code=Some(1)`, без sleep lock, runs не затронуты), без широкого
+  polkit-исключения; опциональное будущее узкое polkit-изменение потребует security review +
+  live verification. Issue #80 follow-ups закрыты полностью (включая host unit apply/verify);
+  остаются приоритет Issue #33 (входящие image attachments в `ghost-linkd` + локальный TUI
+  bridge владельца) и optional/backlog без scope creep; Phase 5 Cloudflare heartbeat остаётся
+  optional/not implemented. Изменены только docs/STATE/NEXT/CHANGELOG; Rust-код, unit templates,
+  тесты, скрипты, credentials, локальный bridge и host state не менялись.
 
 - Final production validation и `ProtectHome` fix выполнены на целевом хосте 2026-12-31 (Issue #78,
   PR #79, main `ac8570f`): установлен release `ghost-linkd` из main
@@ -129,9 +143,10 @@ G4 technical smoke; см. `docs/isolation/2026-12-30-live-redeploy-4.md`). Gate 
   `opencode.service` enabled+active, `ghost-linkd.service` disabled+inactive, локальный bridge
   active; конфигурация всё ещё OpenCode Go/no mock, 10-rule baseline, permissions/credentials не
   менялись. Отчёт: `docs/isolation/2026-12-31-production-validation.md`. Follow-ups:
-  `SuccessExitStatus=143` template обновлён в Issue #80 (host apply/verify pending),
-  политика `systemd-inhibit` принята как honest denial, hybrid manual `ghost-linkd`, Issue #33
-  приоритизирован следующим; full production readiness не заявлена сверх проверенного.
+  `SuccessExitStatus=143` template обновлён в Issue #80 и применён/проверен на целевом хосте
+  2026-12-31 (Issue #82; см. выше), политика `systemd-inhibit` принята как honest denial, hybrid
+  manual `ghost-linkd`, Issue #33 приоритизирован следующим; full production readiness не
+  заявлена сверх проверенного.
 
 - Model variant control реализован 2026-12-31 (Issue #76, PR #77, main `53d9304`): добавлены
   команда `/variant <name>` (`/variant default` сбрасывает вариант без смены модели) и
@@ -178,9 +193,10 @@ G4 technical smoke; см. `docs/isolation/2026-12-30-live-redeploy-4.md`). Gate 
   прошла реальный provider/variant/prompt/permission flow; см. новый bullet выше и
   `docs/isolation/2026-12-31-production-validation.md`. Далее: `systemd-inhibit` политика принята
   как honest denial (Issue #80, hardening не ослаблять, без широкого polkit-исключения);
-  `SuccessExitStatus=143` добавлен в шаблон `deploy/systemd/opencode.service` (Issue #80; host
-  apply/verify pending); `ghost-linkd` disabled/manual по hybrid-дизайну; Issue #33 (image
-  attachments) приоритизирован следующим. Full production readiness не заявлена. Конфигурация,
+  `SuccessExitStatus=143` добавлен в шаблон `deploy/systemd/opencode.service` (Issue #80) и
+  применён/проверен на целевом хосте 2026-12-31 (Issue #82; backup
+  `/var/backups/ghostlink-4/opencode.service.pre-success-exit`); `ghost-linkd` disabled/manual по
+  hybrid-дизайну; Issue #33 (image attachments) приоритизирован следующим. Full production readiness не заявлена. Конфигурация,
   units и scripts в этом configuration-шаге не менялись (unit fix выполнен в финальной
   валидации).
 
@@ -843,19 +859,32 @@ G4 technical smoke; см. `docs/isolation/2026-12-30-live-redeploy-4.md`). Gate 
 
 ## Последний значимый шаг
 
+- 2026-12-31 — Issue #82 (`docs/82-success-exit-verified`, docs-only PR): зафиксировано
+  применение `SuccessExitStatus=143` в установленном `/etc/systemd/system/opencode.service` на
+  целевом хосте (root-only backup
+  `/var/backups/ghostlink-4/opencode.service.pre-success-exit`); `systemd-analyze verify`
+  прошёл; `systemctl stop opencode.service` — `ActiveState=inactive`/`Result=success`/
+  `ExecMainStatus=143` без `failed`/`reset-failed`; `systemctl start opencode.service` —
+  `active`/`Result=success`/`enabled`; unauthenticated `http://127.0.0.1:4096/api/info` — HTTP
+  401. Итоговые состояния: `opencode.service` active+enabled, `ghost-linkd.service`
+  inactive+disabled (hybrid manual), локальный Telegram TUI bridge active; deployed binary
+  остаётся main `53d9304` (SHA256
+  `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`), schema v8; Issue #80
+  follow-ups закрыты полностью. Обновлены только docs/STATE/NEXT/CHANGELOG; код, unit templates,
+  скрипты, credentials и host state не менялись.
 - 2026-12-31 — Issue #80 (`fix/80-followups`, docs/unit-template-only PR): в шаблон
   `deploy/systemd/opencode.service` добавлен `SuccessExitStatus=143` (OpenCode 2.7.0 выходит с
   143 на SIGTERM; запрошенный `systemctl stop opencode.service` должен завершаться
   `inactive`/`Result=success` вместо failed до `reset-failed`; hardening/остальные строки без
-  изменений); установленный unit на целевом хосте не обновлялся/не проверялся — host
-  apply/verify pending. Политика `systemd-inhibit` принята: оставить honest denial
-  (`exit_code=Some(1)`, без sleep lock, runs не затронуты, hardening не ослаблен), без широкого
-  polkit-исключения; будущее опциональное узкое polkit-изменение требует security review + live
-  verification. NEXT приоритизирован на Issue #33 (входящие image attachments в daemon + локальный
-  TUI bridge владельца вне репозитория), затем host apply/verify `SuccessExitStatus=143` и backlog
-  без scope creep. Обновлены README/docs/README/roadmap/isolation/configuration/security/runbook,
-  production-отчёты, STATE/NEXT/CHANGELOG; Rust-код/тесты/скрипты/credentials/локальный bridge не
-  менялись.
+  изменений); на момент PR установленный unit на целевом хосте ещё не был обновлён/проверен
+  (host apply/verify затем выполнен 2026-12-31 в Issue #82; см. выше). Политика
+  `systemd-inhibit` принята: оставить honest denial (`exit_code=Some(1)`, без sleep lock, runs не
+  затронуты, hardening не ослаблен), без широкого polkit-исключения; будущее опциональное узкое
+  polkit-изменение требует security review + live verification. NEXT приоритизирован на Issue #33
+  (входящие image attachments в daemon + локальный TUI bridge владельца вне репозитория), затем
+  закрытие host apply/verify (выполнено в Issue #82) и backlog без scope creep. Обновлены
+  README/docs/README/roadmap/isolation/configuration/security/runbook, production-отчёты,
+  STATE/NEXT/CHANGELOG; Rust-код/тесты/скрипты/credentials/локальный bridge не менялись.
 - 2026-12-31 — final production validation и `ProtectHome=read-only` fix на целевом хосте
   (Issue #78, PR #79, main `ac8570f`): установлен release `ghost-linkd` из main
   `53d9304` (SHA256 `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`; backup
@@ -869,9 +898,11 @@ G4 technical smoke; см. `docs/isolation/2026-12-30-live-redeploy-4.md`). Gate 
   `clean_shutdown=1`, active runs 0, runs 12 done + 10 aborted, outbox 50 all done, `quick_check=ok`,
   schema v8; `opencode.service` enabled+active, `ghost-linkd.service` disabled+inactive, bridge
   active. Отчёт: `docs/isolation/2026-12-31-production-validation.md`. Follow-up статус: Issue #80
-  обновил `SuccessExitStatus=143` в шаблоне (host apply/verify pending), принял honest-denial
-  политику `systemd-inhibit`, приоритизировал Issue #33 (image attachments); hybrid manual
-  `ghost-linkd` сохранён; full production readiness не заявлена сверх проверенного.
+  обновил `SuccessExitStatus=143` в шаблоне, а Issue #82 применил и проверил его на целевом
+  хосте 2026-12-31 (backup `/var/backups/ghostlink-4/opencode.service.pre-success-exit`; см.
+  выше); принял honest-denial политику `systemd-inhibit`, приоритизировал Issue #33 (image
+  attachments); hybrid manual `ghost-linkd` сохранён; full production readiness не заявлена
+  сверх проверенного.
 - 2026-12-31 — production configuration на целевом хосте (Issue #74, PR #75): OpenCode Go provider
   `opencode-go/deepseek-v4.1-flash`, mock удалён, 10-rule baseline без изменений, root-only
   backups; OAuth-credential импортирован в agent-owned
@@ -886,9 +917,10 @@ G4 technical smoke; см. `docs/isolation/2026-12-30-live-redeploy-4.md`). Gate 
   cold-start `/api/model` до warm-up. После этого 2026-12-31 final validation задеплоила `53d9304`
   и исправила unit на `ProtectHome=read-only` (см. выше); отчёт
   `docs/isolation/2026-12-31-production-configuration.md`. Позже Issue #80 обновил шаблон
-  `SuccessExitStatus=143` (host apply/verify pending), принял honest-denial политику
-  `systemd-inhibit` и приоритизировал Issue #33; hybrid manual `ghost-linkd` сохранён; production
-  readiness не заявлена сверх проверенного.
+  `SuccessExitStatus=143`, а Issue #82 применил и проверил его на целевом хосте 2026-12-31
+  (backup `/var/backups/ghostlink-4/opencode.service.pre-success-exit`; см. выше); принял
+  honest-denial политику `systemd-inhibit` и приоритизировал Issue #33; hybrid manual
+  `ghost-linkd` сохранён; production readiness не заявлена сверх проверенного.
 - 2026-12-31 — Gate G4 live smoke на целевом хосте (Issue #68, PR #69): interactive owner-driven live
   Telegram smoke (context/models с cold-start warm-up, streaming draft + outbox final, `/cancel`,
   native draft Stop, permission Once/Deny, form option/Cancel, stale Discard, >24h gap notice),
@@ -949,7 +981,9 @@ G4 technical smoke; см. `docs/isolation/2026-12-30-live-redeploy-4.md`). Gate 
     binary `/var/backups/ghostlink-4/ghost-linkd.pre-53d9304`), SQLite schema v8; installed
     `ghost-linkd.service` (`Type=notify`/`WatchdogSec=60`, `ProtectHome=read-only`; root-only
     backup прежнего unit `/var/backups/ghostlink-4/ghost-linkd.service.pre-projects-bind`) и
-    `opencode.service` (`Type=simple`). `ProtectHome=read-only` нужен для trusted project paths
+    `opencode.service` (`Type=simple`, `SuccessExitStatus=143`, применён и проверен 2026-12-31 в
+    Issue #82; root-only backup `/var/backups/ghostlink-4/opencode.service.pre-success-exit`).
+    `ProtectHome=read-only` нужен для trusted project paths
     под `/home`; `/home` остаётся non-writable, OS permissions/ACLs защищают owner home/SSH/
     non-trusted файлы (у `ghostlink` только `x` traversal), остальные hardening-строки без
     изменений. Production configuration 2026-12-31 (Issue #74, PR #75): OpenCode Go
@@ -982,11 +1016,13 @@ G4 technical smoke; см. `docs/isolation/2026-12-30-live-redeploy-4.md`). Gate 
   - Follow-ups: `systemd-inhibit` политика принята — honest denial (`exit_code=Some(1)`, без
     sleep lock, runs не затронуты, hardening не ослаблен), без широкого polkit-исключения;
     опциональное будущее узкое polkit-изменение требует security review + live verification.
-    `SuccessExitStatus=143` добавлен в шаблон `deploy/systemd/opencode.service` (Issue #80), но
-    применение/проверка на целевом хосте pending privileged шага (root-only backup по конвенции
-    `/var/backups/ghostlink-4`, clean stop `inactive`/`Result=success`, start enabled+active,
-    `systemd-analyze verify`); `ghost-linkd` disabled/manual по hybrid-дизайну; Issue #33 (image
-    attachments для `ghost-linkd` и локального TUI bridge) приоритизирован следующим (NEXT).
+    `SuccessExitStatus=143` добавлен в шаблон `deploy/systemd/opencode.service` (Issue #80),
+    применён и проверен на целевом хосте 2026-12-31 (Issue #82; root-only backup
+    `/var/backups/ghostlink-4/opencode.service.pre-success-exit`; `systemd-analyze verify`
+    прошёл, stop `inactive`/`Result=success`/`ExecMainStatus=143`, start active+enabled, health
+    HTTP 401); Issue #80 follow-ups закрыты полностью. `ghost-linkd` disabled/manual по
+    hybrid-дизайну; Issue #33 (image attachments для `ghost-linkd` и локального TUI bridge)
+    приоритизирован следующим (NEXT).
   - Финальная production-валидация с реальным провайдером завершена; полная production readiness
     не заявлена сверх проверенного, оставшиеся follow-ups перечислены явно.
 
@@ -995,8 +1031,10 @@ G4 technical smoke; см. `docs/isolation/2026-12-30-live-redeploy-4.md`). Gate 
 - Архитектурные решения D1–D4 приняты; production-решения 2026-12-31 (провайдер, токен,
   hybrid enablement, trusted projects, `ProtectHome=read-only` unit fix, final production
   validation) применены. Политика `systemd-inhibit` принята как honest denial (Issue #80);
-  `SuccessExitStatus=143` добавлен в repo template (host apply/verify pending); Issue #33
-  приоритизирован следующим; hybrid manual `ghost-linkd` сохранён по дизайну. Открытых
+  `SuccessExitStatus=143` добавлен в repo template, применён и проверен на целевом хосте
+  2026-12-31 (Issue #82; backup `/var/backups/ghostlink-4/opencode.service.pre-success-exit`);
+  Issue #80 follow-ups закрыты полностью; Issue #33 приоритизирован следующим; hybrid manual
+  `ghost-linkd` сохранён по дизайну. Открытых
   архитектурных решений нет; оставшиеся follow-ups — в разделе «Блокеры»:
   - D1 — собственный Rust-демон `ghost-linkd`, без adopt/fork
     ([ADR-0003](docs/adr/0003-build-custom-rust-daemon.md)).

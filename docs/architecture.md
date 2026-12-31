@@ -51,10 +51,15 @@
 > non-writable and OS permissions/ACLs protect owner home/SSH/non-trusted files). After cleanup
 > `opencode.service` is enabled and active, `ghost-linkd.service` is disabled and inactive, and
 > the local bridge is active. Issue #80 added `SuccessExitStatus=143` to the `opencode.service`
-> template (target-host installed-unit apply and clean stop/start verification pending), accepted
-> the `systemd-inhibit` honest-denial policy (no broad polkit exception), kept hybrid manual
-> `ghost-linkd`, and prioritized Issue #33 (image attachments, daemon and owner's local TUI
-> bridge) next; optional Phase 5 heartbeat remains optional/not implemented. See the
+> template; the target host's installed unit was updated and verified on 2026-12-31 (Issue #82;
+> root-only backup `/var/backups/ghostlink-4/opencode.service.pre-success-exit`; `systemd-analyze
+> verify` passed, requested stop ended `inactive`/`Result=success`/`ExecMainStatus=143` without
+> `reset-failed`, start returned `active`/`Result=success` and `enabled`, unauthenticated
+> `127.0.0.1:4096/api/info` returned HTTP 401), closing the Issue #80 follow-ups. The
+> `systemd-inhibit` honest-denial policy is accepted (no broad polkit exception; any future narrow
+> change needs security review and live verification), hybrid manual `ghost-linkd` remains, and
+> Issue #33 (image attachments, daemon and owner's local TUI bridge) is prioritized next; optional
+> Phase 5 heartbeat remains optional/not implemented. See the
 > [production configuration report](isolation/2026-12-31-production-configuration.md) and the
 > [final production validation report](isolation/2026-12-31-production-validation.md). No full
 > production-readiness claim. `ghost-link-core`

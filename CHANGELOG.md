@@ -12,10 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SuccessExitStatus=143` in `deploy/systemd/opencode.service` (2026-12-31, Issue #80): added the
   directive with a concise comment so a requested `systemctl stop opencode.service` (OpenCode
   2.7.0 exits 143 on SIGTERM) ends `inactive`/`Result=success` instead of failed until
-  `reset-failed`; all other unit lines and hardening are unchanged. The target host's installed
-  unit has **not** yet been updated or verified — applying the template (root-only backup under
-  `/var/backups/ghostlink-4`) and checking clean stop/start plus `systemd-analyze verify` remain a
-  pending privileged step.
+  `reset-failed`; all other unit lines and hardening are unchanged. The host application was
+  pending at this step and completed the same day (Issue #82; see the target-host verification
+  entry below).
 - Final production validation and `ProtectHome=read-only` unit sync (2026-12-31, Issue #78):
   recorded the completed bounded real-provider validation in
   `docs/isolation/2026-12-31-production-validation.md` — deployed release `ghost-linkd` built from
@@ -754,6 +753,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     remain.
 
 ### Changed
+
+- Verified target-host `SuccessExitStatus=143` apply and clean stop/start (2026-12-31, Issue #82):
+  the installed `/etc/systemd/system/opencode.service` was updated with `SuccessExitStatus=143`
+  (root-only backup `/var/backups/ghostlink-4/opencode.service.pre-success-exit`);
+  `systemd-analyze verify` passed; `systemctl stop opencode.service` resulted
+  `ActiveState=inactive`/`Result=success`/`ExecMainStatus=143` without `failed`/`reset-failed`;
+  `systemctl start opencode.service` returned `active`/`Result=success` and remained `enabled`;
+  unauthenticated `http://127.0.0.1:4096/api/info` returned HTTP 401; final state was
+  `opencode.service` active+enabled, `ghost-linkd.service` inactive+disabled (hybrid manual), and
+  the local bridge active. This closes the Issue #80 systemd follow-ups; the `systemd-inhibit`
+  honest-denial policy remains accepted, Issue #33 is the next priority, optional Phase 5 stays
+  optional/not implemented, and no code, unit templates, scripts, credentials, or host state
+  changed in this docs PR.
 
 - Closed systemd follow-ups and reprioritized next work (2026-12-31, Issue #80): accepted the
   `systemd-inhibit` honest-denial policy under the hardened service user (`exit_code=Some(1)`, no

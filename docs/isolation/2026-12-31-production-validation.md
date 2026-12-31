@@ -94,11 +94,18 @@
 
 ## Remaining follow-ups and limits
 
-- **`opencode.service` stop exit code:** `systemctl stop opencode.service` returned exit 143 and
-  left the unit failed until `reset-failed`. Issue #80 added `SuccessExitStatus=143` to the
-  repository `deploy/systemd/opencode.service` template (all other lines/hardening unchanged);
-  applying the template to the target host's installed unit and verifying clean stop/start is
-  pending a privileged step, so the host is not claimed updated/verified yet.
+- **`opencode.service` stop exit code (resolved later on 2026-12-31, Issue #82):** `systemctl stop
+  opencode.service` returned exit 143 and left the unit failed until `reset-failed`. Issue #80
+  added `SuccessExitStatus=143` to the repository `deploy/systemd/opencode.service` template (all
+  other lines/hardening unchanged). This report initially recorded the host application as
+  pending; it was completed and verified later the same day: root-only backup
+  `/var/backups/ghostlink-4/opencode.service.pre-success-exit`, `systemd-analyze verify` passed,
+  `systemctl stop opencode.service` ended `ActiveState=inactive`/`Result=success`/
+  `ExecMainStatus=143` without `failed`/`reset-failed`, `systemctl start opencode.service` returned
+  `active`/`Result=success` and remained `enabled`, and unauthenticated
+  `http://127.0.0.1:4096/api/info` returned HTTP 401 (health/auth intact). Final state:
+  `opencode.service` active+enabled, `ghost-linkd.service` inactive+disabled, local bridge active;
+  the Issue #80 follow-ups are closed.
 - **`systemd-inhibit` policy:** accepted as honest denial (Issue #80) — keep the observed outcome
   under the hardened service user (`exit_code=Some(1)`, no sleep lock, runs unaffected, unit
   hardening unchanged), with no broad polkit exception. An optional future narrow polkit exception
@@ -111,7 +118,8 @@
 - **Validation limits:** this was a bounded validation window with synthetic probe strings; it
   confirms the listed real-provider, variant, and permission flows but does not re-exercise every
   automated-test-covered edge case or establish full production readiness. Remaining follow-ups
-  above stay open, so no full production-readiness claim is made.
+  above stay open (the Issue #80 host unit follow-up is closed as of Issue #82), so no full
+  production-readiness claim is made.
 
 ## Related documents
 
