@@ -157,10 +157,17 @@ and standard systemd-provided environment variables read only by the daemon runt
 `opencode.service` remains `Type=simple` with `Restart=on-failure`/`RestartSec=5` and no
 `WatchdogSec` because OpenCode 2.7.0 does not implement `sd_notify`. The target host was updated
 to main `03df7c2` with these units and schema v8 on 2026-12-30; the startup and non-interactive
-Gate G4 technical smoke passed, the temporary stack was stopped, and the units remain disabled at
-boot. Remaining Gate G4 live checks (interactive Telegram smoke, laptop sleep/wake, and live
-`systemd-inhibit` behavior) are still pending; see the
-[Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md).
+Gate G4 technical smoke passed, and the Gate G4 live checks completed on 2026-12-31 (interactive
+owner-driven Telegram smoke, laptop sleep/wake recovery, and live `systemd-inhibit` probe with an
+honest denial under the hardened service user: no sleep lock held, unit hardening unchanged). The
+temporary stack and mock LLM were stopped afterwards, and the units remain inactive and disabled
+at boot. Remaining production decisions: replace the mock provider in `/etc/opencode/opencode.json`
+with a real trusted provider preserving the 10-rule baseline, decide test token/credentials
+rotation, decide unit enablement at boot, write the bot-silence/laptop runbook, and optionally
+address the `opencode.service` stop exit code (`SuccessExitStatus=143`) or choose whether to keep
+the honest sleep-inhibit denial; see the
+[Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md) and the
+[Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md).
 
 ## Logging policy
 
