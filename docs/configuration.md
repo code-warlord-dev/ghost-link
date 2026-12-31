@@ -30,8 +30,9 @@ Without `--check-config`, the daemon prepares the state directory (`0700`), acqu
 single-instance lock, opens and migrates the SQLite store (schema v9), loads the Telegram bot token
 and OpenCode password, calls `deleteWebhook` and `setMyCommands`, records lifecycle markers, starts
 the durable outbox worker and best-effort sleep inhibitor monitor, and runs Telegram long polling
-alongside an OpenCode SSE subscription with reconnect and reconciliation. Commands, text and image
-prompts (photos and JPEG/PNG/WebP image documents, optional captions), streaming drafts, native
+alongside an OpenCode SSE subscription with reconnect and reconciliation. Commands, text, image,
+and multi-image album prompts (photos and JPEG/PNG/WebP image documents, optional captions),
+streaming drafts, native
 draft Stop, permissions/forms, trusted projects/sessions/models/variants, durable outbox delivery,
 stale-update confirmation, gap reporting, and open-confirmation reconciliation are implemented and
 mock-tested (see [Roadmap](roadmap.md)). The OpenCode backend is not required to be
@@ -131,34 +132,46 @@ instead of being silently ignored.
 - The offline gap report threshold is fixed at 24 hours (86,400 seconds) and is reported once on
   the first successful poll after a longer gap.
 
-### Incoming image attachment limits
+### Incoming image attachment and album limits
 
 These limits are fixed safety constants, not TOML settings (changing them requires a code change
 and review):
 
-- One attachment per message: a Telegram `photo` (largest `PhotoSize` selected deterministically)
-  or an image `document` with MIME `image/jpeg`, `image/png`, or `image/webp`. Albums/media groups
-  arrive as separate messages and are never grouped; other media (non-image documents, stickers,
-  video, voice, audio, animation, etc.) and malformed metadata receive a polite static refusal.
-- Maximum download size is 10 MiB (`MAX_IMAGE_ATTACHMENT_BYTES`); Telegram-reported `file_size`
-  metadata above 10 MiB is refused without downloading, and malformed/non-positive/absurd
-  reported sizes (above 1 GiB) are treated as invalid metadata. Requested files are downloaded
-  in chunks with a streaming cap, 30 s timeout, disabled redirects, and zero-byte rejection.
-- Downloaded bytes must be non-empty, at most 10 MiB, and match JPEG (`FF D8 FF`), PNG signature,
-  or WebP (`RIFF....WEBP`) magic equal to the declared MIME; mismatches/unknown bytes are refused
-  before any OpenCode call.
-- Optional captions become prompt text (or the static fallback `Please analyze the attached
-  image.` when absent/empty); captions never execute slash commands and image messages bypass
-  free-text form routing. OpenCode receives a transient `files` entry as a base64 data URL
-  (`data:<mime>;base64,...`, `name: image.<ext>`); no temporary files are written.
-- Only safe attachment metadata is persisted in SQLite (`file_id`, MIME, optional size, optional
-  sanitized filename); bytes/base64, logs, and `Debug` never contain file IDs, filenames,
-  captions, payloads, or tokens beyond existing prompt text fields.
-- Current scope limits: one image per Telegram message (albums/media groups are not grouped and
-  each message is handled separately), no voice, PDF, or other document types, and GhostLink bot
-  reports remain text/emoji only (no outbound bot image attachments). The owner's local TUI
-  bridge outside this repository also forwards up to 4 images per message to Telegram, but the
-  daemon bot path stays single-attachment.
+- Single attachment or media-group album: a Telegram `photo` (largest `PhotoSize` selected
+  deterministically) or an image `document` with MIME `image/jpeg`, `image/png`, or `image/webp`.
+  Album items share a `media_group_id` (1–128 ASCII alphanumeric/`_`/`-`) and are collected across
+  adjacent polls in memory by `(chat_id, media_group_id)` with a **750 ms idle debounce** from the
+  latest item and a **3 s absolute maximum** from the first item; albums flush at 10 items or
+  before a same-chat non-album message, ordered by `message_id` ascending (`update_id` fallback).
+  While albums are pending `getUpdates` uses a 1 s timeout. Any unsupported/non-image/malformed
+  item, or an album over 10 items, gets an atomic static refusal; other media (non-image
+  documents, stickers, video, voice, audio, animation, etc.) and malformed metadata receive a
+  polite static refusal.
+- Per-image maximum is 10 MiB (`MAX_IMAGE_ATTACHMENT_BYTES`); album maximum is 10 images
+  (`MAX_ALBUM_IMAGES`) and 30 MiB decoded total (`MAX_ALBUM_BYTES`). Telegram-reported `file_size`
+  metadata above the per-item/total limits is refused without downloading, and
+  malformed/non-positive/absurd reported sizes (above 1 GiB) are treated as invalid metadata.
+  Requested files are downloaded in chunks with per-item and remaining-total streaming caps, 30 s
+  timeout, disabled redirects, and zero-byte rejection; all items are validated before any prompt.
+- Downloaded bytes must be non-empty, within the per-image and total caps, and match JPEG
+  (`FF D8 FF`), PNG signature, or WebP (`RIFF....WEBP`) magic equal to the declared MIME;
+  mismatches/unknown bytes are refused before any OpenCode call.
+- Captions become prompt text: a single image uses its caption or `Please analyze the attached
+  image.`; an album joins non-empty item captions in order separated by a blank line, or uses
+  `Please analyze the attached images.` when none has a caption. Captions never execute slash
+  commands and media messages bypass free-text form routing. OpenCode receives a transient
+  `files` array (maximum `MAX_PROMPT_FILES = 10`) of base64 data URLs (`data:<mime>;base64,...`):
+  single image name `image.<ext>`, album names `image-1.<ext>`, `image-2.<ext>`, ... in order; no
+  temporary files are written.
+- Only safe attachment metadata lists are persisted in SQLite schema v9 (`attachment_json` v2 list
+  with `version:2` and `attachments` array, backward-compatible with legacy single-image object
+  decoding; no SQL migration): `kind`, `file_id`, MIME, optional size, optional sanitized
+  filename. Bytes/base64, logs, and `Debug` never contain file IDs, filenames, captions, payloads,
+  or tokens beyond existing prompt text fields.
+- Current scope limits: JPEG/PNG/WebP images only; albums up to 10 images / 30 MiB total; no
+  voice, PDF, or other document types; GhostLink bot reports remain text/emoji only (no outbound
+  bot image attachments). The owner's local TUI bridge outside this repository also forwards up to
+  4 images per message to Telegram, but the daemon bot path handles single images and albums.
 
 ## Laptop/systemd operations
 
@@ -186,7 +199,9 @@ and standard systemd-provided environment variables read only by the daemon runt
   verification. Verify manually on the target host before relying on it.
 - `runtime_state` (schema v8) adds only numeric `clean_shutdown` and `last_started_at` keys;
   schema v9 adds only nullable `attachment_json` metadata columns on `inbox`, `pending_actions`,
-  and `queued_prompts` (stepwise v8→v9 migration preserves all rows; no bytes/base64).
+  and `queued_prompts` (stepwise v8→v9 migration preserves all rows; no bytes/base64). Issue #93
+  albums reuse the same schema v9 columns with a v2 metadata list and legacy object decoding; no
+  SQL migration or configuration change is required.
 
 `opencode.service` remains `Type=simple` with `Restart=on-failure`/`RestartSec=5` and no
 `WatchdogSec` because OpenCode 2.7.0 does not implement `sd_notify`. The repository template

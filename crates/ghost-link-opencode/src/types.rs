@@ -197,7 +197,7 @@ impl Delivery {
 }
 
 /// Maximum number of inline files accepted on one prompt request.
-pub const MAX_PROMPT_FILES: usize = 8;
+pub const MAX_PROMPT_FILES: usize = 10;
 /// Maximum serialized length of one prompt file URI in bytes (20 MB).
 pub const MAX_PROMPT_FILE_URI_BYTES: usize = 20 * 1024 * 1024;
 /// Maximum inline image size accepted in one prompt file (10 MiB decoded).
@@ -231,6 +231,22 @@ impl PromptInputFile {
         Self {
             uri: format!("data:{};base64,{}", mime.as_str(), STANDARD.encode(bytes)),
             name: Some(format!("image.{}", mime.extension())),
+        }
+    }
+
+    /// Builds an inline base64 data-URL attachment with a canonical album name
+    /// such as `image-1.jpg` (1-based `index`).
+    pub fn image_from_bytes_numbered(
+        mime: ghost_link_core::ImageMime,
+        bytes: &[u8],
+        index: usize,
+    ) -> Self {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        Self {
+            uri: format!("data:{};base64,{}", mime.as_str(), STANDARD.encode(bytes)),
+            name: Some(format!("image-{index}.{}", mime.extension())),
         }
     }
 }

@@ -10,7 +10,8 @@ use base64::engine::general_purpose::STANDARD;
 use ghost_link_core::{
     AcceptedCallback, AcceptedUpdate, Admission, CallbackAction, CallbackAdmission,
     CallbackQueryUpdate, ChatKind, ImageAttachment, ImageMime, MAX_IMAGE_ATTACHMENT_BYTES,
-    MessageAttachment, MessageUpdate, Redacted, RunStatus, admit_callback, admit_update,
+    MediaAttachment, MessageAttachment, MessageUpdate, Redacted, RunStatus, admit_callback,
+    admit_update,
 };
 use ghost_link_opencode::{OpencodeClient, ServerEvent};
 use ghost_link_store::{
@@ -23,6 +24,7 @@ use ghost_link_tg::Url;
 use serde_json::{Value, json};
 
 use crate::dialogue::{
+    ALBUM_PROMPT_FALLBACK_TEXT, ALBUM_TOO_LARGE_REPLY, ALBUM_TOO_MANY_IMAGES_REPLY,
     BUSY_SESSION_REPLY, CALLBACK_FORM_ALREADY_SETTLED_REPLY, CALLBACK_FORM_CANCEL_FAILED_REPLY,
     CALLBACK_FORM_CANCELLED_REPLY, CALLBACK_FORM_NEXT_FIELD_FAILED_REPLY,
     CALLBACK_FORM_OPTION_RECORDED_REPLY, CALLBACK_FORM_SUBMIT_FAILED_REPLY,
@@ -75,8 +77,8 @@ use crate::dialogue::{
 };
 use crate::format::{DOCUMENT_THRESHOLD_UTF16_UNITS, TELEGRAM_SAFE_MESSAGE_UTF16_UNITS, utf16_len};
 use crate::test_support::{
-    LogCapture, MockOpencode, MockTelegram, TEST_OPENCODE_PASSWORD, TestClock, drain_outbox,
-    drain_outbox_at, success_messages_for_prompt, unix_now_secs, wait_for,
+    LogCapture, MockOpencode, MockTelegram, TEST_OPENCODE_PASSWORD, TEST_TELEGRAM_TOKEN, TestClock,
+    drain_outbox, drain_outbox_at, success_messages_for_prompt, unix_now_secs, wait_for,
 };
 
 const OWNER_ID: u64 = 123_456_789;
@@ -348,6 +350,8 @@ fn accepted_update_dated(
     let update = MessageUpdate {
         attachment: None,
         update_id,
+        message_id: None,
+        media_group_id: None,
         from_id: Some(from_id),
         chat_id,
         chat_kind: ChatKind::Private,
@@ -653,7 +657,7 @@ fn pending_for(
     expires_at: i64,
 ) -> NewPendingAction {
     NewPendingAction {
-        attachment: None,
+        attachments: Vec::new(),
         key: key.to_owned(),
         kind: PENDING_ACTION_KIND_BUSY_CHOICE.to_owned(),
         chat_id,
@@ -1074,7 +1078,7 @@ async fn cancel_with_active_run_interrupts_clears_queue_and_stop_alias_is_same()
     let session_id = rig.session().expect("session");
     lock_store(&rig.store)
         .enqueue_prompt(&NewQueuedPrompt {
-            attachment: None,
+            attachments: Vec::new(),
             chat_id: CHAT_ID,
             session_id: session_id.clone(),
             prompt_text: "queued to clear".to_owned(),
@@ -1131,7 +1135,7 @@ async fn cancel_interrupt_failure_leaves_run_and_queue_unchanged() {
     let session_id = rig.session().expect("session");
     lock_store(&rig.store)
         .enqueue_prompt(&NewQueuedPrompt {
-            attachment: None,
+            attachments: Vec::new(),
             chat_id: CHAT_ID,
             session_id: session_id.clone(),
             prompt_text: "kept queued".to_owned(),
@@ -1166,7 +1170,7 @@ async fn concurrent_success_event_and_reconcile_start_queued_prompt_once_and_del
     let first_prompt_id = rig.run(1).prompt_message_id.expect("prompt id");
     lock_store(&rig.store)
         .enqueue_prompt(&NewQueuedPrompt {
-            attachment: None,
+            attachments: Vec::new(),
             chat_id: CHAT_ID,
             session_id: session_id.clone(),
             prompt_text: "queued once".to_owned(),
@@ -1220,7 +1224,7 @@ async fn queued_prompt_failure_marks_failed_notifies_and_stops_chain() {
     {
         lock_store(&rig.store)
             .enqueue_prompt(&NewQueuedPrompt {
-                attachment: None,
+                attachments: Vec::new(),
                 chat_id: CHAT_ID,
                 session_id: session_id.clone(),
                 prompt_text: text.to_owned(),
@@ -2295,7 +2299,7 @@ async fn queued_prompt_final_answer_is_formatted_html() {
     let session_id = rig.session().expect("session");
     lock_store(&rig.store)
         .enqueue_prompt(&NewQueuedPrompt {
-            attachment: None,
+            attachments: Vec::new(),
             chat_id: CHAT_ID,
             session_id: session_id.clone(),
             prompt_text: "queued prompt".to_owned(),
@@ -3575,7 +3579,7 @@ async fn reconcile_expires_persisted_permission_actions_and_clears_siblings() {
     ] {
         lock_store(&rig.store)
             .create_pending_action(&NewPendingAction {
-                attachment: None,
+                attachments: Vec::new(),
                 key: key.to_owned(),
                 kind: PENDING_ACTION_KIND_PERMISSION_CHOICE.to_owned(),
                 chat_id: CHAT_ID,
@@ -5046,7 +5050,7 @@ async fn expired_form_option_callback_cancels_once_without_answering() {
         .expect("persisted form");
     lock_store(&rig.store)
         .create_pending_action(&NewPendingAction {
-            attachment: None,
+            attachments: Vec::new(),
             key: key.to_owned(),
             kind: PENDING_ACTION_KIND_FORM_CHOICE.to_owned(),
             chat_id: CHAT_ID,
@@ -5129,7 +5133,7 @@ async fn reconcile_expires_persisted_form_resumes_prompt_and_cleans_submitting_f
         .expect("persisted form");
     lock_store(&rig.store)
         .create_pending_action(&NewPendingAction {
-            attachment: None,
+            attachments: Vec::new(),
             key: key.to_owned(),
             kind: PENDING_ACTION_KIND_FORM_CHOICE.to_owned(),
             chat_id: CHAT_ID,
@@ -5199,7 +5203,7 @@ async fn reconcile_expires_persisted_form_resumes_prompt_and_cleans_submitting_f
         .expect("persisted form");
     lock_store(&rig.store)
         .create_pending_action(&NewPendingAction {
-            attachment: None,
+            attachments: Vec::new(),
             key: key.to_owned(),
             kind: PENDING_ACTION_KIND_FORM_CHOICE.to_owned(),
             chat_id: CHAT_ID,
@@ -5267,7 +5271,7 @@ async fn reconcile_expires_persisted_form_resumes_prompt_and_cleans_submitting_f
         .expect("form");
     lock_store(&rig.store)
         .create_pending_action(&NewPendingAction {
-            attachment: None,
+            attachments: Vec::new(),
             key: key.to_owned(),
             kind: PENDING_ACTION_KIND_FORM_CHOICE.to_owned(),
             chat_id: CHAT_ID,
@@ -5903,7 +5907,7 @@ async fn status_shows_project_session_pending_counts_without_paths_or_contents()
         let store = lock_store(&rig.store);
         store
             .create_pending_action(&NewPendingAction {
-                attachment: None,
+                attachments: Vec::new(),
                 key: "ababababababababababababababab01".to_owned(),
                 kind: PENDING_ACTION_KIND_PERMISSION_CHOICE.to_owned(),
                 chat_id: CHAT_ID,
@@ -7679,7 +7683,7 @@ async fn queued_next_run_uses_distinct_draft_id_and_discards_previous_pending_dr
         .expect("run 1 pending delta");
     lock_store(&rig.store)
         .enqueue_prompt(&NewQueuedPrompt {
-            attachment: None,
+            attachments: Vec::new(),
             chat_id: CHAT_ID,
             session_id: session_id.clone(),
             prompt_text: "queued prompt".to_owned(),
@@ -8006,7 +8010,7 @@ async fn native_draft_stop_interrupts_once_clears_queue_suppresses_drafts_and_no
     assert_eq!(rig.run(1).id, 1);
     lock_store(&rig.store)
         .enqueue_prompt(&NewQueuedPrompt {
-            attachment: None,
+            attachments: Vec::new(),
             chat_id: CHAT_ID,
             session_id: session_id.clone(),
             prompt_text: "queued to clear".to_owned(),
@@ -8191,7 +8195,7 @@ async fn native_draft_stop_interrupt_failure_notifies_once_without_retry_and_kee
     let prompt_id = rig.run(1).prompt_message_id.expect("prompt id");
     lock_store(&rig.store)
         .enqueue_prompt(&NewQueuedPrompt {
-            attachment: None,
+            attachments: Vec::new(),
             chat_id: CHAT_ID,
             session_id: session_id.clone(),
             prompt_text: "kept queued".to_owned(),
@@ -9509,7 +9513,7 @@ async fn reconcile_invalidates_local_permission_absent_from_server_without_backe
     let key = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
     lock_store(&rig.store)
         .create_pending_action(&NewPendingAction {
-            attachment: None,
+            attachments: Vec::new(),
             key: key.to_owned(),
             kind: PENDING_ACTION_KIND_PERMISSION_CHOICE.to_owned(),
             chat_id: CHAT_ID,
@@ -10188,7 +10192,7 @@ async fn reconcile_invalidates_local_form_absent_from_server_and_never_recreates
         .expect("orphan form");
     lock_store(&rig.store)
         .create_pending_action(&NewPendingAction {
-            attachment: None,
+            attachments: Vec::new(),
             key: key.to_owned(),
             kind: PENDING_ACTION_KIND_FORM_CHOICE.to_owned(),
             chat_id: CHAT_ID,
@@ -10314,7 +10318,7 @@ async fn reconcile_preserves_submitting_form_cleanup_when_server_still_pending()
         .expect("form");
     lock_store(&rig.store)
         .create_pending_action(&NewPendingAction {
-            attachment: None,
+            attachments: Vec::new(),
             key: key.to_owned(),
             kind: PENDING_ACTION_KIND_FORM_CHOICE.to_owned(),
             chat_id: CHAT_ID,
@@ -10670,7 +10674,7 @@ async fn reconcile_expires_persisted_confirmations_that_server_still_lists() {
     let key = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
     lock_store(&rig.store)
         .create_pending_action(&NewPendingAction {
-            attachment: None,
+            attachments: Vec::new(),
             key: key.to_owned(),
             kind: PENDING_ACTION_KIND_PERMISSION_CHOICE.to_owned(),
             chat_id: CHAT_ID,
@@ -10714,7 +10718,7 @@ async fn reconcile_expires_persisted_confirmations_that_server_still_lists() {
         .expect("expired form");
     lock_store(&rig.store)
         .create_pending_action(&NewPendingAction {
-            attachment: None,
+            attachments: Vec::new(),
             key: "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2".to_owned(),
             kind: PENDING_ACTION_KIND_FORM_CHOICE.to_owned(),
             chat_id: CHAT_ID,
@@ -10913,6 +10917,8 @@ fn accepted_image_dated(
 ) -> AcceptedUpdate {
     let update = MessageUpdate {
         update_id,
+        message_id: None,
+        media_group_id: None,
         from_id: Some(OWNER_ID),
         chat_id: CHAT_ID,
         chat_kind: ChatKind::Private,
@@ -10941,6 +10947,8 @@ fn accepted_unsupported_dated(
 ) -> AcceptedUpdate {
     let update = MessageUpdate {
         update_id,
+        message_id: None,
+        media_group_id: None,
         from_id: Some(OWNER_ID),
         chat_id: CHAT_ID,
         chat_kind: ChatKind::Private,
@@ -11412,7 +11420,10 @@ async fn stale_image_with_caption_requires_confirmation_and_sends_once() {
     let pending = permission_pending(&rig, &key);
     assert_eq!(pending.kind, PENDING_ACTION_KIND_STALE_MESSAGE);
     assert_eq!(pending.prompt_text, caption);
-    assert_eq!(pending.attachment, Some(attachment.clone()));
+    assert_eq!(
+        pending.attachments,
+        vec![MediaAttachment::Image(attachment.clone())]
+    );
     assert_eq!(pending.consumed_at, None);
     let debug = format!("{pending:?}");
     assert!(!debug.contains(IMAGE_FILE_ID), "{debug}");
@@ -11538,7 +11549,10 @@ async fn stale_long_image_caption_sends_full_document_before_buttons_and_discard
     let key = stale_key(&keyboards[0]["reply_markup"]);
     let pending = permission_pending(&rig, &key);
     assert_eq!(pending.prompt_text, long_caption);
-    assert_eq!(pending.attachment, Some(attachment));
+    assert_eq!(
+        pending.attachments,
+        vec![MediaAttachment::Image(attachment)]
+    );
     let requests = rig.telegram.requests();
     let document_index = requests
         .iter()
@@ -11680,7 +11694,10 @@ async fn busy_image_queue_preserves_metadata_and_dispatches_once_after_run_finis
         .expect("queue key prefix")
         .to_owned();
     let pending = permission_pending(&rig, &key);
-    assert_eq!(pending.attachment, Some(attachment.clone()));
+    assert_eq!(
+        pending.attachments,
+        vec![MediaAttachment::Image(attachment.clone())]
+    );
     assert_eq!(pending.prompt_text, "busy image caption /new");
 
     let queue_callback = accepted_callback(CallbackAction::Queue, &key, OWNER_ID, CHAT_ID);
@@ -11700,7 +11717,10 @@ async fn busy_image_queue_preserves_metadata_and_dispatches_once_after_run_finis
         .list_queued_prompts(&session_id)
         .expect("queued");
     assert_eq!(queued.len(), 1);
-    assert_eq!(queued[0].attachment, Some(attachment));
+    assert_eq!(
+        queued[0].attachments,
+        vec![MediaAttachment::Image(attachment)]
+    );
     assert_eq!(queued[0].prompt_text, "busy image caption /new");
     assert!(rig.telegram.get_file_requests().is_empty());
     assert!(rig.telegram.file_download_requests().is_empty());
@@ -11778,7 +11798,10 @@ async fn busy_image_interrupt_preserves_metadata_and_dispatches_once_after_inter
         .expect("queued");
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].priority, 1);
-    assert_eq!(queued[0].attachment, Some(attachment));
+    assert_eq!(
+        queued[0].attachments,
+        vec![MediaAttachment::Image(attachment)]
+    );
 
     rig.dialogue
         .handle_server_event(&execution_event(
@@ -11916,7 +11939,861 @@ async fn image_messages_bypass_form_text_routing() {
         .to_owned();
     let pending = permission_pending(&rig, &key);
     assert_eq!(pending.kind, PENDING_ACTION_KIND_BUSY_CHOICE);
-    assert_eq!(pending.attachment, Some(attachment));
+    assert_eq!(
+        pending.attachments,
+        vec![MediaAttachment::Image(attachment)]
+    );
     assert_eq!(pending.prompt_text, "image caption not a form answer");
     assert_eq!(rig.opencode.prompt_requests().len(), 1);
+}
+
+fn accepted_album_dated(
+    update_id: i64,
+    text: Option<&str>,
+    attachments: &[ImageAttachment],
+    message_date: i64,
+) -> AcceptedUpdate {
+    let update = MessageUpdate {
+        update_id,
+        message_id: Some(update_id),
+        media_group_id: Some("test_album_group".to_owned()),
+        from_id: Some(OWNER_ID),
+        chat_id: CHAT_ID,
+        chat_kind: ChatKind::Private,
+        text: text.map(str::to_owned),
+        message_date,
+        attachment: Some(MessageAttachment::Album(attachments.to_vec())),
+    };
+    match admit_update(&update, &[OWNER_ID, OTHER_CHAT_ID as u64]) {
+        Admission::Accepted(accepted) => accepted,
+        Admission::Rejected(reason) => panic!("album update must be accepted: {reason}"),
+    }
+}
+
+fn accepted_album(
+    update_id: i64,
+    text: Option<&str>,
+    attachments: &[ImageAttachment],
+) -> AcceptedUpdate {
+    accepted_album_dated(update_id, text, attachments, unix_now_secs())
+}
+
+fn assert_album_prompt_request(
+    request: &crate::test_support::MockRequest,
+    session_id: &str,
+    text: &str,
+    attachments: &[(ImageMime, Vec<u8>)],
+) {
+    assert_eq!(request.target, format!("/api/session/{session_id}/prompt"));
+    let body = request.json();
+    assert_eq!(body["text"], json!(text));
+    assert_eq!(body["delivery"], json!("queue"));
+    assert_eq!(body["resume"], json!(true));
+    let id = body["id"].as_str().expect("prompt id");
+    assert!(id.starts_with("msg_"), "{id}");
+    let expected_files: Vec<Value> = attachments
+        .iter()
+        .enumerate()
+        .map(|(index, (mime, bytes))| {
+            json!({
+                "uri": format!("data:{};base64,{}", mime.as_str(), STANDARD.encode(bytes)),
+                "name": format!("image-{}.{}", index + 1, mime.extension()),
+            })
+        })
+        .collect();
+    assert_eq!(body["files"], json!(expected_files));
+}
+
+#[tokio::test]
+async fn album_fresh_downloads_all_ordered_and_posts_one_numbered_prompt() {
+    let rig = DialogueRig::new().await;
+    let png = png_bytes();
+    let jpeg = jpeg_bytes();
+    let first = image_attachment_for("album-png-secret", ImageMime::Png, &png, Some("secret.png"));
+    let second = image_attachment_for(
+        "album-jpeg-secret",
+        ImageMime::Jpeg,
+        &jpeg,
+        Some("secret.jpg"),
+    );
+    rig.telegram
+        .set_image_file("album-png-secret", "documents/a.png", png.clone());
+    rig.telegram
+        .set_image_file("album-jpeg-secret", "photos/b.jpg", jpeg.clone());
+    dispatch_accepted(
+        &rig,
+        &accepted_album(900, Some("describe both images"), &[first, second]),
+    )
+    .await;
+    assert_eq!(rig.telegram.get_file_requests().len(), 2);
+    assert_eq!(rig.telegram.file_download_requests().len(), 2);
+    let session_id = rig.session().expect("session");
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_album_prompt_request(
+        &prompts[0],
+        &session_id,
+        "describe both images",
+        &[(ImageMime::Png, png), (ImageMime::Jpeg, jpeg)],
+    );
+    assert_eq!(rig.active_runs().len(), 1);
+    assert!(rig.telegram.sent_texts().is_empty());
+}
+
+#[tokio::test]
+async fn stale_album_confirm_shows_caption_metadata_and_sends_once() {
+    let capture = LogCapture::start();
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let rig = DialogueRig::with_stale_clock(300, 300, clock).await;
+    let png = png_bytes();
+    let jpeg = jpeg_bytes();
+    let first = image_attachment_for(
+        "stale-album-secret-1",
+        ImageMime::Png,
+        &png,
+        Some("private-first.png"),
+    );
+    let second = image_attachment_for(
+        "stale-album-secret-2",
+        ImageMime::Jpeg,
+        &jpeg,
+        Some("private-second.jpg"),
+    );
+    rig.telegram
+        .set_image_file("stale-album-secret-1", "documents/one.png", png.clone());
+    rig.telegram
+        .set_image_file("stale-album-secret-2", "photos/two.jpg", jpeg.clone());
+    let caption = "stale <album> caption & /new";
+    dispatch_accepted(
+        &rig,
+        &accepted_album_dated(
+            901,
+            Some(caption),
+            &[first.clone(), second.clone()],
+            base - 1_000,
+        ),
+    )
+    .await;
+
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.requests().is_empty());
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 1);
+    let html = keyboards[0]["text"].as_str().expect("confirmation html");
+    assert!(
+        html.contains("stale &lt;album&gt; caption &amp; /new"),
+        "{html}"
+    );
+    assert!(html.contains("Image 1: image/png"), "{html}");
+    assert!(html.contains("Image 2: image/jpeg"), "{html}");
+    assert!(html.contains(&first.metadata_summary()), "{html}");
+    assert!(html.contains(&second.metadata_summary()), "{html}");
+    assert!(!html.contains("stale-album-secret-1"), "{html}");
+    assert!(!html.contains("private-first.png"), "{html}");
+    let key = stale_key(&keyboards[0]["reply_markup"]);
+    let pending = permission_pending(&rig, &key);
+    assert_eq!(pending.kind, PENDING_ACTION_KIND_STALE_MESSAGE);
+    assert_eq!(pending.prompt_text, caption);
+    assert_eq!(
+        pending.attachments,
+        vec![
+            MediaAttachment::Image(first.clone()),
+            MediaAttachment::Image(second.clone())
+        ]
+    );
+    let debug = format!("{pending:?}");
+    assert!(!debug.contains("stale-album-secret-1"), "{debug}");
+    assert!(!debug.contains("private-first.png"), "{debug}");
+    assert!(!debug.contains(caption), "{debug}");
+
+    let confirm = accepted_callback(CallbackAction::StaleMessageConfirm, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm stale album");
+    rig.drain_outbox().await;
+    assert_eq!(rig.telegram.get_file_requests().len(), 2);
+    assert_eq!(rig.telegram.file_download_requests().len(), 2);
+    let session_id = rig.session().expect("session");
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_album_prompt_request(
+        &prompts[0],
+        &session_id,
+        caption,
+        &[
+            (ImageMime::Png, png.clone()),
+            (ImageMime::Jpeg, jpeg.clone()),
+        ],
+    );
+    assert_eq!(rig.active_runs().len(), 1);
+
+    // Replayed confirm never downloads or prompts a second time.
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("replayed confirm");
+    assert_eq!(rig.telegram.file_download_requests().len(), 2);
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_UNAVAILABLE_REPLY)
+    );
+    let logs = capture.contents();
+    for secret in [
+        "stale-album-secret-1",
+        "stale-album-secret-2",
+        "private-first.png",
+        "private-second.jpg",
+        caption,
+        STANDARD.encode(&png).as_str(),
+        STANDARD.encode(&jpeg).as_str(),
+        TEST_TELEGRAM_TOKEN,
+    ] {
+        assert!(
+            !logs.contains(secret),
+            "secret leaked in logs: {secret}\n{logs}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stale_captionless_album_placeholder_discard_and_expiry_never_download() {
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let rig = DialogueRig::with_stale_clock(300, 300, clock.clone()).await;
+    let png = png_bytes();
+    let jpeg = jpeg_bytes();
+    let attachments = [
+        image_attachment_for("stale-cap-1", ImageMime::Png, &png, None),
+        image_attachment_for("stale-cap-2", ImageMime::Jpeg, &jpeg, None),
+    ];
+    dispatch_accepted(
+        &rig,
+        &accepted_album_dated(902, None, &attachments, base - 1_000),
+    )
+    .await;
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let html = rig.telegram.keyboard_messages()[0]["text"]
+        .as_str()
+        .expect("html")
+        .to_owned();
+    assert!(html.contains("(image album, 2 images)"), "{html}");
+    assert!(html.contains("Image 1: image/png"), "{html}");
+    assert!(html.contains("Image 2: image/jpeg"), "{html}");
+    assert!(!html.contains("stale-cap-1"), "{html}");
+    let key = stale_key(&keyboard);
+    assert_eq!(permission_pending(&rig, &key).prompt_text, "");
+    let discard = accepted_callback(CallbackAction::StaleMessageDiscard, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&discard)
+        .await
+        .expect("discard stale album");
+    rig.drain_outbox().await;
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_STALE_DISCARDED_REPLY)
+    );
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.requests().is_empty());
+
+    // Expiry never downloads either.
+    clock.set(base + 400);
+    dispatch_accepted(
+        &rig,
+        &accepted_album_dated(903, Some("expiring album"), &attachments, base - 1_000),
+    )
+    .await;
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let key = stale_key(&keyboard);
+    let message_id = permission_pending(&rig, &key)
+        .message_id
+        .expect("message id");
+    clock.set(base + 700);
+    let expired_confirm =
+        accepted_callback(CallbackAction::StaleMessageConfirm, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&expired_confirm)
+        .await
+        .expect("expired confirm");
+    rig.dialogue.reconcile().await.expect("reconcile expiry");
+    rig.drain_outbox().await;
+    assert_eq!(permission_pending(&rig, &key).consumed_at, Some(base + 700));
+    assert_edit_removed_keyboard(&rig, CHAT_ID, message_id).await;
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.requests().is_empty());
+
+    // Send anyway for a captionless album uses plural fallback and numeric names.
+    clock.set(base + 800);
+    dispatch_accepted(
+        &rig,
+        &accepted_album_dated(904, None, &attachments, base - 1_000),
+    )
+    .await;
+    rig.telegram
+        .set_image_file("stale-cap-1", "documents/cap1.png", png.clone());
+    rig.telegram
+        .set_image_file("stale-cap-2", "photos/cap2.jpg", jpeg.clone());
+    let keyboard = rig.telegram.last_reply_markup().expect("keyboard");
+    let key = stale_key(&keyboard);
+    let confirm = accepted_callback(CallbackAction::StaleMessageConfirm, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm captionless album");
+    rig.drain_outbox().await;
+    let session_id = rig.session().expect("session");
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_album_prompt_request(
+        &prompts[0],
+        &session_id,
+        ALBUM_PROMPT_FALLBACK_TEXT,
+        &[(ImageMime::Png, png), (ImageMime::Jpeg, jpeg)],
+    );
+}
+
+#[tokio::test]
+async fn stale_long_album_caption_uses_document_before_buttons_and_confirm_failure_is_static() {
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let rig = DialogueRig::with_stale_clock(300, 300, clock).await;
+    let png = png_bytes();
+    let jpeg = jpeg_bytes();
+    let attachments = [
+        image_attachment_for("long-album-1", ImageMime::Png, &png, None),
+        image_attachment_for("long-album-2", ImageMime::Jpeg, &jpeg, None),
+    ];
+    let long_caption = "L<&>".repeat(1_200);
+    dispatch_accepted(
+        &rig,
+        &accepted_album_dated(905, Some(&long_caption), &attachments, base - 1_000),
+    )
+    .await;
+    assert!(rig.telegram.get_file_requests().is_empty());
+    let documents = rig.telegram.sent_documents();
+    assert_eq!(documents.len(), 1);
+    assert!(
+        documents[0]
+            .filename
+            .starts_with(STALE_MESSAGE_DOCUMENT_PREFIX)
+    );
+    let body = String::from_utf8(documents[0].bytes.clone()).expect("document utf8");
+    assert!(body.contains(&long_caption), "{body}");
+    assert!(body.contains("Image 1: image/png"), "{body}");
+    assert!(body.contains("Image 2: image/jpeg"), "{body}");
+    assert!(!body.contains("long-album-1"), "{body}");
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 1);
+    assert_eq!(keyboards[0]["text"], json!(STALE_MESSAGE_DOCUMENT_PROMPT));
+    let key = stale_key(&keyboards[0]["reply_markup"]);
+    let requests = rig.telegram.requests();
+    let document_index = requests
+        .iter()
+        .position(|request| request.path() == "/bottest-token/sendDocument")
+        .expect("document request");
+    let keyboard_index = requests
+        .iter()
+        .position(|request| {
+            request.path() == "/bottest-token/sendMessage"
+                && request.json().get("reply_markup").is_some()
+        })
+        .expect("keyboard request");
+    assert!(document_index < keyboard_index);
+
+    rig.telegram
+        .fail_next_get_file(500, "internal test-token error");
+    let confirm = accepted_callback(CallbackAction::StaleMessageConfirm, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm failing stale album");
+    rig.drain_outbox().await;
+    assert_eq!(rig.telegram.get_file_requests().len(), 1);
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.prompt_requests().is_empty());
+    assert!(rig.active_runs().is_empty());
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == IMAGE_DOWNLOAD_FAILED_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn busy_album_queue_and_interrupt_store_metadata_and_dispatch_once() {
+    // Queue path.
+    let rig = DialogueRig::new().await;
+    rig.handle(910, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let first_prompt_id = rig.run(1).prompt_message_id.expect("first prompt id");
+    let png = png_bytes();
+    let jpeg = jpeg_bytes();
+    let attachments = [
+        image_attachment_for("busy-album-1", ImageMime::Png, &png, Some("busy1.png")),
+        image_attachment_for("busy-album-2", ImageMime::Jpeg, &jpeg, Some("busy2.jpg")),
+    ];
+    rig.telegram
+        .set_image_file("busy-album-1", "documents/busy1.png", png.clone());
+    rig.telegram
+        .set_image_file("busy-album-2", "photos/busy2.jpg", jpeg.clone());
+    dispatch_accepted(
+        &rig,
+        &accepted_album(911, Some("busy album caption /new"), &attachments),
+    )
+    .await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![BUSY_SESSION_REPLY.to_owned()]
+    );
+    assert!(rig.telegram.get_file_requests().is_empty());
+    let keyboard = rig.telegram.last_reply_markup().expect("busy keyboard");
+    let key = button_data(&keyboard, QUEUE_BUTTON_TEXT)
+        .strip_prefix("q:")
+        .expect("queue prefix")
+        .to_owned();
+    let pending = permission_pending(&rig, &key);
+    assert_eq!(pending.prompt_text, "busy album caption /new");
+    assert_eq!(
+        pending.attachments,
+        vec![
+            MediaAttachment::Image(attachments[0].clone()),
+            MediaAttachment::Image(attachments[1].clone())
+        ]
+    );
+    let queue_callback = accepted_callback(CallbackAction::Queue, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&queue_callback)
+        .await
+        .expect("queue album");
+    rig.drain_outbox().await;
+    let queued = lock_store(&rig.store)
+        .list_queued_prompts(&session_id)
+        .expect("queued");
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].prompt_text, "busy album caption /new");
+    assert_eq!(queued[0].attachments.len(), 2);
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+
+    rig.opencode
+        .set_messages(&session_id, success_messages_for_prompt(&first_prompt_id));
+    rig.dialogue
+        .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
+        .await
+        .expect("success event");
+    rig.drain_outbox().await;
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    assert_eq!(rig.telegram.get_file_requests().len(), 2);
+    assert_eq!(rig.telegram.file_download_requests().len(), 2);
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 2);
+    assert_album_prompt_request(
+        &prompts[1],
+        &session_id,
+        "busy album caption /new",
+        &[(ImageMime::Png, png), (ImageMime::Jpeg, jpeg)],
+    );
+    assert_eq!(rig.active_runs().len(), 1);
+    assert_eq!(rig.active_runs()[0].id, 2);
+
+    // Interrupt path.
+    let rig = DialogueRig::new().await;
+    rig.handle(920, Some("slow first")).await;
+    let session_id = rig.session().expect("session");
+    let jpeg = jpeg_bytes();
+    let png = png_bytes();
+    let attachments = [
+        image_attachment_for("interrupt-a", ImageMime::Jpeg, &jpeg, None),
+        image_attachment_for("interrupt-b", ImageMime::Png, &png, None),
+    ];
+    rig.telegram
+        .set_image_file("interrupt-a", "photos/interrupt-a.jpg", jpeg.clone());
+    rig.telegram
+        .set_image_file("interrupt-b", "documents/interrupt-b.png", png.clone());
+    dispatch_accepted(
+        &rig,
+        &accepted_album(921, Some("interrupt album"), &attachments),
+    )
+    .await;
+    let keyboard = rig.telegram.last_reply_markup().expect("busy keyboard");
+    let key = button_data(&keyboard, INTERRUPT_BUTTON_TEXT)
+        .strip_prefix("x:")
+        .expect("interrupt prefix")
+        .to_owned();
+    let interrupt = accepted_callback(CallbackAction::InterruptAndSend, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&interrupt)
+        .await
+        .expect("interrupt album");
+    rig.drain_outbox().await;
+    assert_eq!(rig.opencode.interrupt_requests().len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_INTERRUPTING_REPLY)
+    );
+    assert!(rig.telegram.get_file_requests().is_empty());
+    let queued = lock_store(&rig.store)
+        .list_queued_prompts(&session_id)
+        .expect("queued");
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].priority, 1);
+    assert_eq!(queued[0].attachments.len(), 2);
+    rig.dialogue
+        .handle_server_event(&execution_event(
+            "session.execution.interrupted",
+            &session_id,
+        ))
+        .await
+        .expect("interrupted event");
+    rig.drain_outbox().await;
+    assert_eq!(rig.run(1).status, RunStatus::Aborted);
+    assert_eq!(rig.telegram.get_file_requests().len(), 2);
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 2);
+    assert_album_prompt_request(
+        &prompts[1],
+        &session_id,
+        "interrupt album",
+        &[(ImageMime::Jpeg, jpeg), (ImageMime::Png, png)],
+    );
+    assert_eq!(rig.active_runs().len(), 1);
+    assert_eq!(rig.active_runs()[0].id, 2);
+}
+
+#[tokio::test]
+async fn queued_album_preparation_failure_fails_run_notifies_and_never_retries() {
+    let rig = DialogueRig::new().await;
+    rig.handle(930, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let first_prompt_id = rig.run(1).prompt_message_id.expect("first prompt id");
+    let png = png_bytes();
+    let jpeg = jpeg_bytes();
+    let attachments = [
+        image_attachment_for("queued-album-1", ImageMime::Png, &png, None),
+        image_attachment_for("queued-album-2", ImageMime::Jpeg, &jpeg, None),
+    ];
+    rig.telegram
+        .set_image_file("queued-album-1", "documents/q1.png", png.clone());
+    rig.telegram
+        .set_image_file("queued-album-2", "photos/q2.jpg", b"GIF89a".to_vec());
+    dispatch_accepted(
+        &rig,
+        &accepted_album(931, Some("queued failing album"), &attachments),
+    )
+    .await;
+    let keyboard = rig.telegram.last_reply_markup().expect("busy keyboard");
+    let key = button_data(&keyboard, QUEUE_BUTTON_TEXT)
+        .strip_prefix("q:")
+        .expect("queue prefix")
+        .to_owned();
+    let queue_callback = accepted_callback(CallbackAction::Queue, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&queue_callback)
+        .await
+        .expect("queue album");
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+
+    rig.opencode
+        .set_messages(&session_id, success_messages_for_prompt(&first_prompt_id));
+    rig.dialogue
+        .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
+        .await
+        .expect("success event");
+    rig.drain_outbox().await;
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    assert_eq!(rig.run(2).status, RunStatus::Failed);
+    assert!(rig.active_runs().is_empty());
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert_eq!(rig.telegram.get_file_requests().len(), 2);
+    assert_eq!(rig.telegram.file_download_requests().len(), 2);
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == IMAGE_INVALID_REPLY)
+    );
+    assert!(
+        lock_store(&rig.store)
+            .list_queued_prompts(&session_id)
+            .expect("queued")
+            .is_empty()
+    );
+    // Released in-flight: next text starts a new run without retry.
+    rig.handle(932, Some("after failed queued album")).await;
+    assert_eq!(rig.opencode.prompt_requests().len(), 2);
+    assert_eq!(rig.telegram.get_file_requests().len(), 2);
+    assert_eq!(rig.active_runs().len(), 1);
+}
+
+#[tokio::test]
+async fn album_messages_bypass_form_text_routing() {
+    let rig = DialogueRig::new().await;
+    rig.handle(940, Some("first")).await;
+    let session_id = rig.session().expect("session");
+    let fields = json!([form_field(
+        "q0",
+        "Describe",
+        Some("Type anything"),
+        json!([]),
+        true
+    )]);
+    rig.dialogue
+        .handle_server_event(&form_created_event(
+            "frm_album_bypass",
+            &session_id,
+            "Form waiting",
+            fields,
+        ))
+        .await
+        .expect("form created");
+    let png = png_bytes();
+    let jpeg = jpeg_bytes();
+    let attachments = [
+        image_attachment_for("form-album-1", ImageMime::Png, &png, None),
+        image_attachment_for("form-album-2", ImageMime::Jpeg, &jpeg, None),
+    ];
+    dispatch_accepted(
+        &rig,
+        &accepted_album(941, Some("album caption not a form answer"), &attachments),
+    )
+    .await;
+    assert!(rig.opencode.form_reply_requests().is_empty());
+    assert!(rig.opencode.form_cancel_requests().is_empty());
+    let form = form_pending(&rig, "frm_album_bypass");
+    assert_eq!(form.status, FormStatus::Active);
+    assert_eq!(form.current_field, 0);
+    assert!(form.answers.is_empty());
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    let keyboard = rig.telegram.last_reply_markup().expect("busy keyboard");
+    let key = button_data(&keyboard, QUEUE_BUTTON_TEXT)
+        .strip_prefix("q:")
+        .expect("queue prefix")
+        .to_owned();
+    let pending = permission_pending(&rig, &key);
+    assert_eq!(pending.kind, PENDING_ACTION_KIND_BUSY_CHOICE);
+    assert_eq!(pending.attachments.len(), 2);
+    assert_eq!(pending.prompt_text, "album caption not a form answer");
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn album_downloaded_total_over_30_mib_is_refused_atomically() {
+    let rig = DialogueRig::new().await;
+    let mut images = Vec::new();
+    let mut large = vec![0u8; 8 * 1024 * 1024];
+    large[..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    for index in 0..4 {
+        let file_id = format!("total-download-{index}");
+        let path = format!("documents/total-download-{index}.png");
+        rig.telegram
+            .set_get_file_result(&file_id, json!({ "file_path": path }));
+        rig.telegram.set_file_download(&path, large.clone());
+        // Metadata has no declared size so the actual decoded total is checked.
+        images.push(ImageAttachment {
+            file_id,
+            mime: ImageMime::Png,
+            file_size: None,
+            file_name: None,
+        });
+    }
+    dispatch_accepted(&rig, &accepted_album(950, Some("too big total"), &images)).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![ALBUM_TOO_LARGE_REPLY.to_owned()]
+    );
+    assert!(rig.opencode.requests().is_empty());
+    assert!(rig.active_runs().is_empty());
+    assert_eq!(rig.telegram.get_file_requests().len(), 4);
+    // The fourth download is capped at the remaining 6 MiB and refused.
+    assert_eq!(rig.telegram.file_download_requests().len(), 4);
+}
+
+#[tokio::test]
+async fn stale_album_oversized_or_invalid_metadata_refuses_without_confirmation_or_pending() {
+    let base = unix_now_secs();
+    let total_over = (0..4)
+        .map(|index| ImageAttachment {
+            file_id: format!("stale-total-{index}"),
+            mime: ImageMime::Png,
+            file_size: Some(8 * 1024 * 1024),
+            file_name: Some(format!("secret-total-{index}.png")),
+        })
+        .collect::<Vec<_>>();
+    let item_over = vec![
+        ImageAttachment {
+            file_id: "stale-item-over".to_owned(),
+            mime: ImageMime::Jpeg,
+            file_size: Some(MAX_IMAGE_ATTACHMENT_BYTES + 1),
+            file_name: None,
+        },
+        ImageAttachment {
+            file_id: "stale-item-small".to_owned(),
+            mime: ImageMime::Jpeg,
+            file_size: Some(1),
+            file_name: None,
+        },
+    ];
+    let too_many = (0..11)
+        .map(|index| ImageAttachment {
+            file_id: format!("stale-many-{index}"),
+            mime: ImageMime::Jpeg,
+            file_size: Some(1),
+            file_name: None,
+        })
+        .collect::<Vec<_>>();
+    let invalid = vec![
+        ImageAttachment {
+            file_id: "bad id with space".to_owned(),
+            mime: ImageMime::Png,
+            file_size: Some(1),
+            file_name: None,
+        },
+        ImageAttachment {
+            file_id: "stale-valid-other".to_owned(),
+            mime: ImageMime::Png,
+            file_size: Some(1),
+            file_name: None,
+        },
+    ];
+    let cases: Vec<(&str, Vec<ImageAttachment>, &str)> = vec![
+        (
+            "reported total over 30 MiB",
+            total_over,
+            ALBUM_TOO_LARGE_REPLY,
+        ),
+        ("item over 10 MiB", item_over, ALBUM_TOO_LARGE_REPLY),
+        ("more than ten items", too_many, ALBUM_TOO_MANY_IMAGES_REPLY),
+        (
+            "invalid item metadata",
+            invalid,
+            ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY,
+        ),
+    ];
+    for (case_index, (label, attachments, expected_reply)) in cases.into_iter().enumerate() {
+        let clock = TestClock::new(base);
+        let rig = DialogueRig::with_stale_clock(300, 300, clock).await;
+        dispatch_accepted(
+            &rig,
+            &accepted_album_dated(
+                1_000 + case_index as i64,
+                Some("stale oversized album caption"),
+                &attachments,
+                base - 1_000,
+            ),
+        )
+        .await;
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![expected_reply.to_owned()],
+            "case {label}"
+        );
+        assert!(
+            rig.telegram.keyboard_messages().is_empty(),
+            "case {label}: no stale confirmation keyboard"
+        );
+        assert!(
+            lock_store(&rig.store)
+                .list_unconsumed_stale_message_actions()
+                .expect("stale actions")
+                .is_empty(),
+            "case {label}: no pending stale action"
+        );
+        assert!(
+            rig.telegram.get_file_requests().is_empty(),
+            "case {label}: no getFile"
+        );
+        assert!(
+            rig.telegram.file_download_requests().is_empty(),
+            "case {label}: no download"
+        );
+        assert!(
+            rig.opencode.requests().is_empty(),
+            "case {label}: no OpenCode call or session"
+        );
+        assert!(rig.active_runs().is_empty(), "case {label}: no run created");
+    }
+}
+
+#[tokio::test]
+async fn stale_album_with_unknown_sizes_confirms_then_downloaded_total_cap_refuses() {
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let rig = DialogueRig::with_stale_clock(300, 300, clock).await;
+    let mut large = vec![0u8; 8 * 1024 * 1024];
+    large[..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let attachments: Vec<ImageAttachment> = (0..4)
+        .map(|index| {
+            let file_id = format!("stale-unknown-{index}");
+            let path = format!("documents/stale-unknown-{index}.png");
+            rig.telegram
+                .set_get_file_result(&file_id, json!({ "file_path": path }));
+            rig.telegram.set_file_download(&path, large.clone());
+            ImageAttachment {
+                file_id,
+                mime: ImageMime::Png,
+                file_size: None,
+                file_name: None,
+            }
+        })
+        .collect();
+    dispatch_accepted(
+        &rig,
+        &accepted_album_dated(
+            1_010,
+            Some("unknown sizes stale album"),
+            &attachments,
+            base - 1_000,
+        ),
+    )
+    .await;
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.requests().is_empty());
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 1);
+    let html = keyboards[0]["text"].as_str().expect("confirmation html");
+    assert!(html.contains("Image 1: image/png (size unknown)"), "{html}");
+    assert!(html.contains("Image 4: image/png (size unknown)"), "{html}");
+    let key = stale_key(&keyboards[0]["reply_markup"]);
+    assert_eq!(
+        permission_pending(&rig, &key).attachments.len(),
+        4,
+        "unknown-size metadata still creates one stale pending action"
+    );
+
+    let confirm = accepted_callback(CallbackAction::StaleMessageConfirm, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm stale album with unknown sizes");
+    rig.drain_outbox().await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == ALBUM_TOO_LARGE_REPLY),
+        "{:?}",
+        rig.telegram.sent_texts()
+    );
+    assert_eq!(rig.telegram.get_file_requests().len(), 4);
+    assert_eq!(rig.telegram.file_download_requests().len(), 4);
+    assert!(rig.opencode.prompt_requests().is_empty());
+    assert!(rig.active_runs().is_empty());
 }

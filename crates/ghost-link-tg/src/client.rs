@@ -6,7 +6,8 @@ use std::time::Duration;
 use ghost_link_core::{
     CALLBACK_DATA_MAX_BYTES, CallbackQueryUpdate, ChatKind, ImageAttachment, ImageMime,
     MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGE_REPORTED_FILE_SIZE, MessageAttachment, MessageUpdate,
-    Redacted, StoppedGenerationUpdate, is_valid_telegram_file_id, sanitize_attachment_file_name,
+    Redacted, StoppedGenerationUpdate, is_valid_media_group_id, is_valid_telegram_file_id,
+    sanitize_attachment_file_name,
 };
 use reqwest::multipart::{Form, Part};
 use reqwest::redirect::Policy;
@@ -253,6 +254,26 @@ impl TelegramClient {
     /// [`MAX_IMAGE_ATTACHMENT_BYTES`]. Empty bodies are rejected. Errors never
     /// include the token or request URL.
     pub async fn download_file_bytes(&self, file_path: &str) -> Result<Vec<u8>, TelegramError> {
+        self.download_file_bytes_capped(file_path, MAX_IMAGE_ATTACHMENT_BYTES)
+            .await
+    }
+
+    /// Downloads a Telegram file with an explicit decoded-byte cap.
+    ///
+    /// Used by album dispatch to apply the per-image and remaining album-total
+    /// budgets. The cap must be positive; path validation, disabled redirects,
+    /// bounded timeout, zero-byte rejection, and token scrubbing are identical
+    /// to [`Self::download_file_bytes`].
+    pub async fn download_file_bytes_capped(
+        &self,
+        file_path: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, TelegramError> {
+        if max_bytes == 0 {
+            return Err(TelegramError::InvalidRequest(
+                "download byte cap must be positive".to_owned(),
+            ));
+        }
         if validate_remote_file_path(file_path).is_err() {
             return Err(TelegramError::InvalidRequest(
                 "file_path must be a safe relative path".to_owned(),
@@ -274,7 +295,7 @@ impl TelegramClient {
             )));
         }
         if let Some(length) = response.content_length()
-            && length > MAX_IMAGE_ATTACHMENT_BYTES
+            && length > max_bytes
         {
             return Err(TelegramError::FileTooLarge);
         }
@@ -284,9 +305,7 @@ impl TelegramClient {
             .await
             .map_err(|error| self.map_transport_error(error))?
         {
-            if u64::try_from(body.len() + chunk.len()).unwrap_or(u64::MAX)
-                > MAX_IMAGE_ATTACHMENT_BYTES
-            {
+            if u64::try_from(body.len() + chunk.len()).unwrap_or(u64::MAX) > max_bytes {
                 return Err(TelegramError::FileTooLarge);
             }
             body.extend_from_slice(&chunk);
@@ -1025,10 +1044,26 @@ fn parse_update(value: &Value) -> Result<Update, TelegramError> {
         .get("date")
         .and_then(Value::as_i64)
         .ok_or_else(|| invalid_update("message date is missing or not an integer"))?;
-    let attachment = parse_message_attachment(message);
+    let message_id = message
+        .get("message_id")
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0);
+    let media_group_id = match message.get("media_group_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(group_id)) if is_valid_media_group_id(group_id) => {
+            Ok(Some(group_id.clone()))
+        }
+        Some(_) => Err(()),
+    };
+    let (media_group_id, attachment) = match media_group_id {
+        Ok(group_id) => (group_id, parse_message_attachment(message)),
+        Err(()) => (None, Some(MessageAttachment::Unsupported)),
+    };
 
     Ok(Update::Message(MessageUpdate {
         update_id,
+        message_id,
+        media_group_id,
         from_id,
         chat_id,
         chat_kind,

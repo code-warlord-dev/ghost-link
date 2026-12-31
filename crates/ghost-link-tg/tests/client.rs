@@ -488,6 +488,8 @@ async fn get_updates_without_offset_parses_messages_and_unsupported_updates() {
         vec![
             Update::Message(MessageUpdate {
                 update_id: 101,
+                message_id: Some(1),
+                media_group_id: None,
                 from_id: Some(OWNER_ID),
                 chat_id: 123_456_789,
                 chat_kind: ChatKind::Private,
@@ -497,6 +499,8 @@ async fn get_updates_without_offset_parses_messages_and_unsupported_updates() {
             }),
             Update::Message(MessageUpdate {
                 update_id: 102,
+                message_id: Some(2),
+                media_group_id: None,
                 from_id: Some(OWNER_ID),
                 chat_id: -123_456,
                 chat_kind: ChatKind::Group,
@@ -506,6 +510,8 @@ async fn get_updates_without_offset_parses_messages_and_unsupported_updates() {
             }),
             Update::Message(MessageUpdate {
                 update_id: 103,
+                message_id: Some(3),
+                media_group_id: None,
                 from_id: Some(OWNER_ID),
                 chat_id: -1_001_234_567_890,
                 chat_kind: ChatKind::Supergroup,
@@ -515,6 +521,8 @@ async fn get_updates_without_offset_parses_messages_and_unsupported_updates() {
             }),
             Update::Message(MessageUpdate {
                 update_id: 104,
+                message_id: Some(4),
+                media_group_id: None,
                 from_id: None,
                 chat_id: -1_009_999_999,
                 chat_kind: ChatKind::Channel,
@@ -524,6 +532,8 @@ async fn get_updates_without_offset_parses_messages_and_unsupported_updates() {
             }),
             Update::Message(MessageUpdate {
                 update_id: 105,
+                message_id: Some(5),
+                media_group_id: None,
                 from_id: None,
                 chat_id: 123_456_789,
                 chat_kind: ChatKind::Private,
@@ -533,6 +543,8 @@ async fn get_updates_without_offset_parses_messages_and_unsupported_updates() {
             }),
             Update::Message(MessageUpdate {
                 update_id: 106,
+                message_id: Some(6),
+                media_group_id: None,
                 from_id: Some(OWNER_ID),
                 chat_id: 42,
                 chat_kind: ChatKind::Unknown,
@@ -542,6 +554,8 @@ async fn get_updates_without_offset_parses_messages_and_unsupported_updates() {
             }),
             Update::Message(MessageUpdate {
                 update_id: 107,
+                message_id: Some(7),
+                media_group_id: None,
                 from_id: Some(OWNER_ID),
                 chat_id: 123_456_789,
                 chat_kind: ChatKind::Private,
@@ -2379,4 +2393,181 @@ async fn download_file_bytes_rejects_unsafe_paths_and_sanitizes_http_errors() {
     assert!(display.contains("404"), "{display}");
     assert_error_is_sanitized(&error, &["photos/missing.jpg", "path"]);
     assert!(finish_mock(server).await.len() == 1);
+}
+
+#[tokio::test]
+async fn parses_media_group_id_and_message_id_for_album_items() {
+    let updates = parse_messages(vec![
+        photo_message(
+            1,
+            json!({
+                "message_id": 77,
+                "media_group_id": "AgAA_album-group_1",
+                "caption": "album item caption",
+                "photo": [{ "file_id": "album-photo-1", "width": 800, "height": 600, "file_size": 123 }]
+            }),
+        ),
+        photo_message(
+            2,
+            json!({
+                "document": {
+                    "file_id": "album-doc-2",
+                    "mime_type": "image/png",
+                    "file_name": "second.png"
+                },
+                "media_group_id": "AgAA_album-group_1",
+                "message_id": 78
+            }),
+        ),
+    ])
+    .await;
+    let Update::Message(first) = &updates[0] else {
+        panic!("expected message");
+    };
+    assert_eq!(first.message_id, Some(77));
+    assert_eq!(first.media_group_id.as_deref(), Some("AgAA_album-group_1"));
+    assert_eq!(first.text.as_deref(), Some("album item caption"));
+    match first.attachment.as_ref().expect("attachment") {
+        MessageAttachment::Image(attachment) => {
+            assert_eq!(attachment.file_id, "album-photo-1");
+            assert_eq!(attachment.mime, ImageMime::Jpeg);
+        }
+        other => panic!("expected image, got {other:?}"),
+    }
+    let debug = format!("{first:?}");
+    assert!(!debug.contains("album-photo-1"), "{debug}");
+    assert!(!debug.contains("album item caption"), "{debug}");
+
+    let Update::Message(second) = &updates[1] else {
+        panic!("expected message");
+    };
+    assert_eq!(second.message_id, Some(78));
+    assert_eq!(second.media_group_id.as_deref(), Some("AgAA_album-group_1"));
+    match second.attachment.as_ref().expect("attachment") {
+        MessageAttachment::Image(attachment) => {
+            assert_eq!(attachment.file_id, "album-doc-2");
+            assert_eq!(attachment.mime, ImageMime::Png);
+            assert_eq!(attachment.file_name.as_deref(), Some("second.png"));
+        }
+        other => panic!("expected image, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn malformed_media_group_ids_and_invalid_message_ids_are_safe() {
+    let long_group = "a".repeat(129);
+    let mut wire = Vec::new();
+    for (index, bad_group) in [
+        json!(""),
+        json!("bad group"),
+        json!("slash/group"),
+        json!("dot.group"),
+        json!(long_group),
+        json!(12345),
+        json!(true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        wire.push(photo_message(
+            index as i64 + 1,
+            json!({
+                "media_group_id": bad_group,
+                "message_id": 10 + index as i64,
+                "photo": [{ "file_id": "valid-file", "width": 10, "height": 10 }]
+            }),
+        ));
+    }
+    // Missing, non-positive, and non-integer message_id values are ignored;
+    // album ordering falls back to update_id in the poller.
+    for (index, bad_message_id) in [json!(0), json!(-3), json!("7"), json!(1.5), Value::Null]
+        .into_iter()
+        .enumerate()
+    {
+        wire.push(photo_message(
+            100 + index as i64,
+            json!({
+                "media_group_id": "valid-group",
+                "message_id": bad_message_id,
+                "photo": [{ "file_id": "valid-file", "width": 10, "height": 10 }]
+            }),
+        ));
+    }
+    let updates = parse_messages(wire).await;
+    for update in updates.iter().take(7) {
+        let Update::Message(message) = update else {
+            panic!("expected message");
+        };
+        assert_eq!(message.media_group_id, None);
+        assert_eq!(message.attachment, Some(MessageAttachment::Unsupported));
+        assert!(!format!("{update:?}").contains("valid-file"));
+    }
+    for update in updates.iter().skip(7) {
+        let Update::Message(message) = update else {
+            panic!("expected message");
+        };
+        assert_eq!(message.media_group_id.as_deref(), Some("valid-group"));
+        assert_eq!(message.message_id, None);
+        assert!(matches!(
+            message.attachment,
+            Some(MessageAttachment::Image(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn album_items_with_unsupported_or_malformed_media_keep_group_and_marker() {
+    let cases = vec![
+        json!({ "document": { "file_id": "pdf", "mime_type": "application/pdf" } }),
+        json!({ "voice": { "file_id": "voice-id" } }),
+        json!({ "audio": { "file_id": "audio-id" } }),
+        json!({ "sticker": { "file_id": "sticker-id" } }),
+        json!({ "document": { "file_id": "gif", "mime_type": "image/gif" } }),
+        json!({
+            "photo": [{ "file_id": "ok", "width": 10, "height": 10 }],
+            "document": { "file_id": "both", "mime_type": "image/png" }
+        }),
+        json!({ "photo": [] }),
+        json!({ "photo": [{ "file_id": "bad id", "width": 10, "height": 10 }] }),
+    ];
+    for (index, extra) in cases.into_iter().enumerate() {
+        let mut extra = extra.as_object().expect("object").clone();
+        extra.insert("media_group_id".to_owned(), json!("album_unsupported"));
+        extra.insert("message_id".to_owned(), json!(index as i64 + 1));
+        let updates =
+            parse_messages(vec![photo_message(index as i64 + 1, Value::Object(extra))]).await;
+        let Update::Message(message) = &updates[0] else {
+            panic!("expected message");
+        };
+        assert_eq!(message.media_group_id.as_deref(), Some("album_unsupported"));
+        assert_eq!(
+            message.attachment,
+            Some(MessageAttachment::Unsupported),
+            "case {index}"
+        );
+        assert!(!format!("{message:?}").contains("file_id"), "case {index}");
+    }
+}
+
+#[tokio::test]
+async fn download_file_bytes_capped_enforces_custom_cap_and_zero_cap_rejected() {
+    let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+    let (base_url, server) = start_mock(vec![
+        MockResponse::raw_bytes(200, "application/octet-stream", png.clone()),
+        MockResponse::raw_bytes(200, "application/octet-stream", png.clone()),
+    ])
+    .await;
+    let client = test_client(base_url);
+    let bytes = await_call(client.download_file_bytes_capped("photos/small.png", 32))
+        .await
+        .expect("under cap succeeds");
+    assert_eq!(bytes, png);
+    let error = await_call(client.download_file_bytes_capped("photos/small.png", 4)).await;
+    assert!(matches!(error, Err(TelegramError::FileTooLarge)));
+    let error = await_call(client.download_file_bytes_capped("photos/small.png", 0))
+        .await
+        .expect_err("zero cap rejected before network");
+    assert!(matches!(error, TelegramError::InvalidRequest(_)));
+    assert_error_is_sanitized(&error, &["photos/small.png"]);
+    assert_eq!(finish_mock(server).await.len(), 2);
 }

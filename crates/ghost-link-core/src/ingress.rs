@@ -47,6 +47,10 @@ pub enum ChatKind {
 pub struct MessageUpdate {
     /// Telegram update identifier.
     pub update_id: i64,
+    /// Optional positive Telegram `message_id` used for album ordering.
+    pub message_id: Option<i64>,
+    /// Optional bounded Telegram `media_group_id` for album collection.
+    pub media_group_id: Option<String>,
     /// Numeric Telegram sender identifier, when present and valid.
     pub from_id: Option<u64>,
     /// Numeric Telegram chat identifier.
@@ -65,6 +69,8 @@ impl fmt::Debug for MessageUpdate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MessageUpdate")
             .field("update_id", &self.update_id)
+            .field("message_id", &self.message_id)
+            .field("media_group_id", &self.media_group_id)
             .field("from_id", &self.from_id)
             .field("chat_id", &self.chat_id)
             .field("chat_kind", &self.chat_kind)
@@ -106,6 +112,8 @@ impl fmt::Display for RejectReason {
 #[derive(Clone, PartialEq, Eq)]
 pub struct AcceptedUpdate {
     update_id: i64,
+    message_id: Option<i64>,
+    media_group_id: Option<String>,
     from_id: u64,
     chat_id: i64,
     text: Option<String>,
@@ -117,6 +125,16 @@ impl AcceptedUpdate {
     /// Telegram update identifier.
     pub const fn update_id(&self) -> i64 {
         self.update_id
+    }
+
+    /// Optional positive Telegram message identifier used for album ordering.
+    pub const fn message_id(&self) -> Option<i64> {
+        self.message_id
+    }
+
+    /// Optional validated Telegram media-group identifier for album grouping.
+    pub fn media_group_id(&self) -> Option<&str> {
+        self.media_group_id.as_deref()
     }
 
     /// Numeric Telegram sender identifier confirmed by the allowlist.
@@ -145,11 +163,34 @@ impl AcceptedUpdate {
         self.attachment.as_ref()
     }
 
-    /// Returns the supported image attachment metadata, when present.
+    /// Returns the supported single-image attachment metadata, when present.
     pub fn image_attachment(&self) -> Option<&crate::attachment::ImageAttachment> {
         match self.attachment() {
             Some(MessageAttachment::Image(attachment)) => Some(attachment),
             _ => None,
+        }
+    }
+
+    /// Returns the supported image attachment metadata list for a single image
+    /// or an album, when present.
+    pub fn image_attachments(&self) -> Option<&[crate::attachment::ImageAttachment]> {
+        self.attachment().and_then(MessageAttachment::images)
+    }
+
+    /// Returns safe metadata items for persistence (empty for unsupported).
+    pub fn stored_attachments(&self) -> Vec<crate::attachment::MediaAttachment> {
+        match self.attachment() {
+            Some(MessageAttachment::Image(attachment)) => {
+                vec![crate::attachment::MediaAttachment::Image(
+                    attachment.clone(),
+                )]
+            }
+            Some(MessageAttachment::Album(attachments)) => attachments
+                .iter()
+                .cloned()
+                .map(crate::attachment::MediaAttachment::Image)
+                .collect(),
+            Some(MessageAttachment::Unsupported) | None => Vec::new(),
         }
     }
 
@@ -188,6 +229,8 @@ impl fmt::Debug for AcceptedUpdate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AcceptedUpdate")
             .field("update_id", &self.update_id)
+            .field("message_id", &self.message_id)
+            .field("media_group_id", &self.media_group_id)
             .field("from_id", &self.from_id)
             .field("chat_id", &self.chat_id)
             .field("text", &self.text.as_ref().map(|_| "[REDACTED]"))
@@ -231,6 +274,11 @@ pub fn admit_update(update: &MessageUpdate, allowed_user_ids: &[u64]) -> Admissi
     }
     Admission::Accepted(AcceptedUpdate {
         update_id: update.update_id,
+        message_id: update.message_id,
+        media_group_id: update
+            .media_group_id
+            .clone()
+            .filter(|group_id| crate::attachment::is_valid_media_group_id(group_id)),
         from_id,
         chat_id: update.chat_id,
         text: update.text.clone(),
@@ -1282,6 +1330,8 @@ mod tests {
     fn message(from_id: Option<u64>, chat_kind: ChatKind, text: Option<&str>) -> MessageUpdate {
         MessageUpdate {
             update_id: 42,
+            message_id: None,
+            media_group_id: None,
             from_id,
             chat_id: PRIVATE_CHAT,
             chat_kind,
@@ -2825,5 +2875,66 @@ mod tests {
         assert_eq!(accepted.image_attachment(), None);
         assert_eq!(accepted.command_parse(), CommandParse::PlainText);
         assert_eq!(accepted.command(), None);
+    }
+
+    #[test]
+    fn album_metadata_message_id_and_media_group_id_are_carried_and_redacted() {
+        use crate::attachment::{ImageAttachment, ImageMime, MessageAttachment};
+
+        let first = ImageAttachment {
+            file_id: "album-secret-id-1".to_owned(),
+            mime: ImageMime::Png,
+            file_size: Some(100),
+            file_name: Some("album-secret-1.png".to_owned()),
+        };
+        let second = ImageAttachment {
+            file_id: "album-secret-id-2".to_owned(),
+            mime: ImageMime::Jpeg,
+            file_size: Some(200),
+            file_name: Some("album-secret-2.jpg".to_owned()),
+        };
+        let mut update = message(
+            Some(ALLOWED_USER),
+            ChatKind::Private,
+            Some("/status caption is not a command"),
+        );
+        update.message_id = Some(77);
+        update.media_group_id = Some("AgAA-album_group_1".to_owned());
+        update.attachment = Some(MessageAttachment::Album(vec![
+            first.clone(),
+            second.clone(),
+        ]));
+
+        let Admission::Accepted(accepted) = admit_update(&update, ALLOWED) else {
+            panic!("owner should be admitted");
+        };
+        assert_eq!(accepted.message_id(), Some(77));
+        assert_eq!(accepted.media_group_id(), Some("AgAA-album_group_1"));
+        assert_eq!(accepted.image_attachment(), None);
+        assert_eq!(
+            accepted.image_attachments(),
+            Some([first.clone(), second].as_slice())
+        );
+        assert_eq!(accepted.stored_attachments().len(), 2);
+        assert_eq!(accepted.command_parse(), CommandParse::PlainText);
+        assert_eq!(accepted.command(), None);
+
+        let debug = format!("{update:?} {accepted:?}");
+        for secret in [
+            "album-secret-id-1",
+            "album-secret-id-2",
+            "album-secret-1.png",
+            "album-secret-2.jpg",
+            "/status caption is not a command",
+        ] {
+            assert!(!debug.contains(secret), "leaked {secret}: {debug}");
+        }
+
+        // Malformed media_group_id never reaches an accepted update.
+        update.media_group_id = Some("bad group id".to_owned());
+        let Admission::Accepted(accepted) = admit_update(&update, ALLOWED) else {
+            panic!("owner should be admitted");
+        };
+        assert_eq!(accepted.media_group_id(), None);
     }
 }

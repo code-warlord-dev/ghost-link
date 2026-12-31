@@ -137,6 +137,8 @@ fn accepted_update(update_id: i64, text: &str) -> AcceptedUpdate {
     let update = MessageUpdate {
         attachment: None,
         update_id,
+        message_id: None,
+        media_group_id: None,
         from_id: Some(OWNER_ID),
         chat_id: CHAT_ID,
         chat_kind: ChatKind::Private,
@@ -398,7 +400,7 @@ async fn final_answer_outbox_gates_done_and_queued_next_prompt_and_reconcile_doe
     let first_prompt_id = rig.run(1).prompt_message_id.expect("prompt id");
     lock_store(&rig.store)
         .enqueue_prompt(&NewQueuedPrompt {
-            attachment: None,
+            attachments: Vec::new(),
             chat_id: CHAT_ID,
             session_id: session_id.clone(),
             prompt_text: "queued after final".to_owned(),
