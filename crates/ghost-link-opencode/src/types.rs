@@ -196,8 +196,60 @@ impl Delivery {
     }
 }
 
+/// Maximum number of inline files accepted on one prompt request.
+pub const MAX_PROMPT_FILES: usize = 8;
+/// Maximum serialized length of one prompt file URI in bytes (20 MB).
+pub const MAX_PROMPT_FILE_URI_BYTES: usize = 20 * 1024 * 1024;
+/// Maximum inline image size accepted in one prompt file (10 MiB decoded).
+pub const MAX_PROMPT_IMAGE_BYTES: u64 = ghost_link_core::MAX_IMAGE_ATTACHMENT_BYTES;
+
+/// One inline file attachment of `POST /api/session/{id}/prompt`.
+///
+/// Mirrors the OpenCode 2.7.0 `PromptInput.FileAttachment` fields used by
+/// GhostLink: a required `uri` and an optional `name`. The manual
+/// [`fmt::Debug`] implementation redacts both fields so base64 image payloads
+/// and filenames never appear in logs or error formatting.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PromptInputFile {
+    /// Inline `data:<mime>;base64,...` URI (or server-side reference).
+    pub uri: String,
+    /// Optional display filename, for example `image.png`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl PromptInputFile {
+    /// Builds an inline base64 data-URL attachment for a validated image.
+    ///
+    /// `mime` supplies the canonical MIME type and the safe `image.<ext>`
+    /// filename. The bytes are encoded only in memory for the transient prompt
+    /// request; callers must never log or persist the returned URI.
+    pub fn image_from_bytes(mime: ghost_link_core::ImageMime, bytes: &[u8]) -> Self {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        Self {
+            uri: format!("data:{};base64,{}", mime.as_str(), STANDARD.encode(bytes)),
+            name: Some(format!("image.{}", mime.extension())),
+        }
+    }
+}
+
+impl fmt::Debug for PromptInputFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PromptInputFile")
+            .field("uri", &"[REDACTED]")
+            .field("name", &self.name.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
 /// Request body of `POST /api/session/{id}/prompt`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+///
+/// `files` is omitted from the JSON body when empty so existing text-only
+/// prompts keep their exact wire shape. The manual [`fmt::Debug`]
+/// implementation redacts prompt text and file payloads.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PromptRequest {
     /// Optional client-generated idempotency ID (`msg...`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,6 +261,21 @@ pub struct PromptRequest {
     /// Optional `resume` flag; OpenCode defaults to `true` when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<bool>,
+    /// Inline file attachments; omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<PromptInputFile>,
+}
+
+impl fmt::Debug for PromptRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PromptRequest")
+            .field("id", &self.id)
+            .field("text", &"[REDACTED]")
+            .field("delivery", &self.delivery)
+            .field("resume", &self.resume)
+            .field("files", &self.files)
+            .finish()
+    }
 }
 
 /// Inbox item returned immediately by `POST /api/session/{id}/prompt`.

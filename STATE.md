@@ -1,19 +1,37 @@
 # STATE — GhostLink
 
 Обновлено: 2026-12-31
-Текущий этап: Issue #82 (`docs/82-success-exit-verified`, docs-only PR) — зафиксировано
-применение и проверка `SuccessExitStatus=143` на целевом хосте 2026-12-31: установленный
-`/etc/systemd/system/opencode.service` обновлён (root-only backup
-`/var/backups/ghostlink-4/opencode.service.pre-success-exit`), `systemd-analyze verify` прошёл,
-`systemctl stop opencode.service` дал `inactive`/`Result=success`/`ExecMainStatus=143` без
-`failed`/`reset-failed`, `systemctl start opencode.service` вернул `active`/`Result=success` с
-сохранением `enabled`, unauthenticated `http://127.0.0.1:4096/api/info` вернул HTTP 401;
-`opencode.service` остаётся active+enabled, `ghost-linkd.service` — inactive+disabled (hybrid
-manual), локальный Telegram TUI bridge владельца active; hardening не ослаблен. Systemd
-follow-ups Issue #80 закрыты полностью (включая host unit apply/verify); политика
-`systemd-inhibit` остаётся принятым honest denial, а следующий приоритет — Issue #33 (входящие
-image attachments: `ghost-linkd` + локальный TUI bridge владельца). Предыдущий шаг: финальная
-production-валидация с реальным OpenCode Go provider
+Текущий этап: Issue #33 (`feat/33-image-attachments`) — daemon-side входящие image attachments
+реализованы в репозитории (PR к main готовится/ожидает CI, не смержен): `ghost-link-core`
+добавляет bounded metadata (`ImageAttachment`/`ImageMime`/`MessageAttachment::Unsupported`,
+redacted `Debug`, magic JPEG/PNG/WebP, лимит 10 MiB, caption → text, команды из caption не
+исполняются), `ghost-link-tg` парсит `photo` (детерминированно largest) и image `document`
+(`image/jpeg|png|webp`, sanitized filename) + unsupported media marker, вызывает `getFile` и
+скачивает файл с валидированным относительным путём, таймаутами, zero-byte rejection и hard
+streaming cap 10 MiB (token/file_id scrubbed, без утечек в `Debug`/ошибках); `ghost-link-store`
+schema v9 (`SCHEMA_VERSION = 9`, миграция v8→v9) добавляет nullable `attachment_json` metadata
+columns в `inbox`, `pending_actions`, `queued_prompts` (только kind/file_id/mime/size/filename,
+без bytes/base64 и без дублирования caption); `ghost-link-opencode` расширяет `PromptRequest`
+полем `files: Vec<PromptInputFile>` (skip when empty, `uri` data URL, `name`), валидирует
+MIME/base64/magic/size/name до сети, scrubs prompt/files в ошибках и redacted `Debug`;
+`ghost-linkd` для fresh/stale/busy/queued изображений скачивает и проверяет bytes по magic,
+отклоняет unknown/mismatch/oversize/unsupported вежливыми статическими отказами без OpenCode
+вызова и авто-повтора, передаёт caption или fallback `Please analyze the attached image.` с
+одним transient `data:<mime>;base64,...` entry `image.<ext>`, сохраняет metadata в
+pending/queued, обходит free-text form routing и не логирует file_id/filename/caption/base64/
+token. Тесты: 562 теста + 1 doctest (core 56, opencode 84, store 53, tg 43, daemon 317 unit +
+9 CLI), новых +54; fmt/clippy/workspace tests/check-repo/check-config/markdownlint прогоняются.
+Локальный TUI bridge владельца (вне репозитория) и деплой/проверка daemon на целевом хосте
+остаются следующими шагами; target host пока на ранее задеплоенном schema v8 binary, host
+units/credentials/local bridge не менялись. Предыдущий шаг: Issue #82
+(`docs/82-success-exit-verified`, docs-only PR) — зафиксировано применение и проверка
+`SuccessExitStatus=143` на целевом хосте 2026-12-31 (root-only backup
+`/var/backups/ghostlink-4/opencode.service.pre-success-exit`, `systemd-analyze verify` прошёл,
+stop → `inactive`/`Result=success`/`ExecMainStatus=143` без `failed`/`reset-failed`, start →
+`active`/`Result=success`+`enabled`, unauthenticated `/api/info` → HTTP 401; `opencode.service`
+active+enabled, `ghost-linkd.service` inactive+disabled hybrid manual, локальный bridge active;
+systemd follow-ups Issue #80 закрыты; `systemd-inhibit` — принятый honest denial). Предыдущий
+шаг: финальная production-валидация с реальным OpenCode Go provider
 завершена на целевом хосте 2026-12-31 (Issue #78, PR #79, main `ac8570f`): установлен
 release `ghost-linkd` из main `53d9304` (Issue #76, `/variant`; SHA256
 `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`, root-only backup прежнего
@@ -80,19 +98,21 @@ redeploy выполнен 2026-12-29 (main `33445d4`, schema v6; см.
 логирование, deploy-шаблоны sandbox/OpenCode/systemd, проверка baseline permissions в bubblewrap,
 pure ingress/парсинг команд включая `/cancel` (`/stop`), команды work context и models
 (`/models`, `/model`, `/variant`), token-safe Telegram Bot API клиент (включая `sendMessageDraft`,
-`can_stop`/`keep_on_stop`, `stopped_message_generation` и `retry_after` metadata), SQLite schema
-v8 (`inbox`, `chat_state` с выбранным проектом, `runs`, `pending_actions`, `pending_forms`,
-`queued_prompts`, `outbox`, `runtime_state`) с пошаговыми
-миграциями v1→v8, single-instance lock, long-polling runtime, OpenCode HTTP/SSE адаптер
-(включая list/get sessions, model catalog с variants, выбор модели/варианта, session pending
-permissions/forms и streaming-декодеры text/tool событий), busy-кнопки/очередь, formatted
-output/документы через
-outbox, permission confirmations (Phase 3.1), form/questions (Phase 3.2), trusted project/
-session context (Phase 3.4a), models + status model line (Phase 3.4b), streaming drafts (Phase
-4.1), native draft Stop (Phase 3.3), durable outbox worker (Phase 4.2), recovery part 1 (Phase
-4.3a: stale confirmation + >24 ч gap), open-confirmation reconciliation (Phase 4.3.1) и laptop/
-systemd ops (Phase 4.4: notify/watchdog, graceful shutdown, sleep inhibit, crash marker/restart
-notice) готовы (mock-tested).
+`can_stop`/`keep_on_stop`, `stopped_message_generation`, `retry_after` metadata, `getFile` и
+bounded file download), SQLite schema v9 (`inbox`, `chat_state` с выбранным проектом, `runs`,
+`pending_actions`, `pending_forms`, `queued_prompts`, `outbox`, `runtime_state`, nullable
+attachment metadata columns) с пошаговыми миграциями v1→v9, single-instance lock, long-polling
+runtime, OpenCode HTTP/SSE адаптер (включая list/get sessions, model catalog с variants, выбор
+модели/варианта, session pending permissions/forms, prompt `files` data URL и streaming-декодеры
+text/tool событий), busy-кнопки/очередь, incoming image attachments (photos и JPEG/PNG/WebP
+documents до 10 MiB, один attachment на сообщение, caption → prompt, stale/busy/queued metadata,
+вежливые отказы, без bytes/логов), formatted output/документы через outbox, permission
+confirmations (Phase 3.1), form/questions (Phase 3.2), trusted project/session context (Phase
+3.4a), models + status model line (Phase 3.4b), streaming drafts (Phase 4.1), native draft Stop
+(Phase 3.3), durable outbox worker (Phase 4.2), recovery part 1 (Phase 4.3a: stale confirmation +
+>24 ч gap), open-confirmation reconciliation (Phase 4.3.1) и laptop/systemd ops (Phase 4.4:
+notify/watchdog, graceful shutdown, sleep inhibit, crash marker/restart notice) готовы
+(mock-tested).
 Live redeploy Phase 3.4 выполнен 2026-12-29 (main `33445d4`, schema v6, startup smoke; см.
 `docs/isolation/2026-12-29-live-redeploy-3.4.md`). Live redeploy Phase 4 выполнен 2026-12-30
 (main `03df7c2`, schema v8, units `Type=notify`/`WatchdogSec=60`, startup + non-interactive Gate
@@ -102,7 +122,28 @@ G4 technical smoke; см. `docs/isolation/2026-12-30-live-redeploy-4.md`). Gate 
 
 ## Сейчас
 
-- Текущий шаг — Issue #82 (`docs/82-success-exit-verified`, docs-only PR): зафиксировано
+- Текущий шаг — Issue #33 (`feat/33-image-attachments`, PR к main): daemon-side image attachments
+  реализованы end-to-end в `ghost-link-core`/`ghost-link-tg`/`ghost-link-store`/
+  `ghost-link-opencode`/`ghost-linkd`: парсинг `photo`/image `document` и caption, typed
+  unsupported marker, allowlist/private admission до download, `getFile` + bounded download
+  (валидированный relative path, 30 с timeout, redirects disabled, zero-byte reject, hard cap
+  10 MiB, token/file_id scrub), magic JPEG/PNG/WebP == declared MIME, schema v9 migration
+  v8→v9 с nullable `attachment_json` только safe metadata в `inbox`/`pending_actions`/
+  `queued_prompts`, OpenCode `PromptRequest.files` (`data:<mime>;base64,...` + `image.<ext>`,
+  omit when empty, validation/scrubbing/redacted Debug), static вежливые отказы для
+  unsupported/oversized/download failure/unknown/mismatch magic без OpenCode вызова и
+  авто-повтора, stale Send anyway/Discard/expiry с metadata (повторный download только при
+  confirm, full document для длинного caption), busy Queue/Interrupt и queued dispatch с
+  metadata и safe failure notice, обход form routing и запрет команд из caption, логи только
+  со static kinds/status/MIME/bytes counts (без file_id/filename/caption/base64/token).
+  Тесты: 562 + 1 doctest (core 56, opencode 84, store 53, tg 43, daemon 317 unit + 9 CLI),
+  новых +54; проверки fmt, clippy -D warnings, workspace tests, check-repo/check-config,
+  markdownlint. Целевой хост, unit-файлы, credentials и локальный TUI bridge не менялись;
+  target host остаётся на schema v8 до следующего деплоя. Следующие шаги: обновить локальный
+  TUI bridge владельца вне репозитория, задеплоить/проверить schema v9 daemon на целевом хосте
+  и обновить host-отчёт.
+
+- Предыдущий шаг — Issue #82 (`docs/82-success-exit-verified`, docs-only PR): зафиксировано
   выполненное на целевом хосте обновление установленного `/etc/systemd/system/opencode.service`
   с `SuccessExitStatus=143` (root-only backup
   `/var/backups/ghostlink-4/opencode.service.pre-success-exit`); `systemd-analyze verify` прошёл,

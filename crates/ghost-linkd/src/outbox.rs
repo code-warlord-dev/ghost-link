@@ -640,6 +640,10 @@ fn classify_failure(error: &TelegramError, kind: OutboxKind) -> FailureClass {
             error_kind: "invalid_base_url",
             error_code: None,
         },
+        TelegramError::FileTooLarge => FailureClass::Permanent {
+            error_kind: "file_too_large",
+            error_code: None,
+        },
     }
 }
 

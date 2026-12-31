@@ -9,6 +9,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Incoming Telegram image attachments in the daemon (2026-12-31, Issue #33): allowlisted owners
+  in private chats can send one photo or one JPEG/PNG/WebP image document (up to 10 MiB) with an
+  optional caption. `ghost-link-core` adds bounded `ImageAttachment`/`ImageMime`/`MessageAttachment`
+  metadata with redacted `Debug`, JPEG/PNG/WebP magic validation, a typed unsupported-media marker,
+  and caption-as-prompt handling that never executes slash commands from images or `Debug`-leaks
+  file IDs/filenames/captions. `ghost-link-tg` parses `message.photo` (deterministic largest
+  `PhotoSize`) and image `document` metadata (MIME allowlist, sanitized filename, bounded sizes),
+  maps captions to existing text, marks non-image/malformed media unsupported, and adds `getFile`
+  plus Bot API file-endpoint download with validated relative paths, disabled redirects, 30 s
+  timeouts, zero-byte rejection, hard 10 MiB streaming cap, and token/`file_id` scrubbing in
+  errors/`Debug`. `ghost-link-store` bumps `SCHEMA_VERSION` to 9 with a stepwise v8→v9 migration
+  adding nullable `attachment_json` metadata columns to `inbox`, `pending_actions`, and
+  `queued_prompts` (safe metadata only: kind/`file_id`/mime/optional size/sanitized filename;
+  never bytes/base64 or extra caption copies) while preserving existing rows, duplicate
+  `update_id` suppression, and redacted `Debug`. `ghost-link-opencode` extends `PromptRequest`
+  with `files: Vec<PromptInputFile>` omitted when empty (existing text-only JSON unchanged),
+  validates inline `data:image/{jpeg,png,webp};base64,...` MIME/base64/magic/size and safe names
+  before any HTTP call, scrubs prompt/files from API errors, redacts `Debug`, and keeps one
+  no-retry prompt attempt. `ghost-linkd` downloads/validates images only after admission and at
+  fresh/confirmed/queued dispatch, sends caption or fallback `Please analyze the attached image.`
+  with a transient `files` data URL (`name: image.<ext>`), refuses unsupported/oversized/download-
+  failure/unknown-or-mismatched-magic media with static polite replies and no OpenCode call or
+  automatic retry, preserves attachment metadata across stale Send anyway/Discard/expiry
+  confirmations (full caption or `(image attachment)` plus MIME/size, full document before
+  buttons when long), busy Queue/Interrupt pending actions, and queued prompts, bypasses
+  free-text form routing for images, keeps one active run/no-auto-replay/in-flight semantics,
+  and logs only identifiers/static kinds/statuses/MIME/byte counts (never `file_id`, filename,
+  caption, base64, or token). Help text and README/architecture/configuration/security/runbook/
+  roadmap/STATE/NEXT docs updated. Tests: 562 tests + 1 doctest (core 56, opencode 84, store 53,
+  tg 43, daemon 317 unit + 9 CLI; +54 new) including loopback mocks for parsing, `getFile`/
+  download caps/path/token redaction, v8→v9 migration/round-trips, daemon end-to-end image
+  documents/photo, captions/fallback, refusals, stranger/group silence, stale/busy/queued paths,
+  download/prompt failures, form bypass, and log redaction; target host, units, credentials, and
+  local TUI bridge are unchanged (bridge update and host deploy/verification remain next).
 - `SuccessExitStatus=143` in `deploy/systemd/opencode.service` (2026-12-31, Issue #80): added the
   directive with a concise comment so a requested `systemctl stop opencode.service` (OpenCode
   2.7.0 exits 143 on SIGTERM) ends `inactive`/`Result=success` instead of failed until

@@ -8,8 +8,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ghost_link_core::{
-    Redacted, is_valid_model_id, is_valid_model_provider_id, is_valid_model_variant,
-    is_valid_session_id,
+    ImageMime, Redacted, is_safe_attachment_file_name, is_valid_model_id,
+    is_valid_model_provider_id, is_valid_model_variant, is_valid_session_id,
 };
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use reqwest::redirect::Policy;
@@ -22,8 +22,9 @@ use url::{Host, Url};
 use crate::error::OpencodeError;
 use crate::sse::EventStream;
 use crate::types::{
-    CreateSessionRequest, FormInfo, InterruptResult, ModelInfo, ModelRef, PINNED_OPENCODE_VERSION,
-    PermissionDecision, PermissionRequest, PromptInboxItem, PromptRequest, SavedPermission,
+    CreateSessionRequest, FormInfo, InterruptResult, MAX_PROMPT_FILE_URI_BYTES, MAX_PROMPT_FILES,
+    MAX_PROMPT_IMAGE_BYTES, ModelInfo, ModelRef, PINNED_OPENCODE_VERSION, PermissionDecision,
+    PermissionRequest, PromptInboxItem, PromptInputFile, PromptRequest, SavedPermission,
     ServerInfo, Session, SessionInfo, SessionMessage,
 };
 
@@ -413,18 +414,26 @@ impl OpencodeClient {
     /// Sends a prompt with `POST /api/session/{id}/prompt` and returns the
     /// inbox item accepted by OpenCode.
     ///
-    /// This performs exactly one HTTP request: no automatic retries or prompt
-    /// replay happen inside the adapter.
+    /// Optional inline image files are validated before any network call:
+    /// each `uri` must be a bounded `data:image/{jpeg,png,webp};base64,...`
+    /// URL whose decoded bytes are non-empty, at most 10 MiB, and match the
+    /// declared MIME by magic bytes; an optional `name` must be a safe simple
+    /// filename. Text-only prompts keep the same JSON body shape (`files` is
+    /// omitted when empty). This performs exactly one HTTP request: no
+    /// automatic retries or prompt replay happen inside the adapter. Error
+    /// messages are scrubbed of the prompt text and file URIs/names.
     pub async fn prompt(
         &self,
         session_id: &str,
         request: &PromptRequest,
     ) -> Result<PromptInboxItem, OpencodeError> {
         ensure_safe_session_id(session_id)?;
+        validate_prompt_request(request)?;
         let url = self.endpoint_url(&["api", "session", session_id, "prompt"], &[])?;
-        let envelope: DataEnvelope<PromptInboxItem> = self
+        let result: Result<DataEnvelope<PromptInboxItem>, OpencodeError> = self
             .send_json(self.auth(self.http.post(url)).json(request))
-            .await?;
+            .await;
+        let envelope = result.map_err(|error| scrub_prompt_from_error(error, request))?;
         Ok(envelope.data)
     }
 
@@ -799,6 +808,98 @@ fn validate_directory(directory: &Path) -> Result<&str, OpencodeError> {
         ));
     }
     Ok(value)
+}
+
+fn validate_prompt_request(request: &PromptRequest) -> Result<(), OpencodeError> {
+    if request.files.len() > MAX_PROMPT_FILES {
+        return Err(OpencodeError::InvalidRequest(format!(
+            "prompt accepts at most {MAX_PROMPT_FILES} files"
+        )));
+    }
+    for file in &request.files {
+        validate_prompt_file(file)?;
+    }
+    Ok(())
+}
+
+fn validate_prompt_file(file: &PromptInputFile) -> Result<(), OpencodeError> {
+    if file.uri.is_empty() || file.uri.len() > MAX_PROMPT_FILE_URI_BYTES {
+        return Err(OpencodeError::InvalidRequest(
+            "prompt file URI is empty or too large".to_owned(),
+        ));
+    }
+    let Some(rest) = file.uri.strip_prefix("data:") else {
+        return Err(OpencodeError::InvalidRequest(
+            "prompt file URI must be an inline data URL".to_owned(),
+        ));
+    };
+    let Some((metadata, payload)) = rest.split_once(',') else {
+        return Err(OpencodeError::InvalidRequest(
+            "prompt file data URL is malformed".to_owned(),
+        ));
+    };
+    let Some(mime_text) = metadata.strip_suffix(";base64") else {
+        return Err(OpencodeError::InvalidRequest(
+            "prompt file data URL must be base64-encoded".to_owned(),
+        ));
+    };
+    let Some(mime) = ImageMime::parse(mime_text) else {
+        return Err(OpencodeError::InvalidRequest(
+            "prompt file MIME type is not supported".to_owned(),
+        ));
+    };
+    if payload.is_empty()
+        || !payload
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+    {
+        return Err(OpencodeError::InvalidRequest(
+            "prompt file base64 payload is malformed".to_owned(),
+        ));
+    }
+    let decoded = STANDARD.decode(payload).map_err(|_| {
+        OpencodeError::InvalidRequest("prompt file base64 payload is malformed".to_owned())
+    })?;
+    if decoded.is_empty() {
+        return Err(OpencodeError::InvalidRequest(
+            "prompt file payload must not be empty".to_owned(),
+        ));
+    }
+    if u64::try_from(decoded.len()).unwrap_or(u64::MAX) > MAX_PROMPT_IMAGE_BYTES {
+        return Err(OpencodeError::InvalidRequest(
+            "prompt file payload exceeds the size limit".to_owned(),
+        ));
+    }
+    if !mime.matches_magic(&decoded) {
+        return Err(OpencodeError::InvalidRequest(
+            "prompt file content does not match its MIME type".to_owned(),
+        ));
+    }
+    if let Some(name) = &file.name
+        && !is_safe_attachment_file_name(name)
+    {
+        return Err(OpencodeError::InvalidRequest(
+            "prompt file name is invalid".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn scrub_prompt_from_error(error: OpencodeError, request: &PromptRequest) -> OpencodeError {
+    let mut values: Vec<&str> = Vec::new();
+    if !request.text.is_empty() {
+        values.push(request.text.as_str());
+    }
+    for file in &request.files {
+        values.push(file.uri.as_str());
+        if let Some(payload) = file.uri.split_once(',').map(|(_, payload)| payload) {
+            values.push(payload);
+        }
+        if let Some(name) = file.name.as_deref() {
+            values.push(name);
+        }
+    }
+    scrub_strings_from_error(error, &values)
 }
 
 fn validate_model_ref(model: &ModelRef) -> Result<(), OpencodeError> {

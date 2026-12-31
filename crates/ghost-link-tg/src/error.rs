@@ -37,6 +37,10 @@ pub enum TelegramError {
     /// A caller supplied a request value that violates Telegram limits.
     #[error("invalid Telegram request: {0}")]
     InvalidRequest(String),
+
+    /// A downloaded Telegram file exceeded the configured byte cap.
+    #[error("Telegram file exceeds the maximum allowed size")]
+    FileTooLarge,
 }
 
 impl TelegramError {

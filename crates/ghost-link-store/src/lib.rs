@@ -7,11 +7,15 @@
 //! Phase 3.2 adds durable form state (`pending_forms`) plus form pending
 //! actions (schema v5), Phase 3.4a adds the per-chat selected trusted project
 //! name to `chat_state` (schema v6), Phase 4.2 adds the durable outbound
-//! Telegram `outbox` (schema v7), and Phase 4.3a adds `runtime_state` (schema
-//! v8) for small non-content runtime markers such as the last successful poll
-//! time, all with stepwise in-place migrations that preserve existing rows.
+//! Telegram `outbox` (schema v7), Phase 4.3a adds `runtime_state` (schema v8)
+//! for small non-content runtime markers such as the last successful poll
+//! time, and Issue #33 adds nullable attachment metadata JSON columns to
+//! `inbox`, `pending_actions`, and `queued_prompts` (schema v9), all with
+//! stepwise in-place migrations that preserve existing rows.
 //! Content in the outbox is stored at rest only while pending/in-flight and is
-//! scrubbed when an item reaches a terminal state.
+//! scrubbed when an item reaches a terminal state. Attachment columns store
+//! only safe metadata (kind, file_id, MIME, size, sanitized filename); raw
+//! image bytes, base64 payloads, and captions are never stored in them.
 //! The store is synchronous and opens database files with
 //! restrictive `0600` permissions on Unix; the daemon creates the parent state
 //! directory with mode `0700`.
@@ -23,13 +27,15 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ghost_link_core::{AcceptedUpdate, RunStatus};
+use ghost_link_core::{
+    AcceptedUpdate, ImageAttachment, ImageMime, MAX_IMAGE_REPORTED_FILE_SIZE, RunStatus,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 /// Kind value for pending actions that offer Queue / Interrupt-and-send choice.
 pub const PENDING_ACTION_KIND_BUSY_CHOICE: &str = "busy_choice";
@@ -217,6 +223,74 @@ CREATE TABLE runtime_state (
 );
 ";
 
+const SCHEMA_V9: &str = r"
+ALTER TABLE inbox ADD COLUMN attachment_json TEXT NULL;
+ALTER TABLE pending_actions ADD COLUMN attachment_json TEXT NULL;
+ALTER TABLE queued_prompts ADD COLUMN attachment_json TEXT NULL;
+";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredAttachment {
+    kind: String,
+    file_id: String,
+    mime: String,
+    #[serde(default)]
+    file_size: Option<u64>,
+    #[serde(default)]
+    file_name: Option<String>,
+}
+
+fn encode_attachment(attachment: Option<&ImageAttachment>) -> Result<Option<String>, StoreError> {
+    let Some(attachment) = attachment else {
+        return Ok(None);
+    };
+    if !attachment.is_valid() {
+        return Err(StoreError::InvalidInput(
+            "invalid image attachment metadata",
+        ));
+    }
+    let stored = StoredAttachment {
+        kind: "image".to_owned(),
+        file_id: attachment.file_id.clone(),
+        mime: attachment.mime.as_str().to_owned(),
+        file_size: attachment.file_size,
+        file_name: attachment.file_name.clone(),
+    };
+    serde_json::to_string(&stored)
+        .map(Some)
+        .map_err(|_| StoreError::InvalidInput("invalid image attachment metadata"))
+}
+
+fn decode_attachment(raw: Option<String>) -> Result<Option<ImageAttachment>, StoreError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let stored: StoredAttachment = serde_json::from_str(&raw)
+        .map_err(|_| StoreError::InvalidData("invalid attachment metadata"))?;
+    if stored.kind != "image" {
+        return Err(StoreError::InvalidData("unsupported attachment kind"));
+    }
+    let mime = ImageMime::parse(&stored.mime)
+        .ok_or(StoreError::InvalidData("invalid attachment MIME type"))?;
+    let attachment = ImageAttachment {
+        file_id: stored.file_id,
+        mime,
+        file_size: stored.file_size,
+        file_name: stored.file_name,
+    };
+    if !attachment.is_valid() {
+        return Err(StoreError::InvalidData("invalid attachment metadata"));
+    }
+    if attachment
+        .file_size
+        .is_some_and(|size| size > MAX_IMAGE_REPORTED_FILE_SIZE)
+    {
+        return Err(StoreError::InvalidData("invalid attachment metadata"));
+    }
+    Ok(Some(attachment))
+}
+
 /// Durable SQLite store for GhostLink.
 pub struct Store {
     conn: Connection,
@@ -317,6 +391,8 @@ pub struct InboxEntry {
     pub received_at: i64,
     /// Unix timestamp (seconds) when the row was last updated.
     pub updated_at: i64,
+    /// Safe metadata for an image attachment, when present.
+    pub attachment: Option<ImageAttachment>,
 }
 
 impl fmt::Debug for InboxEntry {
@@ -330,6 +406,7 @@ impl fmt::Debug for InboxEntry {
             .field("status", &self.status)
             .field("received_at", &self.received_at)
             .field("updated_at", &self.updated_at)
+            .field("attachment", &self.attachment)
             .finish()
     }
 }
@@ -352,12 +429,16 @@ pub struct NewInboxEntry {
     pub message_date: i64,
     /// Unix timestamp (seconds) when the update was received.
     pub received_at: i64,
+    /// Safe metadata for an image attachment, when present.
+    pub attachment: Option<ImageAttachment>,
 }
 
 impl NewInboxEntry {
     /// Builds a new inbox row from an admitted update.
     ///
     /// `received_at` is a Unix timestamp in seconds supplied by the caller.
+    /// Supported image attachment metadata is copied; the unsupported-media
+    /// marker carries no metadata and is stored as `None`.
     pub fn from_accepted(accepted: &AcceptedUpdate, received_at: i64) -> Self {
         Self {
             update_id: accepted.update_id(),
@@ -366,6 +447,7 @@ impl NewInboxEntry {
             text: accepted.text().map(str::to_owned),
             message_date: accepted.message_date(),
             received_at,
+            attachment: accepted.image_attachment().cloned(),
         }
     }
 }
@@ -379,6 +461,7 @@ impl fmt::Debug for NewInboxEntry {
             .field("text", &self.text.as_ref().map(|_| "[REDACTED]"))
             .field("message_date", &self.message_date)
             .field("received_at", &self.received_at)
+            .field("attachment", &self.attachment)
             .finish()
     }
 }
@@ -771,6 +854,8 @@ pub struct NewPendingAction {
     pub permission: Option<PendingPermission>,
     /// Form ID for form pending actions.
     pub form_id: Option<String>,
+    /// Safe image attachment metadata held until the user chooses an action.
+    pub attachment: Option<ImageAttachment>,
     /// Unix timestamp (seconds) when the action was created.
     pub created_at: i64,
     /// Unix timestamp (seconds) after which the action is expired.
@@ -789,6 +874,7 @@ impl fmt::Debug for NewPendingAction {
             .field("message_id", &self.message_id)
             .field("permission", &self.permission)
             .field("form_id", &self.form_id)
+            .field("attachment", &self.attachment)
             .field("created_at", &self.created_at)
             .field("expires_at", &self.expires_at)
             .finish()
@@ -819,6 +905,8 @@ pub struct PendingAction {
     pub permission: Option<PendingPermission>,
     /// Form ID for form pending actions.
     pub form_id: Option<String>,
+    /// Safe image attachment metadata held until the user chooses an action.
+    pub attachment: Option<ImageAttachment>,
     /// Unix timestamp (seconds) when the action was created.
     pub created_at: i64,
     /// Unix timestamp (seconds) after which the action is expired.
@@ -839,6 +927,7 @@ impl fmt::Debug for PendingAction {
             .field("message_id", &self.message_id)
             .field("permission", &self.permission)
             .field("form_id", &self.form_id)
+            .field("attachment", &self.attachment)
             .field("created_at", &self.created_at)
             .field("expires_at", &self.expires_at)
             .field("consumed_at", &self.consumed_at)
@@ -888,6 +977,8 @@ pub struct NewQueuedPrompt {
     pub priority: i64,
     /// Unix timestamp (seconds) when the prompt was queued.
     pub created_at: i64,
+    /// Safe image attachment metadata for a queued image prompt.
+    pub attachment: Option<ImageAttachment>,
 }
 
 impl fmt::Debug for NewQueuedPrompt {
@@ -899,6 +990,7 @@ impl fmt::Debug for NewQueuedPrompt {
             .field("prompt_message_id", &self.prompt_message_id)
             .field("priority", &self.priority)
             .field("created_at", &self.created_at)
+            .field("attachment", &self.attachment)
             .finish()
     }
 }
@@ -922,6 +1014,8 @@ pub struct QueuedPrompt {
     pub priority: i64,
     /// Unix timestamp (seconds) when the prompt was queued.
     pub created_at: i64,
+    /// Safe image attachment metadata for a queued image prompt.
+    pub attachment: Option<ImageAttachment>,
 }
 
 impl fmt::Debug for QueuedPrompt {
@@ -934,6 +1028,7 @@ impl fmt::Debug for QueuedPrompt {
             .field("prompt_message_id", &self.prompt_message_id)
             .field("priority", &self.priority)
             .field("created_at", &self.created_at)
+            .field("attachment", &self.attachment)
             .finish()
     }
 }
@@ -1426,6 +1521,11 @@ impl Store {
                     .execute_batch(SCHEMA_V8)
                     .map_err(StoreError::Initialize)?;
             }
+            if version < 9 {
+                transaction
+                    .execute_batch(SCHEMA_V9)
+                    .map_err(StoreError::Initialize)?;
+            }
             transaction
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(StoreError::Initialize)?;
@@ -1490,6 +1590,7 @@ impl Store {
     /// integer range or the insert fails.
     pub fn insert_received(&self, entry: &NewInboxEntry) -> Result<bool, StoreError> {
         let from_id = i64::try_from(entry.from_id).map_err(|_| StoreError::SenderIdOutOfRange)?;
+        let attachment_json = encode_attachment(entry.attachment.as_ref())?;
         let changed = self
             .conn
             .execute(
@@ -1501,8 +1602,9 @@ impl Store {
                     message_date,
                     status,
                     received_at,
-                    updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, 'received', ?6, ?6)",
+                    updated_at,
+                    attachment_json
+                ) VALUES (?1, ?2, ?3, ?4, ?5, 'received', ?6, ?6, ?7)",
                 params![
                     entry.update_id,
                     from_id,
@@ -1510,6 +1612,7 @@ impl Store {
                     entry.text.as_deref(),
                     entry.message_date,
                     entry.received_at,
+                    attachment_json,
                 ],
             )
             .map_err(StoreError::Write)?;
@@ -1570,7 +1673,7 @@ impl Store {
             .conn
             .query_row(
                 "SELECT update_id, from_id, chat_id, message_text, message_date, status,
-                        received_at, updated_at
+                        received_at, updated_at, attachment_json
                  FROM inbox
                  WHERE update_id = ?1",
                 [update_id],
@@ -1594,7 +1697,7 @@ impl Store {
             .conn
             .prepare(
                 "SELECT update_id, from_id, chat_id, message_text, message_date, status,
-                        received_at, updated_at
+                        received_at, updated_at, attachment_json
                  FROM inbox
                  ORDER BY update_id ASC",
             )
@@ -1611,6 +1714,7 @@ impl Store {
                 status: row.get(5).map_err(StoreError::Read)?,
                 received_at: row.get(6).map_err(StoreError::Read)?,
                 updated_at: row.get(7).map_err(StoreError::Read)?,
+                attachment_json: row.get(8).map_err(StoreError::Read)?,
             };
             entries.push(raw.into_entry()?);
         }
@@ -2021,6 +2125,11 @@ impl Store {
                     "permission pending action must not carry form context",
                 ));
             }
+            if action.attachment.is_some() {
+                return Err(StoreError::InvalidInput(
+                    "permission pending action must not carry attachment metadata",
+                ));
+            }
         } else if is_form_action_kind(&action.kind) {
             if action.permission.is_some() {
                 return Err(StoreError::InvalidInput(
@@ -2043,6 +2152,11 @@ impl Store {
                     "form pending action must not carry prompt text",
                 ));
             }
+            if action.attachment.is_some() {
+                return Err(StoreError::InvalidInput(
+                    "form pending action must not carry attachment metadata",
+                ));
+            }
         } else {
             if action.permission.is_some() {
                 return Err(StoreError::InvalidInput(
@@ -2054,11 +2168,20 @@ impl Store {
                     "only form pending actions may carry form context",
                 ));
             }
-            validate_non_blank(
-                "pending action prompt text must not be empty",
-                &action.prompt_text,
-            )?;
+            if let Some(attachment) = action.attachment.as_ref() {
+                if !attachment.is_valid() {
+                    return Err(StoreError::InvalidInput(
+                        "invalid image attachment metadata",
+                    ));
+                }
+            } else {
+                validate_non_blank(
+                    "pending action prompt text must not be empty",
+                    &action.prompt_text,
+                )?;
+            }
         }
+        let attachment_json = encode_attachment(action.attachment.as_ref())?;
 
         let permission_request_id = action
             .permission
@@ -2101,8 +2224,9 @@ impl Store {
                  permission_action,
                  permission_resources,
                  permission_save,
-                 form_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 form_id,
+                 attachment_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 action.key,
                 action.kind,
@@ -2118,6 +2242,7 @@ impl Store {
                 permission_resources,
                 permission_save,
                 action.form_id.as_deref(),
+                attachment_json,
             ],
         );
         match inserted {
@@ -2131,6 +2256,7 @@ impl Store {
                 message_id: action.message_id,
                 permission: action.permission.clone(),
                 form_id: action.form_id.clone(),
+                attachment: action.attachment.clone(),
                 created_at: action.created_at,
                 expires_at: action.expires_at,
                 consumed_at: None,
@@ -2370,7 +2496,7 @@ impl Store {
                         "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
                                 created_at, expires_at, consumed_at, message_id,
                                 permission_request_id, permission_action,
-                                permission_resources, permission_save, form_id
+                                permission_resources, permission_save, form_id, attachment_json
                          FROM pending_actions
                          WHERE session_id = ?1
                            AND key <> ?2
@@ -2438,7 +2564,7 @@ impl Store {
                     "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
                             created_at, expires_at, consumed_at, message_id,
                             permission_request_id, permission_action, permission_resources,
-                            permission_save, form_id
+                            permission_save, form_id, attachment_json
                      FROM pending_actions
                      WHERE session_id = ?1
                        AND consumed_at IS NULL
@@ -2502,7 +2628,7 @@ impl Store {
                     "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
                             created_at, expires_at, consumed_at, message_id,
                             permission_request_id, permission_action, permission_resources,
-                            permission_save, form_id
+                            permission_save, form_id, attachment_json
                      FROM pending_actions
                      WHERE permission_request_id = ?1
                        AND consumed_at IS NULL
@@ -2664,7 +2790,7 @@ impl Store {
                 "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
                         created_at, expires_at, consumed_at, message_id,
                         permission_request_id, permission_action, permission_resources,
-                        permission_save, form_id
+                        permission_save, form_id, attachment_json
                  FROM pending_actions
                  WHERE consumed_at IS NULL
                    AND kind IN ('permission_choice', 'permission_always_confirm')
@@ -2699,7 +2825,7 @@ impl Store {
                 "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
                         created_at, expires_at, consumed_at, message_id,
                         permission_request_id, permission_action, permission_resources,
-                        permission_save, form_id
+                        permission_save, form_id, attachment_json
                  FROM pending_actions
                  WHERE consumed_at IS NULL
                    AND kind = ?1
@@ -2939,7 +3065,7 @@ impl Store {
                 "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
                         created_at, expires_at, consumed_at, message_id,
                         permission_request_id, permission_action, permission_resources,
-                        permission_save, form_id
+                        permission_save, form_id, attachment_json
                  FROM pending_actions
                  WHERE consumed_at IS NULL
                    AND kind = 'form_choice'
@@ -2972,7 +3098,7 @@ impl Store {
                 "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
                         created_at, expires_at, consumed_at, message_id,
                         permission_request_id, permission_action, permission_resources,
-                        permission_save, form_id
+                        permission_save, form_id, attachment_json
                  FROM pending_actions
                  WHERE form_id = ?1
                    AND kind = 'form_choice'
@@ -3678,11 +3804,20 @@ impl Store {
     /// text, or prompt message ID, or [`StoreError`] if the insert fails.
     pub fn enqueue_prompt(&self, prompt: &NewQueuedPrompt) -> Result<QueuedPrompt, StoreError> {
         validate_session_id(&prompt.session_id)?;
-        validate_non_blank("prompt text must not be empty", &prompt.prompt_text)?;
+        if let Some(attachment) = prompt.attachment.as_ref() {
+            if !attachment.is_valid() {
+                return Err(StoreError::InvalidInput(
+                    "invalid image attachment metadata",
+                ));
+            }
+        } else {
+            validate_non_blank("prompt text must not be empty", &prompt.prompt_text)?;
+        }
         validate_non_blank(
             "prompt message ID must not be empty",
             &prompt.prompt_message_id,
         )?;
+        let attachment_json = encode_attachment(prompt.attachment.as_ref())?;
         let inserted = self
             .conn
             .execute(
@@ -3692,8 +3827,9 @@ impl Store {
                      prompt_text,
                      prompt_message_id,
                      priority,
-                     created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                     created_at,
+                     attachment_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     prompt.chat_id,
                     prompt.session_id,
@@ -3701,6 +3837,7 @@ impl Store {
                     prompt.prompt_message_id,
                     prompt.priority,
                     prompt.created_at,
+                    attachment_json,
                 ],
             )
             .map_err(StoreError::Write)?;
@@ -3715,6 +3852,7 @@ impl Store {
             prompt_message_id: prompt.prompt_message_id.clone(),
             priority: prompt.priority,
             created_at: prompt.created_at,
+            attachment: prompt.attachment.clone(),
         })
     }
 
@@ -3741,7 +3879,8 @@ impl Store {
             .map_err(StoreError::Write)?;
         let raw = transaction
             .query_row(
-                "SELECT id, chat_id, session_id, prompt_text, prompt_message_id, priority, created_at
+                "SELECT id, chat_id, session_id, prompt_text, prompt_message_id, priority, created_at,
+                        attachment_json
                  FROM queued_prompts
                  WHERE session_id = ?1
                  ORDER BY priority DESC, id ASC
@@ -3816,7 +3955,8 @@ impl Store {
         let mut statement = self
             .conn
             .prepare(
-                "SELECT id, chat_id, session_id, prompt_text, prompt_message_id, priority, created_at
+                "SELECT id, chat_id, session_id, prompt_text, prompt_message_id, priority, created_at,
+                        attachment_json
                  FROM queued_prompts
                  WHERE session_id = ?1
                  ORDER BY priority DESC, id ASC",
@@ -4356,6 +4496,7 @@ struct RawInboxRow {
     status: String,
     received_at: i64,
     updated_at: i64,
+    attachment_json: Option<String>,
 }
 
 impl RawInboxRow {
@@ -4369,6 +4510,7 @@ impl RawInboxRow {
             status: row.get(5)?,
             received_at: row.get(6)?,
             updated_at: row.get(7)?,
+            attachment_json: row.get(8)?,
         })
     }
 
@@ -4381,6 +4523,7 @@ impl RawInboxRow {
             "done" => InboxStatus::Done,
             _ => return Err(StoreError::InvalidData("unknown status")),
         };
+        let attachment = decode_attachment(self.attachment_json)?;
         Ok(InboxEntry {
             update_id: self.update_id,
             from_id,
@@ -4390,6 +4533,7 @@ impl RawInboxRow {
             status,
             received_at: self.received_at,
             updated_at: self.updated_at,
+            attachment,
         })
     }
 }
@@ -4451,7 +4595,7 @@ const SELECT_PENDING_ACTION_BY_KEY: &str =
     "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
         created_at, expires_at, consumed_at, message_id,
         permission_request_id, permission_action, permission_resources, permission_save,
-        form_id
+        form_id, attachment_json
  FROM pending_actions
  WHERE key = ?1";
 
@@ -4486,6 +4630,7 @@ struct RawPendingActionRow {
     permission_resources: Option<String>,
     permission_save: Option<String>,
     form_id: Option<String>,
+    attachment_json: Option<String>,
 }
 
 impl RawPendingActionRow {
@@ -4506,6 +4651,7 @@ impl RawPendingActionRow {
             permission_resources: row.get(12)?,
             permission_save: row.get(13)?,
             form_id: row.get(14)?,
+            attachment_json: row.get(15)?,
         })
     }
 
@@ -4553,6 +4699,14 @@ impl RawPendingActionRow {
                 "form pending action has permission context",
             ));
         }
+        let attachment = decode_attachment(self.attachment_json)?;
+        if (is_permission_action_kind(&self.kind) || is_form_action_kind(&self.kind))
+            && attachment.is_some()
+        {
+            return Err(StoreError::InvalidData(
+                "permission or form pending action has attachment metadata",
+            ));
+        }
         Ok(PendingAction {
             key: self.key,
             kind: self.kind,
@@ -4563,6 +4717,7 @@ impl RawPendingActionRow {
             message_id: self.message_id,
             permission,
             form_id: self.form_id,
+            attachment,
             created_at: self.created_at,
             expires_at: self.expires_at,
             consumed_at: self.consumed_at,
@@ -4698,7 +4853,7 @@ const SELECT_PENDING_ACTION_COLUMNS: &str =
     "SELECT key, kind, chat_id, from_id, session_id, prompt_text,
             created_at, expires_at, consumed_at, message_id,
             permission_request_id, permission_action, permission_resources, permission_save,
-            form_id
+            form_id, attachment_json
      FROM pending_actions";
 
 fn active_form_actions_for_form(
@@ -4871,6 +5026,7 @@ struct RawQueuedPromptRow {
     prompt_message_id: String,
     priority: i64,
     created_at: i64,
+    attachment_json: Option<String>,
 }
 
 impl RawQueuedPromptRow {
@@ -4883,10 +5039,12 @@ impl RawQueuedPromptRow {
             prompt_message_id: row.get(4)?,
             priority: row.get(5)?,
             created_at: row.get(6)?,
+            attachment_json: row.get(7)?,
         })
     }
 
     fn into_prompt(self) -> Result<QueuedPrompt, StoreError> {
+        let attachment = decode_attachment(self.attachment_json)?;
         Ok(QueuedPrompt {
             id: self.id,
             chat_id: self.chat_id,
@@ -4895,6 +5053,7 @@ impl RawQueuedPromptRow {
             prompt_message_id: self.prompt_message_id,
             priority: self.priority,
             created_at: self.created_at,
+            attachment,
         })
     }
 }

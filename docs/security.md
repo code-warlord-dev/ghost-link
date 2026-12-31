@@ -65,7 +65,8 @@ Telegram servers ──Bot API over HTTPS──▶ ghost-linkd  [service OS user
 | **I9** | **Inbox is written before acknowledgement, and duplicate `update_id` values are ignored.** When webhooks are used (alternative branch), HTTP 200 is returned only after the inbox write. | Persistence-order and duplicate-update tests. |
 | **I10** | **Secrets are delivered by environment or systemd `LoadCredential=` and never stored in the repository or logs.** | `gitleaks`, secret scanning, log review, `docs/secrets.md` checklist. |
 | **I11** | **Logs contain identifiers and statuses only.** No message text, prompts, token values, or raw update payloads at default level. | Log-field review and redaction tests. |
-| **I12** | **Stale updates are not executed silently.** Admitted messages whose `message.date` is older than `timeouts.stale_message_secs` require a one-time TTL Send anyway / Discard confirmation showing the full original message (document before buttons when long); confirmed messages execute once through the normal fresh path, while expired/wrong-user/group/replayed callbacks never execute. After a successful poll following an offline gap strictly over 24 hours, the bot reports the gap once per incident through the durable outbox to allowlisted private chats; first start, <=24-hour gaps, and failed polls do not report. | Core freshness boundary and stale callback parser tests; store schema v8/stale-action tests; loopback mock tests for stale commands/plain text/long documents/failures/TTL/wrong user/expiry/reconcile/restart/duplicate updates, and gap first-start/boundaries/failed polls/outbox recipients/dedupe/restart/clock skew/stale-after-gap. |
+| **I12** | **Stale updates are not executed silently.** Admitted messages whose `message.date` is older than `timeouts.stale_message_secs` require a one-time TTL Send anyway / Discard confirmation showing the full original message (document before buttons when long); confirmed messages execute once through the normal fresh path, while expired/wrong-user/group/replayed callbacks never execute. After a successful poll following an offline gap strictly over 24 hours, the bot reports the gap once per incident through the durable outbox to allowlisted private chats; first start, <=24-hour gaps, and failed polls do not report. | Core freshness boundary and stale callback parser tests; store schema v9/stale-action tests; loopback mock tests for stale commands/plain text/long documents/failures/TTL/wrong user/expiry/reconcile/restart/duplicate updates, and gap first-start/boundaries/failed polls/outbox recipients/dedupe/restart/clock skew/stale-after-gap. |
+| **I13** | **Incoming image attachments are untrusted, bounded input.** Only allowlisted private-chat messages may supply one photo or one JPEG/PNG/WebP image document with optional caption; metadata is validated and bounded, unsupported/malformed media becomes a typed refusal marker, and no download happens before admission or before fresh/confirmed/queued dispatch. Downloads use validated relative paths, disabled redirects, a 30 s timeout, a hard 10 MiB streaming cap, zero-byte rejection, and magic validation matching the declared MIME; unknown/mismatched/oversized content is refused politely with no OpenCode call or automatic retry. Raw bytes and base64 exist only transiently in the loopback OpenCode request (never SQLite/logs/Debug); schema v9 stores only safe metadata JSON, logs contain only identifiers/static kinds/statuses/MIME/byte counts, and image captions never execute slash commands and bypass free-text form routing. | Core attachment bounds/magic/Debug tests; store schema v9 migration/round-trip/corrupt-metadata/Debug tests; Telegram parser/getFile/download token-redaction/cap/path tests; daemon loopback end-to-end tests for photo/documents, captions, oversized/unsupported/malformed/mismatched media, strangers/groups, stale Send anyway/Discard/expiry/failure, busy Queue/Interrupt/queued dispatch/failure, prompt failure no-retry, form bypass, and no file_id/caption/base64/token in logs or DB. |
 
 Additional limits:
 
@@ -96,8 +97,8 @@ Additional limits:
   filesystem paths are rejected before lookup (path-like/unknown `/project` arguments get a safe
   reply pointing to `/projects`), and only a trusted config directory is ever sent to OpenCode as
   `location.directory`. Selected project names are stored in `chat_state` (introduced in schema
-  v6; schema v7 added the outbox and current schema v8 adds only the numeric `runtime_state`
-  table) and bounded;
+  v6; schema v7 added the outbox, schema v8 added only the numeric `runtime_state` table, and
+  schema v9 adds only nullable `attachment_json` safe image metadata columns) and bounded;
   stale names no longer in config fall back to the sorted default and repair state. `/sessions`
   and `/resume` operate only on the current trusted project using exact configured path string
   comparison (no canonicalization); `/resume` refuses sessions with a missing or mismatched
@@ -131,7 +132,7 @@ Additional limits:
   whose reply failed) are never re-shown or resubmitted automatically, and locally
   active/submitting/terminal forms with the same ID are never recreated or reset (`submitting`
   cleanup still runs without resubmission). No permission/form content, callback keys, tokens,
-  or error payloads are logged; schema stays v8 with no migration.
+  or error payloads are logged; schema v9 adds only nullable attachment metadata columns.
 - Model selection and status: `/models` and `/model <provider/model>` are scoped to the current
   trusted project directory (`GET /api/model?location[directory]=<trusted path>&types=chat`, encoded
   as a query pair; never server cwd or a user path). `/model` syntax is a bounded validated
@@ -147,8 +148,8 @@ Additional limits:
   provider/model, refers only to safe bounded identifiers, display-sanitizes/truncates names,
   caps output at 30 lines with a count/hint, and marks the current model only if the session lookup
   matches the current trusted project. Model selection is stored in OpenCode session state, not
-  SQLite (schema v7 added only the outbox and schema v8 adds only numeric `runtime_state`, no
-  model fields), so no persistent model fields are
+  SQLite (schema v7 added only the outbox, schema v8 added only numeric `runtime_state`, and
+  schema v9 adds only nullable attachment metadata columns, no model fields), so no persistent model fields are
   written; `/status` reads the session model (with optional validated `#variant`) or reports
   `none`/`unavailable`.
   `ModelInfo` / `ModelRef` parse tolerantly but the client validates non-empty safe bounded IDs and
@@ -225,7 +226,8 @@ Additional limits:
   stored prompt text, and callback keys are never logged; `Debug` redacts them. Stale messages
   without usable text receive the static only-text reply and create no action.
 - Offline gap reporting (Phase 4.3a): schema v8 adds only `runtime_state(key, value, updated_at)`
-  for small non-content numeric markers; `last_poll_at` (Unix seconds) is updated after every
+  for small non-content numeric markers (schema v9 later adds only nullable attachment metadata
+  columns); `last_poll_at` (Unix seconds) is updated after every
   successful `getUpdates` poll (including empty/long-poll timeout responses) and never on a failed
   poll. Detection runs only after a successful poll (including the first poll after a restart);
   there is no separate startup report before success. First start (no stored value), gaps <=86,400
@@ -274,8 +276,8 @@ Additional limits:
   Active runs and pending confirmations will be reconciled.") per allowlisted numeric ID as a
   positive private chat through the durable outbox with a per-incident dedupe key
   `crash-restart:<previous_started_at>:<chat_id>`; first start and clean restart stay silent.
-  Markers are numeric `runtime_state` keys (`clean_shutdown`, `last_started_at`; schema stays v8)
-  with no content, and logs carry only recipient/insertion counts and static statuses, never chat
+  Markers are numeric `runtime_state` keys (`clean_shutdown`, `last_started_at`; schema v9 adds
+  only nullable attachment metadata columns) with no content, and logs carry only recipient/insertion counts and static statuses, never chat
   IDs or notice text. Startup marker updates happen only after fallible startup steps succeed and
   before `READY=1`; notice enqueue precedes marker updates so crash retries cannot duplicate the
   same incident. Sleep inhibition while any run is active is best-effort: a monitor spawns
@@ -290,6 +292,42 @@ Additional limits:
   accepted policy is to keep this honest denial (`exit_code=Some(1)`, no sleep lock, runs
   unaffected, unit hardening unchanged) rather than add a broad polkit exception; any future
   narrow polkit exception would require security review and live verification.
+- Incoming image attachments (Issue #33): only allowlisted private-chat messages are parsed for
+  attachments; strangers and groups are rejected silently before any parsing/action/download/reply.
+  The Telegram adapter accepts one `photo` (largest `PhotoSize` selected deterministically) or one
+  image `document` with MIME strictly `image/jpeg`, `image/png`, or `image/webp`, optional caption
+  (stored as existing message text), optional positive bounded `file_size` (up to 1 GiB metadata;
+  values over 10 MiB are retained only to refuse them without download), bounded printable ASCII
+  `file_id` without whitespace, and optional filename sanitized to a safe basename and never used
+  as a filesystem path. Non-image documents, stickers, video, voice, audio, animations, other
+  media, photo+document, and malformed/missing metadata become `MessageAttachment::Unsupported`
+  and get the static `Only text and images (JPEG, PNG, WebP) are supported.` refusal; oversized
+  metadata and reported sizes over `MAX_IMAGE_ATTACHMENT_BYTES` (10 MiB) get a static too-large
+  refusal without calling `getFile`. Images bypass form free-text routing and are prompts; slash
+  captions never execute commands (`command_parse` returns plain text for any attachment). Fresh
+  images check session/busy state first; stop-and-confirm (`stale_message`), busy Queue/Interrupt
+  pending actions, and queued prompts preserve only attachment metadata and download at dispatch.
+  At dispatch `getFile` and the Bot API file endpoint (`<base>/file/bot<token>/<relative path>`)
+  are used with validated relative `file_path` (bounded, no leading slash/`..`/control/whitespace/
+  backslash/other bytes, segments URL-encoded), disabled redirects, 30 s timeouts, and a streaming
+  chunk cap of 10 MiB plus zero-byte rejection; token and `file_id` are scrubbed from errors and
+  never appear in `Debug`/logs. Downloaded bytes must be non-empty, at most 10 MiB, and match
+  magic `FF D8 FF` (JPEG), PNG signature, or `RIFF....WEBP` equal to the declared MIME; unknown or
+  mismatched bytes are refused without an OpenCode call. Validated bytes are sent only as a
+  transient `POST /api/session/{id}/prompt` `files` entry `data:<mime>;base64,...` with
+  `name: image.<ext>` (no description, same client prompt id/delivery/resume semantics); the
+  OpenCode adapter revalidates MIME/base64/magic/size/safe name, validates before network, omits
+  `files` when empty, scrubs prompt text/files/names from API errors, and redacts `Debug`.
+  Download/validation failures and OpenCode prompt failures report static safe replies/notices,
+  mark runs failed cleanly where a run was created, release in-flight state, and never retry or
+  replay automatically. SQLite schema v9 adds nullable `attachment_json` TEXT columns on `inbox`,
+  `pending_actions`, and `queued_prompts` via stepwise v8→v9 migration preserving all rows;
+  serialized JSON contains only `kind`, `file_id`, `mime`, `file_size`, and sanitized `file_name`
+  (never bytes, base64, or extra caption copies beyond existing text/prompt_text fields), is
+  validated on read (corrupt metadata fails as `InvalidData` without echoing content), and is
+  redacted by `Debug`. Logs contain only chat/run/session IDs, MIME, byte counts, static error
+  kinds/statuses, and counts — never `file_id`, filename, caption, base64, token, request URL, or
+  error descriptions. Image messages are prompts and are not routed to free-text form answers.
 - Durable Telegram outbox (schema v7): only informational replies/notices and final agent
   answers are persisted in `outbox`; action-bearing busy/permission/form keyboards and documents,
   `editMessageReplyMarkup` cleanup, and backend actions stay synchronous/direct with no automatic
@@ -336,6 +374,7 @@ Additional limits:
 | Duplicate Telegram update or redelivery | I9; unique `update_id`; inbox status transitions | Telegram may redeliver on slow acknowledgement; duplicates are ignored. |
 | Crash or timeout while sending a prompt | I6; persist `dispatching`; reconcile with OpenCode; ask user | Reconciliation cannot always prove the prompt was not accepted; asking is the safe default. |
 | Stale update replayed or clicked after a long offline gap | I12 plus I7-style controls: strict `message.date` threshold before parsing/routing; full escaped content or document before buttons; one-time TTL `stale_message` action bound to from/chat/kind; `sa:`/`sd:` parser ≤64 bytes; confirm consumes before one-time fresh dispatch; discard has no backend effect; expired callbacks never execute; failures fail closed and notices are content-free | Stale keyboards may remain visible until clicked or reconcile if `editMessageReplyMarkup` fails, but consumed/expired actions still reject reuse; narrow crash windows around action creation/keyboard send or consume/dispatch are one-time safe and never duplicate execution. |
+| Malicious, oversized, malformed, or type-confused image attachment from the owner (or stranger/group sending media) | I1/I2 admission before parsing/download; one attachment per message; strict MIME allowlist, bounded `file_id`/size/filename, typed unsupported marker, static refusals; no `getFile`/download before admission or dispatch; validated relative paths, disabled redirects, 30 s timeout, hard 10 MiB streaming cap, zero-byte rejection, magic/MIME match; no temp files; transient data URL only to loopback OpenCode; schema v9 metadata-only persistence and redacted `Debug`; static logs; image captions bypass commands/forms; failures never auto-retry | Telegram still sees the bot's static refusal reply for admitted owner media; a compromised owner account can send arbitrary bytes within the 10 MiB limit, which are treated as untrusted model input (OS/permission boundaries unchanged); metadata (`file_id`, sanitized filename) persists for pending/queued/historical actions and inbox rows even though bytes do not. |
 | Laptop sleeps for hours and wakes | I12; check `message.date`; durable `runtime_state.last_poll_at`; report gaps over 24 hours once through the outbox to allowlisted private chats; reconcile active runs; best-effort `systemd-inhibit` sleep lock during active runs | Telegram retention may drop older updates; the gap is reported without claiming an exact count; stale messages that still arrive require confirmation. First successful poll after reconnect reports; failed polls do not update contact. Polkit may deny sleep inhibition under the hardened service (accepted honest-denial policy: no sleep lock, logged sanitized, never blocks runs, hardening unchanged). |
 | Forged/invalid systemd notify environment, watchdog timeout, or notification failure | Optional env vars parsed strictly (`NOTIFY_SOCKET` path/abstract, positive decimal `WATCHDOG_USEC`, matching `WATCHDOG_PID`); 4 KiB message cap; static one-time sanitized warnings; no raw values/payloads logged; notify failures never fail daemon/runs; watchdog only triggers systemd restart, never bypasses ingress/authorization/confirmation checks; unit hardening preserved | A local process able to write the unit's notify socket already controls the service boundary; watchdog/SIGTERM cause restart or shutdown and startup reconciliation re-establishes truth from SQLite/OpenCode without replaying prompts. |
 | Sleep-inhibitor child leaks environment, hangs, or is denied by polkit | Child spawned with cleared environment and minimal `PATH`, piped stdin, `/dev/null` stdout/stderr; monitor is best-effort; failures/early exits logged once with static kind/exit status; bounded release grace, kill+reap on shutdown/drop; no run/final-delivery dependency; accepted honest-denial policy (no broad polkit exception; future narrow change needs security review/live verification) | Without polkit permission or `systemd-inhibit`, no sleep lock is held; laptop sleep is still handled by reconnect/reconciliation, stale confirmation, and >24h gap reporting. |

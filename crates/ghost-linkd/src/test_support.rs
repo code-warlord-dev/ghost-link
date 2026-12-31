@@ -325,6 +325,10 @@ struct TelegramMockState {
     draft_errors: VecDeque<(u16, String)>,
     answer_callback_errors: VecDeque<(u16, String)>,
     edit_errors: VecDeque<(u16, String)>,
+    get_file_results: HashMap<String, Value>,
+    get_file_errors: VecDeque<(u16, String)>,
+    downloads: HashMap<String, Vec<u8>>,
+    download_errors: VecDeque<u16>,
 }
 
 /// Loopback Telegram Bot API mock with ephemeral port and fake token.
@@ -356,6 +360,10 @@ impl MockTelegram {
             draft_errors: VecDeque::new(),
             answer_callback_errors: VecDeque::new(),
             edit_errors: VecDeque::new(),
+            get_file_results: HashMap::new(),
+            get_file_errors: VecDeque::new(),
+            downloads: HashMap::new(),
+            download_errors: VecDeque::new(),
         }));
         let task_state = Arc::clone(&state);
         let task = tokio::spawn(async move {
@@ -447,6 +455,58 @@ impl MockTelegram {
         lock(&self.state)
             .edit_errors
             .push_back((status, description.to_owned()));
+    }
+
+    /// Configures one successful image file: `getFile` result plus download bytes.
+    pub fn set_image_file(&self, file_id: &str, file_path: &str, bytes: Vec<u8>) {
+        let mut state = lock(&self.state);
+        state.get_file_results.insert(
+            file_id.to_owned(),
+            json!({ "file_path": file_path, "file_size": bytes.len() }),
+        );
+        state.downloads.insert(file_path.to_owned(), bytes);
+    }
+
+    /// Overrides the raw `getFile` result object for `file_id`.
+    pub fn set_get_file_result(&self, file_id: &str, result: Value) {
+        lock(&self.state)
+            .get_file_results
+            .insert(file_id.to_owned(), result);
+    }
+
+    /// Registers downloadable bytes for a relative Telegram file path.
+    pub fn set_file_download(&self, file_path: &str, bytes: Vec<u8>) {
+        lock(&self.state)
+            .downloads
+            .insert(file_path.to_owned(), bytes);
+    }
+
+    /// Makes the next `getFile` call return a Telegram API error.
+    pub fn fail_next_get_file(&self, status: u16, description: &str) {
+        lock(&self.state)
+            .get_file_errors
+            .push_back((status, description.to_owned()));
+    }
+
+    /// Makes the next file download return the given HTTP error status.
+    pub fn fail_next_download(&self, status: u16) {
+        lock(&self.state).download_errors.push_back(status);
+    }
+
+    /// Returns all captured `getFile` requests.
+    pub fn get_file_requests(&self) -> Vec<MockRequest> {
+        self.requests()
+            .into_iter()
+            .filter(|request| request.path() == "/bottest-token/getFile")
+            .collect()
+    }
+
+    /// Returns all captured Bot API file download requests.
+    pub fn file_download_requests(&self) -> Vec<MockRequest> {
+        self.requests()
+            .into_iter()
+            .filter(|request| request.path().starts_with("/file/bottest-token/"))
+            .collect()
     }
 
     /// Returns all captured requests, in arrival order.
@@ -546,6 +606,21 @@ async fn handle_telegram(mut stream: TcpStream, state: Arc<Mutex<TelegramMockSta
             return;
         }
     }
+    if request.method == "GET" && path.starts_with("/file/bottest-token/") {
+        let relative = path.trim_start_matches("/file/bottest-token/").to_owned();
+        let (status, bytes) = {
+            let mut state = lock(&state);
+            if let Some(status) = state.download_errors.pop_front() {
+                (status, Vec::new())
+            } else if let Some(bytes) = state.downloads.get(&relative).cloned() {
+                (200, bytes)
+            } else {
+                (404, Vec::new())
+            }
+        };
+        write_response(&mut stream, status, "application/octet-stream", &bytes).await;
+        return;
+    }
     let (status, body) = {
         let mut state = lock(&state);
         let path = path.as_str();
@@ -630,6 +705,35 @@ async fn handle_telegram(mut stream: TcpStream, state: Arc<Mutex<TelegramMockSta
                 )
             } else {
                 (200, json!({ "ok": true, "result": true }))
+            }
+        } else if request.method == "POST" && path == "/bottest-token/getFile" {
+            if let Some((status, description)) = state.get_file_errors.pop_front() {
+                (
+                    status,
+                    json!({
+                        "ok": false,
+                        "error_code": status,
+                        "description": description
+                    }),
+                )
+            } else {
+                let file_id = request
+                    .json()
+                    .get("file_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                match state.get_file_results.get(&file_id).cloned() {
+                    Some(result) => (200, json!({ "ok": true, "result": result })),
+                    None => (
+                        400,
+                        json!({
+                            "ok": false,
+                            "error_code": 400,
+                            "description": "Bad Request: invalid file_id"
+                        }),
+                    ),
+                }
             }
         } else if request.method == "POST" && path == "/bottest-token/editMessageReplyMarkup" {
             if let Some((status, description)) = state.edit_errors.pop_front() {

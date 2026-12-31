@@ -380,7 +380,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use ghost_link_core::RunStatus;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use ghost_link_core::{ImageAttachment, ImageMime, MAX_IMAGE_ATTACHMENT_BYTES, RunStatus};
     use ghost_link_opencode::ServerEvent;
     use ghost_link_store::{
         InboxEntry, InboxStatus, NewInboxEntry, NewOutboxMessage, NewPendingAction,
@@ -395,9 +397,10 @@ mod tests {
         CALLBACK_INTERRUPTING_REPLY, CALLBACK_PERMISSION_ONCE_ALLOWED_REPLY, CALLBACK_QUEUED_REPLY,
         CALLBACK_STALE_CONFIRMED_REPLY, CALLBACK_STALE_DISCARDED_REPLY, CALLBACK_UNAVAILABLE_REPLY,
         CANCEL_FAILED_REPLY, CANCEL_NO_ACTIVE_REPLY, CANCEL_REQUESTED_REPLY, Dialogue,
-        PROMPT_FAILED_REPLY, RUN_ABORTED_NOTICE, STALE_MESSAGE_DELIVERY_FAILED_DISCARDED_NOTICE,
-        STALE_MESSAGE_DISCARD_BUTTON_TEXT, STALE_MESSAGE_SEND_BUTTON_TEXT, START_REPLY,
-        STOP_FAILED_NOTICE,
+        IMAGE_DOWNLOAD_FAILED_REPLY, IMAGE_PROMPT_FALLBACK_TEXT, IMAGE_TOO_LARGE_REPLY,
+        ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY, PROMPT_FAILED_REPLY, RUN_ABORTED_NOTICE,
+        STALE_MESSAGE_DELIVERY_FAILED_DISCARDED_NOTICE, STALE_MESSAGE_DISCARD_BUTTON_TEXT,
+        STALE_MESSAGE_SEND_BUTTON_TEXT, START_REPLY, STOP_FAILED_NOTICE,
     };
     use crate::test_support::{
         LogCapture, MockOpencode, MockTelegram, TEST_TELEGRAM_TOKEN, TestClock, drain_outbox,
@@ -838,6 +841,7 @@ mod tests {
     async fn preexisting_inbox_row_is_not_dispatched_or_modified() {
         let mut rig = TestRig::new(vec![OWNER_ID]).await;
         let original = NewInboxEntry {
+            attachment: None,
             update_id: 141,
             from_id: OWNER_ID,
             chat_id: CHAT_ID,
@@ -954,6 +958,7 @@ mod tests {
                 prompt_message_id: "msg_queued_native_poller".to_owned(),
                 priority: 0,
                 created_at: MESSAGE_DATE,
+                attachment: None,
             })
             .expect("enqueue queued prompt");
 
@@ -1188,6 +1193,7 @@ mod tests {
                 prompt_message_id: "msg_queued_failed_stop".to_owned(),
                 priority: 0,
                 created_at: MESSAGE_DATE,
+                attachment: None,
             })
             .expect("enqueue queued prompt");
         rig.dialogue
@@ -2183,6 +2189,7 @@ mod tests {
         let expired_key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         lock_store(&rig.store)
             .create_pending_action(&NewPendingAction {
+                attachment: None,
                 key: expired_key.to_owned(),
                 kind: PENDING_ACTION_KIND_BUSY_CHOICE.to_owned(),
                 chat_id: CHAT_ID,
@@ -3090,6 +3097,7 @@ mod tests {
         let expired_key = "dddddddddddddddddddddddddddddddd";
         lock_store(&rig.store)
             .create_pending_action(&NewPendingAction {
+                attachment: None,
                 key: expired_key.to_owned(),
                 kind: PENDING_ACTION_KIND_STALE_MESSAGE.to_owned(),
                 chat_id: CHAT_ID,
@@ -3553,5 +3561,685 @@ mod tests {
             assert!(!line.contains(&OTHER_ALLOWED_ID.to_string()), "{line}");
         }
         assert!(!logs.contains(OFFLINE_GAP_NOTICE), "{logs}");
+    }
+
+    fn image_bytes_for(mime: ImageMime) -> Vec<u8> {
+        match mime {
+            ImageMime::Jpeg => vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4],
+            ImageMime::Png => vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3],
+            ImageMime::WebP => {
+                let mut bytes = b"RIFF\x20\x00\x00\x00WEBP".to_vec();
+                bytes.extend_from_slice(&[1, 2, 3, 4]);
+                bytes
+            }
+        }
+    }
+
+    fn image_message_update(
+        update_id: i64,
+        from_id: u64,
+        chat_id: i64,
+        chat_type: &str,
+        caption: Option<&str>,
+        extra: Value,
+        message_date: i64,
+    ) -> Value {
+        let mut message = json!({
+            "message_id": 1,
+            "from": { "id": from_id, "is_bot": false, "first_name": "Test" },
+            "chat": { "id": chat_id, "type": chat_type },
+            "date": message_date,
+        });
+        if let Some(caption) = caption {
+            message["caption"] = json!(caption);
+        }
+        if let Some(extra) = extra.as_object() {
+            for (key, value) in extra {
+                message[key] = value.clone();
+            }
+        }
+        json!({ "update_id": update_id, "message": message })
+    }
+
+    fn photo_payload(file_id: &str, width: u64, height: u64, file_size: Option<u64>) -> Value {
+        let mut photo = json!({
+            "file_id": file_id,
+            "width": width,
+            "height": height,
+        });
+        if let Some(file_size) = file_size {
+            photo["file_size"] = json!(file_size);
+        }
+        json!({ "photo": [photo] })
+    }
+
+    fn document_payload(
+        file_id: &str,
+        mime_type: &str,
+        file_size: Option<u64>,
+        file_name: Option<&str>,
+    ) -> Value {
+        let mut document = json!({
+            "file_id": file_id,
+            "mime_type": mime_type,
+        });
+        if let Some(file_size) = file_size {
+            document["file_size"] = json!(file_size);
+        }
+        if let Some(file_name) = file_name {
+            document["file_name"] = json!(file_name);
+        }
+        json!({ "document": document })
+    }
+
+    fn keyboard_callback_data(keyboard: &Value, label: &str) -> String {
+        keyboard["inline_keyboard"]
+            .as_array()
+            .expect("inline keyboard rows")
+            .iter()
+            .flat_map(|row| row.as_array().expect("inline keyboard row"))
+            .find(|button| button["text"].as_str() == Some(label))
+            .unwrap_or_else(|| panic!("button {label:?} not found in {keyboard}"))["callback_data"]
+            .as_str()
+            .expect("callback data")
+            .to_owned()
+    }
+
+    fn assert_prompt_files(
+        request: &crate::test_support::MockRequest,
+        text: &str,
+        mime: ImageMime,
+        bytes: &[u8],
+    ) {
+        let body = request.json();
+        assert_eq!(body["text"], json!(text));
+        assert_eq!(body["delivery"], json!("queue"));
+        assert_eq!(body["resume"], json!(true));
+        assert_eq!(
+            body["files"],
+            json!([{
+                "uri": format!("data:{};base64,{}", mime.as_str(), STANDARD.encode(bytes)),
+                "name": format!("image.{}", mime.extension()),
+            }])
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_photo_end_to_end_downloads_validates_posts_files_and_redacts_logs() {
+        let capture = LogCapture::start();
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let bytes = image_bytes_for(ImageMime::Jpeg);
+        let file_id = "SECRET_POLL_FILE_ID";
+        let caption = "/new SECRET_POLL_CAPTION describe this photo";
+        rig.telegram
+            .set_image_file(file_id, "photos/secret_poll_photo.jpg", bytes.clone());
+        let update = image_message_update(
+            101,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some(caption),
+            photo_payload(file_id, 800, 600, Some(bytes.len() as u64)),
+            unix_now_secs(),
+        );
+        rig.telegram.push_updates(json!([update]));
+
+        let report = rig.poll_once().await.expect("photo poll");
+        assert_eq!(report.fetched, 1);
+        assert_eq!(report.inserted, 1);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.rejected, 0);
+
+        let row = rig.row(101);
+        assert_eq!(row.status, InboxStatus::Done);
+        assert_eq!(row.text.as_deref(), Some(caption));
+        assert_eq!(
+            row.attachment,
+            Some(ImageAttachment {
+                file_id: file_id.to_owned(),
+                mime: ImageMime::Jpeg,
+                file_size: Some(bytes.len() as u64),
+                file_name: None,
+            })
+        );
+        let get_file = rig.telegram.get_file_requests();
+        assert_eq!(get_file.len(), 1);
+        assert_eq!(get_file[0].json(), json!({ "file_id": file_id }));
+        let downloads = rig.telegram.file_download_requests();
+        assert_eq!(downloads.len(), 1);
+        assert_eq!(
+            downloads[0].target,
+            "/file/bottest-token/photos/secret_poll_photo.jpg"
+        );
+        let prompts = rig.opencode.prompt_requests();
+        assert_eq!(prompts.len(), 1);
+        assert_prompt_files(&prompts[0], caption, ImageMime::Jpeg, &bytes);
+        let session_id = rig.session_id();
+        assert_eq!(
+            prompts[0].target,
+            format!("/api/session/{session_id}/prompt")
+        );
+        assert_eq!(rig.active_runs().len(), 1);
+        assert_eq!(rig.opencode.session_create_requests().len(), 1);
+        assert!(
+            rig.telegram.sent_texts().is_empty(),
+            "slash caption must not run as a command"
+        );
+        assert_no_token_in_requests(&rig.opencode.requests());
+
+        let logs = capture.contents();
+        assert!(
+            logs.contains("image attachment downloaded and validated"),
+            "{logs}"
+        );
+        assert!(logs.contains("image prompt accepted by OpenCode"), "{logs}");
+        let encoded = STANDARD.encode(&bytes);
+        for secret in [
+            file_id,
+            caption,
+            "secret_poll_photo.jpg",
+            encoded.as_str(),
+            "data:image/",
+            TEST_TELEGRAM_TOKEN,
+        ] {
+            assert!(!logs.contains(secret), "log leaked {secret}: {logs}");
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_image_documents_png_webp_jpeg_end_to_end() {
+        let cases = [
+            (
+                ImageMime::Png,
+                "image/png",
+                Some("describe png"),
+                "image.png",
+                "SECRET_DOC.png",
+            ),
+            (
+                ImageMime::WebP,
+                "image/webp",
+                None,
+                "image.webp",
+                "photo.webp",
+            ),
+            (
+                ImageMime::Jpeg,
+                "image/jpeg",
+                Some("describe jpeg"),
+                "image.jpg",
+                "photo.jpg",
+            ),
+        ];
+        for (index, (mime, mime_text, caption, expected_name, original_name)) in
+            cases.into_iter().enumerate()
+        {
+            let mut rig = TestRig::new(vec![OWNER_ID]).await;
+            let bytes = image_bytes_for(mime);
+            let file_id = format!("doc-file-{index}");
+            let path = format!("documents/secret_doc_{index}.bin");
+            rig.telegram.set_image_file(&file_id, &path, bytes.clone());
+            let update = image_message_update(
+                110 + index as i64,
+                OWNER_ID,
+                CHAT_ID,
+                "private",
+                caption,
+                document_payload(
+                    &file_id,
+                    mime_text,
+                    Some(bytes.len() as u64),
+                    Some(original_name),
+                ),
+                unix_now_secs(),
+            );
+            rig.telegram.push_updates(json!([update]));
+            let report = rig.poll_once().await.expect("document poll");
+            assert_eq!(report.inserted, 1);
+            assert_eq!(report.dispatched, 1);
+            assert_eq!(rig.telegram.get_file_requests().len(), 1);
+            assert_eq!(rig.telegram.file_download_requests().len(), 1);
+            let row = rig.row(110 + index as i64);
+            assert_eq!(row.status, InboxStatus::Done);
+            let attachment = row.attachment.expect("attachment metadata");
+            assert_eq!(attachment.mime, mime);
+            assert_eq!(attachment.file_size, Some(bytes.len() as u64));
+            assert_eq!(attachment.file_name.as_deref(), Some(original_name));
+            let prompts = rig.opencode.prompt_requests();
+            assert_eq!(prompts.len(), 1);
+            let expected_text = caption.unwrap_or(IMAGE_PROMPT_FALLBACK_TEXT);
+            assert_prompt_files(&prompts[0], expected_text, mime, &bytes);
+            assert_eq!(prompts[0].json()["files"][0]["name"], json!(expected_name));
+        }
+    }
+
+    #[tokio::test]
+    async fn stranger_and_group_image_updates_are_silent_and_never_download() {
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let stranger = image_message_update(
+            120,
+            STRANGER_ID,
+            STRANGER_CHAT_ID,
+            "private",
+            Some("SECRET_STRANGER_CAPTION"),
+            photo_payload("stranger-file-id", 100, 100, Some(10)),
+            unix_now_secs(),
+        );
+        let group = image_message_update(
+            121,
+            OWNER_ID,
+            GROUP_CHAT_ID,
+            "group",
+            Some("SECRET_GROUP_CAPTION"),
+            document_payload("group-file-id", "image/png", Some(10), Some("private.png")),
+            unix_now_secs(),
+        );
+        rig.telegram.push_updates(json!([stranger, group]));
+        let report = rig.poll_once().await.expect("rejected poll");
+        assert_eq!(report.fetched, 2);
+        assert_eq!(report.rejected, 2);
+        assert_eq!(report.inserted, 0);
+        assert_eq!(report.dispatched, 0);
+        assert!(rig.rows().is_empty());
+        assert!(rig.telegram.get_file_requests().is_empty());
+        assert!(rig.telegram.file_download_requests().is_empty());
+        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.keyboard_messages().is_empty());
+        assert!(rig.opencode.requests().is_empty());
+        assert!(rig.active_runs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn oversized_and_unsupported_media_via_poller_refuse_without_download() {
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let oversized = image_message_update(
+            130,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("too large"),
+            photo_payload(
+                "oversized-file-id",
+                800,
+                600,
+                Some(MAX_IMAGE_ATTACHMENT_BYTES + 1),
+            ),
+            unix_now_secs(),
+        );
+        let pdf = image_message_update(
+            131,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("pdf caption"),
+            document_payload(
+                "pdf-file-id",
+                "application/pdf",
+                Some(100),
+                Some("file.pdf"),
+            ),
+            unix_now_secs(),
+        );
+        let sticker = image_message_update(
+            132,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            None,
+            json!({ "sticker": { "file_id": "sticker-file-id" } }),
+            unix_now_secs(),
+        );
+        rig.telegram.push_updates(json!([oversized, pdf, sticker]));
+        let report = rig.poll_once().await.expect("refusal poll");
+        assert_eq!(report.fetched, 3);
+        assert_eq!(report.inserted, 3);
+        assert_eq!(report.dispatched, 3);
+        assert!(rig.telegram.get_file_requests().is_empty());
+        assert!(rig.telegram.file_download_requests().is_empty());
+        assert!(rig.opencode.prompt_requests().is_empty());
+        assert!(rig.opencode.session_create_requests().is_empty());
+        assert!(rig.active_runs().is_empty());
+        let texts = rig.telegram.sent_texts();
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| *text == IMAGE_TOO_LARGE_REPLY)
+                .count(),
+            1,
+            "{texts:?}"
+        );
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| *text == ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY)
+                .count(),
+            2,
+            "{texts:?}"
+        );
+        for update_id in [130, 131, 132] {
+            assert_eq!(rig.row(update_id).status, InboxStatus::Done);
+        }
+        assert_eq!(
+            rig.row(130).attachment.as_ref().map(|a| a.is_oversized()),
+            Some(true)
+        );
+        assert!(rig.row(131).attachment.is_none());
+        assert!(rig.row(132).attachment.is_none());
+    }
+
+    #[tokio::test]
+    async fn duplicate_image_update_redelivery_does_not_duplicate_prompt_or_download() {
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let bytes = image_bytes_for(ImageMime::Png);
+        rig.telegram
+            .set_image_file("dup-file-id", "documents/dup.png", bytes.clone());
+        let update = image_message_update(
+            140,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("duplicate image"),
+            document_payload(
+                "dup-file-id",
+                "image/png",
+                Some(bytes.len() as u64),
+                Some("dup.png"),
+            ),
+            unix_now_secs(),
+        );
+        rig.telegram.push_updates(json!([update.clone()]));
+        let first = rig.poll_once().await.expect("first poll");
+        assert_eq!(first.inserted, 1);
+        assert_eq!(first.dispatched, 1);
+        assert_eq!(rig.opencode.prompt_requests().len(), 1);
+        assert_eq!(rig.telegram.get_file_requests().len(), 1);
+        assert_eq!(rig.telegram.file_download_requests().len(), 1);
+
+        rig.telegram.push_updates(json!([update]));
+        let second = rig.poll_once().await.expect("redelivery poll");
+        assert_eq!(second.fetched, 1);
+        assert_eq!(second.inserted, 0);
+        assert_eq!(second.dispatched, 0);
+        assert_eq!(rig.opencode.prompt_requests().len(), 1);
+        assert_eq!(rig.telegram.get_file_requests().len(), 1);
+        assert_eq!(rig.telegram.file_download_requests().len(), 1);
+        assert_eq!(rig.rows().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_image_via_poller_confirms_once_and_discard_never_runs() {
+        let base = unix_now_secs();
+        let clock = TestClock::new(base);
+        let mut rig = TestRig::with_clock(vec![OWNER_ID], clock.clone()).await;
+        let bytes = image_bytes_for(ImageMime::Png);
+        rig.telegram
+            .set_image_file("stale-file-id", "documents/stale.png", bytes.clone());
+        let stale_update = image_message_update(
+            150,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("stale poll image"),
+            document_payload(
+                "stale-file-id",
+                "image/png",
+                Some(bytes.len() as u64),
+                Some("stale.png"),
+            ),
+            base - 1_000,
+        );
+        rig.telegram.push_updates(json!([stale_update]));
+        let report = rig.poll_once().await.expect("stale poll");
+        assert_eq!(report.inserted, 1);
+        assert_eq!(report.dispatched, 1);
+        assert!(rig.telegram.get_file_requests().is_empty());
+        assert!(rig.telegram.file_download_requests().is_empty());
+        assert!(rig.opencode.prompt_requests().is_empty());
+        let keyboard = rig.telegram.last_reply_markup().expect("stale keyboard");
+        let confirm_data = keyboard_callback_data(&keyboard, STALE_MESSAGE_SEND_BUTTON_TEXT);
+        let confirm_update = callback_update(
+            151,
+            "cb-stale-confirm",
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some(&confirm_data),
+        );
+        rig.telegram.push_updates(json!([confirm_update]));
+        let confirm_report = rig.poll_once().await.expect("confirm poll");
+        assert_eq!(confirm_report.fetched, 1);
+        assert_eq!(rig.telegram.get_file_requests().len(), 1);
+        assert_eq!(rig.telegram.file_download_requests().len(), 1);
+        let prompts = rig.opencode.prompt_requests();
+        assert_eq!(prompts.len(), 1);
+        assert_prompt_files(&prompts[0], "stale poll image", ImageMime::Png, &bytes);
+        assert_eq!(rig.active_runs().len(), 1);
+        assert_eq!(
+            rig.telegram
+                .answer_callback_requests()
+                .last()
+                .expect("answer")["text"],
+            json!(CALLBACK_STALE_CONFIRMED_REPLY)
+        );
+
+        // Replayed confirmation callback cannot execute twice.
+        let replay = callback_update(
+            152,
+            "cb-stale-confirm-replay",
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some(&confirm_data),
+        );
+        rig.telegram.push_updates(json!([replay]));
+        rig.poll_once().await.expect("replay poll");
+        assert_eq!(rig.opencode.prompt_requests().len(), 1);
+        assert_eq!(rig.telegram.file_download_requests().len(), 1);
+        assert_eq!(
+            rig.telegram
+                .answer_callback_requests()
+                .last()
+                .expect("answer")["text"],
+            json!(CALLBACK_UNAVAILABLE_REPLY)
+        );
+
+        // A second stale image discarded via callback never downloads or runs.
+        let discard_update = image_message_update(
+            153,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("stale discard image"),
+            document_payload("stale-file-id", "image/png", Some(bytes.len() as u64), None),
+            base - 1_000,
+        );
+        rig.telegram.push_updates(json!([discard_update]));
+        rig.poll_once().await.expect("second stale poll");
+        let keyboard = rig.telegram.last_reply_markup().expect("second keyboard");
+        let discard_data = keyboard_callback_data(&keyboard, STALE_MESSAGE_DISCARD_BUTTON_TEXT);
+        let discard_callback = callback_update(
+            154,
+            "cb-stale-discard",
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some(&discard_data),
+        );
+        rig.telegram.push_updates(json!([discard_callback]));
+        rig.poll_once().await.expect("discard poll");
+        assert_eq!(
+            rig.telegram
+                .answer_callback_requests()
+                .last()
+                .expect("answer")["text"],
+            json!(CALLBACK_STALE_DISCARDED_REPLY)
+        );
+        assert_eq!(rig.opencode.prompt_requests().len(), 1);
+        assert_eq!(rig.telegram.get_file_requests().len(), 1);
+        assert_eq!(rig.telegram.file_download_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn busy_image_queue_via_poller_preserves_metadata_and_dispatches_after_success() {
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let (session_id, first_prompt_id) = rig.start_active_run("first text").await;
+        let bytes = image_bytes_for(ImageMime::WebP);
+        rig.telegram
+            .set_image_file("busy-poll-file", "documents/busy.webp", bytes.clone());
+        let busy_update = image_message_update(
+            160,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("busy poll image"),
+            document_payload(
+                "busy-poll-file",
+                "image/webp",
+                Some(bytes.len() as u64),
+                Some("busy.webp"),
+            ),
+            unix_now_secs(),
+        );
+        rig.telegram.push_updates(json!([busy_update]));
+        let report = rig.poll_once().await.expect("busy poll");
+        assert_eq!(report.inserted, 1);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![BUSY_SESSION_REPLY.to_owned()]
+        );
+        assert!(rig.telegram.get_file_requests().is_empty());
+        assert!(rig.telegram.file_download_requests().is_empty());
+        assert_eq!(rig.opencode.prompt_requests().len(), 1);
+        assert_eq!(rig.row(160).status, InboxStatus::Done);
+        assert_eq!(
+            rig.row(160).attachment.as_ref().map(|a| a.mime),
+            Some(ImageMime::WebP)
+        );
+        let (queue_data, interrupt_data) = rig.busy_callback_data();
+        assert!(interrupt_data.starts_with("x:"));
+        let queue_callback = callback_update(
+            161,
+            "cb-busy-queue",
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some(&queue_data),
+        );
+        rig.telegram.push_updates(json!([queue_callback]));
+        rig.poll_once().await.expect("queue poll");
+        assert_eq!(
+            rig.telegram
+                .answer_callback_requests()
+                .last()
+                .expect("answer")["text"],
+            json!(CALLBACK_QUEUED_REPLY)
+        );
+        assert!(rig.telegram.get_file_requests().is_empty());
+        assert!(rig.telegram.file_download_requests().is_empty());
+        assert_eq!(rig.opencode.prompt_requests().len(), 1);
+        let queued = lock_store(&rig.store)
+            .list_queued_prompts(&session_id)
+            .expect("queued");
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].prompt_text, "busy poll image");
+        assert_eq!(
+            queued[0].attachment.as_ref().map(|a| a.mime),
+            Some(ImageMime::WebP)
+        );
+
+        rig.opencode
+            .set_messages(&session_id, success_messages_for_prompt(&first_prompt_id));
+        rig.dialogue
+            .handle_server_event(&execution_event("session.execution.succeeded", &session_id))
+            .await
+            .expect("success event");
+        rig.drain_outbox().await;
+        assert_eq!(rig.telegram.get_file_requests().len(), 1);
+        assert_eq!(rig.telegram.file_download_requests().len(), 1);
+        let prompts = rig.opencode.prompt_requests();
+        assert_eq!(prompts.len(), 2);
+        assert_prompt_files(&prompts[1], "busy poll image", ImageMime::WebP, &bytes);
+        let active = rig.active_runs();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, 2);
+        assert_eq!(
+            lock_store(&rig.store)
+                .queued_prompt_count(&session_id)
+                .expect("count"),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn poller_image_download_and_prompt_failures_notify_safely_without_retry() {
+        // Download failure: safe refusal, no prompt/run, no automatic retry.
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        rig.telegram
+            .fail_next_get_file(500, "internal test-token SECRET error");
+        rig.telegram.set_image_file(
+            "fail-file",
+            "photos/fail.jpg",
+            image_bytes_for(ImageMime::Jpeg),
+        );
+        let update = image_message_update(
+            170,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("download fails"),
+            photo_payload("fail-file", 100, 100, Some(10)),
+            unix_now_secs(),
+        );
+        rig.telegram.push_updates(json!([update]));
+        let report = rig.poll_once().await.expect("download failure poll");
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![IMAGE_DOWNLOAD_FAILED_REPLY.to_owned()]
+        );
+        assert_eq!(rig.telegram.get_file_requests().len(), 1);
+        assert!(rig.telegram.file_download_requests().is_empty());
+        assert!(rig.opencode.prompt_requests().is_empty());
+        assert!(rig.active_runs().is_empty());
+        assert_eq!(rig.row(170).status, InboxStatus::Done);
+
+        // OpenCode prompt failure: run failed, honest reply, no replay.
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let bytes = image_bytes_for(ImageMime::Jpeg);
+        rig.telegram
+            .set_image_file("prompt-fail-file", "photos/prompt_fail.jpg", bytes.clone());
+        rig.opencode.fail_prompt(500);
+        let update = image_message_update(
+            171,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("prompt fails"),
+            photo_payload("prompt-fail-file", 100, 100, Some(bytes.len() as u64)),
+            unix_now_secs(),
+        );
+        rig.telegram.push_updates(json!([update]));
+        rig.poll_once().await.expect("prompt failure poll");
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![PROMPT_FAILED_REPLY.to_owned()]
+        );
+        assert_eq!(rig.opencode.prompt_requests().len(), 1);
+        assert_eq!(rig.telegram.get_file_requests().len(), 1);
+        assert_eq!(rig.telegram.file_download_requests().len(), 1);
+        assert!(rig.active_runs().is_empty());
+        assert_eq!(
+            lock_store(&rig.store)
+                .get_run(1)
+                .expect("run lookup")
+                .expect("run")
+                .status,
+            RunStatus::Failed
+        );
+        // Further polling never replays the prompt.
+        rig.poll_once().await.expect("idle poll");
+        assert_eq!(rig.opencode.prompt_requests().len(), 1);
+        assert_eq!(rig.telegram.get_file_requests().len(), 1);
     }
 }

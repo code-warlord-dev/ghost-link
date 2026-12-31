@@ -23,13 +23,14 @@
 > [!NOTE]
 > **Pre-alpha.** Repository governance, security baseline, documentation, CI, fail-fast
 > configuration, redacted logging, sandbox templates with bubblewrap dev-sandbox checks, a
-> long-polling Telegram runtime with SQLite schema v8 persistence (inbox, chat state including the
+> long-polling Telegram runtime with SQLite schema v9 persistence (inbox, chat state including the
 > selected trusted project, runs, pending actions, pending forms, queued prompts, durable outbox,
-> runtime state) and a single-instance lock, a pure run state machine, and a thin OpenCode
+> runtime state, and nullable attachment metadata) and a single-instance lock, a pure run state
+> machine, and a thin OpenCode
 > HTTP/SSE adapter are in
 > place. The daemon connects to OpenCode for `/projects`, `/project <name>`, `/new`, `/sessions`,
 > `/resume <session-id>`, `/models`, `/model <provider/model[#variant]>`, `/variant <name>`,
-> plain-text prompts, `/status`, and
+> text and image prompts, `/status`, and
 > `/cancel` (`/stop`), with busy-session Queue / Interrupt-and-send inline buttons, one-time TTL
 > pending actions, local queued prompts, SSE reconnect/reconciliation, final answer delivery with
 > safe Markdown→HTML formatting, code-fence-preserving splitting, and `sendDocument` fallback for
@@ -127,9 +128,11 @@
 > state is `opencode.service` active+enabled, `ghost-linkd.service` inactive+disabled (hybrid
 > manual), and the local bridge active. The `systemd-inhibit` honest-denial policy under the
 > hardened service user is accepted (no broad polkit exception; any future narrow change needs
-> security review and live verification). `ghost-linkd` remains disabled/manual by hybrid design,
-> Issue #33 (image attachments, daemon and owner's local TUI bridge) is prioritized next, and
-> optional Phase 5 Cloudflare heartbeat remains optional/not implemented. The earlier 2026-12-31 live smoke did not
+> security review and live verification). `ghost-linkd` remains disabled/manual by hybrid design.
+> Issue #33 incoming image attachments are implemented on the daemon side in the repository
+> (schema v9; details below); updating the owner's local TUI bridge outside the repository and
+> deploying/verifying the daemon on the host remain next. Optional Phase 5 Cloudflare heartbeat
+> remains optional/not implemented. The earlier 2026-12-31 live smoke did not
 > press Send anyway, reconciliation, or outbox HTTP 429 retries individually (covered by automated
 > tests). No full production-readiness claim. Phase 3.4 (work context
 > and models) is complete, Phase 4.1 (throttled ephemeral streaming drafts with short tool lines)
@@ -137,8 +140,9 @@
 > retries, startup recovery, and payload scrubbing; schema v7) is complete and mock-tested,
 > Phase 4.3a (stale-update confirmation and >24-hour offline gap reporting; schema v8) is complete
 > and mock-tested, and Phase 4.3.1 (startup/SSE-reconnect reconciliation of pending permissions/
-> forms with stale local action/form cleanup and fail-safe reads; schema stays v8) is complete and
-> mock-tested. Phase 3.3 native draft Stop is complete and mock-tested (schema stays v8).
+> forms with stale local action/form cleanup and fail-safe reads; schema stays v9 with only
+> attachment metadata columns added) is complete and mock-tested. Phase 3.3 native draft Stop is
+> complete and mock-tested (schema stays v9).
 > Phase 4.4 laptop/systemd operations are complete and mock-tested: a minimal dependency-free
 > `sd_notify` client (`READY=1`, `STOPPING=1`, bounded `WATCHDOG=1` pings), graceful SIGTERM/SIGINT
 > shutdown, best-effort `systemd-inhibit` sleep lock during active runs, a numeric
@@ -193,7 +197,7 @@ Cloudflare Worker + Cron + D1 ──▶ alert if the laptop goes silent
 | **Telegram adapter** | Long polling, allowlist filter, commands, inline confirmations, message rendering. |
 | **OpenCode adapter** | Typed HTTP client, SSE event subscription, permission and question responses. |
 | **Core** | Run state machine and ports; independent of Telegram, OpenCode, and SQLite. |
-| **SQLite store** | `chat_state` (session and selected trusted project), `inbox`, `runs`, `pending_actions`, `pending_forms`, `queued_prompts`, `outbox`, `runtime_state`. |
+| **SQLite store** | `chat_state` (session and selected trusted project), `inbox`, `runs`, `pending_actions`, `pending_forms`, `queued_prompts`, `outbox`, `runtime_state`; nullable attachment metadata columns store only safe image metadata, never bytes or base64. |
 | **Optional heartbeat** | Cloudflare Worker, Cron, and D1 for "laptop is offline" alerts without inbound ports. |
 
 More detail: [Architecture](docs/architecture.md) and [Security model](docs/security.md).
@@ -224,14 +228,15 @@ operations): `/start`, `/help`,
 `/projects`, `/project <name>`, `/new`,
 `/sessions`, `/resume <session-id>`, `/models`, `/model <provider/model[#variant]>`,
 `/variant <name>`, `/status`, `/cancel`
-(`/stop` alias), any text prompt, busy-session Queue / Interrupt and send inline buttons, permission
-confirmations (Once / Always / Deny with Always-rule preview), form questions (option buttons,
-free-text answers, multi-field forms, Cancel), trusted project/session/model/variant context, and
-stale message confirmation. Commands accept only trusted `[projects]` names (never raw paths),
-session list/resume operate only on the current trusted project, and model listing/selection and
-variant selection operate only on enabled chat models for that project; the selected model and
-variant live in OpenCode session state (schema v7 added only the outbox and schema v8 adds only the
-numeric `runtime_state` table, no model fields).
+(`/stop` alias), any text prompt or one image attachment, busy-session Queue / Interrupt and send
+inline buttons, permission confirmations (Once / Always / Deny with Always-rule preview), form
+questions (option buttons, free-text answers, multi-field forms, Cancel), trusted
+project/session/model/variant context, and stale message confirmation. Commands accept only
+trusted `[projects]` names (never raw paths), session list/resume operate only on the current
+trusted project, and model listing/selection and variant selection operate only on enabled chat
+models for that project; the selected model and variant live in OpenCode session state (schema v7
+added only the outbox, schema v8 added only the numeric `runtime_state` table, and schema v9 adds
+only nullable attachment metadata columns; no model fields).
 Active runs also emit throttled ephemeral `sendMessageDraft` previews in private chats with a short
 tool status line and native Stop (`can_stop`/`keep_on_stop`): pressing Stop sends
 `stopped_message_generation`, which is accepted only from an allowlisted private chat, interrupts
@@ -241,8 +246,9 @@ are delivered as normal `sendMessage`/document messages through the durable outb
 A pre-alpha recovery note: admitted messages older than `timeouts.stale_message_secs` (default 300)
 are never executed silently. The bot shows the full original message (HTML-escaped, or as a
 `stale-message-<short>.txt` document before the buttons when long) with one-time TTL **Send anyway**
-/ **Discard** buttons; confirmed commands/plain text run once through the normal current-state path,
-and failed confirmations are discarded. If polling was unavailable for more than 24 hours, the next
+/ **Discard** buttons; confirmed commands/plain text (or a confirmed image caption plus attachment
+metadata) run once through the normal current-state path, and failed confirmations are discarded.
+If polling was unavailable for more than 24 hours, the next
 successful poll sends one notice per allowlisted private chat through the durable outbox that
 Telegram may have dropped updates; stale messages that still arrive are confirmed normally. The
 final binary from main `53d9304` is deployed on the target host with schema v8 and passed the
@@ -265,7 +271,35 @@ interactive live Telegram verification of these paths also completed on 2026-12-
 | `/status` | Show backend health, current project name, current session, session model (`provider/model[#variant]`, `none`, or `unavailable`), active run, and pending confirmation/form counts. |
 | `/cancel` (`/stop`) | Interrupt the active run and clear queued prompts for the session. |
 | Any text | Send a prompt to the agent (busy sessions offer Queue or Interrupt and send) or answer a free-text form question while one awaits text. Stale messages (older than `timeouts.stale_message_secs`) require Send anyway / Discard first. |
+| Any image | Send one photo or JPEG/PNG/WebP image document (up to 10 MiB) with an optional caption as the prompt text (default `Please analyze the attached image.` if omitted). Images bypass form text routing; busy sessions offer Queue or Interrupt and send with attachment metadata preserved; stale images require Send anyway / Discard first. Unsupported media and oversized/invalid images get a polite static refusal. |
 | Inline buttons | Queue / Interrupt and send for busy sessions; permission Once / Always / Deny with Always-rule preview; form option buttons and Cancel; Send anyway / Discard for stale messages; Telegram's native draft Stop button for active streaming drafts (same interrupt/queue-clear semantics, only from the allowlisted private chat). |
+
+## Image attachments
+
+Incoming image attachments are supported for allowlisted owners in private chats only. A message
+may carry one photo or one image document with MIME `image/jpeg`, `image/png`, or `image/webp`
+and an optional caption; albums/media groups arrive as separate messages and are never grouped.
+The adapter parses only bounded metadata (`file_id`, MIME, optional size, sanitized filename) and
+never downloads before ingress admission. For fresh idle prompts the daemon resolves the current
+session, checks the busy path, calls Telegram `getFile`, downloads the relative file path from the
+Bot API file endpoint with a hard 10 MiB streaming cap, validates the payload magic bytes
+(JPEG/PNG/WebP) against the declared MIME, and sends a single transient OpenCode prompt `files`
+entry as `data:<mime>;base64,...` with safe name `image.<ext>`; the caption is the prompt text
+(or `Please analyze the attached image.` when empty). Non-image documents, stickers, video, voice,
+audio, animations, malformed metadata, oversized reports, download failures, and unknown or
+mismatched magic are refused politely without an OpenCode call or automatic retry.
+
+Raw bytes, base64 payloads, file IDs, filenames, and captions are never logged. SQLite schema v9
+persists only safe metadata JSON in nullable columns on `inbox`, `pending_actions`, and
+`queued_prompts` (kind, `file_id`, MIME, optional size, optional sanitized filename), never
+bytes/base64 and no caption beyond the existing prompt text fields; `Debug` output redacts the
+metadata and OpenCode request files. Stale images require the normal Send anyway / Discard
+confirmation (showing full caption or `(image attachment)` plus MIME/size metadata, with the full
+content as a document before buttons when long) and re-download only at confirmed dispatch; busy
+Queue / Interrupt pending actions and queued prompts preserve metadata and download at dispatch
+time, with safe failure notices and no automatic prompt replay. Image messages are prompts and
+bypass free-text form routing. The owner's local TUI bridge update and target-host deployment/
+verification remain follow-up work outside this repository change.
 
 ## Roadmap
 
@@ -276,8 +310,8 @@ interactive live Telegram verification of these paths also completed on 2026-12-
 | **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | Done — Gate G1 closed; Phase 1.3 live bot run passed (test token + mock OpenCode provider); production provider configured 2026-12-31 (OpenCode Go, mock removed, 10-rule baseline unchanged); final real-provider validation passed 2026-12-31 |
 | **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | Done — Phase 2.1–2.4 complete (dialogue, busy controls, formatted output/documents; mock-tested) |
 | **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | Implementation done (mock-tested) — Phase 3.1 permissions, Phase 3.2 forms/questions, Phase 3.3 `/cancel` + native draft Stop, and Phase 3.4 trusted project/session/model context plus `/variant` done; target-host redeploy done, interactive live smoke and real-provider validation completed 2026-12-31 |
-| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Implementation complete (mock-tested; schema v8) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale-message confirmation + >24h offline gap reporting, Phase 4.3.1 confirmation reconciliation, and Phase 4.4 laptop/systemd operations (watchdog/notify, graceful shutdown, sleep inhibition, crash notices); live redeploy and non-interactive Gate G4 technical smoke passed 2026-12-30; Gate G4 live verification completed 2026-12-31 (interactive smoke, sleep/wake, accepted honest inhibit denial); production configuration applied 2026-12-31 (OpenCode Go provider, 8 trusted projects with ACLs, hybrid enablement: opencode enabled/active, ghost-linkd disabled/manual, local bridge owns bot); final production validation completed 2026-12-31 on deployed `53d9304` (real provider `/variant`, prompt, and permission flows; `ProtectHome=read-only` unit sync); Issue #80 added `SuccessExitStatus=143` to the opencode template; host apply verified 2026-12-31 (Issue #82: stop inactive/success ExecMainStatus 143, start active+enabled, health 401), accepted honest inhibit denial, and prioritized Issue #33 image support (daemon + local TUI bridge) next; hybrid manual ghost-linkd remains by design |
-| **5. Heartbeat (optional)** | External offline alert via Cloudflare Worker, Cron, D1. | Optional — not implemented; Issue #33 image support prioritized before it |
+| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Implementation complete (mock-tested; schema v9) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale-message confirmation + >24h offline gap reporting, Phase 4.3.1 confirmation reconciliation, and Phase 4.4 laptop/systemd operations (watchdog/notify, graceful shutdown, sleep inhibition, crash notices); live redeploy and non-interactive Gate G4 technical smoke passed 2026-12-30; Gate G4 live verification completed 2026-12-31 (interactive smoke, sleep/wake, accepted honest inhibit denial); production configuration applied 2026-12-31 (OpenCode Go provider, 8 trusted projects with ACLs, hybrid enablement: opencode enabled/active, ghost-linkd disabled/manual, local bridge owns bot); final production validation completed 2026-12-31 on deployed `53d9304` (real provider `/variant`, prompt, and permission flows; `ProtectHome=read-only` unit sync); Issue #80 added `SuccessExitStatus=143` to the opencode template; host apply verified 2026-12-31 (Issue #82: stop inactive/success ExecMainStatus 143, start active+enabled, health 401), accepted honest inhibit denial, and implemented daemon-side Issue #33 image attachment support in the repository (schema v9; local TUI bridge update and host verification next); hybrid manual ghost-linkd remains by design |
+| **5. Heartbeat (optional)** | External offline alert via Cloudflare Worker, Cron, D1. | Optional — not implemented; Issue #33 follow-up (local bridge/host verification) remains prioritized before it |
 | **6. Verification & release** | Tests, attack scenarios, security checklist, runbook, release. | Planned |
 
 The MVP is Phases 0–3: without confirmations the bot is either useless or dangerous. Details and exit

@@ -2,7 +2,9 @@ use std::future::Future;
 use std::time::Duration;
 
 use ghost_link_core::{
-    CallbackQueryUpdate, ChatKind, MessageUpdate, Redacted, StoppedGenerationUpdate,
+    CallbackQueryUpdate, ChatKind, ImageAttachment, ImageMime, MAX_IMAGE_ATTACHMENT_BYTES,
+    MAX_IMAGE_REPORTED_FILE_SIZE, MessageAttachment, MessageUpdate, Redacted,
+    StoppedGenerationUpdate,
 };
 use ghost_link_tg::{
     BotCommand, DraftOptions, InlineButton, MAX_RETRY_AFTER_SECS, TelegramClient, TelegramError,
@@ -20,7 +22,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 struct MockResponse {
     status: u16,
     content_type: &'static str,
-    body: String,
+    body: Vec<u8>,
+    omit_content_length: bool,
 }
 
 impl MockResponse {
@@ -32,7 +35,8 @@ impl MockResponse {
         Self {
             status,
             content_type: "application/json",
-            body: body.to_string(),
+            body: body.to_string().into_bytes(),
+            omit_content_length: false,
         }
     }
 
@@ -40,8 +44,23 @@ impl MockResponse {
         Self {
             status,
             content_type,
-            body: body.to_owned(),
+            body: body.as_bytes().to_vec(),
+            omit_content_length: false,
         }
+    }
+
+    fn raw_bytes(status: u16, content_type: &'static str, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            content_type,
+            body,
+            omit_content_length: false,
+        }
+    }
+
+    fn without_content_length(mut self) -> Self {
+        self.omit_content_length = true;
+        self
     }
 }
 
@@ -70,22 +89,21 @@ async fn start_mock(responses: Vec<MockResponse>) -> (Url, JoinHandle<Vec<Captur
                 .expect("mock request read timed out");
             captured.push(request);
 
+            let length_header = if response.omit_content_length {
+                String::new()
+            } else {
+                format!("Content-Length: {}\r\n", response.body.len())
+            };
             let head = format!(
-                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{}Connection: close\r\n\r\n",
                 response.status,
                 reason_phrase(response.status),
                 response.content_type,
-                response.body.len()
+                length_header
             );
-            stream
-                .write_all(head.as_bytes())
-                .await
-                .expect("write mock response head");
-            stream
-                .write_all(response.body.as_bytes())
-                .await
-                .expect("write mock response body");
-            stream.flush().await.expect("flush mock response");
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(&response.body).await;
+            let _ = stream.flush().await;
             let _ = stream.shutdown().await;
         }
         captured
@@ -209,6 +227,9 @@ fn assert_error_is_sanitized(error: &TelegramError, extra_secrets: &[&str]) {
     for rendered in [&display, &debug] {
         assert!(!rendered.contains(TEST_TOKEN), "token leaked: {rendered}");
         for secret in extra_secrets {
+            if secret.is_empty() {
+                continue;
+            }
             assert!(!rendered.contains(secret), "secret leaked: {rendered}");
         }
     }
@@ -472,6 +493,7 @@ async fn get_updates_without_offset_parses_messages_and_unsupported_updates() {
                 chat_kind: ChatKind::Private,
                 text: Some("/start".to_owned()),
                 message_date: 1_767_000_000,
+                attachment: None,
             }),
             Update::Message(MessageUpdate {
                 update_id: 102,
@@ -480,6 +502,7 @@ async fn get_updates_without_offset_parses_messages_and_unsupported_updates() {
                 chat_kind: ChatKind::Group,
                 text: Some("hello group".to_owned()),
                 message_date: 1_767_000_001,
+                attachment: None,
             }),
             Update::Message(MessageUpdate {
                 update_id: 103,
@@ -488,6 +511,7 @@ async fn get_updates_without_offset_parses_messages_and_unsupported_updates() {
                 chat_kind: ChatKind::Supergroup,
                 text: Some("hello supergroup".to_owned()),
                 message_date: 1_767_000_002,
+                attachment: None,
             }),
             Update::Message(MessageUpdate {
                 update_id: 104,
@@ -496,6 +520,7 @@ async fn get_updates_without_offset_parses_messages_and_unsupported_updates() {
                 chat_kind: ChatKind::Channel,
                 text: Some("channel post".to_owned()),
                 message_date: 1_767_000_003,
+                attachment: None,
             }),
             Update::Message(MessageUpdate {
                 update_id: 105,
@@ -504,6 +529,7 @@ async fn get_updates_without_offset_parses_messages_and_unsupported_updates() {
                 chat_kind: ChatKind::Private,
                 text: Some("/start".to_owned()),
                 message_date: 1_767_000_004,
+                attachment: None,
             }),
             Update::Message(MessageUpdate {
                 update_id: 106,
@@ -512,6 +538,7 @@ async fn get_updates_without_offset_parses_messages_and_unsupported_updates() {
                 chat_kind: ChatKind::Unknown,
                 text: Some("unknown chat kind".to_owned()),
                 message_date: 1_767_000_005,
+                attachment: None,
             }),
             Update::Message(MessageUpdate {
                 update_id: 107,
@@ -520,6 +547,7 @@ async fn get_updates_without_offset_parses_messages_and_unsupported_updates() {
                 chat_kind: ChatKind::Private,
                 text: None,
                 message_date: 1_767_000_006,
+                attachment: Some(MessageAttachment::Unsupported),
             }),
             Update::CallbackQuery(CallbackQueryUpdate {
                 update_id: 108,
@@ -1971,4 +1999,384 @@ async fn retry_after_is_normalized_and_malformed_values_fall_back_safely() {
         assert_json_post(request, "sendMessage");
         assert_eq!(request.body["text"], json!(secret_text));
     }
+}
+
+const IMAGE_CAPTION: &str = "private caption text";
+
+fn photo_message(update_id: i64, extra: Value) -> Value {
+    let mut message = json!({
+        "update_id": update_id,
+        "message": {
+            "message_id": 1,
+            "date": 1_767_000_000_i64,
+            "chat": { "id": 123_456_789_i64, "type": "private" },
+            "from": { "id": 123_456_789_i64 },
+        }
+    });
+    let object = message["message"].as_object_mut().expect("message object");
+    if let Some(extra) = extra.as_object() {
+        for (key, value) in extra {
+            object.insert(key.clone(), value.clone());
+        }
+    }
+    message
+}
+
+async fn parse_messages(wire: Vec<Value>) -> Vec<Update> {
+    let (base_url, server) = start_mock(vec![MockResponse::ok(Value::Array(wire))]).await;
+    let client = test_client(base_url);
+    let updates = await_call(client.get_updates(None, 0, &["message"]))
+        .await
+        .expect("get_updates");
+    assert_eq!(finish_mock(server).await.len(), 1);
+    updates
+}
+
+fn image_attachment(update: &Update) -> (Option<&str>, &ImageAttachment) {
+    let Update::Message(message) = update else {
+        panic!("expected message update");
+    };
+    match message.attachment.as_ref().expect("attachment") {
+        MessageAttachment::Image(attachment) => (message.text.as_deref(), attachment),
+        other => panic!("expected image attachment, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn parses_photo_sizes_chooses_largest_deterministically_and_uses_caption() {
+    let updates = parse_messages(vec![
+        photo_message(
+            1,
+            json!({
+                "caption": IMAGE_CAPTION,
+                "photo": [
+                    { "file_id": "small", "width": 90, "height": 90, "file_size": 100 },
+                    { "file_id": "large", "width": 800, "height": 600, "file_size": 5000 },
+                    { "file_id": "tie", "width": 600, "height": 800, "file_size": 5000 }
+                ]
+            }),
+        ),
+        photo_message(
+            2,
+            json!({
+                "photo": [
+                    { "file_id": "area-small", "width": 100, "height": 100 },
+                    { "file_id": "area-large", "width": 300, "height": 200 }
+                ]
+            }),
+        ),
+        photo_message(
+            3,
+            json!({
+                "photo": [
+                    { "file_id": "with-size", "width": 400, "height": 400, "file_size": 900 },
+                    { "file_id": "no-size", "width": 400, "height": 400 }
+                ]
+            }),
+        ),
+    ])
+    .await;
+    assert_eq!(updates.len(), 3);
+
+    let (text, largest) = image_attachment(&updates[0]);
+    assert_eq!(text, Some(IMAGE_CAPTION));
+    assert_eq!(largest.file_id, "large");
+    assert_eq!(largest.mime, ImageMime::Jpeg);
+    assert_eq!(largest.file_size, Some(5000));
+    assert_eq!(largest.file_name, None);
+
+    let (text, area_largest) = image_attachment(&updates[1]);
+    assert_eq!(text, None);
+    assert_eq!(area_largest.file_id, "area-large");
+    assert_eq!(area_largest.file_size, None);
+
+    let (_, size_wins) = image_attachment(&updates[2]);
+    assert_eq!(size_wins.file_id, "with-size");
+}
+
+#[tokio::test]
+async fn parses_image_documents_with_caption_and_sanitized_filename() {
+    let updates = parse_messages(vec![
+        photo_message(
+            1,
+            json!({
+                "caption": IMAGE_CAPTION,
+                "document": {
+                    "file_id": "doc-png",
+                    "file_size": 2048,
+                    "mime_type": "image/png",
+                    "file_name": "../../etc/private-screenshot.png"
+                }
+            }),
+        ),
+        photo_message(
+            2,
+            json!({
+                "document": {
+                    "file_id": "doc-webp",
+                    "mime_type": "IMAGE/WEBP"
+                }
+            }),
+        ),
+        photo_message(
+            3,
+            json!({
+                "document": {
+                    "file_id": "doc-jpeg",
+                    "file_size": 11 * 1024 * 1024,
+                    "mime_type": "image/jpeg",
+                    "file_name": "photo.jpg"
+                }
+            }),
+        ),
+    ])
+    .await;
+    let (text, png) = image_attachment(&updates[0]);
+    assert_eq!(text, Some(IMAGE_CAPTION));
+    assert_eq!(png.mime, ImageMime::Png);
+    assert_eq!(png.file_size, Some(2048));
+    assert_eq!(png.file_name.as_deref(), Some("private-screenshot.png"));
+    assert!(png.is_valid() && !png.is_oversized());
+    let debug = format!("{:?}", updates[0]);
+    assert!(!debug.contains("doc-png"), "{debug}");
+    assert!(!debug.contains("private-screenshot.png"), "{debug}");
+    assert!(!debug.contains(IMAGE_CAPTION), "{debug}");
+
+    let (text, webp) = image_attachment(&updates[1]);
+    assert_eq!(text, None);
+    assert_eq!(webp.mime, ImageMime::WebP);
+    assert_eq!(webp.file_size, None);
+
+    let (_, oversized) = image_attachment(&updates[2]);
+    assert!(oversized.is_oversized());
+    assert_eq!(oversized.file_size, Some(11 * 1024 * 1024));
+}
+
+#[tokio::test]
+async fn unsupported_and_malformed_media_become_typed_markers() {
+    let valid_photo = json!([{ "file_id": "ok", "width": 10, "height": 10 }]);
+    let cases = vec![
+        json!({ "document": { "file_id": "pdf", "mime_type": "application/pdf" } }),
+        json!({ "document": { "file_id": "gif", "mime_type": "image/gif", "file_name": "a.gif" } }),
+        json!({ "document": { "file_id": "missing-mime" } }),
+        json!({ "document": { "file_id": "bad-size", "mime_type": "image/png", "file_size": 0 } }),
+        json!({ "document": { "file_id": "neg-size", "mime_type": "image/png", "file_size": -5 } }),
+        json!({ "document": { "file_id": "huge-size", "mime_type": "image/png", "file_size": MAX_IMAGE_REPORTED_FILE_SIZE as i64 + 1 } }),
+        json!({ "document": { "file_id": "bad\nid", "mime_type": "image/png" } }),
+        json!({ "photo": valid_photo.clone(), "document": { "file_id": "both", "mime_type": "image/png" } }),
+        json!({ "photo": [] }),
+        json!({ "photo": "not-an-array" }),
+        json!({ "photo": [{ "file_id": "bad\nid", "width": 10, "height": 10 }] }),
+        json!({ "photo": [{ "file_id": "zero-width", "width": 0, "height": 10 }] }),
+        json!({ "photo": [{ "file_id": "neg-size", "width": 10, "height": 10, "file_size": -1 }] }),
+        json!({ "photo": [{ "file_id": "bad", "width": 10, "height": 10 }], "sticker": { "file_id": "s" } }),
+        json!({ "sticker": { "file_id": "sticker-id" } }),
+        json!({ "video": { "file_id": "video-id" } }),
+        json!({ "voice": { "file_id": "voice-id" } }),
+        json!({ "audio": { "file_id": "audio-id" } }),
+        json!({ "animation": { "file_id": "animation-id" } }),
+    ];
+    let wire = cases
+        .into_iter()
+        .enumerate()
+        .map(|(index, extra)| photo_message(index as i64 + 1, extra))
+        .collect();
+    let updates = parse_messages(wire).await;
+    for (index, update) in updates.iter().enumerate() {
+        let Update::Message(message) = update else {
+            panic!("expected message");
+        };
+        assert_eq!(
+            message.attachment,
+            Some(MessageAttachment::Unsupported),
+            "case {index} must be unsupported"
+        );
+        assert!(
+            !format!("{update:?}").contains("file_id"),
+            "raw file_id key must not be rendered"
+        );
+    }
+}
+
+#[tokio::test]
+async fn get_file_posts_file_id_and_parses_path_and_optional_size() {
+    let (base_url, server) = start_mock(vec![
+        MockResponse::ok(json!({ "file_path": "photos/file_7.jpg", "file_size": 321 })),
+        MockResponse::ok(json!({ "file_path": "documents/image.png" })),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    let first = await_call(client.get_file("file-id-1"))
+        .await
+        .expect("get_file");
+    assert_eq!(first.file_path(), "photos/file_7.jpg");
+    assert_eq!(first.file_size(), Some(321));
+    let debug = format!("{first:?}");
+    assert!(!debug.contains("photos/file_7.jpg"), "{debug}");
+    assert!(!debug.contains(TEST_TOKEN), "{debug}");
+
+    let second = await_call(client.get_file("file-id-2"))
+        .await
+        .expect("get_file");
+    assert_eq!(second.file_path(), "documents/image.png");
+    assert_eq!(second.file_size(), None);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 2);
+    for (request, file_id) in requests.iter().zip(["file-id-1", "file-id-2"]) {
+        assert_json_post(request, "getFile");
+        assert_eq!(request.body, json!({ "file_id": file_id }));
+    }
+}
+
+#[tokio::test]
+async fn get_file_rejects_invalid_id_without_network_and_scrubs_errors() {
+    let (base_url, server) = start_mock(vec![]).await;
+    let client = test_client(base_url);
+    for bad_id in ["", "has space", "line\nbreak", &"a".repeat(513)] {
+        let error = await_call(client.get_file(bad_id))
+            .await
+            .expect_err("invalid file_id must be rejected");
+        assert_error_is_sanitized(&error, &[]);
+    }
+    assert!(finish_mock(server).await.is_empty());
+
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        400,
+        json!({
+            "ok": false,
+            "error_code": 400,
+            "description": "bad file test-token file-id-secret"
+        }),
+    )])
+    .await;
+    let client = test_client(base_url);
+    let error = await_call(client.get_file("file-id-secret"))
+        .await
+        .expect_err("api error");
+    assert_error_is_sanitized(&error, &["file-id-secret"]);
+    assert!(!format!("{error}").contains("test-token"));
+    assert!(finish_mock(server).await.len() == 1);
+}
+
+#[tokio::test]
+async fn get_file_rejects_unsafe_paths_and_invalid_sizes() {
+    let bad_results = vec![
+        json!({ "file_path": "/etc/passwd" }),
+        json!({ "file_path": "../secret" }),
+        json!({ "file_path": "photos/../secret" }),
+        json!({ "file_path": "photos//file.jpg" }),
+        json!({ "file_path": "photos/file name.jpg" }),
+        json!({ "file_path": "photos/file.jpg?x=1" }),
+        json!({ "file_path": "photos\\file.jpg" }),
+        json!({ "file_path": "photos/%2e%2e" }),
+        json!({ "file_path": "" }),
+        json!({ "file_path": "photos/file.jpg", "file_size": 0 }),
+        json!({ "file_path": "photos/file.jpg", "file_size": -4 }),
+        json!({ "file_path": "photos/file.jpg", "file_size": "big" }),
+        json!({}),
+    ];
+    for result in bad_results {
+        let (base_url, server) = start_mock(vec![MockResponse::ok(result.clone())]).await;
+        let client = test_client(base_url);
+        let error = await_call(client.get_file("file-id"))
+            .await
+            .expect_err("unsafe getFile result must be rejected");
+        assert_error_is_sanitized(&error, &["file-id", "passwd", "secret"]);
+        assert!(finish_mock(server).await.len() == 1);
+    }
+}
+
+#[tokio::test]
+async fn download_file_bytes_uses_file_endpoint_and_caps_payload() {
+    let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+    let (base_url, server) = start_mock(vec![MockResponse::raw_bytes(
+        200,
+        "application/octet-stream",
+        png.clone(),
+    )])
+    .await;
+    let client = test_client(base_url);
+    let bytes = await_call(client.download_file_bytes("photos/file_7.jpg"))
+        .await
+        .expect("download");
+    assert_eq!(bytes, png);
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].target, "/file/bottest-token/photos/file_7.jpg");
+
+    // Zero-byte bodies are rejected.
+    let (base_url, server) = start_mock(vec![MockResponse::raw_bytes(
+        200,
+        "application/octet-stream",
+        Vec::new(),
+    )])
+    .await;
+    let client = test_client(base_url);
+    let error = await_call(client.download_file_bytes("photos/empty.jpg"))
+        .await
+        .expect_err("empty download");
+    assert_error_is_sanitized(&error, &["photos/empty.jpg"]);
+    assert!(finish_mock(server).await.len() == 1);
+
+    // Oversized Content-Length and streamed oversize payloads are rejected.
+    let oversized = vec![0xAAu8; usize::try_from(MAX_IMAGE_ATTACHMENT_BYTES).unwrap() + 1];
+    let (base_url, server) = start_mock(vec![
+        MockResponse::raw_bytes(200, "application/octet-stream", oversized.clone()),
+        MockResponse::raw_bytes(200, "application/octet-stream", oversized)
+            .without_content_length(),
+    ])
+    .await;
+    let client = test_client(base_url);
+    for path in ["photos/big-header.jpg", "photos/big-stream.jpg"] {
+        let error = await_call(client.download_file_bytes(path))
+            .await
+            .expect_err("oversized download");
+        assert!(matches!(error, TelegramError::FileTooLarge), "{error:?}");
+        assert_error_is_sanitized(&error, &[path]);
+    }
+    assert!(finish_mock(server).await.len() == 2);
+}
+
+#[tokio::test]
+async fn download_file_bytes_rejects_unsafe_paths_and_sanitizes_http_errors() {
+    let (base_url, server) = start_mock(vec![]).await;
+    let client = test_client(base_url);
+    for bad_path in [
+        "",
+        "/etc/passwd",
+        "../secret",
+        "photos/../secret",
+        "photos//file.jpg",
+        "photos/./file.jpg",
+        "photos/file name.jpg",
+        "photos/file.jpg?token=1",
+        "photos\\file.jpg",
+        "photos/%2e%2e",
+        "photos/file\n.jpg",
+        &"a".repeat(513),
+    ] {
+        let error = await_call(client.download_file_bytes(bad_path))
+            .await
+            .expect_err("unsafe file_path must be rejected");
+        assert_error_is_sanitized(&error, &[bad_path]);
+    }
+    assert!(finish_mock(server).await.is_empty());
+
+    let (base_url, server) = start_mock(vec![MockResponse::raw(
+        404,
+        "application/json",
+        r#"{"ok":false,"error_code":404,"description":"bad test-token path"}"#,
+    )])
+    .await;
+    let client = test_client(base_url);
+    let error = await_call(client.download_file_bytes("photos/missing.jpg"))
+        .await
+        .expect_err("http error");
+    let display = format!("{error}");
+    assert!(display.contains("404"), "{display}");
+    assert_error_is_sanitized(&error, &["photos/missing.jpg", "path"]);
+    assert!(finish_mock(server).await.len() == 1);
 }

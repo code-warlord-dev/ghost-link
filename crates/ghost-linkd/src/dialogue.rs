@@ -23,17 +23,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ghost_link_core::{
     AcceptedCallback, AcceptedUpdate, Admission, CallbackAction, ChatKind, Command, CommandError,
-    CommandKind, CommandParse, DEFAULT_MODEL_VARIANT, MessageUpdate, PermissionDecisionChoice,
+    CommandKind, CommandParse, DEFAULT_MODEL_VARIANT, ImageAttachment, ImageMime,
+    MAX_IMAGE_ATTACHMENT_BYTES, MessageAttachment, MessageUpdate, PermissionDecisionChoice,
     RunStatus, admit_update, is_message_stale, is_valid_model_id, is_valid_model_provider_id,
     is_valid_model_variant, is_valid_session_id, split_model_reference,
 };
 use ghost_link_opencode::{
     CreateSessionRequest, Delivery, FormInfo, ModelInfo, ModelRef, OpencodeClient, OpencodeError,
-    PermissionDecision, PermissionRequest, PromptRequest, ServerEvent, Session, SessionLocation,
-    SessionMessage, SessionTextDelta, SessionTextEnded, SessionTextStarted, SessionToolEvent,
-    assistant_text, decode_form_cancelled, decode_form_created, decode_form_replied,
-    decode_permission_asked, decode_permission_replied, decode_session_text_delta,
-    decode_session_text_ended, decode_session_text_started, decode_session_tool_event,
+    PermissionDecision, PermissionRequest, PromptInputFile, PromptRequest, ServerEvent, Session,
+    SessionLocation, SessionMessage, SessionTextDelta, SessionTextEnded, SessionTextStarted,
+    SessionToolEvent, assistant_text, decode_form_cancelled, decode_form_created,
+    decode_form_replied, decode_permission_asked, decode_permission_replied,
+    decode_session_text_delta, decode_session_text_ended, decode_session_text_started,
+    decode_session_tool_event,
 };
 use ghost_link_store::{
     ClaimedForm, FormCancelOutcome, FormInvalidation, FormOptionOutcome, FormTextOutcome,
@@ -354,7 +356,7 @@ pub const UNEXPECTED_ARGUMENTS_REPLY: &str =
 /// Static greeting for `/start`.
 pub const START_REPLY: &str = "GhostLink is running. Use /help to see available commands.";
 /// Static help text for `/help`.
-pub const HELP_REPLY: &str = "/start — show greeting\n/help — show this help\n/projects — list trusted projects\n/project <name> — select a trusted project\n/new — start a new OpenCode session in the current project\n/sessions — list sessions in the current project\n/resume <session-id> — resume a session from the current project\n/models — list available chat models for the current project\n/model <provider/model[#variant]> — set the model and optional variant for the current session\n/variant <name> — select a variant for the current model (default resets)\n/status — show GhostLink status\n/cancel — interrupt the active run (/stop alias)\nSend any text to prompt the current session or answer a free-text form question; use option buttons or Cancel on form questions.";
+pub const HELP_REPLY: &str = "/start — show greeting\n/help — show this help\n/projects — list trusted projects\n/project <name> — select a trusted project\n/new — start a new OpenCode session in the current project\n/sessions — list sessions in the current project\n/resume <session-id> — resume a session from the current project\n/models — list available chat models for the current project\n/model <provider/model[#variant]> — set the model and optional variant for the current session\n/variant <name> — select a variant for the current model (default resets)\n/status — show GhostLink status\n/cancel — interrupt the active run (/stop alias)\nSend any text or a JPEG/PNG/WebP image (up to 10 MiB, one image per message; caption becomes the prompt) to prompt the current session. Images do not answer form questions; send text for free-text form answers or use option buttons or Cancel on form questions.";
 /// Confirmation after `/new` creates and stores a session.
 pub const NEW_SESSION_REPLY: &str = "New OpenCode session created.";
 /// Reply when `/new` is requested while the current session has an active run.
@@ -399,6 +401,22 @@ pub const STOP_FAILED_NOTICE: &str =
     "Could not stop the active run. It is still running; use /cancel to try again.";
 /// Reply when an admitted message has no usable text payload.
 pub const ONLY_TEXT_SUPPORTED_REPLY: &str = "Only text prompts are supported.";
+/// Static refusal for unsupported or malformed media attachments.
+pub const ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY: &str =
+    "Only text and images (JPEG, PNG, WebP) are supported.";
+/// Static refusal when an image exceeds the size limit.
+pub const IMAGE_TOO_LARGE_REPLY: &str = "Image is too large. The maximum size is 10 MiB.";
+/// Static notice when Telegram's file lookup or download fails.
+pub const IMAGE_DOWNLOAD_FAILED_REPLY: &str =
+    "Could not download the image from Telegram. It was not sent to OpenCode.";
+/// Static refusal when downloaded bytes fail MIME/magic validation.
+pub const IMAGE_INVALID_REPLY: &str = "The image could not be verified as a supported JPEG, PNG, or WebP file. It was not sent to OpenCode.";
+/// Prompt text used when an image has no caption.
+pub const IMAGE_PROMPT_FALLBACK_TEXT: &str = "Please analyze the attached image.";
+/// Placeholder shown in stale confirmations for captionless images.
+pub const STALE_IMAGE_PLACEHOLDER: &str = "(image attachment)";
+/// Metadata line prefix shown in stale image confirmations.
+pub const STALE_IMAGE_METADATA_PREFIX: &str = "Image: ";
 /// Notice sent when a run fails.
 pub const RUN_FAILED_NOTICE: &str = "The OpenCode run failed.";
 /// Notice sent when a run is interrupted or aborted.
@@ -440,10 +458,24 @@ pub(crate) enum RunOutcome {
 /// Enum describing the result of an attempted queued-prompt start.
 enum QueuedStart {
     /// A queued prompt was atomically claimed and its run created.
-    Started(RunRecord, QueuedPrompt),
+    Started(RunRecord, Box<QueuedPrompt>),
     /// No action is needed (active run exists, queue is empty, or another
     /// starter/cancellation is already in progress).
     Skipped,
+}
+
+/// Downloaded, validated image bytes ready for one transient prompt request.
+struct PreparedImage {
+    mime: ImageMime,
+    bytes: Vec<u8>,
+}
+
+/// Outcome of resolving an image attachment before dispatch.
+enum ImagePreparation {
+    /// Download and magic validation succeeded.
+    Ready(PreparedImage),
+    /// Static safe refusal to send to the owner.
+    Refused(&'static str),
 }
 
 /// Shared dialogue state used by the Telegram poller and event loop.
@@ -635,15 +667,40 @@ impl Dialogue {
     ) -> Result<(), RuntimeError> {
         let chat_id = accepted.chat_id();
         let from_id = accepted.from_id();
-        let Some(text) = accepted.text().filter(|text| !text.trim().is_empty()) else {
+        let image = match accepted.attachment() {
+            Some(MessageAttachment::Unsupported) => {
+                tracing::info!(chat_id, "stale unsupported media attachment refused");
+                return self
+                    .reply(chat_id, ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY)
+                    .await;
+            }
+            Some(MessageAttachment::Image(attachment)) => Some(attachment),
+            None => None,
+        };
+        let text = accepted.text().filter(|text| !text.trim().is_empty());
+        if image.is_none() && text.is_none() {
             tracing::info!(
                 chat_id,
                 "stale message has no usable text; rejected without confirmation"
             );
             return self.reply(chat_id, ONLY_TEXT_SUPPORTED_REPLY).await;
-        };
+        }
         let key = Uuid::new_v4().simple().to_string();
-        let html = render_stale_message_confirmation(text, self.stale_message_secs);
+        let (prompt_text, html, full_document_text, image_stale) = match image {
+            Some(attachment) => {
+                let metadata = attachment.metadata_summary();
+                let body = text.unwrap_or(STALE_IMAGE_PLACEHOLDER);
+                let html =
+                    render_stale_image_confirmation(body, &metadata, self.stale_message_secs);
+                let full = format!("{body}\n\n{STALE_IMAGE_METADATA_PREFIX}{metadata}\n");
+                (text.unwrap_or("").to_owned(), html, full, true)
+            }
+            None => {
+                let text = text.expect("text presence checked above");
+                let html = render_stale_message_confirmation(text, self.stale_message_secs);
+                (text.to_owned(), html, text.to_owned(), false)
+            }
+        };
         let long = utf16_len(&html) > STALE_MESSAGE_SAFE_MESSAGE_UTF16_UNITS;
         if long {
             let filename = format!("{STALE_MESSAGE_DOCUMENT_PREFIX}{}.txt", &key[..12]);
@@ -652,7 +709,7 @@ impl Dialogue {
                 .send_document(
                     chat_id,
                     &filename,
-                    text.as_bytes(),
+                    full_document_text.as_bytes(),
                     Some(STALE_MESSAGE_DOCUMENT_CAPTION),
                     None,
                 )
@@ -660,7 +717,7 @@ impl Dialogue {
             {
                 tracing::warn!(
                     chat_id,
-                    error = %error,
+                    error_kind = telegram_error_kind(&error),
                     "failed to deliver full stale message document; discarding fail-closed"
                 );
                 self.send_notice_best_effort(
@@ -677,10 +734,11 @@ impl Dialogue {
             chat_id,
             from_id,
             session_id: None,
-            prompt_text: text.to_owned(),
+            prompt_text,
             message_id: None,
             permission: None,
             form_id: None,
+            attachment: image.cloned(),
             created_at: now,
             expires_at: now.saturating_add(self.confirmation_ttl_secs),
         };
@@ -720,6 +778,7 @@ impl Dialogue {
                     chat_id,
                     stale_message_secs = self.stale_message_secs,
                     document = long,
+                    image = image_stale,
                     "stale message requires confirmation"
                 );
                 Ok(())
@@ -727,7 +786,7 @@ impl Dialogue {
             Err(error) => {
                 tracing::warn!(
                     chat_id,
-                    error = %error,
+                    error_kind = telegram_error_kind(&error),
                     "failed to send stale message confirmation; discarding fail-closed"
                 );
                 let _ = lock_store(&self.store).take_pending_action_for_kind(
@@ -1455,6 +1514,18 @@ impl Dialogue {
         accepted: &AcceptedUpdate,
     ) -> Result<(), RuntimeError> {
         let chat_id = accepted.chat_id();
+        match accepted.attachment() {
+            Some(MessageAttachment::Unsupported) => {
+                tracing::info!(chat_id, "unsupported media attachment refused");
+                return self
+                    .reply(chat_id, ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY)
+                    .await;
+            }
+            Some(MessageAttachment::Image(attachment)) => {
+                return self.handle_image_prompt(accepted, attachment).await;
+            }
+            None => {}
+        }
         let Some(text) = accepted.text().filter(|text| !text.trim().is_empty()) else {
             return self.reply(chat_id, ONLY_TEXT_SUPPORTED_REPLY).await;
         };
@@ -1559,7 +1630,7 @@ impl Dialogue {
         };
         let Some(run) = created_run else {
             return self
-                .handle_busy_prompt(chat_id, accepted.from_id(), &session, text)
+                .handle_busy_prompt(chat_id, accepted.from_id(), &session, text, None)
                 .await;
         };
 
@@ -1568,6 +1639,7 @@ impl Dialogue {
             text: text.to_owned(),
             delivery: Delivery::Queue,
             resume: Some(true),
+            files: Vec::new(),
         };
         let result = self.opencode.prompt(&session, &request).await;
 
@@ -1599,12 +1671,218 @@ impl Dialogue {
         }
     }
 
+    async fn handle_image_prompt(
+        self: &Arc<Self>,
+        accepted: &AcceptedUpdate,
+        attachment: &ImageAttachment,
+    ) -> Result<(), RuntimeError> {
+        let chat_id = accepted.chat_id();
+        let caption = accepted.text().unwrap_or("");
+        if attachment.is_oversized() {
+            tracing::info!(
+                chat_id,
+                mime = attachment.mime.as_str(),
+                "image attachment exceeds size limit; refusing without download"
+            );
+            return self.reply(chat_id, IMAGE_TOO_LARGE_REPLY).await;
+        }
+        let existing_session = { lock_store(&self.store).get_session(chat_id)? };
+        let session = match existing_session {
+            Some(session) => session,
+            None => match self.ensure_new_session(chat_id).await? {
+                Some(session) => session,
+                None => return self.reply(chat_id, PROMPT_SESSION_FAILED_REPLY).await,
+            },
+        };
+        let busy_before_download = {
+            let store = lock_store(&self.store);
+            store.active_run(&session)?.is_some()
+        };
+        if busy_before_download {
+            return self
+                .handle_busy_prompt(
+                    chat_id,
+                    accepted.from_id(),
+                    &session,
+                    caption,
+                    Some(attachment),
+                )
+                .await;
+        }
+
+        let prepared = match self.prepare_image_prompt(chat_id, attachment).await {
+            ImagePreparation::Ready(prepared) => prepared,
+            ImagePreparation::Refused(reply) => return self.reply(chat_id, reply).await,
+        };
+
+        let prompt_id = format!("msg_{}", Uuid::new_v4().simple());
+        let created_run = {
+            let _start_guard = lock_queue_start(&self.queue_start_lock);
+            let store = lock_store(&self.store);
+            if store.active_run(&session)?.is_some() {
+                None
+            } else {
+                self.mark_in_flight(&session);
+                let created = store.create_run(chat_id, &session, Some(&prompt_id), self.now());
+                match created {
+                    Ok(run) => Some(run),
+                    Err(StoreError::ActiveRunExists { .. }) => {
+                        drop(store);
+                        self.clear_in_flight(&session);
+                        None
+                    }
+                    Err(error) => {
+                        drop(store);
+                        self.clear_in_flight(&session);
+                        return Err(error.into());
+                    }
+                }
+            }
+        };
+        let Some(run) = created_run else {
+            drop(prepared);
+            return self
+                .handle_busy_prompt(
+                    chat_id,
+                    accepted.from_id(),
+                    &session,
+                    caption,
+                    Some(attachment),
+                )
+                .await;
+        };
+
+        let request = build_image_prompt_request(prompt_id, caption, &prepared);
+        drop(prepared);
+        let result = self.opencode.prompt(&session, &request).await;
+        match result {
+            Ok(_) => {
+                self.clear_in_flight(&session);
+                tracing::info!(
+                    chat_id,
+                    run_id = run.id,
+                    session_id = %session,
+                    mime = attachment.mime.as_str(),
+                    "image prompt accepted by OpenCode"
+                );
+                Ok(())
+            }
+            Err(error) => {
+                tracing::warn!(
+                    chat_id,
+                    run_id = run.id,
+                    session_id = %session,
+                    error_kind = opencode_error_kind(&error),
+                    status = opencode_error_http_status(&error),
+                    "OpenCode image prompt failed; run will not be retried automatically"
+                );
+                self.stop_streaming(run.id).await;
+                let transition = self.transition_run(run.id, RunStatus::Failed);
+                self.clear_in_flight(&session);
+                transition?;
+                self.reply(chat_id, PROMPT_FAILED_REPLY).await
+            }
+        }
+    }
+
+    async fn prepare_image_prompt(
+        &self,
+        chat_id: i64,
+        attachment: &ImageAttachment,
+    ) -> ImagePreparation {
+        if attachment.is_oversized() {
+            tracing::info!(
+                chat_id,
+                mime = attachment.mime.as_str(),
+                "image attachment exceeds size limit; refusing without download"
+            );
+            return ImagePreparation::Refused(IMAGE_TOO_LARGE_REPLY);
+        }
+        let file = match self.telegram.get_file(&attachment.file_id).await {
+            Ok(file) => file,
+            Err(error) => {
+                tracing::warn!(
+                    chat_id,
+                    error_kind = telegram_error_kind(&error),
+                    "image getFile failed"
+                );
+                return ImagePreparation::Refused(IMAGE_DOWNLOAD_FAILED_REPLY);
+            }
+        };
+        if file
+            .file_size()
+            .is_some_and(|size| size > MAX_IMAGE_ATTACHMENT_BYTES)
+        {
+            tracing::info!(
+                chat_id,
+                mime = attachment.mime.as_str(),
+                "image getFile reports an oversized file; refusing without download"
+            );
+            return ImagePreparation::Refused(IMAGE_TOO_LARGE_REPLY);
+        }
+        let bytes = match self.telegram.download_file_bytes(file.file_path()).await {
+            Ok(bytes) => bytes,
+            Err(TelegramError::FileTooLarge) => {
+                tracing::warn!(
+                    chat_id,
+                    error_kind = "file_too_large",
+                    "image download exceeded size limit"
+                );
+                return ImagePreparation::Refused(IMAGE_TOO_LARGE_REPLY);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    chat_id,
+                    error_kind = telegram_error_kind(&error),
+                    "image download failed"
+                );
+                return ImagePreparation::Refused(IMAGE_DOWNLOAD_FAILED_REPLY);
+            }
+        };
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_IMAGE_ATTACHMENT_BYTES {
+            tracing::warn!(
+                chat_id,
+                mime = attachment.mime.as_str(),
+                "downloaded image exceeds size limit"
+            );
+            return ImagePreparation::Refused(IMAGE_TOO_LARGE_REPLY);
+        }
+        let Some(magic_mime) = ImageMime::from_magic(&bytes) else {
+            tracing::warn!(
+                chat_id,
+                expected_mime = attachment.mime.as_str(),
+                "downloaded image failed magic validation"
+            );
+            return ImagePreparation::Refused(IMAGE_INVALID_REPLY);
+        };
+        if magic_mime != attachment.mime {
+            tracing::warn!(
+                chat_id,
+                expected_mime = attachment.mime.as_str(),
+                actual_mime = magic_mime.as_str(),
+                "downloaded image MIME does not match metadata"
+            );
+            return ImagePreparation::Refused(IMAGE_INVALID_REPLY);
+        }
+        tracing::info!(
+            chat_id,
+            mime = magic_mime.as_str(),
+            bytes = bytes.len(),
+            "image attachment downloaded and validated"
+        );
+        ImagePreparation::Ready(PreparedImage {
+            mime: magic_mime,
+            bytes,
+        })
+    }
+
     async fn handle_busy_prompt(
         &self,
         chat_id: i64,
         from_id: u64,
         session_id: &str,
         text: &str,
+        attachment: Option<&ImageAttachment>,
     ) -> Result<(), RuntimeError> {
         let now = self.now();
         let key = Uuid::new_v4().simple().to_string();
@@ -1624,6 +1902,7 @@ impl Dialogue {
             message_id: None,
             permission: None,
             form_id: None,
+            attachment: attachment.cloned(),
             created_at: now,
             expires_at: now.saturating_add(self.confirmation_ttl_secs),
         };
@@ -1808,8 +2087,13 @@ impl Dialogue {
                     from_id: Some(action.from_id),
                     chat_id: action.chat_id,
                     chat_kind: ChatKind::Private,
-                    text: Some(action.prompt_text),
+                    text: if action.prompt_text.is_empty() {
+                        None
+                    } else {
+                        Some(action.prompt_text)
+                    },
                     message_date: now,
+                    attachment: action.attachment.map(MessageAttachment::Image),
                 };
                 let Admission::Accepted(replayed) = admit_update(&update, &[action.from_id]) else {
                     tracing::warn!(
@@ -1886,6 +2170,7 @@ impl Dialogue {
                     prompt_id,
                     QUEUE_PRIORITY,
                     now,
+                    action.attachment,
                 )?;
                 tracing::info!(
                     chat_id,
@@ -1938,6 +2223,7 @@ impl Dialogue {
                     prompt_id,
                     INTERRUPT_AND_SEND_PRIORITY,
                     now,
+                    action.attachment,
                 )?;
                 tracing::info!(
                     chat_id,
@@ -2156,6 +2442,7 @@ impl Dialogue {
             message_id: None,
             permission: Some(permission.clone()),
             form_id: None,
+            attachment: None,
             created_at: now,
             expires_at: now.saturating_add(self.confirmation_ttl_secs),
         };
@@ -2983,6 +3270,7 @@ impl Dialogue {
                 save: request.save.clone(),
             }),
             form_id: None,
+            attachment: None,
             created_at: now,
             expires_at,
         };
@@ -3803,6 +4091,7 @@ impl Dialogue {
                         message_id: None,
                         permission: None,
                         form_id: Some(form.form_id.clone()),
+                        attachment: None,
                         created_at: now,
                         expires_at: form.expires_at,
                     };
@@ -3978,6 +4267,7 @@ impl Dialogue {
             message_id: None,
             permission: None,
             form_id: Some(form.form_id.clone()),
+            attachment: None,
             created_at: now,
             expires_at,
         };
@@ -4193,6 +4483,7 @@ impl Dialogue {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_queued_prompt(
         &self,
         chat_id: i64,
@@ -4201,6 +4492,7 @@ impl Dialogue {
         prompt_message_id: String,
         priority: i64,
         created_at: i64,
+        attachment: Option<ImageAttachment>,
     ) -> Result<(), StoreError> {
         lock_store(&self.store).enqueue_prompt(&NewQueuedPrompt {
             chat_id,
@@ -4209,6 +4501,7 @@ impl Dialogue {
             prompt_message_id,
             priority,
             created_at,
+            attachment,
         })?;
         Ok(())
     }
@@ -4251,7 +4544,7 @@ impl Dialogue {
                 self.now(),
             );
             match created {
-                Ok(run) => QueuedStart::Started(run, queued),
+                Ok(run) => QueuedStart::Started(run, Box::new(queued)),
                 Err(StoreError::ActiveRunExists { .. }) => {
                     let requeued = store.enqueue_prompt(&new_queued_prompt_from_record(&queued));
                     drop(store);
@@ -4284,12 +4577,48 @@ impl Dialogue {
         let QueuedStart::Started(run, queued) = started else {
             return Ok(());
         };
+        let queued = *queued;
 
-        let request = PromptRequest {
-            id: Some(queued.prompt_message_id.clone()),
-            text: queued.prompt_text,
-            delivery: Delivery::Queue,
-            resume: Some(true),
+        let is_image = queued.attachment.is_some();
+        let request = if let Some(attachment) = queued.attachment.as_ref() {
+            let prepared = match self.prepare_image_prompt(queued.chat_id, attachment).await {
+                ImagePreparation::Ready(prepared) => prepared,
+                ImagePreparation::Refused(reply) => {
+                    tracing::warn!(
+                        chat_id = queued.chat_id,
+                        run_id = run.id,
+                        session_id,
+                        error_kind = "image_refused",
+                        "queued image prompt could not be prepared; not retried automatically"
+                    );
+                    self.stop_streaming(run.id).await;
+                    let transition = self.transition_run(run.id, RunStatus::Failed);
+                    self.clear_in_flight(session_id);
+                    transition?;
+                    if let Err(notice_error) = self.send_text(queued.chat_id, reply).await {
+                        tracing::warn!(
+                            chat_id = queued.chat_id,
+                            run_id = run.id,
+                            error = %notice_error,
+                            "failed to send queued image refusal notice"
+                        );
+                    }
+                    return Ok(());
+                }
+            };
+            build_image_prompt_request(
+                queued.prompt_message_id.clone(),
+                &queued.prompt_text,
+                &prepared,
+            )
+        } else {
+            PromptRequest {
+                id: Some(queued.prompt_message_id.clone()),
+                text: queued.prompt_text,
+                delivery: Delivery::Queue,
+                resume: Some(true),
+                files: Vec::new(),
+            }
         };
         let result = self.opencode.prompt(session_id, &request).await;
         match result {
@@ -4299,18 +4628,30 @@ impl Dialogue {
                     chat_id = queued.chat_id,
                     run_id = run.id,
                     session_id,
+                    image = is_image,
                     "queued prompt accepted by OpenCode"
                 );
                 Ok(())
             }
             Err(error) => {
-                tracing::warn!(
-                    chat_id = queued.chat_id,
-                    run_id = run.id,
-                    session_id,
-                    error = %error,
-                    "queued OpenCode prompt failed; run will not be retried automatically"
-                );
+                if is_image {
+                    tracing::warn!(
+                        chat_id = queued.chat_id,
+                        run_id = run.id,
+                        session_id,
+                        error_kind = opencode_error_kind(&error),
+                        status = opencode_error_http_status(&error),
+                        "queued OpenCode image prompt failed; run will not be retried automatically"
+                    );
+                } else {
+                    tracing::warn!(
+                        chat_id = queued.chat_id,
+                        run_id = run.id,
+                        session_id,
+                        error = %error,
+                        "queued OpenCode prompt failed; run will not be retried automatically"
+                    );
+                }
                 self.stop_streaming(run.id).await;
                 let transition = self.transition_run(run.id, RunStatus::Failed);
                 self.clear_in_flight(session_id);
@@ -5221,6 +5562,40 @@ fn new_queued_prompt_from_record(queued: &QueuedPrompt) -> NewQueuedPrompt {
         prompt_message_id: queued.prompt_message_id.clone(),
         priority: queued.priority,
         created_at: queued.created_at,
+        attachment: queued.attachment.clone(),
+    }
+}
+
+fn build_image_prompt_request(
+    prompt_id: String,
+    caption: &str,
+    prepared: &PreparedImage,
+) -> PromptRequest {
+    let text = if caption.trim().is_empty() {
+        IMAGE_PROMPT_FALLBACK_TEXT.to_owned()
+    } else {
+        caption.to_owned()
+    };
+    PromptRequest {
+        id: Some(prompt_id),
+        text,
+        delivery: Delivery::Queue,
+        resume: Some(true),
+        files: vec![PromptInputFile::image_from_bytes(
+            prepared.mime,
+            &prepared.bytes,
+        )],
+    }
+}
+
+fn telegram_error_kind(error: &TelegramError) -> &'static str {
+    match error {
+        TelegramError::Request(_) => "request",
+        TelegramError::Api { .. } => "api",
+        TelegramError::InvalidResponse(_) => "invalid_response",
+        TelegramError::InvalidBaseUrl => "invalid_base_url",
+        TelegramError::InvalidRequest(_) => "invalid_request",
+        TelegramError::FileTooLarge => "file_too_large",
     }
 }
 
@@ -5459,6 +5834,18 @@ fn render_stale_message_confirmation(text: &str, stale_message_secs: u64) -> Str
     format!(
         "<b>Stale message confirmation</b>\nThis message is older than {stale_message_secs} seconds and was not executed.\nSend it anyway?\n<pre>{}</pre>",
         escape_html_text(text)
+    )
+}
+
+fn render_stale_image_confirmation(
+    caption: &str,
+    metadata: &str,
+    stale_message_secs: u64,
+) -> String {
+    format!(
+        "<b>Stale message confirmation</b>\nThis message is older than {stale_message_secs} seconds and was not executed.\nSend it anyway?\n{STALE_IMAGE_METADATA_PREFIX}{}\n<pre>{}</pre>",
+        escape_html_text(metadata),
+        escape_html_text(caption)
     )
 }
 
