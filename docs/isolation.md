@@ -293,6 +293,25 @@ Templates live under [`deploy/systemd/`](../deploy/systemd/):
   work, and keeps the remaining hardening flags. Project directories are granted separately via
   ownership/ACLs; the unit does not hardcode project paths.
 
+## Read-only hybrid health check
+
+[`scripts/health-check.py`](../scripts/health-check.py) provides repeatable read-only checks for the
+hybrid deployment: `opencode.service` active+enabled, `ghost-linkd.service` disabled/manual,
+single-poller state with the owner's local Telegram TUI bridge (both active fails; manual window
+and no-poller states warn), unauthenticated loopback `/api/info` requiring HTTP 401 with a JSON
+object, and optional SQLite checks opened with `mode=ro` (schema, `quick_check`, `clean_shutdown`
+consistency, aggregate run/outbox counts, and attachment metadata base64/data URL pattern scan).
+It never starts/stops services, writes the database, uses `sudo` internally, or prints secrets,
+IDs, rows, content, paths, or raw exception text. On 2026-12-31 the owner-level read-only checks
+passed on the target host, and an authorized local-admin privileged read-only DB check
+(`--skip-bridge --db`, SQLite `mode=ro`) also passed: schema 9, `PRAGMA quick_check` ok,
+`clean_shutdown` consistent with the inactive/disabled daemon, active runs 0, outbox
+pending/sending 0, and attachment metadata rows 1 with 0 base64/data URL patterns (exit 0; no DB
+writes, service/config/unit changes, or secrets). Optional DB failure/leak cases remain covered by
+unit tests with temporary SQLite databases. See the
+[hybrid health check report](isolation/2026-12-31-hybrid-health-check.md) and the
+[operator runbook](runbook.md#read-only-hybrid-health-check).
+
 ## Target-host provisioning (requires root)
 
 Run on the target host after reviewing paths and the project list. Commands are examples with

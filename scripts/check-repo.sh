@@ -59,6 +59,7 @@ required_files=(
   scripts/check-config.py
   scripts/check-repo.sh
   scripts/check-pr-title.sh
+  scripts/health-check.py
   scripts/isolation-check.sh
   scripts/telegram-report.py
 )

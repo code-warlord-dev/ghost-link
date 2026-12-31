@@ -17,20 +17,35 @@ TUI bridge active, schema v9; Issue #33 closed. Ограничения: одно
 Telegram-сообщение, ≤10 MiB, только JPEG/PNG/WebP; albums не группируются, нет voice/PDF/других
 документов и outbound bot image attachments; bridge TUI→Telegram до 4 изображений, daemon —
 один attachment. Отчёт: `docs/isolation/2026-12-31-image-attachments-live.md`. Обязательной
-незавершённой работы по изображениям нет. Ближайшие шаги (1–3):
+незавершённой работы по изображениям нет. Issue #87 (`feat/87-hybrid-health-check`, PR ожидает CI/
+ревью) добавил read-only `scripts/health-check.py` (systemd/hybrid bridge/OpenCode 401 JSON и
+опциональные read-only SQLite checks) и отчёт
+`docs/isolation/2026-12-31-hybrid-health-check.md`; на целевом хосте owner read-only проверка
+прошла 5/5 PASS (exit 0); privileged read-only DB check из local admin контекста также прошёл
+(`mode=ro`, exit 0): schema 9, `quick_check` ok, `clean_shutdown` consistent, active runs 0,
+outbox pending/sending 0, attachment metadata rows 1 / base64-data URL patterns 0; без записи в БД
+и изменений host state; DB failure/leak сценарии покрыты unit-тестами. Ближайшие шаги (1–3):
 
 1. **[Maintenance / ops] Поддерживать hybrid-состояние, health checks и post-change
-   верификацию.** Периодически проверять `opencode.service` (enabled+active, health
-   `http://127.0.0.1:4096/api/info` → HTTP 401 без авторизации), `ghost-linkd.service`
-   (disabled/inactive, ручной старт только после handoff локального bridge) и активный локальный
-   Telegram TUI bridge; проверять schema v9 (`PRAGMA quick_check`, наличие nullable
-   `attachment_json` колонок, отсутствие base64/data URL в metadata) и чистый stop/start
-   (`clean_shutdown=1`) при ручном окне. После любых изменений units/config/binary выполнять
-   `systemd-analyze verify`, handoff, clean stop/start `opencode.service` и санитизированные
-   journal/health checks без ослабления hardening. **Готово, когда:** подтверждены актуальные
-   состояния units/bridge и health, schema v9 проверена read-only/SQLite checks, post-change
-   проверки (если что-то менялось) пройдены и задокументированы без секретов/приватных данных,
-   hybrid-режим и hardening сохранены.
+   верификацию.** Read-only tool `scripts/health-check.py` добавлен и операционен (Issue #87,
+   PR ожидает CI/ревью; отчёт `docs/isolation/2026-12-31-hybrid-health-check.md`): запускать
+   `python3 scripts/health-check.py` как owner (или `--json`) для проверки `opencode.service`
+   (enabled+active), `ghost-linkd.service` (disabled/inactive, ручной старт только после handoff
+   локального bridge), активного локального Telegram TUI bridge, hybrid single-poller правил и
+   unauthenticated `http://127.0.0.1:4096/api/info` → HTTP 401 JSON. Опциональные DB checks —
+   только read-only через
+   `sudo python3 scripts/health-check.py --skip-bridge --db /var/lib/ghostlink/ghost-link.db`
+   (schema 9, `PRAGMA quick_check`, `clean_shutdown`, агрегатные counts, отсутствие base64/data
+   URL в metadata); DB check выполнен read-only на хосте 2026-12-31 (все PASS/SKIP, exit 0;
+   schema 9, `quick_check` ok, `clean_shutdown` consistent, active runs 0, outbox pending/sending
+   0, metadata rows 1 / base64-data URL patterns 0; SQLite только `mode=ro`, host state не
+   менялся), failure/leak сценарии покрыты unit-тестами. После любых изменений
+   units/config/binary выполнять `systemd-analyze verify`, handoff, clean
+   stop/start `opencode.service` и санитизированные journal/health checks без ослабления
+   hardening. **Готово, когда:** подтверждены актуальные состояния units/bridge и health,
+   schema v9 проверена read-only/SQLite checks (где применимо), post-change проверки (если
+   что-то менялось) пройдены и задокументированы без секретов/приватных данных, hybrid-режим и
+   hardening сохранены.
 
 2. **[Optional next scope] Любой новый scope — только после отдельного Issue/ADR и security
    review.** Phase 5 Cloudflare heartbeat остаётся optional и не реализован; любые новые
