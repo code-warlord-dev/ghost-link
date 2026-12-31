@@ -257,6 +257,18 @@ until the first session/provider warm-up; see the
 [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md), and the
 [operator runbook](runbook.md).
 
+### Read-only health check
+
+`scripts/health-check.py` is an optional stdlib-only operational helper and adds no TOML fields or
+runtime behavior. It verifies the hybrid systemd states, local bridge single-poller rules,
+unauthenticated OpenCode loopback `/api/info` (HTTP 401 JSON object), and optional `--db` read-only
+SQLite checks (`mode=ro`, schema version, `PRAGMA quick_check`, `clean_shutdown` consistency,
+aggregate counts, and metadata pattern scan). Exit codes are `0` for no failures (warnings
+allowed), `1` for failures, and `2` for usage/invalid arguments including non-loopback
+`--base-url`; output is static/aggregate and never includes secrets, IDs, row content, paths, or
+raw exception text. See the [operator runbook](runbook.md#read-only-hybrid-health-check) and the
+[2026-12-31 host verification report](isolation/2026-12-31-hybrid-health-check.md).
+
 ## Logging policy
 
 `ghost-linkd` initializes structured logging with `tracing` writing to `stderr` with ANSI escapes

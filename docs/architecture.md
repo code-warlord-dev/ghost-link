@@ -821,6 +821,14 @@ bot limits: one image per message, 10 MiB maximum, JPEG/PNG/WebP only; albums/me
 not grouped; no voice, PDF, or other documents; outbound bot reports remain text/emoji only.
 See the [image attachments live report](isolation/2026-12-31-image-attachments-live.md).
 
+Read-only operational tooling (2026-12-31, Issue #87): `scripts/health-check.py` is a
+stdlib-only read-only helper that verifies hybrid systemd states, local bridge single-poller rules,
+unauthenticated loopback `/api/info` (HTTP 401 JSON object), and optional `mode=ro` SQLite checks
+(schema, `quick_check`, `clean_shutdown` consistency, aggregate counts, and metadata base64/data
+URL pattern scan). It emits static/aggregate human or JSON output without secrets, IDs, paths, or
+host mutation; see the [operator runbook](runbook.md#read-only-hybrid-health-check) and the
+[health check report](isolation/2026-12-31-hybrid-health-check.md).
+
 ## 6. State and persistence
 
 Run state machine:

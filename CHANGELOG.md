@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Read-only hybrid health-check tool (2026-12-31, Issue #87): added executable Python 3
+  stdlib-only `scripts/health-check.py` with `--base-url` (loopback http/https only; default
+  `http://127.0.0.1:4096`), optional `--db`, `--expected-schema` (default 9), `--skip-systemd`,
+  `--skip-bridge`, `--skip-db`, `--json`, and `--timeout` (default 5 s). Checks
+  `opencode.service` active+enabled, `ghost-linkd.service` disabled, the owner user bridge
+  `ghostlink-telegram-bridge.service`, hybrid single-poller rules (both active FAIL, manual
+  daemon window/no poller WARN, unavailable user bus SKIP), unauthenticated loopback `/api/info`
+  requiring HTTP 401 with a JSON object, and optional SQLite checks opened via
+  `file:<path>?mode=ro` (schema version, `PRAGMA quick_check`, `clean_shutdown` consistency with
+  daemon state, aggregate active-run/outbox counts as WARN, attachment metadata row counts and
+  FAIL on case-insensitive base64/data URL patterns; missing/unreadable/corrupt DB and missing
+  columns fail safely). Human output uses static/aggregate `[PASS]/[WARN]/[FAIL]/[SKIP]` lines;
+  `--json` emits `{ok, failures, warnings, checks:[{name,status,detail}]}`; exit codes are
+  0/1/2. Never prints credentials, tokens, IDs, rows, message content, paths, response bodies,
+  or raw exception text, and never mutates host state. Added 35 stdlib tests in
+  `tests/test_health_check.py` (loopback HTTP mock + temporary SQLite fixtures), runbook/report
+  `docs/isolation/2026-12-31-hybrid-health-check.md` (owner read-only host run: 5/5 PASS, exit
+  0; optional DB checks were unit-tested only and not run live against the host database),
+  README/configuration/architecture/isolation/docs index updates, and `scripts/check-repo.sh`
+  required-file entry. No Rust code, installed units, credentials, database, or host state
+  changed.
+
 - Image attachments deploy and live verification recorded (2026-12-31, Issue #33/#84/#85, docs):
   release `ghost-linkd` built from main `4b5f4a1` (SHA256
   `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`; root-only backups

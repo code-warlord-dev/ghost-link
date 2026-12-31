@@ -123,6 +123,65 @@ after an unclean exit), `last_poll_at` (Unix seconds of the last successful Tele
 `last_started_at` (Unix ms). Never dump other tables or copy the database into chat, issues, or logs;
 it contains private conversation state.
 
+### Read-only hybrid health check
+
+[`scripts/health-check.py`](../scripts/health-check.py) is a Python 3 stdlib-only read-only helper
+for repeatable hybrid deployment checks. It reports static labels and aggregate counts only; it
+never starts/stops services, writes SQLite, runs `sudo` itself, or prints tokens, credentials,
+user/chat/session/run IDs, message content, rows, response bodies, paths, or raw exception text.
+See the sanitized [2026-12-31 host verification report](isolation/2026-12-31-hybrid-health-check.md).
+
+Owner read-only checks (systemd states, local bridge, OpenCode loopback health; no database):
+
+```bash
+python3 scripts/health-check.py
+python3 scripts/health-check.py --json
+python3 scripts/health-check.py --help
+```
+
+Optional database checks require reading the service-owned `0600` database from a local console.
+The script opens SQLite with `mode=ro` (it never creates or modifies the database). `--skip-bridge`
+avoids querying the owner user bus from a root context:
+
+```bash
+sudo python3 scripts/health-check.py --skip-bridge \
+  --db /var/lib/ghostlink/ghost-link.db
+```
+
+Options: `--base-url` (default `http://127.0.0.1:4096`; loopback `http/https` only, URLs with
+credentials/query/fragment are rejected), `--db PATH` (optional), `--expected-schema` (default
+`9`), `--skip-systemd`, `--skip-bridge`, `--skip-db` (explicit no-op when `--db` is omitted),
+`--json`, and `--timeout SECONDS` (default `5`).
+
+Expected checks under the current hybrid configuration:
+
+- `opencode_service` PASS when `opencode.service` is active and enabled; otherwise FAIL.
+- `ghost_linkd_enabled` PASS when `ghost-linkd.service` is disabled; enabled or another unexpected
+  state is FAIL.
+- `bridge_service` PASS when the owner user service `ghostlink-telegram-bridge.service` is active;
+  not active is WARN; an unavailable user systemd bus is SKIP (never a crash).
+- `hybrid_pollers` PASS for bridge active plus `ghost-linkd.service` inactive; FAIL when both
+  pollers are active (token polling conflict); WARN for a manual `ghost-linkd.service` window
+  (daemon active, bridge inactive) or when neither poller is active (bot silent).
+- `opencode_health` PASS only for unauthenticated loopback `GET /api/info` returning HTTP 401 with
+  `Content-Type: application/json` and a valid JSON object body. HTML 200, JSON 200, 401 non-JSON
+  or malformed/non-object JSON, other statuses, and connection errors/timeouts are FAIL with static
+  safe reasons.
+- With `--db`: read-only open must succeed; `PRAGMA user_version` must equal `--expected-schema`;
+  `PRAGMA quick_check` must return `ok`; `runtime_state.clean_shutdown` must be `1` when
+  `ghost-linkd.service` is inactive/not running and `0` when it is active (with `--skip-systemd`,
+  either `0` or `1` is accepted); active runs (`running`/`awaiting_input`) and outbox
+  `pending`/`sending` rows are reported as aggregate counts and WARN when non-zero; attachment
+  metadata rows are counted across `inbox`/`pending_actions`/`queued_prompts` and any
+  case-insensitive `%base64%`, `%data:image%`, or `%data:%` match is FAIL. Missing, unreadable, or
+  corrupt databases, schema mismatches, and missing columns fail safely with static messages.
+
+Human output uses one line per check: `[PASS] check: detail`, `[WARN]`, `[FAIL]`, or `[SKIP]`.
+`--json` prints the stable object `{ok, failures, warnings, checks:[{name,status,detail}]}` with no
+other output. Exit codes: `0` when no check fails (warnings are allowed), `1` when any check fails,
+`2` for usage or invalid arguments (including non-loopback `--base-url`). Run the checks locally
+and do not treat them as permission to mutate host state or weaken hardening.
+
 ## 2. "Bot is silent" triage flow
 
 Work through the steps in order and stop when the cause is identified. A single warning or lifecycle
@@ -625,5 +684,6 @@ No full production-readiness claim is made; the remaining follow-ups above stay 
 - [Production configuration applied](isolation/2026-12-31-production-configuration.md)
 - [Final production validation](isolation/2026-12-31-production-validation.md)
 - [Image attachments deploy and live verification](isolation/2026-12-31-image-attachments-live.md)
+- [Hybrid read-only health check](isolation/2026-12-31-hybrid-health-check.md)
 - [Roadmap](roadmap.md) — phases, gates, and exit criteria.
 - [Documentation index](README.md)

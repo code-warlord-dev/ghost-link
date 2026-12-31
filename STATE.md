@@ -1,10 +1,12 @@
 # STATE — GhostLink
 
 Обновлено: 2026-12-31
-Текущий этап: Issue #85 (`docs/85-image-live`, docs-only PR) — фиксирует завершение, деплой и
-live-проверку Issue #33 (входящие image attachments, 2026-12-31) в отчёте
-`docs/isolation/2026-12-31-image-attachments-live.md` и актуализирует docs/STATE/NEXT/CHANGELOG.
-Деплой: main `4b5f4a1` (PR #84 merged, Issue #33 closed), release
+Текущий этап: Issue #87 (`feat/87-hybrid-health-check`) — добавлен read-only
+`scripts/health-check.py` (systemd/hybrid single-poller checks, OpenCode loopback `/api/info`
+401 JSON, optional `mode=ro` SQLite checks), stdlib-тесты `tests/test_health_check.py`, runbook
+и отчёт `docs/isolation/2026-12-31-hybrid-health-check.md`; PR ожидает CI/ревью, merge не
+выполнен. Текущий main `c380465` (docs Issue #85/#86), Rust-код/units/credentials/host state
+не менялись. Деплой: release из main `4b5f4a1` (PR #84 merged, Issue #33 closed) —
 `ghost-linkd` SHA256
 `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d` установлен в
 `/usr/local/bin/ghost-linkd`, root-only backups
@@ -154,7 +156,22 @@ production caveats сохраняются.
 
 ## Сейчас
 
-- Текущий шаг — Issue #85 (`docs/85-image-live`, docs-only PR): зафиксирован выполненный
+- Текущий шаг — Issue #87 (`feat/87-hybrid-health-check`, PR ожидает CI/ревью, не смержен):
+  добавлен read-only `scripts/health-check.py` (Python 3 stdlib, без sudo/мутаций): проверки
+  `opencode.service` active+enabled, `ghost-linkd.service` disabled, user bridge
+  `ghostlink-telegram-bridge.service`, hybrid single-poller правила (FAIL при двух pollers;
+  WARN для manual window/no poller; SKIP при недоступном user bus), unauthenticated loopback
+  `/api/info` → HTTP 401 JSON object, опциональные `--db` проверки через `mode=ro` (schema,
+  `PRAGMA quick_check`, `clean_shutdown`, агрегатные counts и FAIL при base64/data URL в
+  attachment metadata); статические безопасные сообщения, `--json`, exit codes 0/1/2.
+  Добавлены stdlib-тесты `tests/test_health_check.py`, отчёт
+  `docs/isolation/2026-12-31-hybrid-health-check.md`, обновлены runbook/README/docs/
+  configuration/architecture/isolation/check-repo/STATE/NEXT/CHANGELOG. На целевом хосте как
+  owner выполнена read-only проверка (`--skip-db`): все 5 проверок PASS, exit 0, host state не
+  изменялся; DB-проверки покрыты unit-тестами, live host DB check не выполнялся (sudo/root не
+  запускались). Следующий шаг: зелёный CI, ревью и merge PR.
+
+- Предыдущий шаг — Issue #85 (`docs/85-image-live`, docs-only PR): зафиксирован выполненный
   2026-12-31 деплой Issue #33 (`ghost-linkd` из main `4b5f4a1`, SHA256
   `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`; schema v9, миграция v8→v9
   с сохранением строк; backups `ghost-linkd.pre-4b5f4a1` и `ghost-link.db.pre-v9`), обновление
@@ -935,6 +952,19 @@ production caveats сохраняются.
 
 ## Последний значимый шаг
 
+- 2026-12-31 — Issue #87 (`feat/87-hybrid-health-check`, PR ожидает CI/ревью): добавлен
+  read-only `scripts/health-check.py` (stdlib Python 3) с проверками hybrid systemd/bridge/
+  single-poller, unauthenticated loopback `/api/info` (требуется HTTP 401 JSON object), а также
+  опциональными `--db` проверками SQLite через `mode=ro` (schema, `quick_check`,
+  `clean_shutdown`, агрегатные counts, FAIL при base64/data URL в attachment metadata);
+  `--json` и exit codes 0/1/2, только статический/агрегатный вывод без секретов/ID/строк/путей/
+  тел ответов/исключений. Добавлены 35 stdlib-тестов `tests/test_health_check.py` (loopback
+  HTTP + временные SQLite), отчёт `docs/isolation/2026-12-31-hybrid-health-check.md` (owner
+  read-only host run: 5/5 PASS, exit 0; DB-проверки только unit-tested, live host DB check не
+  выполнялся), обновлены runbook/README/docs/configuration/architecture/isolation/docs index и
+  `scripts/check-repo.sh`. Host state, units, credentials, БД и Rust-код не менялись; merge не
+  выполнен.
+
 - 2026-12-31 — Issue #85 (`docs/85-image-live`, docs-only PR) фиксирует выполненный в тот же
   день деплой и live-проверку Issue #33: release `ghost-linkd` из main `4b5f4a1` (PR #84
   merged) установлен в `/usr/local/bin/ghost-linkd` (SHA256
@@ -1163,7 +1193,7 @@ production caveats сохраняются.
     прошёл, stop `inactive`/`Result=success`/`ExecMainStatus=143`, start active+enabled, health
     HTTP 401); Issue #80 follow-ups закрыты полностью. `ghost-linkd` disabled/manual по
     hybrid-дизайну. Issue #33 завершён и закрыт; обязательной работы по изображениям нет;
-    maintenance/hybrid health и post-change verification — регулярная практика; optional Phase 5
+    maintenance/hybrid health и post-change verification — регулярная практика (read-only `scripts/health-check.py` добавлен в Issue #87, PR ожидает CI/ревью; DB-проверки покрыты unit-тестами, live host DB check не выполнялся); optional Phase 5
     Cloudflare heartbeat остаётся optional/not implemented; любые новые features (voice,
     multi-image albums, outbound bot images и т.п.) требуют отдельного Issue/ADR + security
     review без scope creep. Полная production readiness не заявлена сверх проверенного.

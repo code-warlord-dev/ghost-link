@@ -331,6 +331,19 @@ maximum, JPEG/PNG/WebP only, no album/media-group grouping, no voice/PDF/other d
 and GhostLink bot reports remain text/emoji only (no outbound bot image attachments). See the
 [image attachments live report](docs/isolation/2026-12-31-image-attachments-live.md).
 
+## Read-only health check
+
+[`scripts/health-check.py`](scripts/health-check.py) is a Python 3 stdlib-only read-only helper for
+the hybrid laptop deployment. It checks `opencode.service` (active+enabled), `ghost-linkd.service`
+(disabled/manual), the owner's local Telegram TUI bridge, single-poller hybrid state, and the
+unauthenticated loopback `/api/info` endpoint (expects HTTP 401 JSON object); optional `--db`
+checks open SQLite with `mode=ro` for schema v9, `PRAGMA quick_check`, `clean_shutdown`
+consistency, aggregate run/outbox counts, and attachment metadata base64/data URL patterns. Output
+is static/aggregate only (`--json` supported), exit codes are `0`/`1`/`2`, and the tool never
+mutates host state or prints secrets, IDs, rows, paths, or raw errors. See the
+[operator runbook](docs/runbook.md#read-only-hybrid-health-check) and the
+[2026-12-31 host verification report](docs/isolation/2026-12-31-hybrid-health-check.md).
+
 ## Roadmap
 
 | Phase | Outcome | Status |
@@ -358,7 +371,7 @@ crates/             Rust workspace crates (core, tg, opencode, store, ghost-link
 deploy/             OpenCode permission baseline and systemd unit templates
 docs/               Architecture, roadmap, security, isolation, secrets, ADRs, source notes
 docs/isolation/     Isolation verification reports (bubblewrap dev sandbox, target host)
-scripts/            Local checks reused by CI (including isolation-check.sh)
+scripts/            Local checks and read-only ops tooling (health-check.py, isolation-check.sh)
 .githooks/          Pre-commit secret and file guard
 AGENTS.md           Orchestrator rules (Russian)
 STATE.md / NEXT.md  Current working state and next 1-3 steps (Russian)
@@ -377,7 +390,7 @@ deny.toml           cargo-deny policy for advisories, bans, licenses, and source
 | [Security model](docs/security.md) | Assets, trust boundaries, threats, and invariants. |
 | [Configuration](docs/configuration.md) | TOML schema, validation rules, CLI usage, logging policy, secret separation. |
 | [Isolation](docs/isolation.md) | OS users, filesystem layout, systemd units, ACLs, target-host verification, Gate G1. |
-| [Operator runbook](docs/runbook.md) | "Bot is silent" triage, laptop/systemd operations, credential/config hygiene, and safety rules. |
+| [Operator runbook](docs/runbook.md) | "Bot is silent" triage, read-only hybrid health check, laptop/systemd operations, credential/config hygiene, and safety rules. |
 | [Target-host Gate G1 verification](docs/isolation/2026-12-29-target-host-verification.md) | Phase 1.2 target-host OS-user/ACL/systemd isolation evidence, Gate G1 closure, and Phase 1.3 live Telegram run. |
 | [Live Phase 3.4 redeploy](docs/isolation/2026-12-29-live-redeploy-3.4.md) | Phase 3.4 target-host binary/unit update, schema v3→v6 migration, startup smoke, model catalog warm-up, and remaining production items. |
 | [Live Phase 4 redeploy and Gate G4 technical smoke](docs/isolation/2026-12-30-live-redeploy-4.md) | Phase 4 target-host binary/unit update, schema v6→v8 migration, notify/watchdog/crash/restart/graceful-stop technical smoke, and remaining production items. |
@@ -385,6 +398,7 @@ deny.toml           cargo-deny policy for advisories, bans, licenses, and source
 | [Production configuration applied](docs/isolation/2026-12-31-production-configuration.md) | OpenCode Go provider/model, OAuth credential import, token decision, hybrid systemd enablement, trusted project ACLs, and follow-up status. |
 | [Final production validation](docs/isolation/2026-12-31-production-validation.md) | Deployed `53d9304` binary, `ProtectHome=read-only` unit fix, real-provider `/variant`, prompt, and permission validation, cleanup, and follow-up status (earlier state; later updated to `4b5f4a1`/schema v9). |
 | [Image attachments deploy and live verification](docs/isolation/2026-12-31-image-attachments-live.md) | Deployed `4b5f4a1` binary/schema v9, v8→v9 migration, local TUI bridge images both directions, real-provider bot photo + permission Once, metadata-only DB/logs, cleanup, final state, and limits. |
+| [Hybrid read-only health check](docs/isolation/2026-12-31-hybrid-health-check.md) | Owner read-only checks of hybrid services, bridge, and OpenCode 401 JSON health; unit-tested optional SQLite checks; no host mutation. |
 | [Secrets](docs/secrets.md) | How credentials are stored, delivered, rotated, and redacted. |
 | [Repository settings](docs/repository-settings.md) | Rulesets, required checks, merge policy, labels, security features. |
 | [ADRs](docs/adr/README.md) | Accepted decisions and the template for new records. |

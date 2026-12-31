@@ -14,7 +14,7 @@ language of the maintainer and the orchestrator.
 | [Security model](security.md) | Assets, trust boundaries, threat controls, invariants, review triggers. |
 | [Configuration](configuration.md) | TOML schema, validation rules, CLI usage, logging policy, secret separation. |
 | [Isolation](isolation.md) | OS users, filesystem layout, systemd units, ACLs, target-host verification, Gate G1 status. |
-| [Operator runbook](runbook.md) | "Bot is silent" triage, laptop/systemd operations, credential/config hygiene, and safety rules. |
+| [Operator runbook](runbook.md) | "Bot is silent" triage, read-only hybrid health check, laptop/systemd operations, credential/config hygiene, and safety rules. |
 | [Target-host Gate G1 verification](isolation/2026-12-29-target-host-verification.md) | Phase 1.2 target-host OS-user/ACL/systemd isolation evidence and Gate G1 closure. |
 | [Live Phase 3.4 redeploy](isolation/2026-12-29-live-redeploy-3.4.md) | Phase 3.4 target-host binary/unit update, schema v3→v6 migration, startup smoke, model catalog warm-up, and remaining production items. |
 | [Live Phase 4 redeploy and Gate G4 technical smoke](isolation/2026-12-30-live-redeploy-4.md) | Phase 4 target-host binary/unit update, schema v6→v8 migration, notify/watchdog/crash/restart/graceful-stop technical smoke, and remaining production items. |
@@ -22,6 +22,7 @@ language of the maintainer and the orchestrator.
 | [Production configuration applied](isolation/2026-12-31-production-configuration.md) | OpenCode Go provider/model, OAuth credential import, token decision, hybrid systemd enablement, trusted project ACLs, and follow-up status. |
 | [Final production validation](isolation/2026-12-31-production-validation.md) | Deployed `53d9304` binary, `ProtectHome=read-only` unit fix, real-provider `/variant`, prompt, and permission validation, cleanup, and follow-up status (earlier state; later updated to `4b5f4a1`/schema v9). |
 | [Image attachments deploy and live verification](isolation/2026-12-31-image-attachments-live.md) | Deployed `4b5f4a1` binary/schema v9, v8→v9 migration, local TUI bridge images both directions, real-provider bot photo + permission Once, metadata-only DB/logs, cleanup, final state, and limits. |
+| [Hybrid read-only health check](isolation/2026-12-31-hybrid-health-check.md) | Owner read-only checks of hybrid services, bridge, and OpenCode 401 JSON health; unit-tested optional SQLite checks; no host mutation. |
 | [Bubblewrap sandbox verification](isolation/2026-12-29-bubblewrap-sandbox.md) | Phase 1.2 dev-sandbox isolation and OpenCode 2.7.0 baseline evidence. |
 | [Secrets](secrets.md) | Credential inventory, local and production storage, rotation, leak response. |
 | [Repository settings](repository-settings.md) | Rulesets, required checks, merge policy, labels, security features. |
