@@ -35,8 +35,8 @@ runbook с `poppler-utils` verification, isolation, README, roadmap), STATE/NEXT
 fmt/clippy/test проверки зелёные). PR открывается, ожидает 5 зелёных CI и ревью; merge не
 выполнен, deploy/host/config/units/local bridge не менялись; PDF на целевом хосте не
 деплоился и не live-verified, `poppler-utils` не устанавливался автоматически. Текущий main
-`1a1650f`: смержены Issue #93/PR #96 (multi-image albums), Issue #91/PR #92 (ADR-0006), Issue
-#88/PR #90 (spike), Issue #87/PR #89 (health-check). Деплой на целевом хосте не менялся:
+`1a1650f`: смержены Issue #93/PR #96 (multi-image albums), Issue #91/PR #92 (ADR-0006),
+Issue #88/PR #90 (spike) и Issue #87/PR #89 (health-check). Деплой на целевом хосте не менялся:
 release из main `4b5f4a1` (Issue #33, schema v9), `opencode.service` enabled+active,
 `ghost-linkd.service` disabled/inactive (hybrid manual), локальный TUI bridge active; schema v9
 совместима с v2 metadata list без миграции. Следующие шаги: merge Issue #94 после зелёного
