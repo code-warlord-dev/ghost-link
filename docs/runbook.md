@@ -357,7 +357,10 @@ captions never run commands.
 Stale images/albums show the normal Send anyway / Discard confirmation with the full caption (or
 `(image attachment)` for a single image / `(image album, N images)` for an album) plus per-item
 MIME/size metadata, use the full-document-before-buttons path when long, and re-download only
-after confirmation. Busy Queue/Interrupt pending actions and queued prompts keep only safe
+after confirmation. Stale album metadata is validated before creating the confirmation:
+unsupported/invalid metadata, >10 items, >10 MiB per item, or >30 MiB reported total receive the
+static refusal with no pending action, keyboard, or download; albums with unknown reported sizes
+still confirm and enforce the 30 MiB decoded cap at dispatch. Busy Queue/Interrupt pending actions and queued prompts keep only safe
 metadata lists and caption text and download at dispatch, so a failed download/preparation leaves
 a failed run/notice without prompt replay. Discard and expiry never download. Schema v9 is
 unchanged: `attachment_json` on `inbox`, `pending_actions`, and `queued_prompts` stores a v2 JSON

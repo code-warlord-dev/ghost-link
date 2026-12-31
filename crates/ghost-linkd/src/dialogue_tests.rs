@@ -24,8 +24,8 @@ use ghost_link_tg::Url;
 use serde_json::{Value, json};
 
 use crate::dialogue::{
-    ALBUM_PROMPT_FALLBACK_TEXT, ALBUM_TOO_LARGE_REPLY, BUSY_SESSION_REPLY,
-    CALLBACK_FORM_ALREADY_SETTLED_REPLY, CALLBACK_FORM_CANCEL_FAILED_REPLY,
+    ALBUM_PROMPT_FALLBACK_TEXT, ALBUM_TOO_LARGE_REPLY, ALBUM_TOO_MANY_IMAGES_REPLY,
+    BUSY_SESSION_REPLY, CALLBACK_FORM_ALREADY_SETTLED_REPLY, CALLBACK_FORM_CANCEL_FAILED_REPLY,
     CALLBACK_FORM_CANCELLED_REPLY, CALLBACK_FORM_NEXT_FIELD_FAILED_REPLY,
     CALLBACK_FORM_OPTION_RECORDED_REPLY, CALLBACK_FORM_SUBMIT_FAILED_REPLY,
     CALLBACK_FORM_SUBMITTED_REPLY, CALLBACK_INTERRUPTING_REPLY,
@@ -12623,4 +12623,177 @@ async fn album_downloaded_total_over_30_mib_is_refused_atomically() {
     assert_eq!(rig.telegram.get_file_requests().len(), 4);
     // The fourth download is capped at the remaining 6 MiB and refused.
     assert_eq!(rig.telegram.file_download_requests().len(), 4);
+}
+
+#[tokio::test]
+async fn stale_album_oversized_or_invalid_metadata_refuses_without_confirmation_or_pending() {
+    let base = unix_now_secs();
+    let total_over = (0..4)
+        .map(|index| ImageAttachment {
+            file_id: format!("stale-total-{index}"),
+            mime: ImageMime::Png,
+            file_size: Some(8 * 1024 * 1024),
+            file_name: Some(format!("secret-total-{index}.png")),
+        })
+        .collect::<Vec<_>>();
+    let item_over = vec![
+        ImageAttachment {
+            file_id: "stale-item-over".to_owned(),
+            mime: ImageMime::Jpeg,
+            file_size: Some(MAX_IMAGE_ATTACHMENT_BYTES + 1),
+            file_name: None,
+        },
+        ImageAttachment {
+            file_id: "stale-item-small".to_owned(),
+            mime: ImageMime::Jpeg,
+            file_size: Some(1),
+            file_name: None,
+        },
+    ];
+    let too_many = (0..11)
+        .map(|index| ImageAttachment {
+            file_id: format!("stale-many-{index}"),
+            mime: ImageMime::Jpeg,
+            file_size: Some(1),
+            file_name: None,
+        })
+        .collect::<Vec<_>>();
+    let invalid = vec![
+        ImageAttachment {
+            file_id: "bad id with space".to_owned(),
+            mime: ImageMime::Png,
+            file_size: Some(1),
+            file_name: None,
+        },
+        ImageAttachment {
+            file_id: "stale-valid-other".to_owned(),
+            mime: ImageMime::Png,
+            file_size: Some(1),
+            file_name: None,
+        },
+    ];
+    let cases: Vec<(&str, Vec<ImageAttachment>, &str)> = vec![
+        (
+            "reported total over 30 MiB",
+            total_over,
+            ALBUM_TOO_LARGE_REPLY,
+        ),
+        ("item over 10 MiB", item_over, ALBUM_TOO_LARGE_REPLY),
+        ("more than ten items", too_many, ALBUM_TOO_MANY_IMAGES_REPLY),
+        (
+            "invalid item metadata",
+            invalid,
+            ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY,
+        ),
+    ];
+    for (case_index, (label, attachments, expected_reply)) in cases.into_iter().enumerate() {
+        let clock = TestClock::new(base);
+        let rig = DialogueRig::with_stale_clock(300, 300, clock).await;
+        dispatch_accepted(
+            &rig,
+            &accepted_album_dated(
+                1_000 + case_index as i64,
+                Some("stale oversized album caption"),
+                &attachments,
+                base - 1_000,
+            ),
+        )
+        .await;
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![expected_reply.to_owned()],
+            "case {label}"
+        );
+        assert!(
+            rig.telegram.keyboard_messages().is_empty(),
+            "case {label}: no stale confirmation keyboard"
+        );
+        assert!(
+            lock_store(&rig.store)
+                .list_unconsumed_stale_message_actions()
+                .expect("stale actions")
+                .is_empty(),
+            "case {label}: no pending stale action"
+        );
+        assert!(
+            rig.telegram.get_file_requests().is_empty(),
+            "case {label}: no getFile"
+        );
+        assert!(
+            rig.telegram.file_download_requests().is_empty(),
+            "case {label}: no download"
+        );
+        assert!(
+            rig.opencode.requests().is_empty(),
+            "case {label}: no OpenCode call or session"
+        );
+        assert!(rig.active_runs().is_empty(), "case {label}: no run created");
+    }
+}
+
+#[tokio::test]
+async fn stale_album_with_unknown_sizes_confirms_then_downloaded_total_cap_refuses() {
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let rig = DialogueRig::with_stale_clock(300, 300, clock).await;
+    let mut large = vec![0u8; 8 * 1024 * 1024];
+    large[..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let attachments: Vec<ImageAttachment> = (0..4)
+        .map(|index| {
+            let file_id = format!("stale-unknown-{index}");
+            let path = format!("documents/stale-unknown-{index}.png");
+            rig.telegram
+                .set_get_file_result(&file_id, json!({ "file_path": path }));
+            rig.telegram.set_file_download(&path, large.clone());
+            ImageAttachment {
+                file_id,
+                mime: ImageMime::Png,
+                file_size: None,
+                file_name: None,
+            }
+        })
+        .collect();
+    dispatch_accepted(
+        &rig,
+        &accepted_album_dated(
+            1_010,
+            Some("unknown sizes stale album"),
+            &attachments,
+            base - 1_000,
+        ),
+    )
+    .await;
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.requests().is_empty());
+    let keyboards = rig.telegram.keyboard_messages();
+    assert_eq!(keyboards.len(), 1);
+    let html = keyboards[0]["text"].as_str().expect("confirmation html");
+    assert!(html.contains("Image 1: image/png (size unknown)"), "{html}");
+    assert!(html.contains("Image 4: image/png (size unknown)"), "{html}");
+    let key = stale_key(&keyboards[0]["reply_markup"]);
+    assert_eq!(
+        permission_pending(&rig, &key).attachments.len(),
+        4,
+        "unknown-size metadata still creates one stale pending action"
+    );
+
+    let confirm = accepted_callback(CallbackAction::StaleMessageConfirm, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm stale album with unknown sizes");
+    rig.drain_outbox().await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == ALBUM_TOO_LARGE_REPLY),
+        "{:?}",
+        rig.telegram.sent_texts()
+    );
+    assert_eq!(rig.telegram.get_file_requests().len(), 4);
+    assert_eq!(rig.telegram.file_download_requests().len(), 4);
+    assert!(rig.opencode.prompt_requests().is_empty());
+    assert!(rig.active_runs().is_empty());
 }

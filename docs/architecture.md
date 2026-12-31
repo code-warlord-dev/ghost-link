@@ -821,9 +821,12 @@ one-interrupt claim, no immediate Telegram reply, and a static outbox notice on 
    (or `(image attachment)`) plus MIME/size metadata; album HTML shows the full combined caption
    (or `(image album, N images)`) plus per-item metadata summaries without `file_id`/filename. Long
    content is sent as the full stale document (caption plus metadata) before buttons, and the
-   pending action stores caption text plus the safe attachment metadata list. `Send anyway`
-   re-downloads/validates all items once at dispatch; failures after confirmation report a static
-   safe refusal without replay/retry; Discard and expiry never download. Busy Queue / Interrupt
+   pending action stores caption text plus the safe attachment metadata list. Album metadata is
+   validated before building a confirmation: oversized per-item/total or invalid/metadata-limit
+   albums are refused statically with no pending action, keyboard, or download (and no internal
+   store error). `Send anyway` re-downloads/validates all items once at dispatch; failures after
+   confirmation report a static safe refusal without replay/retry; Discard and expiry never
+   download. Busy Queue / Interrupt
    pending actions and `queued_prompts` preserve caption text and the metadata list without
    downloading; Queue/Interrupt/queued dispatch prepares all images once and calls OpenCode once,
    with failed preparation marking the run failed, clearing in-flight, and sending a safe notice

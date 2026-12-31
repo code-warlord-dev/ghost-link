@@ -18,8 +18,12 @@ caption/placeholder и per-item metadata без file_id/filename, Send anyway п
 Discard/expiry не скачивают, failures static без retry; captions никогда не команды и обходят
 формы; логи/DB/Debug без file_id/filename/caption/base64/token. Обновлены docs (architecture
 §5.12/album flow, security I13, configuration, runbook, isolation, README, roadmap), STATE/NEXT,
-CHANGELOG. Добавлены core/tg/store/opencode/daemon тесты (всего 590 тестов проходят: 60+3+26+
-48+8+5+49+47+334+9+1; fmt/clippy/test проверки зелёные). PR открывается, ожидает все 5 CI и
+CHANGELOG. Добавлены core/tg/store/opencode/daemon тесты (всего 593 теста проходят: 60+3+26+
+48+8+5+49+47+337+9+1; fmt/clippy/test проверки зелёные). Stale-альбомы валидируют
+metadata (per-item/total/validity) до создания confirmation/pending action: oversized/invalid
+получают static refusal без pending/keyboard/download и без StoreError; unknown sizes
+подтверждаются и проверяются по decoded 30 MiB cap при dispatch. PR обновлён повторным
+commit/CI (см. ниже). PR открывается, ожидает все 5 CI и
 ревью; merge не выполнен, deploy/host/config/units не менялись. Текущий main `8158e6f`:
 смержены Issue #91/PR #92 (принятый ADR-0006), Issue #88/PR #90 (spike отчёт + 15 фикстур,
 `a0bdad6`), Issue #87/PR #89 (read-only health-check, `e8be5f4`). Деплой на целевом хосте не

@@ -5305,4 +5305,58 @@ mod tests {
         assert_eq!(rig.opencode.prompt_requests().len(), 1);
         assert!(rig.telegram.get_file_requests().is_empty());
     }
+
+    #[tokio::test]
+    async fn stale_album_oversized_metadata_refusal_marks_rows_done_without_store_error() {
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        let stale_date = unix_now_secs() - 1_000;
+        let mut updates = Vec::new();
+        for index in 0..4i64 {
+            updates.push(album_update(
+                940 + index,
+                index + 1,
+                OWNER_ID,
+                CHAT_ID,
+                "private",
+                "group-stale-over-limit",
+                Some("stale oversized album caption"),
+                photo_payload(
+                    &format!("stale-over-{index}"),
+                    800,
+                    600,
+                    Some(8 * 1024 * 1024),
+                ),
+                stale_date,
+            ));
+        }
+        rig.telegram.push_updates(Value::Array(updates));
+        let collect = rig.poll_once().await.expect("collect stale album");
+        assert_eq!(collect.inserted, 4);
+        assert_eq!(collect.dispatched, 0);
+        advance_album_idle(&rig);
+        rig.telegram.push_updates(json!([]));
+        let flushed = rig
+            .poll_once()
+            .await
+            .expect("stale album metadata refusal must not return StoreError");
+        assert_eq!(flushed.dispatched, 4);
+        for index in 0..4 {
+            assert_eq!(rig.row(940 + index).status, InboxStatus::Done);
+        }
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![ALBUM_TOO_LARGE_REPLY.to_owned()]
+        );
+        assert!(rig.telegram.keyboard_messages().is_empty());
+        assert!(
+            lock_store(&rig.store)
+                .list_unconsumed_stale_message_actions()
+                .expect("stale actions")
+                .is_empty()
+        );
+        assert!(rig.telegram.get_file_requests().is_empty());
+        assert!(rig.telegram.file_download_requests().is_empty());
+        assert!(rig.opencode.requests().is_empty());
+        assert!(rig.active_runs().is_empty());
+    }
 }

@@ -692,18 +692,13 @@ impl Dialogue {
             }
             Some(MessageAttachment::Image(attachment)) => Some((vec![attachment.clone()], false)),
             Some(MessageAttachment::Album(attachments)) => {
-                if attachments.is_empty() {
-                    return self
-                        .reply(chat_id, ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY)
-                        .await;
-                }
-                if attachments.len() > MAX_ALBUM_IMAGES {
+                if let Some(reply) = media_metadata_refusal(attachments, true) {
                     tracing::info!(
                         chat_id,
                         images = attachments.len(),
-                        "stale album exceeds item limit; refused without confirmation"
+                        "stale album metadata refused without confirmation"
                     );
-                    return self.reply(chat_id, ALBUM_TOO_MANY_IMAGES_REPLY).await;
+                    return self.reply(chat_id, reply).await;
                 }
                 Some((attachments.clone(), true))
             }

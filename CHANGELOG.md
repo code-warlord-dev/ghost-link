@@ -31,11 +31,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or use `Please analyze the attached images.`, never execute commands, and bypass forms.
   Stale/busy/queued paths store only safe metadata lists plus captions, stale confirmations show
   full captions or `(image album, N images)` with per-item MIME/size metadata and document-first
-  long content, Send anyway re-downloads once, Discard/expiry never download, and failures are
+  long content; stale album metadata is validated before confirmation so oversized/invalid/
+  over-limit albums receive a static refusal with no pending action, keyboard, download, or
+  internal `StoreError` (unknown reported sizes still confirm and enforce the decoded 30 MiB cap
+  at dispatch); Send anyway re-downloads once, Discard/expiry never download, and failures are
   static with no retry. Logs/DB/Debug contain no file IDs, filenames, captions, base64, data URLs,
   or tokens. Updated architecture §5.12, security invariant I13 and threat model, configuration,
   runbook, isolation, README, roadmap, STATE/NEXT/CHANGELOG; added core/tg/store/opencode/daemon
-  tests (590 total passing) while schema remains v9. No merge, deploy, host, config, or unit
+  tests (593 total passing) while schema remains v9. No merge, deploy, host, config, or unit
   changes.
 
 - Media attachments architecture decision (2026-12-31, Issue #91): added accepted
