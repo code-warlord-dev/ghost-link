@@ -820,8 +820,10 @@ pub enum Command {
     Resume(String),
     /// `/models`
     Models,
-    /// `/model <provider/model>` with a syntactically valid model reference.
+    /// `/model <provider/model[#variant]>` with a syntactically valid model reference.
     Model(String),
+    /// `/variant <name>` with a syntactically valid model variant.
+    Variant(String),
     /// `/cancel` (with `/stop` as an alias)
     Cancel,
 }
@@ -845,7 +847,9 @@ impl Command {
     /// Returns the validated command argument for commands that take one.
     pub fn argument(&self) -> Option<&str> {
         match self {
-            Self::Project(name) | Self::Resume(name) | Self::Model(name) => Some(name),
+            Self::Project(name) | Self::Resume(name) | Self::Model(name) | Self::Variant(name) => {
+                Some(name)
+            }
             _ => None,
         }
     }
@@ -863,6 +867,7 @@ impl Command {
             Self::Resume(_) => CommandKind::Resume,
             Self::Models => CommandKind::Models,
             Self::Model(_) => CommandKind::Model,
+            Self::Variant(_) => CommandKind::Variant,
             Self::Cancel => CommandKind::Cancel,
         }
     }
@@ -891,6 +896,8 @@ pub enum CommandKind {
     Models,
     /// `/model`
     Model,
+    /// `/variant`
+    Variant,
     /// `/cancel` / `/stop`
     Cancel,
 }
@@ -909,6 +916,7 @@ impl CommandKind {
             Self::Resume => "/resume",
             Self::Models => "/models",
             Self::Model => "/model",
+            Self::Variant => "/variant",
             Self::Cancel => "/cancel",
         }
     }
@@ -946,7 +954,8 @@ pub const MAX_SESSION_ID_CHARS: usize = 128;
 /// Maximum accepted `/project` project-name argument length in characters.
 pub const MAX_PROJECT_ARG_CHARS: usize = 64;
 
-/// Maximum accepted `/model` argument length in characters (`provider/model`).
+/// Maximum accepted `/model` argument length in characters
+/// (`provider/model` or `provider/model#variant`).
 pub const MAX_MODEL_ARG_CHARS: usize = 256;
 
 /// Maximum accepted model provider identifier length in characters.
@@ -957,6 +966,9 @@ pub const MAX_MODEL_ID_CHARS: usize = 256;
 
 /// Maximum accepted model variant length in characters.
 pub const MAX_MODEL_VARIANT_CHARS: usize = 64;
+
+/// Reserved lowercase variant name that resets the model to its default variant.
+pub const DEFAULT_MODEL_VARIANT: &str = "default";
 
 /// Returns whether `value` is a syntactically safe session ID.
 ///
@@ -1044,19 +1056,47 @@ pub fn is_valid_model_variant(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-/// Splits and validates a `provider/model` reference.
+/// Splits and validates a `provider/model[#variant]` reference.
 ///
-/// The reference is split at the first `/`: the provider ID uses
-/// [`is_valid_model_provider_id`] and the model ID uses [`is_valid_model_id`],
-/// so a model ID may itself contain `/`. The whole argument is bounded by
-/// [`MAX_MODEL_ARG_CHARS`]. No whitespace, control characters, URLs, query
-/// strings, or path traversal sequences are accepted.
-pub fn split_model_arg(value: &str) -> Option<(&str, &str)> {
+/// The optional variant is separated by a single `#`; a missing `#` yields
+/// `None` for the variant, while an empty variant, an extra `#`, or an invalid
+/// variant rejects the whole reference. The base reference is split at the
+/// first `/`: the provider ID uses [`is_valid_model_provider_id`] and the model
+/// ID uses [`is_valid_model_id`], so a model ID may itself contain `/`. The
+/// variant uses [`is_valid_model_variant`]. The whole argument, including any
+/// variant, is bounded by [`MAX_MODEL_ARG_CHARS`]. No whitespace, control
+/// characters, URLs, query strings, or path traversal sequences are accepted.
+pub fn split_model_reference(value: &str) -> Option<(&str, &str, Option<&str>)> {
     if value.len() > MAX_MODEL_ARG_CHARS {
         return None;
     }
-    let (provider, model) = value.split_once('/')?;
+    let (base, variant) = match value.split_once('#') {
+        Some((base, variant)) => {
+            if !is_valid_model_variant(variant) {
+                return None;
+            }
+            (base, Some(variant))
+        }
+        None => (value, None),
+    };
+    let (provider, model) = base.split_once('/')?;
     if !is_valid_model_provider_id(provider) || !is_valid_model_id(model) {
+        return None;
+    }
+    Some((provider, model, variant))
+}
+
+/// Splits and validates a plain `provider/model` reference without a variant.
+///
+/// The reference is split at the first `/`: the provider ID uses
+/// [`is_valid_model_provider_id`] and the model ID uses [`is_valid_model_id`],
+/// so a model ID may itself contain `/`. A `#variant` suffix is rejected here;
+/// use [`split_model_reference`] to parse both forms. The whole argument is
+/// bounded by [`MAX_MODEL_ARG_CHARS`]. No whitespace, control characters, URLs,
+/// query strings, or path traversal sequences are accepted.
+pub fn split_model_arg(value: &str) -> Option<(&str, &str)> {
+    let (provider, model, variant) = split_model_reference(value)?;
+    if variant.is_some() {
         return None;
     }
     Some((provider, model))
@@ -1064,18 +1104,19 @@ pub fn split_model_arg(value: &str) -> Option<(&str, &str)> {
 
 /// Returns whether `value` is a syntactically acceptable `/model` argument.
 ///
-/// The accepted format is `provider/model` as documented on
-/// [`split_model_arg`]. Catalog availability and trusted-project scoping are
-/// checked separately by the daemon.
+/// The accepted format is `provider/model` or `provider/model#variant` as
+/// documented on [`split_model_reference`]. Catalog availability, advertised
+/// variants, and trusted-project scoping are checked separately by the daemon.
 pub fn is_valid_model_arg(value: &str) -> bool {
-    split_model_arg(value).is_some()
+    split_model_reference(value).is_some()
 }
 
 /// Parses one of the supported slash commands from message text.
 ///
 /// `/stop` is accepted as an alias for `/cancel` and parses to
-/// [`Command::Cancel`]. `/project`, `/resume`, and `/model` require exactly one
-/// validated argument; all other supported commands are no-argument commands.
+/// [`Command::Cancel`]. `/project`, `/resume`, `/model`, and `/variant` require
+/// exactly one validated argument; all other supported commands are
+/// no-argument commands.
 ///
 /// The parser is deliberately strict:
 ///
@@ -1085,7 +1126,8 @@ pub fn is_valid_model_arg(value: &str) -> bool {
 ///   as `/start@ghost_link_bot`; the suffix must be non-empty ASCII
 ///   alphanumeric or underscore characters.
 /// - Trailing arguments make no-argument commands invalid; `/project`,
-///   `/resume`, and `/model` accept exactly one syntactically validated token.
+///   `/resume`, `/model`, and `/variant` accept exactly one syntactically
+///   validated token.
 /// - Unknown commands, plain text, empty input, and prefixes such as
 ///   `/startle` return `None`.
 ///
@@ -1142,6 +1184,12 @@ pub fn parse_command_input(text: &str) -> CommandParse {
             CommandKind::Model,
             Command::Model,
             is_valid_model_arg,
+        ),
+        "variant" => argument_command(
+            &mut tokens,
+            CommandKind::Variant,
+            Command::Variant,
+            is_valid_model_variant,
         ),
         _ => CommandParse::Invalid(CommandError::UnknownCommand),
     }
@@ -1390,6 +1438,26 @@ mod tests {
                 "/model google/gemini@2025-01",
                 Command::Model("google/gemini@2025-01".to_owned()),
             ),
+            (
+                "/model openai/gpt-5#high",
+                Command::Model("openai/gpt-5#high".to_owned()),
+            ),
+            (
+                "/model openai/gpt-5#default",
+                Command::Model("openai/gpt-5#default".to_owned()),
+            ),
+            (
+                "  /model@ghost_link_bot anthropic/claude-sonnet-4.5#max \n",
+                Command::Model("anthropic/claude-sonnet-4.5#max".to_owned()),
+            ),
+            ("/variant low", Command::Variant("low".to_owned())),
+            ("/variant high", Command::Variant("high".to_owned())),
+            ("/variant max", Command::Variant("max".to_owned())),
+            ("/variant default", Command::Variant("default".to_owned())),
+            (
+                "  /variant@ghost_link_bot  high_2.0 \n",
+                Command::Variant("high_2.0".to_owned()),
+            ),
         ] {
             assert_eq!(parse_command(text), Some(expected.clone()), "{text:?}");
             assert_eq!(
@@ -1423,6 +1491,28 @@ mod tests {
             Command::Model("openai/gpt-5".to_owned()).argument(),
             Some("openai/gpt-5")
         );
+        assert_eq!(
+            Command::Model("openai/gpt-5#high".to_owned()).as_str(),
+            "/model"
+        );
+        assert_eq!(
+            Command::Model("openai/gpt-5#high".to_owned()).kind(),
+            CommandKind::Model
+        );
+        assert_eq!(
+            Command::Model("openai/gpt-5#high".to_owned()).argument(),
+            Some("openai/gpt-5#high")
+        );
+        assert_eq!(Command::Variant("high".to_owned()).as_str(), "/variant");
+        assert_eq!(
+            Command::Variant("high".to_owned()).kind(),
+            CommandKind::Variant
+        );
+        assert_eq!(CommandKind::Variant.as_str(), "/variant");
+        assert_eq!(Command::Variant("high".to_owned()).argument(), Some("high"));
+        let variant_debug = format!("{:?}", Command::Variant("secret-high".to_owned()));
+        assert_eq!(variant_debug, "/variant([REDACTED])");
+        assert!(!variant_debug.contains("secret-high"));
         assert_eq!(Command::Models.as_str(), "/models");
         assert_eq!(Command::Models.kind(), CommandKind::Models);
         assert_eq!(Command::Models.argument(), None);
@@ -1542,12 +1632,60 @@ mod tests {
                 CommandError::InvalidArgument(CommandKind::Model),
             ),
             (
-                "/model provider/model#frag",
+                "/model provider/model#",
+                CommandError::InvalidArgument(CommandKind::Model),
+            ),
+            (
+                "/model provider/model#high#low",
+                CommandError::InvalidArgument(CommandKind::Model),
+            ),
+            (
+                "/model provider/#model",
+                CommandError::InvalidArgument(CommandKind::Model),
+            ),
+            (
+                "/model provider#x/model",
+                CommandError::InvalidArgument(CommandKind::Model),
+            ),
+            (
+                "/model provider/model#high!",
                 CommandError::InvalidArgument(CommandKind::Model),
             ),
             (
                 "/model provider/model\\path",
                 CommandError::InvalidArgument(CommandKind::Model),
+            ),
+            (
+                "/variant",
+                CommandError::MissingArgument(CommandKind::Variant),
+            ),
+            (
+                "/variant@ghost_link_bot",
+                CommandError::MissingArgument(CommandKind::Variant),
+            ),
+            (
+                "/variant low high",
+                CommandError::UnexpectedArguments(CommandKind::Variant),
+            ),
+            (
+                "/variant high/bad",
+                CommandError::InvalidArgument(CommandKind::Variant),
+            ),
+            (
+                "/variant ../etc",
+                CommandError::InvalidArgument(CommandKind::Variant),
+            ),
+            (
+                "/variant high!",
+                CommandError::InvalidArgument(CommandKind::Variant),
+            ),
+            (
+                "/variant high#low",
+                CommandError::InvalidArgument(CommandKind::Variant),
+            ),
+            (
+                "/variant high\u{0007}",
+                CommandError::InvalidArgument(CommandKind::Variant),
             ),
             (
                 "/model provider//model",
@@ -1576,6 +1714,13 @@ mod tests {
             assert!(!rendered.contains("../../etc"), "{rendered}");
             assert!(!rendered.contains("/etc"), "{rendered}");
         }
+        let long_variant = format!("/variant {}", "v".repeat(MAX_MODEL_VARIANT_CHARS + 1));
+        assert_eq!(
+            parse_command_input(&long_variant),
+            CommandParse::Invalid(CommandError::InvalidArgument(CommandKind::Variant))
+        );
+        let long_variant_debug = format!("{:?}", parse_command_input(&long_variant));
+        assert!(!long_variant_debug.contains(&"v".repeat(MAX_MODEL_VARIANT_CHARS)));
         assert_eq!(parse_command_input("plain text"), CommandParse::PlainText);
         assert_eq!(parse_command_input("   "), CommandParse::PlainText);
         assert_eq!(
@@ -1642,17 +1787,49 @@ mod tests {
         ] {
             assert!(is_valid_model_arg(value), "{value:?}");
             assert_eq!(split_model_arg(value), Some(expected), "{value:?}");
+            assert_eq!(
+                split_model_reference(value),
+                Some((expected.0, expected.1, None)),
+                "{value:?}"
+            );
+        }
+        for (value, expected) in [
+            ("openai/gpt-5#high", ("openai", "gpt-5", Some("high"))),
+            ("openai/gpt-5#default", ("openai", "gpt-5", Some("default"))),
+            (
+                "openrouter/anthropic/claude-3.5#max",
+                ("openrouter", "anthropic/claude-3.5", Some("max")),
+            ),
+            (
+                "my-provider_2/model-v1#x_2.0",
+                ("my-provider_2", "model-v1", Some("x_2.0")),
+            ),
+        ] {
+            assert!(is_valid_model_arg(value), "{value:?}");
+            assert_eq!(split_model_reference(value), Some(expected), "{value:?}");
+            assert_eq!(split_model_arg(value), None, "{value:?}");
         }
         let max_provider = format!("{}/m", "p".repeat(MAX_MODEL_PROVIDER_CHARS));
         assert!(is_valid_model_arg(&max_provider));
         let max_model = format!("p/{}", "m".repeat(MAX_MODEL_ARG_CHARS - 2));
         assert!(is_valid_model_arg(&max_model));
+        let max_variant = "v".repeat(MAX_MODEL_VARIANT_CHARS);
+        assert!(is_valid_model_variant(&max_variant));
+        let with_variant = format!("p/m#{max_variant}");
+        assert!(is_valid_model_arg(&with_variant));
+        assert_eq!(
+            split_model_reference(&with_variant),
+            Some(("p", "m", Some(max_variant.as_str())))
+        );
         let max_model_id = "m".repeat(MAX_MODEL_ID_CHARS);
         assert!(is_valid_model_id(&max_model_id));
         assert!(!is_valid_model_id(&format!("{max_model_id}m")));
         let over_arg = format!("{}/{}", "p".repeat(200), "m".repeat(57));
         assert!(over_arg.len() > MAX_MODEL_ARG_CHARS);
         assert!(!is_valid_model_arg(&over_arg));
+        let over_arg_with_variant = format!("{max_model}#high");
+        assert!(over_arg_with_variant.len() > MAX_MODEL_ARG_CHARS);
+        assert!(!is_valid_model_arg(&over_arg_with_variant));
         let over_model = format!("p/{}", "m".repeat(MAX_MODEL_ID_CHARS + 1));
         assert!(!is_valid_model_arg(&over_model));
 
@@ -1666,7 +1843,15 @@ mod tests {
             "../etc/passwd",
             "http://example.com/model",
             "provider/model?query=1",
-            "provider/model#fragment",
+            "provider/model#",
+            "provider/model##",
+            "provider/model#high#low",
+            "provider/#model",
+            "provider#x/model",
+            "provider/model#high!",
+            "provider/model#../etc",
+            "provider/model#high low",
+            "provider/model#high\n",
             "provider/model path",
             "provider/model\n",
             "provider\\model",
@@ -1676,12 +1861,45 @@ mod tests {
             "provider/.model",
             "provider/model/",
             "provider/model\\name",
+            &format!("provider/model#{}", "v".repeat(MAX_MODEL_VARIANT_CHARS + 1)),
             &"p".repeat(MAX_MODEL_PROVIDER_CHARS + 1),
             &format!("p/{}", "m".repeat(MAX_MODEL_ID_CHARS + 1)),
         ] {
             assert!(!is_valid_model_arg(invalid), "{invalid:?}");
+            assert_eq!(split_model_reference(invalid), None, "{invalid:?}");
             assert_eq!(split_model_arg(invalid), None, "{invalid:?}");
         }
+        assert_eq!(
+            split_model_reference("provider/model#fragment"),
+            Some(("provider", "model", Some("fragment")))
+        );
+        assert!(is_valid_model_arg("provider/model#fragment"));
+        let over_variant = "v".repeat(MAX_MODEL_VARIANT_CHARS + 1);
+        for (variant, expected) in [
+            ("low", true),
+            ("medium", true),
+            ("high", true),
+            ("max", true),
+            ("default", true),
+            ("high-2_1.0", true),
+            ("", false),
+            ("high low", false),
+            ("high\n", false),
+            ("../etc", false),
+            ("high/bad", false),
+            ("high#low", false),
+            (max_variant.as_str(), true),
+            (over_variant.as_str(), false),
+        ] {
+            assert_eq!(
+                is_valid_model_variant(variant),
+                expected,
+                "variant={variant:?}"
+            );
+        }
+        assert!(!is_valid_model_arg(&format!(
+            "provider/model#{over_variant}"
+        )));
         assert!(is_valid_model_provider_id("open-ai_2.0"));
         assert!(!is_valid_model_provider_id("open/ai"));
         assert!(!is_valid_model_provider_id(".."));
@@ -1706,6 +1924,14 @@ mod tests {
             Some(Command::Cancel)
         );
         assert_eq!(parse_command("/stop@ghost_link_bot"), Some(Command::Cancel));
+        assert_eq!(
+            parse_command(" /variant@ghost_link_bot high "),
+            Some(Command::Variant("high".to_owned()))
+        );
+        assert_eq!(
+            parse_command("/model@ghost_link_bot mockmock/mock-model#max"),
+            Some(Command::Model("mockmock/mock-model#max".to_owned()))
+        );
     }
 
     #[test]
@@ -1728,6 +1954,11 @@ mod tests {
             "/start@bad-name",
             "/start@bad.name",
             "/start@bot/extra",
+            "/variant",
+            "/variant low high",
+            "/variant high/extra",
+            "/VARIANT high",
+            "/variant@bad-name high",
         ] {
             assert_eq!(parse_command(text), None, "expected None for {text:?}");
         }

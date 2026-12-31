@@ -155,6 +155,7 @@ fn model_info_parses_full_and_minimal_catalog_entries() {
     assert_eq!(full.name.as_deref(), Some("Mock Model"));
     assert_eq!(full.enabled, Some(true));
     assert_eq!(full.status.as_deref(), Some("active"));
+    assert_eq!(full.variants, vec!["low", "medium", "high"]);
 
     let minimal: ModelInfo = serde_json::from_value(json!({
         "id": "minimal/minimal",
@@ -165,6 +166,7 @@ fn model_info_parses_full_and_minimal_catalog_entries() {
     assert_eq!(minimal.name, None);
     assert_eq!(minimal.enabled, None);
     assert_eq!(minimal.status, None);
+    assert!(minimal.variants.is_empty());
 
     let disabled: ModelInfo = serde_json::from_value(json!({
         "id": "other/disabled",
@@ -172,11 +174,13 @@ fn model_info_parses_full_and_minimal_catalog_entries() {
         "providerID": "other",
         "name": "Disabled",
         "status": "deprecated",
-        "enabled": false
+        "enabled": false,
+        "variants": []
     }))
     .expect("decode disabled Model.Info");
     assert_eq!(disabled.enabled, Some(false));
     assert_eq!(disabled.status.as_deref(), Some("deprecated"));
+    assert!(disabled.variants.is_empty());
 
     assert!(
         serde_json::from_value::<ModelInfo>(json!({
@@ -194,6 +198,71 @@ fn model_info_parses_full_and_minimal_catalog_entries() {
         }))
         .is_err()
     );
+}
+
+#[test]
+fn model_info_variants_parse_tolerantly_validates_dedupes_and_bounds() {
+    let model: ModelInfo = serde_json::from_value(json!({
+        "id": "mockmock/mock-model",
+        "modelID": "mock-model",
+        "providerID": "mockmock",
+        "variants": [
+            { "id": "low", "settings": { "reasoningEffort": "low" } },
+            { "id": "high", "unknownFuture": [1, 2, 3] },
+            { "id": "low" },
+            { "id": "max", "settings": { "nested": true } },
+            { "id": "" },
+            { "id": "bad id" },
+            { "id": "bad/id" },
+            { "id": "bad\nid" },
+            { "id": "v".repeat(65) },
+            { "id": 7 },
+            { "settings": {} },
+            { "not": "a variant" },
+            "plain-string",
+            null,
+            42,
+            [],
+            { "id": "high-2_1.0" }
+        ]
+    }))
+    .expect("decode tolerant Model.Info variants");
+    assert_eq!(model.variants, vec!["low", "high", "max", "high-2_1.0"]);
+
+    let overlong_id = "v".repeat(65);
+    for malformed in [
+        json!(null),
+        json!("not-an-array"),
+        json!({ "id": "low" }),
+        json!([null, 1, "low", [], {}, { "id": 3 }]),
+        json!([{ "id": overlong_id.as_str() }]),
+    ] {
+        let model: ModelInfo = serde_json::from_value(json!({
+            "id": "mockmock/mock-model",
+            "modelID": "mock-model",
+            "providerID": "mockmock",
+            "variants": malformed.clone()
+        }))
+        .expect("malformed variants metadata must not fail model decoding");
+        assert!(model.variants.is_empty(), "{malformed}");
+    }
+
+    let many: Vec<Value> = (0..70)
+        .map(|index| json!({ "id": format!("variant-{index:02}") }))
+        .collect();
+    let model: ModelInfo = serde_json::from_value(json!({
+        "id": "mockmock/mock-model",
+        "modelID": "mock-model",
+        "providerID": "mockmock",
+        "variants": many
+    }))
+    .expect("decode bounded variants");
+    assert_eq!(
+        model.variants.len(),
+        ghost_link_opencode::MAX_MODEL_VARIANTS
+    );
+    assert_eq!(model.variants[0], "variant-00");
+    assert_eq!(model.variants[63], "variant-63");
 }
 
 #[test]

@@ -36,6 +36,7 @@ impl BotCommand {
             Self::new("resume", "Resume a session from the current project"),
             Self::new("models", "List available models"),
             Self::new("model", "Set model for current session"),
+            Self::new("variant", "Set model variant for current session"),
             Self::new("status", "Show GhostLink status"),
             Self::new("cancel", "Cancel the active run"),
         ]

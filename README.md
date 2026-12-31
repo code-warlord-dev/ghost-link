@@ -28,7 +28,8 @@
 > runtime state) and a single-instance lock, a pure run state machine, and a thin OpenCode
 > HTTP/SSE adapter are in
 > place. The daemon connects to OpenCode for `/projects`, `/project <name>`, `/new`, `/sessions`,
-> `/resume <session-id>`, `/models`, `/model <provider/model>`, plain-text prompts, `/status`, and
+> `/resume <session-id>`, `/models`, `/model <provider/model[#variant]>`, `/variant <name>`,
+> plain-text prompts, `/status`, and
 > `/cancel` (`/stop`), with busy-session Queue / Interrupt-and-send inline buttons, one-time TTL
 > pending actions, local queued prompts, SSE reconnect/reconciliation, final answer delivery with
 > safe Markdown→HTML formatting, code-fence-preserving splitting, and `sendDocument` fallback for
@@ -40,9 +41,11 @@
 > event cleanup, and stale keyboard removal), **trusted work context** (project names only from
 > `[projects]` config, selected-project `/new` and auto-create sessions, project-scoped `/sessions`
 > and `/resume`, and richer `/status` with project/session/pending counts), and **model selection**
-> (`/models` lists enabled chat models for the current trusted project, `/model <provider/model>`
-> sets the model for the verified current session, and `/status` shows the session model with an
-> optional variant), **ephemeral streaming drafts** (throttled `sendMessageDraft` previews of
+> (`/models` lists enabled chat models for the current trusted project, `/model
+> <provider/model[#variant]>` sets the model and optional advertised variant for the verified
+> current session, `/variant <name>` switches the selected model's variant or resets it with
+> `default`, and `/status` shows the session model with an optional variant), **ephemeral
+> streaming drafts** (throttled `sendMessageDraft` previews of
 > active-run assistant text with a short sanitized tool status line, private chats only, capped at
 > Telegram's UTF-16 limit and aborted before the final answer) with **native draft Stop**
 > (`can_stop`/`keep_on_stop`; a `stopped_message_generation` update is authorized only from an
@@ -190,14 +193,16 @@ vulnerability is covered by [SECURITY.md](SECURITY.md).
 Implemented in Phase 2.1–4.4 (including Phase 3.3 native draft Stop and Phase 4.4 laptop/systemd
 operations): `/start`, `/help`,
 `/projects`, `/project <name>`, `/new`,
-`/sessions`, `/resume <session-id>`, `/models`, `/model <provider/model>`, `/status`, `/cancel`
+`/sessions`, `/resume <session-id>`, `/models`, `/model <provider/model[#variant]>`,
+`/variant <name>`, `/status`, `/cancel`
 (`/stop` alias), any text prompt, busy-session Queue / Interrupt and send inline buttons, permission
 confirmations (Once / Always / Deny with Always-rule preview), form questions (option buttons,
-free-text answers, multi-field forms, Cancel), trusted project/session/model context, and stale
-message confirmation. Commands accept only trusted `[projects]` names (never raw paths), session
-list/resume operate only on the current trusted project, and model listing/selection operate only on
-enabled chat models for that project; the selected model lives in OpenCode session state (schema v7
-added only the outbox and schema v8 adds only the numeric `runtime_state` table, no model fields).
+free-text answers, multi-field forms, Cancel), trusted project/session/model/variant context, and
+stale message confirmation. Commands accept only trusted `[projects]` names (never raw paths),
+session list/resume operate only on the current trusted project, and model listing/selection and
+variant selection operate only on enabled chat models for that project; the selected model and
+variant live in OpenCode session state (schema v7 added only the outbox and schema v8 adds only the
+numeric `runtime_state` table, no model fields).
 Active runs also emit throttled ephemeral `sendMessageDraft` previews in private chats with a short
 tool status line and native Stop (`can_stop`/`keep_on_stop`): pressing Stop sends
 `stopped_message_generation`, which is accepted only from an allowlisted private chat, interrupts
@@ -224,7 +229,8 @@ G4 technical smoke; interactive live Telegram verification of these paths comple
 | `/sessions` | List recent root sessions for the current trusted project (sanitized titles, current marker). |
 | `/resume <session-id>` | Resume a session verified to belong to the current trusted project; blocked during an active run or active target. |
 | `/models` | List enabled chat models for the current trusted project (sorted, capped at 30 with a count/hint, current marker when available). |
-| `/model <provider/model>` | Set the model for the verified current session from the current project's enabled catalog; blocked during an active run; unknown/disabled models are refused. |
+| `/model <provider/model[#variant]>` | Set the model and optional advertised variant for the verified current session from the current project's enabled catalog (`#default` resets the variant); blocked during an active run; unknown/disabled models and unavailable variants are refused. |
+| `/variant <name>` | Switch the verified current session model to an advertised catalog variant without changing the model, or reset it with `default`; blocked during an active run; unknown/unavailable variants are refused with a bounded list of available variants. |
 | `/status` | Show backend health, current project name, current session, session model (`provider/model[#variant]`, `none`, or `unavailable`), active run, and pending confirmation/form counts. |
 | `/cancel` (`/stop`) | Interrupt the active run and clear queued prompts for the session. |
 | Any text | Send a prompt to the agent (busy sessions offer Queue or Interrupt and send) or answer a free-text form question while one awaits text. Stale messages (older than `timeouts.stale_message_secs`) require Send anyway / Discard first. |
