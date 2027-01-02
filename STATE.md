@@ -1,74 +1,41 @@
-Обновлено: 2026-12-31
-Текущий этап: Issue #95 (`feat/95-voice-messages`, base main `1ef394a`) — реализована
-opt-in поддержка голосовых сообщений Telegram с bounded транскрибацией через
-экспериментальный endpoint OpenCode по ADR-0006 (без local bridge/host/deploy/config/units
-изменений и без миграции schema v9): `ghost-link-core` расширен `VoiceAttachment`/
-`MediaAttachment::Voice`/`MessageAttachment::Voice` (kind `voice`, фиксированный MIME
-`audio/ogg`, bounded `file_id`, optional positive `file_size` ≤1 GiB metadata с сохранением
->10 MiB для отказа до скачивания, `duration_secs` 1..=300, без filename, redacted `Debug`,
-Ogg/Opus magic `OggS` + `OpusHead` в первых 64 байтах, константы
-`MAX_VOICE_ATTACHMENT_BYTES=10 MiB`, `MAX_VOICE_DURATION_SECS=300`,
-`MAX_TRANSCRIPT_CHARS=20_000`, валидаторы/accessors); `ghost-link-tg` парсит только
-`message.voice` (валидный `file_id`, duration 1..=300 integer, mime отсутствует или
-trim/case-insensitive `audio/ogg`, optional positive bounded `file_size`; `audio`/music,
-стикеры/video/комбинации media, voice в `media_group_id` -> `Unsupported`), переиспользует
-bounded getFile/download 10 MiB/30 s/redirects off/zero-byte/token scrubbing; `ghost-link-store`
-кодирует/декодирует v2 `attachment_json` kind `voice` (`kind,file_id,mime,file_size,
-duration_secs`, `duration_secs` optional только для voice, voice single-item only, без
-filename, duration на image/pdf и missing/invalid duration отклоняются, mixed/unknown/base64/
-data-URL/over-limit/corrupt отклоняются, legacy v9 single-image и v2 image/pdf decode
-сохранены, schema v9); `ghost-link-opencode` парсит `ModelInfo.type` и
-`capabilities.input` (audio) толерантно, валидирует configured model через location-scoped
-`GET /api/model?location[directory]=<trusted>&types=chat` (exact enabled match, type
-chat/transcription, audio input; fail-safe false), добавляет single-attempt 60 s
-`transcribe_audio` с локальной проверкой model ref/no variant, non-empty ≤10 MiB Ogg/Opus magic,
-JSON `{model:{providerID,id},audio:{data:base64,mime:"audio/ogg",name:"voice.ogg"}}`,
-trim/non-empty/≤20 000 chars ответом, redacted `Debug`/scrubbed ошибками (token/audio/base64/
-data URI/filename/model/raw URI); `ghost-linkd` config `[voice] transcription_model` (optional,
-absent/empty = disabled, строгая `provider/model` синтаксическая валидация без variant/
-whitespace/path/URL/backslash/`..`, unknown fields reject, safe error/log only
-`voice_enabled`, `--check-config` side-effect free, пример закомментирован/disabled), default
-None в Dialogue; без configured model fresh/stale/busy/queued voice сразу получает
-`Voice messages are not enabled.` без getFile/download/catalog/transcription/prompt/run/retry;
-fresh idle voice после config/metadata/busy проверяет модель по location-scoped каталогу
-текущего trusted project, затем bounded download+OggS/OpusHead magic, затем один вызов
-транскрибации; valid transcript — transient prompt text as-is без `files`, отправляется одним
-no-retry prompt, не сохраняется в SQLite/логах/Debug и не исполняет команды/формы даже с `/`;
-session/run создаются только после успешной транскрибации; ошибки model/download/magic/
-transcription/prompt — static отказы без prompt/run/retry; stale voice показывает one-time TTL
-Send anyway/Discard с placeholder `(voice message)` (или caption) + metadata summary
-`audio/ogg`, duration, size без file_id/filename, long document-before-buttons, Discard/expiry
-не скачивают, Send anyway скачивает/транскрибирует один раз; busy pending и queued хранят
-только Voice metadata (no transcript), dispatch транскрибирует один раз, failures
-mark Failed/static notice/no requeue/retry; transcript с `/` не команда, voice обходит формы;
-логи содержат только IDs/static kinds/MIME/bytes/duration/chars/error kinds, без transcript/
-audio/base64/file_id/token; schema v9 `attachment_json` v2 voice metadata only; image/album/PDF
-регрессии сохранены; help/unsupported-media текст обновлён на поддерживаемый список с voice,
-`audio`/music и прочие остаются unsupported; disabled voice получает специфичный отказ.
-Обновлены docs (architecture §5.14/voice flow, security I13 generalized + новая I14 + threat/
-limits/checklist, configuration, runbook с voice enablement/live-verification gate и примером
-`opencode-go/mimo-v2.6-flash` только как verify-пример не enabled, isolation, README, roadmap),
-STATE/NEXT, CHANGELOG. Добавлены config/core/tg/store/opencode/daemon тесты (всего 664 теста:
-66+4+26+54+8+5+53+54+383+10+1; fmt/clippy/test проверки зелёные). PR открывается, ожидает 5
-зелёных CI и ревью; merge не выполнен; voice **не** live-verified и production не enabled;
-deploy/host/config/units/local bridge не менялись. Текущий main `1ef394a`: смержены Issue #94
-single PDF documents (PR #97) и Issue #93 multi-image albums (PR #96, `1a1650f`), а также
-ADR-0006 (#91), spike (#88) и health-check (#87). Деплой на целевом хосте не менялся: release
-из main `4b5f4a1` (Issue #33, schema v9), `opencode.service` enabled+active,
-`ghost-linkd.service` disabled/inactive (hybrid manual), локальный TUI bridge active; schema v9
-совместима с v2 metadata list без миграции. Следующие шаги: merge Issue #95 после зелёного
-CI/ревью, затем local bridge parity (albums/PDF/voice) и финальный deploy/live verification
-(включая проверку `poppler-utils` под hardening и явный voice opt-in только после live
-verification с синтетическим аудио); optional Phase 5 остаётся optional/not implemented.
+Обновлено: 2027-01-02
+Текущий этап: Issue #100 (`docs/100-bridge-ghostlinkd-session-guide`, base main `f5d64a4`) —
+docs-only: добавлен русскоязычный root-гайд `Мост_и_ghost-linkd.md` для владельца о локальном
+TUI-мосте, `ghost-linkd`, hybrid single-poller режиме, проблеме `/projects` в мосте и выборе
+проектов/сессий/вкладок OpenCode; обновлены STATE/NEXT/CHANGELOG; PR открывается, ожидает 5
+зелёных CI и ревью, merge не выполнен; код/config/units/scripts/host не меняются. Текущий main
+`f5d64a4`: смержены Issue #93 multi-image albums (PR #96, `1a1650f`), Issue #94 single PDF
+documents (PR #97, `1ef394a`) и Issue #95 opt-in voice messages (PR #98, `f5d64a4`) по
+ADR-0006, schema v9 без миграции; также ранее смержены ADR-0006 (#91), spike #88,
+health-check #87 и image attachments #33 (main `4b5f4a1`, schema v9). Локальный TUI bridge parity
+(albums/PDF/voice) выполнен оперативно вне репозитория (Issue #99, без repo code changes).
+Финальный deploy и live verification новых media на целевом хосте ещё не выполнены: на
+целевом хосте остаётся release из main `4b5f4a1` (Issue #33, schema v9), `opencode.service`
+enabled+active, `ghost-linkd.service` disabled+inactive (hybrid manual), локальный TUI bridge
+active по умолчанию; albums/PDF/voice daemon на хосте не задеплоены и не live-verified,
+`poppler-utils` не устанавливался, production voice не enabled. Следующие шаги — в `NEXT.md`:
+deploy/live verification media-релиза, фиксация результатов/health-check и дальнейшие улучшения
+только через Issue/ADR/security review; optional Phase 5 остаётся optional/not implemented.
 
 ## Сейчас
 
-- Текущий шаг — Issue #95 (`feat/95-voice-messages`, PR открывается/ожидает CI и ревью,
-  не смержен) — opt-in voice messages с bounded транскрибацией через экспериментальный
-  OpenCode endpoint по ADR-0006: config/core/tg/store/opencode/daemon реализация и тесты
-  (664 tests), schema v9 без миграции с backward-compatible v2 `attachment_json` voice
-  metadata, security I13/I14 и docs обновлены; voice disabled by default, host/deploy/config/
-  units/local bridge не затронуты, voice не live-verified и production не enabled.
+- Текущий шаг — Issue #100 (`docs/100-bridge-ghostlinkd-session-guide`, docs-only, PR
+  открывается/ожидает CI и ревью, не смержен) — добавлен русскоязычный root-гайд
+  `Мост_и_ghost-linkd.md` для владельца (локальный TUI-мост, `ghost-linkd`, hybrid
+  single-poller, `/projects` в мосте, проекты/сессии/вкладки OpenCode) и обновлены
+  STATE/NEXT/CHANGELOG; код/config/units/scripts/host не менялись. Текущий main `f5d64a4`:
+  смержены Issue #93/#94/#95 (PR #96/#97/#98, коммиты `1a1650f`/`1ef394a`/`f5d64a4`),
+  локальный TUI bridge parity (albums/PDF/voice) выполнен оперативно вне репозитория
+  (Issue #99, без repo code changes); финальный deploy/live verification новых media на
+  целевом хосте ещё впереди (на хосте release `4b5f4a1`/schema v9, `poppler-utils` не
+  устанавливался, production voice disabled).
+
+- Предыдущий шаг — Issue #95 (`feat/95-voice-messages`, PR #98 смержен в main `f5d64a4`) —
+  opt-in voice messages с bounded транскрибацией через экспериментальный OpenCode endpoint
+  по ADR-0006: config/core/tg/store/opencode/daemon реализация и тесты (664 tests), schema v9
+  без миграции с backward-compatible v2 `attachment_json` voice metadata, security I13/I14 и
+  docs обновлены; voice disabled by default, host/deploy/config/units/local bridge не
+  затронуты, voice не live-verified и production не enabled.
 
 - Предыдущий шаг — Issue #94 (`feat/94-pdf-documents`, PR #97 смержен в main `1ef394a`) —
   single PDF documents с bounded local `pdftotext` extraction по ADR-0006: core/tg/store/daemon
@@ -1062,6 +1029,8 @@ verification с синтетическим аудио); optional Phase 5 ост�
 ## Блокеры
 
 - Блокеров для разработки нет; обязательной незавершённой работы по изображениям нет.
+- Финальный deploy/live verification смерженных albums/PDF/voice (main `f5d64a4`) и
+  `poppler-utils` под hardening ещё не выполнены; production voice disabled.
 - Production readiness (caveats, не блокеры):
   - Target host (2026-12-31): deployed binary из main `4b5f4a1` (`ghost-linkd` SHA256
     `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`; root-only backups
@@ -1142,7 +1111,10 @@ verification с синтетическим аудио); optional Phase 5 ост�
     `scripts/health-check.py` добавлен в Issue #87 и смержен в main `e8be5f4`; owner +
     privileged read-only host checks прошли, SQLite открывалась только `mode=ro`, host state не
     менялся; DB failure/leak сценарии покрыты unit-тестами); ADR-0006 (albums/PDF/voice) принят,
-    реализация — отдельными atomic PR с security review; optional Phase 5
+    albums/PDF/voice реализованы и смержены в main `f5d64a4` (PR #96/#97/#98), локальный
+    TUI bridge parity выполнен оперативно вне репозитория (Issue #99, без repo code changes);
+    финальный deploy/live verification на целевом хосте (включая `poppler-utils` и voice
+    live-gate) ещё впереди; optional Phase 5
     Cloudflare heartbeat остаётся optional/not implemented; иные новые features (outbound bot
     media, video и т.п.) требуют отдельного Issue/ADR + security review без scope creep. Полная production readiness не заявлена сверх проверенного.
 
