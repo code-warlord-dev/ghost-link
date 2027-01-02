@@ -1,41 +1,52 @@
 Обновлено: 2027-01-02
-Текущий этап: Issue #102 (`docs/102-p0-1-media-report`, base main `c957b0c`) — docs-only P0.1
-отчёт о media deploy/live verification: добавлен
-`docs/isolation/2027-01-02-media-albums-pdf-live.md` (release `ghost-linkd` из main `f5d64a4`,
-binary SHA256 `cfe04ce9fd766d6b3b3cc6b9864f81ca2330171c550c0ddb7153a583491bffba`; root-only backups
-`ghost-linkd.pre-f5d64a4`, `ghost-link.toml.pre-media`, `ghost-link.db.pre-media`; schema v9 без
-миграции; hardening/10-rule baseline/no `--auto`/production model
-`opencode-go/deepseek-v4.1-flash` без изменений; `pdftotext` 26.12.0 проверен как `ghostlink`
-под service hardening; synthetic 2-image album и 622-byte PDF/47 chars live-verified через
-durable outbox; voice live-гейт не пройден: временная проба failed (HTTP 404, затем
-empty/transient timeout), владелец отложил voice, конфиг возвращён к pre-media без `[voice]`
-(`640 root:ghostlink`, `voice_enabled=false`), voice disabled/not live-verified; cleanup
-`clean_shutdown=1`, active runs 0, outbox 56 rows all done, schema v9, attachment metadata 7
-(`image:3`/`pdf:2`/`voice:2`), bad payload/base64/data-URL counts `[0,0,0]`, journal scan 0,
-privileged/owner read-only health-check PASS; final state `opencode.service` enabled+active
-(unauth loopback health 401), `ghost-linkd.service` disabled+inactive (hybrid manual), локальный
-TUI bridge active). Обновлены ссылки/статусы в isolation, README, runbook, configuration,
-security, roadmap, ADR-0007 (P0.1 report done), guide, `2026-12-31-image-attachments-live.md`,
-STATE/NEXT/CHANGELOG; кода/config/units/scripts/host не менялось. PR открывается/ожидает 5
-зелёных CI и ревью, merge не выполнен, PR закрывает Issue #102. Текущий main `c957b0c` включает
-P1.6 session aliases/durable switch markers (Issue #125, PR #126, merge `c957b0c`), ранее P1.5
-bounded reverse TUI→Telegram mirror (`6583ac5`), P1.4 pult/bridge modes (`0a3cf7e`), P1.3 scoped
-command-menu lifecycle (`60c92a1`), P1.2 ingress rate limits/I15 (`7643024`), P1.1 schema v10
-(`51a4884`), P0.3 flaky SSE fix (`c5010c3`), ADR-0007 (`379287c`), запрет смены моделей
-(`56ca024`) и media-изменения ADR-0006 (schema v9 без миграции; release `f5d64a4`). Хост
-остаётся на release `f5d64a4`/schema v9: P1.1–P1.6 присутствуют только в коде/тестах/
-документации репозитория и не задеплоены; `opencode.service` enabled+active,
-`ghost-linkd.service` disabled/inactive (hybrid manual), локальный TUI bridge active; voice
-disabled/отложен и не live-verified. Следующие шаги — в `NEXT.md`: P1.7 cutover/deploy с
-обязательными P1.5 manual mirror smoke и P1.6 pilot checklist, затем P1.8 security gate и
+Текущий этап: Issue #128 (`chore/128-p1-7-prep`, base main `4eec820`) — repository-side P1.7
+readiness: добавлены `scripts/health-check.py --mode {hybrid,cutover}` (default `hybrid` с
+сохранённым поведением/именами/detail/JSON; `cutover` проверяет `opencode.service` и
+`ghost-linkd.service` active+enabled, user bridge inactive+disabled, `single_poller` sole
+`ghost-linkd`/конфликт/fallback WARN, skip flags, DB schema 10/`--expected-schema 9`, статические
+детали), cutover-тесты в `tests/test_health_check.py` (50 tests OK), и выделенный runbook-раздел
+«P1.7 cutover, reboot smoke, fallback safeguards, and rollback (local admin console only; pending
+owner window)» с preflight/backups, `--check-config`, quiet window, pilot, обязательными P1.5
+manual mirror smoke и P1.6 alias/marker checklist, cutover, post-cutover проверкой, reboot smoke,
+fallback safeguards/manual smoke cases и rollback. Обновлены health-check заметки
+README/configuration/isolation, ADR-0007 (P1.7 status/clarity), roadmap, STATE/NEXT/CHANGELOG.
+Код daemon/config/units/schema/model не менялся; host/systemd/config/DB/sudo/local bridge не
+затрагивались, cutover/fallback script update не выполнялись. PR открывается/ожидает 5 зелёных CI
+и ревью, merge не выполнен, PR закрывает Issue #128. Текущий main `4eec820` включает P0.1 media
+deploy/live report (Issue #102, PR #127), ранее P1.6 session aliases/durable switch markers
+(Issue #125, PR #126, merge `c957b0c`), P1.5 bounded reverse TUI→Telegram mirror (`6583ac5`), P1.4
+pult/bridge modes (`0a3cf7e`), P1.3 scoped command-menu lifecycle (`60c92a1`), P1.2 ingress rate
+limits/I15 (`7643024`), P1.1 schema v10 (`51a4884`), P0.3 flaky SSE fix (`c5010c3`), ADR-0007
+(`379287c`), запрет смены моделей (`56ca024`) и media-изменения ADR-0006 (schema v9 без миграции;
+release `f5d64a4`). Хост остаётся на release `f5d64a4`/schema v9: P1.1–P1.6 и P1.7
+repository-side readiness присутствуют только в коде/тестах/документации репозитория, не
+задеплоены и не исполнены на хосте; `opencode.service` enabled+active, `ghost-linkd.service`
+disabled/inactive (hybrid manual), локальный TUI bridge active; voice disabled/отложен и не
+live-verified. Фактические P1.7 host deploy/schema v10 migration/cutover/fallback script
+update/reboot/rollback smoke всё ещё pending owner local-admin window. Следующие шаги — в
+`NEXT.md`: local-admin P1.7 execution с P1.5/P1.6 manual smoke, затем P1.8 security gate и
 P2.1–P2.3; optional Phase 5 остаётся optional/not implemented.
 
 ## Сейчас
 
-- Текущий шаг — Issue #102 (`docs/102-p0-1-media-report`, docs-only PR, закрывает Issue #102) —
-  опубликован санитизированный P0.1 отчёт `docs/isolation/2027-01-02-media-albums-pdf-live.md`
-  и синхронизированы ссылки/статусы в docs/STATE/NEXT/CHANGELOG; детали выше. Кода/config/
-  units/scripts/host не менялось; PR ожидает 5 зелёных CI и ревью, merge не выполнен.
+- Текущий шаг — Issue #128 (`chore/128-p1-7-prep`, base main `4eec820`, repository-side P1.7
+  readiness, PR закрывает Issue #128) — добавлены явный `--mode {hybrid,cutover}` в
+  `scripts/health-check.py` (default `hybrid` без изменения существующего поведения/check names/
+  statuses/details/JSON; `cutover`: `opencode_service`, `ghost_linkd_service`,
+  `bridge_service` inactive+disabled, `single_poller` sole poller/конфликт/fallback WARN, safe
+  user-bus SKIP, `--skip-systemd`/`--skip-bridge`, DB schema 10/`--expected-schema 9`, статические
+  детали, invalid mode exit 2), тесты cutover в `tests/test_health_check.py` (50 tests OK), и
+  runbook раздел P1.7 cutover/reboot smoke/fallback safeguards/rollback с командами и проверками;
+  обновлены README/configuration/isolation/roadmap/ADR-0007/STATE/NEXT/CHANGELOG. Код daemon,
+  config, units, schema, model, local bridge и host не менялись; host/systemd/config/DB/sudo/
+  cutover/fallback script update не выполнялись — это только repository readiness. PR ожидает 5
+  зелёных CI и ревью, merge не выполнен.
+
+- Ранее — Issue #102 (`docs/102-p0-1-media-report`, docs-only P0.1 media deploy/live report, PR
+  #127 смержен в main `4eec820`) — опубликован санитизированный отчёт
+  `docs/isolation/2027-01-02-media-albums-pdf-live.md` (release `f5d64a4`/schema v9; albums/PDF
+  live-verified, voice disabled/отложен) и синхронизированы ссылки/статусы в docs/STATE/NEXT/
+  CHANGELOG; кода/config/units/scripts/host не менялось.
 
 - Ранее — Issue #125 (`feat/125-aliases-markers`, P1.6 session aliases and durable switch
   markers, PR #126 смержен в main `c957b0c`) — реализованы строгий
@@ -1135,8 +1146,10 @@ P2.1–P2.3; optional Phase 5 остаётся optional/not implemented.
   нет.
 - P1.1–P1.6 (schema v10, ingress rate limits/I15, scoped command-menu lifecycle, pult/bridge
   modes, bounded reverse mirror, session aliases/durable switch markers) смержены в main (до
-  `c957b0c`) и реализованы в коде/тестах/docs репозитория; деплой на хост не выполнялся, хост
-  остаётся `f5d64a4`/schema v9 до P1.7 deploy.
+  `c957b0c`), P0.1 отчёт в main `4eec820`; P1.7 repository-side readiness (cutover health-check
+  mode и runbook) выполняется в Issue #128. Всё это присутствует только в коде/тестах/docs
+  репозитория; деплой/исполнение на хосте не выполнялись, хост остаётся `f5d64a4`/schema v9 до
+  local-admin P1.7 window.
 - P0.1 deploy/live verification media-релиза (`f5d64a4`) выполнен: albums/PDF live-verified,
   schema v9; voice live gate не завершён и отложен владельцем (конфиг возвращён к pre-media без
   `[voice]`, production voice disabled). Детальный отчёт:
@@ -1234,9 +1247,9 @@ P2.1–P2.3; optional Phase 5 остаётся optional/not implemented.
     P0.1 deploy/live verification выполнен на release `f5d64a4` (schema v9): albums/PDF
     live-verified, voice live gate не завершён и отложен владельцем (конфиг возвращён к
     pre-media без `[voice]`, voice disabled); детальный отчёт:
-    `docs/isolation/2027-01-02-media-albums-pdf-live.md` (Issue #102, docs-only PR); следующие
-    шаги — P1.7 cutover/deploy с P1.5/P1.6 manual smoke, P1.8 security gate и P2.1–P2.3 (см.
-    `NEXT.md`); optional Phase 5
+    `docs/isolation/2027-01-02-media-albums-pdf-live.md` (Issue #102, PR #127, main `4eec820`);
+    следующие шаги — local-admin P1.7 execution с P1.5/P1.6 manual smoke (repository readiness
+    Issue #128), P1.8 security gate и P2.1–P2.3 (см. `NEXT.md`); optional Phase 5
     Cloudflare heartbeat остаётся optional/not implemented; иные новые features (outbound bot
     media, video и т.п.) требуют отдельного Issue/ADR + security review без scope creep. Полная production readiness не заявлена сверх проверенного.
 
@@ -1253,9 +1266,11 @@ P2.1–P2.3; optional Phase 5 остаётся optional/not implemented.
   2026-12-31 (Issue #91), реализация смержена в main `f5d64a4` (PR #96/#97/#98), P0.1
   deploy/live verification albums/PDF выполнен, voice live gate отложен владельцем
   (disabled); P0.1 отчёт опубликован:
-  `docs/isolation/2027-01-02-media-albums-pdf-live.md` (Issue #102); main `c957b0c` включает
-  ADR-0007 P1.1–P1.6, но хост остаётся `f5d64a4`/schema v9 до P1.7 deploy; hybrid manual
-  `ghost-linkd` сохранён по дизайну; optional Phase 5 Cloudflare
+  `docs/isolation/2027-01-02-media-albums-pdf-live.md` (Issue #102, PR #127, main `4eec820`);
+  main `4eec820` включает ADR-0007 P1.1–P1.6, Issue #128 добавляет P1.7 repository-side readiness
+  (cutover health-check mode и runbook), но хост остаётся `f5d64a4`/schema v9 и P1.7 host
+  deploy/cutover/reboot/fallback smoke/final rollback smoke ждут owner local-admin window; hybrid
+  manual `ghost-linkd` сохранён по дизайну; optional Phase 5 Cloudflare
   heartbeat остаётся optional/not implemented. Открытых архитектурных решений нет; оставшиеся
   optional/backlog пункты — в разделе «Блокеры»:
   - D1 — собственный Rust-демон `ghost-linkd`, без adopt/fork

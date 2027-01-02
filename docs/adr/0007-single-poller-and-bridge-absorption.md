@@ -343,7 +343,7 @@ Phased plan (each P1/P2 item is a separate atomic Issue/PR unless noted; docs-on
 | P1.4 | Planned | Bridge inbound: per-chat `pult`/`bridge`, `/mode`, bridge-without-session guidance, daemon pipeline, `└─ Отправлено из Telegram`, outbox final answers, `/status`/`/help` fields, media parity |
 | P1.5 | Planned | Reverse mirror: session-aware cursors/bootstrap, user text/images bounds/magic, signature/`instance_label`, echo skip, pause/unavailable handling, poll/backoff/concurrency config, no leaks; **mandatory manual smoke before cutover** |
 | P1.6 | Planned | Aliases (`/alias`, `/aliases`, `/unalias`, `/resume <alias or id>`, `/sessions` labels) and switch markers via outbox; no model/prompt marker leakage |
-| P1.7 | Planned | Cutover and fallback safeguards: pilot manual window with bridge stopped, disable bridge/enable+start `ghost-linkd`, reboot smoke, fallback refusal/clear/warning smoke, rollback procedure; local admin only |
+| P1.7 | Repo readiness (Issue #128); host execution pending | Cutover and fallback safeguards: pilot manual window with bridge stopped, disable bridge/enable+start `ghost-linkd`, reboot smoke, fallback refusal/clear/warning smoke, rollback procedure; local admin only. Repository readiness adds `health-check.py --mode cutover` and the ordered runbook section; actual host deploy/cutover/fallback script update/reboot/rollback smoke remain pending the owner's local-admin window |
 | P1.8 | Planned | Final security gate: I1–I15 review, security/isolation checks, log/SQLite scans, no secrets/hardening changes, record sanitized evidence |
 | P2.1 | Planned | Verify `ProtectHome=read-only` symlink edge cases under `ghostlink`; document/mitigate without hardening relaxation |
 | P2.2 | Planned | Reconfirm `systemd-inhibit` honest-denial policy (or narrow reviewed exception only with security review + live verification) |
@@ -390,7 +390,11 @@ before the old release runs. During rollback/transition use
 `scripts/health-check.py --expected-schema 9`. Re-enable the local bridge only via the fallback
 single-poller procedure after the daemon is stopped; verify OpenCode and exactly one poller.
 Data written after the backup is lost on rollback; this is an accepted local-admin recovery
-trade-off.
+trade-off. Repository-side P1.7 readiness (Issue #128) adds `scripts/health-check.py --mode
+cutover` and the ordered cutover/reboot/fallback-safeguards/rollback runbook section; the actual
+host deploy, cutover, fallback script update/smoke, reboot smoke, and rollback smoke are not
+executed yet and remain pending the owner's local-admin window (host remains
+`f5d64a4`/schema v9/hybrid until then).
 
 ### 11. Non-goals
 
@@ -457,6 +461,7 @@ exception; and live config reload (rate-limit/bridge config uses file + restart)
 ## References
 
 - [Issue #105: ADR-0007 single-poller architecture and bridge absorption](https://github.com/code-warlord-dev/ghost-link/issues/105)
+- [Issue #128: prepare cutover health-check mode and P1.7 runbook](https://github.com/code-warlord-dev/ghost-link/issues/128)
 - [ADR-0006: Media attachments for albums, PDF, and voice](0006-media-attachments-albums-pdf-voice.md)
 - [Owner guide: bridge, ghost-linkd, and session selection](../../Мост_и_ghost-linkd.md)
 - [Architecture](../architecture.md), [Security model](../security.md), and
