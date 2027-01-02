@@ -68,29 +68,38 @@
 > reads of pending OpenCode permissions/forms recover missed confirmation UI with the normal full
 > content/document-before-buttons/TTL flow, clear stale local actions/forms absent server-side
 > without backend decisions, preserve local progress, and fail safe on read errors with no
-> automatic approvals/answers) — all mock-tested. Ingress rate limits (Issue #117 / invariant I15:
+> automatic approvals/answers) — all mock-tested. **Current target-host state after the P1.7
+> cutover on 2027-01-02:** release built from main `d1f1e43` (binary SHA256
+> `a71f5246eaba2f9755a88e7e38e7bf041484ae2dd0ffa125cf30d60972b9e273`), SQLite schema v10
+> migrated from v9 with verified pre-v10 backup `/var/lib/ghostlink/ghost-link.db.pre-v10.bak`;
+> `ghost-linkd.service` enabled+active as the sole poller, `opencode.service` enabled+active on
+> loopback `127.0.0.1:4096`, owner local `ghostlink-telegram-bridge.service` inactive+disabled
+> (guarded emergency-only fallback), legacy user-local OpenCode port `49374`
+> stopped/decommissioned, and the owner TUI wrapper outside this repository routed to the system
+> server `4096`. P1.5 manual mirror smoke and P1.6 alias/marker pilot checks completed in the
+> P1.7 pilot; P1.7 host deploy/migration/cutover/fallback/reboot evidence is in the
+> [P1.7 operational report](docs/isolation/2027-01-02-p17-cutover-reboot.md). P1.8 security gate
+> and P2.1–P2.3 remain pending; voice stays disabled/postponed (no `[voice]`), the model remains
+> `opencode-go/deepseek-v4.1-flash`, and hardening/no-`--auto`/10-rule baseline are unchanged.
+> Ingress rate limits (Issue #117 / invariant I15:
 > optional `[rate_limits]`, per-chat Message/Callback/Emergency token buckets, album one-token
-> reservations, at most one static warning per chat/60 s, bounded memory maps) are implemented in
-> repository code/tests but not yet deployed to the target host. The scoped Telegram command-menu
-> lifecycle (Issue #119 / ADR-0007 §6: positive allowlisted owner chat scopes only, validated
-> implemented commands, bounded best-effort startup sync and graceful-shutdown clear, static logs)
-> is also implemented in repository code/tests but not yet deployed to the target host. Pult/bridge
-> chat modes (Issue #121 / ADR-0007 P1.4: `/mode [pult|bridge]` default `pult`, bridge no-session
-> guidance, daemon pipeline with transient `└─ Отправлено из Telegram` marker, durable outbox
-> final answers, live `/status`/`/help` mode/binding/mirror fields, `/mode` in the scoped menu)
-> and P1.5 bounded reverse TUI→Telegram mirror (Issue #123: optional `[bridge]` config,
-> session-aware `bridge_cursors`, bounded user text/images with signature/`instance_label`,
-> echo/assistant skip, pause/resume, Telegram `sendPhoto`, live disabled/active/paused state,
-> static logs/no payload persistence) and P1.6 session aliases/durable switch markers (Issue #125:
-> strict `/alias`/`/aliases`/`/unalias`, `/resume <alias|session-id>` resolution, exact
-> trusted-project validation, safe alias/short labels, one durable outbox switch marker per
-> successful state change with no prompt/model/log leakage) are implemented in repository
-> code/tests but not yet deployed; the mandatory P1.5 manual mirror smoke and P1.6 pilot checks
-> remain pending deploy. P1.7 repository readiness adds `scripts/health-check.py --mode
-> hybrid|cutover` (cutover validates sole active+enabled `ghost-linkd` and inactive+disabled user
-> bridge) and the local-admin cutover/reboot/fallback-safeguards/rollback runbook section (Issue
-> #128); actual host deploy/migration/cutover/fallback script update/reboot/rollback smoke remain
-> pending the owner's local-admin window. Gate G1
+> reservations, at most one static warning per chat/60 s, bounded memory maps), the scoped
+> Telegram command-menu lifecycle (Issue #119 / ADR-0007 §6: positive allowlisted owner chat
+> scopes only, validated implemented commands, bounded best-effort startup sync and
+> graceful-shutdown clear, static logs), pult/bridge chat modes (Issue #121 / ADR-0007 P1.4:
+> `/mode [pult|bridge]` default `pult`, bridge no-session guidance, daemon pipeline with
+> transient `└─ Отправлено из Telegram` marker, durable outbox final answers, live
+> `/status`/`/help` mode/binding/mirror fields, `/mode` in the scoped menu), P1.5 bounded reverse
+> TUI→Telegram mirror (Issue #123: optional `[bridge]` config, session-aware `bridge_cursors`,
+> bounded user text/images with signature/`instance_label`, echo/assistant skip, pause/resume,
+> Telegram `sendPhoto`, live disabled/active/paused state, static logs/no payload persistence),
+> and P1.6 session aliases/durable switch markers (Issue #125: strict
+> `/alias`/`/aliases`/`/unalias`, `/resume <alias|session-id>` resolution, exact trusted-project
+> validation, safe alias/short labels, one durable outbox switch marker per successful state
+> change with no prompt/model/log leakage) are implemented in repository code/tests and deployed
+> on the target host in this P1.7 release (P1.1–P1.6). `scripts/health-check.py --mode
+> hybrid|cutover` supports both pre-cutover/rollback and post-cutover validation (cutover
+> requires sole active+enabled `ghost-linkd` and inactive+disabled user bridge). Gate G1
 > isolation is closed on the target host and Phase 1
 > is complete (a real Telegram dialogue with the test bot and mock OpenCode backend was verified
 > on 2026-12-29). On 2026-12-30 the target host was updated to main `03df7c2` (Phase 4.4):
@@ -115,10 +124,13 @@
 > necessarily readable by the `agent` process and not other OS users); the current bot token was
 > kept without rotation; 8 trusted projects (7 from the owner's projects root plus the existing
 > test project) were configured with ACLs and scoped git `safe.directory` entries; and enablement
-> is hybrid: `opencode.service` is enabled at boot and active on loopback `4096` (OpenCode 2.7.0),
-> while `ghost-linkd.service` remains disabled and inactive for manual starts with the owner's
-> local Telegram TUI bridge active and owning the bot by default (same-token single-poller handoff
-> required before starting the daemon). See the
+> at that time was hybrid (historical; superseded by the P1.7 cutover on 2027-01-02:
+> `opencode.service` is enabled+active on loopback `4096`, `ghost-linkd.service` is enabled+active
+> sole poller, and the owner local bridge is inactive+disabled): `opencode.service` is enabled at
+> boot and active on loopback `4096` (OpenCode 2.7.0), while `ghost-linkd.service` remained
+> disabled and inactive for manual starts with the owner's local Telegram TUI bridge active and
+> owning the bot by default (same-token single-poller handoff required before starting the
+> daemon). See the
 > [production configuration report](docs/isolation/2026-12-31-production-configuration.md).
 > On 2026-12-31 the final production validation completed with the release `ghost-linkd` built
 > from main `53d9304` (Issue #76 variant feature; SHA256
@@ -186,9 +198,12 @@
 > (`640 root:ghostlink`, `voice_enabled=false`), and voice remains disabled by default and
 > requires explicit owner opt-in plus a separate live gate before enabling. See the
 > [P0.1 media albums/PDF live report](docs/isolation/2027-01-02-media-albums-pdf-live.md).
-> Remaining P1.1–P1.6 work (schema v10, rate limits/I15, menu lifecycle, pult/bridge modes,
-> reverse mirror, aliases/switch markers) is in repository code/tests pending deployment; the
-> host stays `f5d64a4`/schema v9. Optional Phase 5 Cloudflare heartbeat remains
+> On 2027-01-02 P1.7 then deployed the release from main `d1f1e43`, migrated SQLite to schema
+> v10, completed the P1.5/P1.6 pilot smoke, cut over `ghost-linkd` as sole poller (owner bridge
+> inactive+disabled), retired the legacy local OpenCode port `49374`, routed the owner TUI to
+> loopback `4096`, and passed fallback and reboot checks; see the
+> [P1.7 host cutover/reboot report](docs/isolation/2027-01-02-p17-cutover-reboot.md). P1.8
+> security gate and P2.1–P2.3 remain pending. Optional Phase 5 Cloudflare heartbeat remains
 > optional/not implemented. The earlier 2026-12-31 live smoke did not
 > press Send anyway, reconciliation, or outbox HTTP 429 retries individually (covered by automated
 > tests). No full production-readiness claim. Phase 3.4 (work context
@@ -254,7 +269,7 @@ Cloudflare Worker + Cron + D1 ──▶ alert if the laptop goes silent
 | **Telegram adapter** | Long polling, allowlist filter, commands, inline confirmations, message rendering. |
 | **OpenCode adapter** | Typed HTTP client, SSE event subscription, permission and question responses. |
 | **Core** | Run state machine and ports; independent of Telegram, OpenCode, and SQLite. |
-| **SQLite store** | `chat_state` (session and selected trusted project), `inbox`, `runs`, `pending_actions`, `pending_forms`, `queued_prompts`, `outbox`, `runtime_state`, and schema v10 metadata-only `chat_settings`, `session_aliases`, `bridge_cursors`; nullable attachment metadata columns store only safe media metadata lists (schema v9 v2 JSON with legacy decode), never bytes or base64. Repository schema is v10; the target host remains schema v9 until the P1.7/deploy step. |
+| **SQLite store** | `chat_state` (session and selected trusted project), `inbox`, `runs`, `pending_actions`, `pending_forms`, `queued_prompts`, `outbox`, `runtime_state`, and schema v10 metadata-only `chat_settings`, `session_aliases`, `bridge_cursors`; nullable attachment metadata columns store only safe media metadata lists (schema v9 v2 JSON with legacy decode), never bytes or base64. Repository and target host schema are v10 after the P1.7 migration. |
 | **Optional heartbeat** | Cloudflare Worker, Cron, and D1 for "laptop is offline" alerts without inbound ports. |
 
 More detail: [Architecture](docs/architecture.md) and [Security model](docs/security.md).
@@ -329,11 +344,11 @@ outbox plain-text marker `─── переключено на <project> / <lab
 `none`) after validation and before the reply, while failures/blocked/no-ops/alias CRUD emit none;
 markers never enter prompts/OpenCode/captions/queued/pending/inbox or logs. Reverse mirror
 delivery is not durable (duplicates/loss possible on crash/ambiguous send); mirror payloads are
-never stored in SQLite or logged. P1.6 aliases/switch markers are implemented in repository
-code/tests; repo-side P1.7 readiness (cutover health-check mode and cutover/reboot/fallback/
-rollback runbook section, Issue #128) is implemented, while host deploy/cutover/fallback script
-update/smoke remain pending the owner's local-admin window; P1.5/P1.6 manual smoke remains pending
-deploy.
+never stored in SQLite or logged. P1.1–P1.6 and the P1.7 cutover are deployed on the target host
+(2027-01-02, release from main `d1f1e43`/schema v10); P1.5/P1.6 manual smoke completed in the
+P1.7 pilot, cutover/fallback/reboot evidence is in the
+[P1.7 report](docs/isolation/2027-01-02-p17-cutover-reboot.md), and P1.8 security gate plus
+P2.1–P2.3 remain pending.
 Active runs also emit throttled ephemeral `sendMessageDraft` previews in private chats with a short
 tool status line and native Stop (`can_stop`/`keep_on_stop`): pressing Stop sends
 `stopped_message_generation`, which is accepted only from an allowlisted private chat, interrupts
@@ -348,11 +363,13 @@ metadata) run once through the normal current-state path, and failed confirmatio
 If polling was unavailable for more than 24 hours, the next
 successful poll sends one notice per allowlisted private chat through the durable outbox that
 Telegram may have dropped updates; stale messages that still arrive are confirmed normally. The
-target host remains on release `f5d64a4` with schema v9 (P0.1 media deployment: multi-image
-albums and single PDF documents live-verified, voice disabled/postponed and not live-verified;
-the repository now contains schema v10 store/health-check plus P1.2–P1.6 code/tests and P1.7
-repository-side cutover health-check readiness (Issue #128), not yet deployed to the host; see the
-[P0.1 media albums/PDF live report](docs/isolation/2027-01-02-media-albums-pdf-live.md) and the
+target host now runs release `ghost-linkd` from main `d1f1e43` with schema v10 after the P1.7
+cutover on 2027-01-02 (`ghost-linkd.service` enabled+active sole poller, `opencode.service`
+enabled+active on loopback `4096`, owner bridge inactive+disabled; P1.5/P1.6 manual smoke
+completed in the P1.7 pilot; P1.8 security gate and P2.1–P2.3 pending; voice disabled/postponed
+and not live-verified; see the
+[P1.7 host cutover/reboot report](docs/isolation/2027-01-02-p17-cutover-reboot.md), the
+[P0.1 media albums/PDF live report](docs/isolation/2027-01-02-media-albums-pdf-live.md), and the
 [image attachments live report](docs/isolation/2026-12-31-image-attachments-live.md)); the
 earlier 2026-12-31 final production validation with the real OpenCode Go provider passed on
 `53d9304`/schema v8 (see the
@@ -396,9 +413,10 @@ content, or descriptions) and never block `READY=1`. On graceful SIGTERM/SIGINT 
 background tasks and the outbox worker stop, the daemon clears the same scoped menu via
 `deleteMyCommands` under a bounded 5 s total budget before writing `clean_shutdown=1` and exiting
 0; failures/timeouts never fail shutdown. A crash/SIGKILL can leave the scoped menu visible until
-the next daemon start or the P1.7 fallback clear; normal operation never advertises non-working
-commands. Issues #119 and #121 (menu lifecycle and `/mode` bridge routing) are implemented in
-repository code/tests, not yet deployed to the target host.
+the next daemon start or the guarded P1.7 fallback clear; normal operation never advertises
+non-working commands. Issues #119 and #121 (menu lifecycle and `/mode` bridge routing) are
+implemented in repository code/tests and deployed on the target host in the P1.7 release
+(`d1f1e43`/schema v10).
 See [Architecture](docs/architecture.md#516-scoped-command-menu-lifecycle-issue-119),
 [Configuration](docs/configuration.md#command-menu-lifecycle-no-config-fields),
 [Security](docs/security.md), and
@@ -406,8 +424,8 @@ See [Architecture](docs/architecture.md#516-scoped-command-menu-lifecycle-issue-
 
 ## Ingress rate limits
 
-Ingress rate limits (Issue #117, ADR-0007 / invariant I15; repository code/tests, not yet deployed
-to the target host) apply to allowlisted private chats strictly after admission and duplicate
+Ingress rate limits (Issue #117, ADR-0007 / invariant I15; deployed on the target host in the
+P1.7 release `d1f1e43`/schema v10) apply to allowlisted private chats strictly after admission and duplicate
 `update_id` checks and before inbox insertion, parsing, backend calls, or Telegram actions. Optional
 `[rate_limits]` configuration defaults to enabled with per-chat Message capacity 20 / refill
 30/min, Callback 12 / 12/min, and independent Emergency 5 / 5/min for `/cancel` and `/stop`
@@ -467,8 +485,9 @@ automatic prompt replay. Issues #93 albums and #94 PDF support are deployed and 
 the target host release `f5d64a4`/schema v9 (P0.1, 2027-01-02; see the
 [P0.1 media albums/PDF live report](docs/isolation/2027-01-02-media-albums-pdf-live.md));
 Issue #95 opt-in voice is deployed in that release but remains disabled by default/postponed and
-not live-verified (config reverted to pre-media without `[voice]`). The repository's P1.1–P1.6 work
-on schema v10 remains pending deploy; the host stays `f5d64a4`/schema v9.
+not live-verified (config reverted to pre-media without `[voice]`). Later on 2027-01-02 P1.7
+deployed the repository P1.1–P1.6 work on schema v10 (main `d1f1e43`); see the
+[P1.7 host cutover/reboot report](docs/isolation/2027-01-02-p17-cutover-reboot.md).
 
 Single PDF documents (Issue #94; deployed and live-verified on the target host release
 `f5d64a4`/schema v9 on 2027-01-02, see the
@@ -503,7 +522,7 @@ refusals cover too large (10 MiB), download
 failure, invalid/mismatched magic, and extraction failure/empty text without filenames or raw
 errors.
 
-Single voice messages (Issue #95; present in the deployed `f5d64a4`/schema v9 release but
+Single voice messages (Issue #95; present in the deployed releases but
 disabled by default and not live-verified; owner postponed voice on 2027-01-02 and config was
 reverted to pre-media without `[voice]`) are accepted only from Telegram `message.voice` (Ogg/Opus
 up to 10 MiB and 1–300 s); `audio` music files and voice in albums remain unsupported.
@@ -549,31 +568,35 @@ release from main `f5d64a4` (schema v9 unchanged): multi-image albums and single
 were live-verified with synthetic inputs and the durable outbox, `pdftotext` 26.12.0 was verified
 under `ghostlink` service hardening, and voice remained disabled/postponed/not live-verified
 after the temporary probe failed and config was reverted to pre-media without `[voice]`; see the
-[P0.1 media albums/PDF live report](docs/isolation/2027-01-02-media-albums-pdf-live.md). `audio`
+[P0.1 media albums/PDF live report](docs/isolation/2027-01-02-media-albums-pdf-live.md).
+On 2027-01-02 P1.7 then deployed main `d1f1e43`/schema v10, including the P1.1–P1.6 features,
+and cut over to `ghost-linkd` as sole poller; see the
+[P1.7 host cutover/reboot report](docs/isolation/2027-01-02-p17-cutover-reboot.md). `audio`
 music/other document support, PDF/voice-in-albums, raw PDF pass-through, local STT, and outbound
-bot media remain unsupported, voice stays disabled by default until explicit opt-in and a
-separate live gate, and GhostLink bot reports remain text/emoji only. See
+bot media remain unsupported (bounded reverse-mirror images excepted), voice stays disabled by
+default until explicit opt-in and a separate live gate, and GhostLink bot reports remain
+text/emoji only. See
 the [image attachments live report](docs/isolation/2026-12-31-image-attachments-live.md).
 
 ## Read-only health check
 
 [`scripts/health-check.py`](scripts/health-check.py) is a Python 3 stdlib-only read-only helper for
-the hybrid and post-cutover laptop deployment. `--mode hybrid` (default; current host) checks
+the hybrid and post-cutover laptop deployment. `--mode hybrid` (default; pre-cutover/rollback) checks
 `opencode.service` (active+enabled), `ghost-linkd.service` (disabled/manual), the owner's local
-Telegram TUI bridge, and single-poller hybrid state. `--mode cutover` (post-cutover/reboot smoke)
-requires `opencode.service` and `ghost-linkd.service` active+enabled, the user bridge
-inactive+disabled, and `ghost-linkd.service` as sole poller (unavailable user bus SKIPs safely;
-conflicts fail; fallback/no-poller warn). Both modes check the unauthenticated loopback
-`/api/info` endpoint (expects HTTP 401 JSON object) and optional `--db` read-only checks opened
-with `mode=ro` for schema 10 by default (`--expected-schema 9` remains supported for
-rollback/transition against the currently deployed schema 9 host): presence of the v10
-`chat_settings`/`session_aliases`/`bridge_cursors` tables when expected schema is at least 10,
-`PRAGMA quick_check`, `clean_shutdown` consistency, aggregate run/outbox counts, and attachment
-metadata base64/data URL patterns. Output is static/aggregate only (`--json` supported), exit
-codes are `0`/`1`/`2` (invalid `--mode` exits 2), and the tool never mutates host state or prints
-secrets, IDs, rows, paths, or raw errors. Repository-side mode support is ready; actual host
-cutover/reboot/fallback smoke is still pending the owner's local-admin window. See the
-[operator runbook](docs/runbook.md#read-only-hybrid-health-check) and the
+Telegram TUI bridge, and single-poller hybrid state. `--mode cutover` (current host,
+post-cutover/reboot smoke) requires `opencode.service` and `ghost-linkd.service` active+enabled,
+the user bridge inactive+disabled, and `ghost-linkd.service` as sole poller (unavailable user bus
+SKIPs safely; conflicts fail; fallback/no-poller warn). Both modes check the unauthenticated
+loopback `/api/info` endpoint (expects HTTP 401 JSON object) and optional `--db` read-only checks
+opened with `mode=ro` for schema 10 by default (`--expected-schema 9` remains supported for
+rollback/transition): presence of the v10 `chat_settings`/`session_aliases`/`bridge_cursors`
+tables when expected schema is at least 10, `PRAGMA quick_check`, `clean_shutdown` consistency,
+aggregate run/outbox counts, and attachment metadata base64/data URL patterns. Output is
+static/aggregate only (`--json` supported), exit codes are `0`/`1`/`2` (invalid `--mode` exits
+2), and the tool never mutates host state or prints secrets, IDs, rows, paths, or raw errors.
+Both `--mode cutover` health checks passed on the target host after the P1.7 reboot (2027-01-02);
+see the [P1.7 host cutover/reboot report](docs/isolation/2027-01-02-p17-cutover-reboot.md), the
+[operator runbook](docs/runbook.md#read-only-hybrid-health-check), and the
 [2026-12-31 host verification report](docs/isolation/2026-12-31-hybrid-health-check.md).
 
 ## Roadmap
@@ -585,7 +608,7 @@ cutover/reboot/fallback smoke is still pending the owner's local-admin window. S
 | **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | Done — Gate G1 closed; Phase 1.3 live bot run passed (test token + mock OpenCode provider); production provider configured 2026-12-31 (OpenCode Go, mock removed, 10-rule baseline unchanged); final real-provider validation passed 2026-12-31 |
 | **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | Done — Phase 2.1–2.4 complete (dialogue, busy controls, formatted output/documents; mock-tested) |
 | **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | Implementation done (mock-tested) — Phase 3.1 permissions, Phase 3.2 forms/questions, Phase 3.3 `/cancel` + native draft Stop, and Phase 3.4 trusted project/session/model context plus `/variant` done; target-host redeploy done, interactive live smoke and real-provider validation completed 2026-12-31 |
-| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Implementation complete (mock-tested; schema v9) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale-message confirmation + >24h offline gap reporting, Phase 4.3.1 confirmation reconciliation, and Phase 4.4 laptop/systemd operations (watchdog/notify, graceful shutdown, sleep inhibition, crash notices); live redeploy and non-interactive Gate G4 technical smoke passed 2026-12-30; Gate G4 live verification completed 2026-12-31 (interactive smoke, sleep/wake, accepted honest inhibit denial); production configuration applied 2026-12-31 (OpenCode Go provider, 8 trusted projects with ACLs, hybrid enablement: opencode enabled/active, ghost-linkd disabled/manual, local bridge owns bot); final production validation completed 2026-12-31 on deployed `53d9304` (real provider `/variant`, prompt, and permission flows; `ProtectHome=read-only` unit sync); Issue #80 added `SuccessExitStatus=143` to the opencode template; host apply verified 2026-12-31 (Issue #82: stop inactive/success ExecMainStatus 143, start active+enabled, health 401), accepted honest inhibit denial; Issue #33 image attachments completed and live-verified 2026-12-31 on deployed `4b5f4a1`/schema v9 (daemon + local bridge both directions, real OpenCode Go photo prompt + permission Once, metadata-only DB/logs); P0.1 media deploy/live verification completed 2027-01-02 on deployed `f5d64a4`/schema v9 (synthetic two-image album and 622-byte PDF with 47 extracted chars delivered via durable outbox; `pdftotext` 26.12.0 verified under `ghostlink` hardening; voice probe failed and was postponed, config reverted to pre-media without `[voice]`, voice disabled/not live-verified); see [P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md); ADR-0007 P1.1–P1.6 implemented in repository code/tests (schema v10, rate limits/I15, menu lifecycle, pult/bridge modes with marker/outbox, bounded reverse mirror with `[bridge]` config/session cursors/signature/pause-resume, session aliases/durable switch markers with exact trusted-project validation) plus P1.7 repository-side readiness (Issue #128: `--mode cutover` health-check and cutover/reboot/fallback/rollback runbook) but not yet deployed; host remains `f5d64a4`/schema v9; P1.5 manual mirror smoke, P1.6 pilot checks, and P1.7 host cutover/fallback script update/reboot/rollback smoke pending owner local-admin window; hybrid manual ghost-linkd remains by design |
+| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Implementation complete and deployed — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale-message confirmation + >24h offline gap reporting, Phase 4.3.1 confirmation reconciliation, and Phase 4.4 laptop/systemd operations (watchdog/notify, graceful shutdown, sleep inhibition, crash notices); live redeploy and non-interactive Gate G4 technical smoke passed 2026-12-30; Gate G4 live verification completed 2026-12-31 (interactive smoke, sleep/wake, accepted honest inhibit denial); production configuration applied 2026-12-31 (OpenCode Go provider, 8 trusted projects with ACLs); final production validation completed 2026-12-31 on deployed `53d9304` (`ProtectHome=read-only` unit sync); Issue #80 added `SuccessExitStatus=143` to the opencode template; host apply verified 2026-12-31 (Issue #82), accepted honest inhibit denial; Issue #33 image attachments completed and live-verified 2026-12-31 on deployed `4b5f4a1`/schema v9; P0.1 media deploy/live verification completed 2027-01-02 on deployed `f5d64a4`/schema v9 ([P0.1 report](isolation/2027-01-02-media-albums-pdf-live.md)); ADR-0007 P1.1–P1.6 (schema v10, rate limits/I15, menu lifecycle, pult/bridge modes, bounded reverse mirror, session aliases/switch markers) deployed 2027-01-02 in P1.7 from main `d1f1e43` with schema v9→v10 migration, P1.5/P1.6 pilot smoke, cutover (`ghost-linkd.service` enabled+active sole poller, owner bridge inactive+disabled, legacy port `49374` retired, owner TUI routed to `4096`), fallback safeguards/smoke, and reboot health checks PASS ([P1.7 report](isolation/2027-01-02-p17-cutover-reboot.md)); voice disabled/postponed/not live-verified; P1.8 security gate and P2.1–P2.3 pending; no full production-readiness claim |
 | **5. Heartbeat (optional)** | External offline alert via Cloudflare Worker, Cron, D1. | Optional — not implemented; any future work requires a scoped Issue/ADR |
 | **6. Verification & release** | Tests, attack scenarios, security checklist, runbook, release. | Planned |
 
@@ -622,7 +645,7 @@ deny.toml           cargo-deny policy for advisories, bans, licenses, and source
 | [Security model](docs/security.md) | Assets, trust boundaries, threats, and invariants. |
 | [Configuration](docs/configuration.md) | TOML schema, validation rules, CLI usage, logging policy, secret separation. |
 | [Isolation](docs/isolation.md) | OS users, filesystem layout, systemd units, ACLs, target-host verification, Gate G1. |
-| [Operator runbook](docs/runbook.md) | "Bot is silent" triage, read-only hybrid health check, laptop/systemd operations, credential/config hygiene, and safety rules. |
+| [Operator runbook](docs/runbook.md) | "Bot is silent" triage, read-only hybrid/cutover health checks, P1.7 cutover/fallback/rollback operations, credential/config hygiene, and safety rules. |
 | [Target-host Gate G1 verification](docs/isolation/2026-12-29-target-host-verification.md) | Phase 1.2 target-host OS-user/ACL/systemd isolation evidence, Gate G1 closure, and Phase 1.3 live Telegram run. |
 | [Live Phase 3.4 redeploy](docs/isolation/2026-12-29-live-redeploy-3.4.md) | Phase 3.4 target-host binary/unit update, schema v3→v6 migration, startup smoke, model catalog warm-up, and remaining production items. |
 | [Live Phase 4 redeploy and Gate G4 technical smoke](docs/isolation/2026-12-30-live-redeploy-4.md) | Phase 4 target-host binary/unit update, schema v6→v8 migration, notify/watchdog/crash/restart/graceful-stop technical smoke, and remaining production items. |
@@ -630,7 +653,8 @@ deny.toml           cargo-deny policy for advisories, bans, licenses, and source
 | [Production configuration applied](docs/isolation/2026-12-31-production-configuration.md) | OpenCode Go provider/model, OAuth credential import, token decision, hybrid systemd enablement, trusted project ACLs, and follow-up status. |
 | [Final production validation](docs/isolation/2026-12-31-production-validation.md) | Deployed `53d9304` binary, `ProtectHome=read-only` unit fix, real-provider `/variant`, prompt, and permission validation, cleanup, and follow-up status (earlier state; later updated to `4b5f4a1`/schema v9). |
 | [Image attachments deploy and live verification](docs/isolation/2026-12-31-image-attachments-live.md) | Deployed `4b5f4a1` binary/schema v9, v8→v9 migration, local TUI bridge images both directions, real-provider bot photo + permission Once, metadata-only DB/logs, cleanup, final state, and limits. |
-| [Media albums and PDF deploy and live verification](docs/isolation/2027-01-02-media-albums-pdf-live.md) | Deployed `f5d64a4` media release/schema v9: albums/PDF live-verified, `pdftotext` verified, voice postponed/disabled after failed probe and config revert, cleanup/final state, P1.1–P1.6 pending deploy. |
+| [P1.7 host cutover, fallback, and reboot](docs/isolation/2027-01-02-p17-cutover-reboot.md) | Deployed `d1f1e43`/schema v10, pilot smoke, cutover final state (sole `ghost-linkd`, bridge disabled, legacy `49374` retired, owner TUI→`4096`), fallback safeguards/smoke, reboot health checks, rollback readiness; P1.8/P2 pending. |
+| [Media albums and PDF deploy and live verification](docs/isolation/2027-01-02-media-albums-pdf-live.md) | Earlier P0.1 deploy of `f5d64a4` media release/schema v9: albums/PDF live-verified, `pdftotext` verified, voice postponed/disabled after failed probe and config revert, cleanup/final state. |
 | [Hybrid read-only health check](docs/isolation/2026-12-31-hybrid-health-check.md) | Owner read-only checks of hybrid services, bridge, and OpenCode 401 JSON health plus privileged `mode=ro` SQLite checks (schema 9, `quick_check`, aggregates/metadata); no host mutation. |
 | [Secrets](docs/secrets.md) | How credentials are stored, delivered, rotated, and redacted. |
 | [Repository settings](docs/repository-settings.md) | Rulesets, required checks, merge policy, labels, security features. |

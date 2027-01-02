@@ -43,13 +43,28 @@
 > `systemd-inhibit` sleep lock during active runs, clean-shutdown marker with a deduplicated
 > content-free restart-after-crash outbox notice, and `Type=notify`/`WatchdogSec=60` unit
 > templates; mock-tested; live Gate G4 verification completed 2026-12-31, including an honest
-> `systemd-inhibit` denial under the hardened service user). On 2026-12-31 the production
+> `systemd-inhibit` denial under the hardened service user). **Current target-host state after the
+> P1.7 cutover on 2027-01-02:** release `ghost-linkd` built from main `d1f1e43` (binary SHA256
+> `a71f5246eaba2f9755a88e7e38e7bf041484ae2dd0ffa125cf30d60972b9e273`), SQLite schema v10 migrated
+> from v9 with verified pre-v10 backup `/var/lib/ghostlink/ghost-link.db.pre-v10.bak`;
+> `ghost-linkd.service` enabled+active sole poller, `opencode.service` enabled+active on loopback
+> `127.0.0.1:4096`, owner local `ghostlink-telegram-bridge.service` inactive+disabled (guarded
+> emergency-only fallback, no autostart), legacy user-local OpenCode port `49374`
+> stopped/decommissioned, owner TUI wrapper outside this repository routed to `4096`, owner TUI
+> session migrated and `/resume` bound to the same session (mode default `pult`). P1.5/P1.6 manual
+> smoke completed in the P1.7 pilot; report:
+> [P1.7 host cutover/reboot](isolation/2027-01-02-p17-cutover-reboot.md). P1.8 security gate and
+> P2.1–P2.3 remain pending; voice disabled/postponed (no `[voice]`), model
+> `opencode-go/deepseek-v4.1-flash` unchanged, no `--auto`, 10-rule baseline and hardening
+> unchanged. On 2026-12-31 the production
 > configuration was applied (Issue #74): `/etc/opencode/opencode.json` uses the built-in OpenCode
 > Go model `opencode-go/deepseek-v4.1-flash` with the mock provider removed and the 10-rule
 > permission baseline unchanged; the provider OAuth credential lives in the agent-owned OpenCode
 > data store; 8 trusted projects (7 from the owner's projects root plus the existing test project)
-> are configured with ACLs and scoped git `safe.directory` entries; and enablement is hybrid —
-> `opencode.service` is enabled at boot and active while `ghost-linkd.service` remains disabled
+> are configured with ACLs and scoped git `safe.directory` entries; and enablement at that time
+> was hybrid (historical; superseded by the P1.7 cutover: `opencode.service` enabled+active,
+> `ghost-linkd.service` enabled+active sole poller, owner local bridge inactive+disabled) —
+> `opencode.service` is enabled at boot and active while `ghost-linkd.service` remained disabled
 > and inactive for manual starts with the local Telegram TUI bridge active and owning the bot by
 > default. The 2026-12-31 final production validation (earlier state; later updated the same day
 > to `4b5f4a1`/schema v9) then deployed the release `ghost-linkd` from
@@ -67,7 +82,8 @@
 > `reset-failed`, start returned `active`/`Result=success` and `enabled`, unauthenticated
 > `127.0.0.1:4096/api/info` returned HTTP 401), closing the Issue #80 follow-ups. The
 > `systemd-inhibit` honest-denial policy is accepted (no broad polkit exception; any future narrow
-> change needs security review and live verification), and hybrid manual `ghost-linkd` remains.
+> change needs security review and live verification); at that time hybrid manual `ghost-linkd`
+> remained (superseded by P1.7 cutover).
 > Issue #33 incoming image attachment support (§5.12) was deployed to the target host from main
 > `4b5f4a1` (SHA256
 > `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`) with SQLite schema v9
@@ -96,7 +112,7 @@
 > v9→v10 migration with mandatory verified pre-v10 backup and post-migration integrity/row/legacy
 > attachment checks, and health-check default schema 10 with `--expected-schema 9` rollback
 > support; ingress rate limits (Issue #117, invariant I15, §5.15) and the scoped command-menu
-> lifecycle (Issue #119, §5.16) are implemented in repository code/tests with `[rate_limits]`
+> lifecycle (Issue #119, §5.16) are implemented in repository code/tests and deployed with `[rate_limits]`
 > config, in-memory bounded token buckets, and scoped `setMyCommands`/`deleteMyCommands`;
 > pult/bridge modes (Issue #121, P1.4, §5.17) add per-chat `/mode`, bridge no-session guidance,
 > the daemon pipeline with transient `└─ Отправлено из Telegram` marker, outbox final answers,
@@ -107,13 +123,16 @@
 > strict `/alias`/`/aliases`/`/unalias` parsing, `/resume <alias|session-id>` resolution, alias/short
 > safe labels in `/sessions`/`/status`/`/help`, exact trusted-project session validation before
 > alias save/resume, and one informational switch marker through the durable outbox for successful
-> `/project`, `/resume`, `/new`/auto-session, and actual `/mode` changes; no schema/model/unit/host/
-> voice changes. Cutover/fallback (P1.7) is not implemented yet; the mandatory P1.5 manual mirror
-> smoke and the updated P1.6/P1.7 pilot checklist remain pending deploy. The host has not been
-> deployed with schema v10 or P1.2–P1.6 features (host remains release `f5d64a4`/schema v9 until the
-> deploy step). Historical
-> sections below that mention schema v9 describe the deployed host or earlier release; the
-> repository schema is v10. No full production-readiness claim. `ghost-link-core`
+> `/project`, `/resume`, `/new`/auto-session, and actual `/mode` changes. P1.7 host execution
+> completed on 2027-01-02 (release `d1f1e43`/schema v10; cutover, fallback safeguards/smoke,
+> reboot health checks PASS): `ghost-linkd.service` enabled+active sole poller,
+> `opencode.service` enabled+active, owner local bridge inactive+disabled, legacy port `49374`
+> retired, owner TUI routed to `4096`; P1.5 manual smoke and P1.6 pilot completed. See the
+> [P1.7 host cutover/reboot report](isolation/2027-01-02-p17-cutover-reboot.md). P1.8 security gate
+> and P2.1–P2.3 remain pending; voice stays disabled/postponed, model
+> (`opencode-go/deepseek-v4.1-flash`) and hardening unchanged. Historical sections below that
+> mention schema v9 describe earlier releases; both repository and target-host schema are v10. No
+> full production-readiness claim. `ghost-link-core`
 > has the pure run state machine and callback/command ingress rules, and the
 > `ghost-link-opencode` HTTP/SSE adapter with session/model read, pending permission/form read,
 > and model-selection methods is fixture/mock-tested. Phase 0 is
@@ -915,14 +934,22 @@ and live-verified synthetic multi-image albums (§5.12) and single PDF documents
 opt-in voice transcription (§5.14) is deployed but remains disabled by default/not live-verified
 (owner postponed voice; config reverted to pre-media without `[voice]`). See the
 [P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md) and the
-[image attachments live report](isolation/2026-12-31-image-attachments-live.md).
+[image attachments live report](isolation/2026-12-31-image-attachments-live.md). Later on
+2027-01-02 P1.7 deployed release `d1f1e43`/schema v10, completed the P1.5/P1.6 manual smoke,
+cut over to sole `ghost-linkd` with owner bridge inactive+disabled and legacy port `49374`
+retired, routed the owner TUI to `4096`, and passed fallback/reboot checks; see the
+[P1.7 host cutover/reboot report](isolation/2027-01-02-p17-cutover-reboot.md). P1.8 security gate
+and P2.1–P2.3 remain pending.
 
-Read-only operational tooling (2026-12-31, Issue #87): `scripts/health-check.py` is a
-stdlib-only read-only helper that verifies hybrid systemd states, local bridge single-poller rules,
-unauthenticated loopback `/api/info` (HTTP 401 JSON object), and optional `mode=ro` SQLite checks
-(schema, `quick_check`, `clean_shutdown` consistency, aggregate counts, and metadata base64/data
-URL pattern scan). It emits static/aggregate human or JSON output without secrets, IDs, paths, or
-host mutation; see the [operator runbook](runbook.md#read-only-hybrid-health-check) and the
+Read-only operational tooling (2026-12-31, Issue #87; cutover mode added 2027-01-02, Issue #128):
+`scripts/health-check.py` is a stdlib-only read-only helper that verifies systemd states,
+single-poller rules for either `--mode hybrid` (pre-cutover/rollback) or `--mode cutover`
+(post-cutover current host), unauthenticated loopback `/api/info` (HTTP 401 JSON object), and
+optional `mode=ro` SQLite checks (schema, `quick_check`, `clean_shutdown` consistency, aggregate
+counts, and metadata base64/data URL pattern scan). It emits static/aggregate human or JSON output
+without secrets, IDs, paths, or host mutation; on 2027-01-02 both cutover-mode checks passed on the
+target host after reboot. See the [operator runbook](runbook.md#read-only-hybrid-health-check),
+the [P1.7 report](isolation/2027-01-02-p17-cutover-reboot.md), and the
 [health check report](isolation/2026-12-31-hybrid-health-check.md).
 
 ### 5.13 Single PDF documents with bounded local extraction (Issue #94)
@@ -1147,10 +1174,11 @@ non-working command hints:
   `clean_shutdown=1` and exits success. Clear failures/timeouts log static counts only and never
   fail shutdown or prevent the clean marker/exit 0; repeated clear is idempotent.
 - Crash edge: SIGKILL, crash, or power loss can leave the scoped menu visible until the next
-  daemon start (which resyncs it) or the P1.7 emergency fallback script clears it. Normal startup
-  and graceful-stop operation never advertises non-working commands. The fallback clear remains
-  P1.7 operational work. No config fields, SQLite schema changes, systemd unit changes, or model
-  changes are part of this step.
+  daemon start (which resyncs it) or the guarded P1.7 emergency fallback script clears it. Normal
+  startup and graceful-stop operation never advertises non-working commands. The fallback script
+  clear was updated/smoked in P1.7 (`clean_shutdown=1`/menu cleared on graceful stop; fallback
+  inactive path clears the menu). No config fields, SQLite schema changes, systemd unit changes,
+  or model changes are part of this step.
 
 ### 5.17 Pult and bridge modes (Issue #121)
 
@@ -1214,7 +1242,8 @@ fallback (P1.7), schema changes, or model changes:
 - **Menu and scope.** `BotCommand::default_commands()` includes `/mode`
   (`mode` — "Show or switch pult or bridge mode"); the scoped menu helper and lifecycle are
   unchanged and both modes advertise the same working command list. P1.6 adds `/alias`,
-  `/aliases`, and `/unalias` menu entries in §5.19 (Issue #125); cutover/fallback remains P1.7.
+  `/aliases`, and `/unalias` menu entries in §5.19 (Issue #125); cutover/fallback was executed in
+  P1.7 on 2027-01-02 and the pilot smoke completed.
   No new tables/columns, no unit/host changes, and no model changes in this step.
 
 ### 5.18 Reverse TUI→Telegram mirror (Issue #123)
@@ -1273,15 +1302,17 @@ runtime/control (`MirrorControl`) with a bounded poll worker (`MirrorWorker`):
   only; never mirror text, captions, filenames, base64/bytes, tokens/passwords, project paths, or
   the full signature. `SessionMessage`/`SessionFile` `Debug` redacts text/content/data/names;
   `TelegramClient::send_photo` validates positive chat ID, 10 MiB bytes, 1024 UTF-16 caption,
-  MIME-correct safe filename/part, and sanitizes API/transport errors. No schema, model, unit, or
-  host changes; mandatory manual mirror smoke remains pending P1.7/deploy (host stays
-  `f5d64a4`/schema v9).
+  MIME-correct safe filename/part, and sanitizes API/transport errors. No additional schema,
+  model, or unit changes; deployed in the 2027-01-02 P1.7 release (`d1f1e43`/schema v10) and the
+  bounded reverse-mirror smoke (with signature; no echo/assistant mirror) completed in the P1.7
+  pilot.
 
 ### 5.19 Session aliases and durable switch markers (Issue #125)
 
 ADR-0007 §7 / P1.6 implements chat-scoped aliases, alias-aware navigation/status, and one
-informational durable switch marker per successful state-changing event without schema, model,
-unit, host, or voice changes (host remains `f5d64a4`/schema v9; repository schema v10):
+informational durable switch marker per successful state-changing event without additional
+schema, model, unit, or voice changes; deployed on the target host in the 2027-01-02 P1.7 release
+(`d1f1e43`/schema v10) with the P1.6 pilot checks completed:
 
 - **Strict command parsing.** `ghost-link-core` adds `Command::Alias(String, Option<String>)`,
   `Command::Aliases`, and `Command::Unalias(String)` plus `CommandKind::Alias`/`Aliases`/`Unalias`,
@@ -1365,9 +1396,9 @@ Idle ──▶ Running ⇄ AwaitingInput ──▶ Done
              └──▶ Aborted
 ```
 
-SQLite schema v10 is implemented in `ghost-link-store` (repository code/tests; the target host
-has not been deployed with schema v10 and remains release `f5d64a4`/schema v9 until the P1.7
-deployment step) with stepwise `PRAGMA user_version`
+SQLite schema v10 is implemented in `ghost-link-store` and deployed on the target host in the
+2027-01-02 P1.7 release (`d1f1e43`; migrated from v9 with verified pre-v10 backup)
+with stepwise `PRAGMA user_version`
 migrations: `inbox` landed in Phase 2.1b, `chat_state` and `runs` in Phase 2.3a,
 `pending_actions` plus `queued_prompts` in Phase 2.3c, Phase 3.1 adds Telegram message IDs and
 permission request context to `pending_actions`, Phase 3.2 adds `pending_forms` plus
@@ -1390,9 +1421,11 @@ commit. Any failure rolls back to schema 9 and keeps the backup; in-memory test 
 the file backup because no persistent file exists. Fresh databases create schema v10 directly and
 already-v10 databases reopen idempotently without touching a backup. The target host migrated its
 database from schema v8 to v9 in place on 2026-12-31 preserving rows (root-only backup
-`/var/backups/ghostlink-4/ghost-link.db.pre-v9`), and schema v9 is the current deployed host
-schema; see the
-[image attachments live report](isolation/2026-12-31-image-attachments-live.md). The schema step
+`/var/backups/ghostlink-4/ghost-link.db.pre-v9`; see the
+[image attachments live report](isolation/2026-12-31-image-attachments-live.md)), then migrated
+v9→v10 on 2027-01-02 with verified pre-v10 backup
+`/var/lib/ghostlink/ghost-link.db.pre-v10.bak`; schema v10 is the current deployed host schema
+(see the [P1.7 report](isolation/2027-01-02-p17-cutover-reboot.md)). The schema step
 itself added no daemon behavior; later repository issues use it without schema changes: ingress
 rate limits (Issue #117/I15, §5.15), scoped command-menu lifecycle (Issue #119, §5.16),
 pult/bridge `/mode` using `chat_settings` (Issue #121, §5.17), the bounded reverse mirror
@@ -1537,7 +1570,7 @@ auto-resume after a crash; `--service` auto-resume remains unverified. See
 | Incoming image attachment or album (photos or JPEG/PNG/WebP image documents; max 10 MiB per image, 10 items / 30 MiB total per album) | Metadata parsed only after allowlist/private admission; `media_group_id` albums collected in memory with 750 ms idle / 3 s max debounce, 10-item flush, same-chat non-album flush, `message_id` ordering, 1 s pending poll timeout, inbox-before-ack for I15-admitted items (I15-dropped items are acknowledged without inbox rows), duplicate suppression without token consumption, and no restart replay. Captions become prompt text (combined or static fallback), slash captions never run commands, media messages bypass free-text form routing. All-item download/getFile/file-path/size/magic/MIME validation runs atomically only at dispatch (fresh/confirmed/queued) with per-item/total caps, no redirects, and no retry; static polite refusals for unsupported media, over-limit counts/sizes, download failures, and unknown/mismatched magic. Only safe metadata lists are persisted (schema v9 v2 JSON with legacy decode) and redacted in Debug; logs never contain `file_id`, filename, caption, base64, token, or error descriptions. |
 | Stale Telegram message update (`message.date` older than `stale_message_secs`) | Not parsed or executed; creates a durable one-time TTL `stale_message` action, shows the full escaped content (document before buttons when long) with `sa:` Send anyway / `sd:` Discard, and marks the inbox row done. Stale images/albums show full caption or placeholders (`(image attachment)` / `(image album, N images)`) plus MIME/size metadata and re-download only at confirmed dispatch with safe failure notices; discard/expiry discard without download. Confirm dispatches the stored original once via the normal fresh path (commands, busy/queue, current free-text form, or image prompt); discard has no backend effect; expired/wrong-user/group/replayed callbacks answer unavailable and never execute; expiry is rejected lazily and cleared on reconcile without automatic execution. |
 | Laptop sleep or long offline gap | The first successful poll records `last_poll_at` in `runtime_state`; a strict >24-hour gap enqueues one deduplicated outbox notice per allowlisted private chat that Telegram may have dropped updates, then advances contact. First start, <=24-hour gaps, and failed polls do not report; stale messages that still arrive require confirmation. While runs are active, a best-effort `systemd-inhibit` sleep lock is held and released on idle/shutdown. Lid close/power loss are handled by the OS; on wake reconnect, reconciliation, stale confirmation, and gap reporting apply. Polkit may deny sleep inhibition under the hardened unit; that is logged sanitized and never blocks runs. |
-| New TUI `type=user` message in a bound bridge session (reverse mirror §5.18) | Single bounded poll worker per allowlisted bridge chat, global `max_concurrent_mirrors` semaphore, per-chat `[bridge] mirror_poll_ms` cadence and 1/2/4/8/15 s backoff; session-aware `bridge_cursors` bootstrap/session-switch without history replay; only `type=user` text/images; echo markers/prefixes/legacy/daemon prompt IDs skipped; assistant/non-user skipped; images validated (JPEG/PNG/WebP, MIME+magic, ≤4, ≤10 MiB decoded, base64 cap) before any send; escaped/chunked HTML text ≤4000 UTF-16 with last-chunk signature and caption ≤1000 UTF-16; direct best-effort `sendMessage`/`sendPhoto` (never durable outbox); cursor persisted only after delivered/permanently skipped; exact session/project availability check with one static pause notice and explicit resume only; no content/base64/signature/path in SQLite/logs/`Debug`. Transient/ambiguous sends can duplicate at-least-once and a crash can lose an in-flight message; unsupported files are skipped with static logs; unavailable sessions pause until explicit `/resume`, `/new`, or `/mode`; manual mirror smoke pending deploy; mirroring is owner-authorized outbound content from the bound session only. |
+| New TUI `type=user` message in a bound bridge session (reverse mirror §5.18) | Single bounded poll worker per allowlisted bridge chat, global `max_concurrent_mirrors` semaphore, per-chat `[bridge] mirror_poll_ms` cadence and 1/2/4/8/15 s backoff; session-aware `bridge_cursors` bootstrap/session-switch without history replay; only `type=user` text/images; echo markers/prefixes/legacy/daemon prompt IDs skipped; assistant/non-user skipped; images validated (JPEG/PNG/WebP, MIME+magic, ≤4, ≤10 MiB decoded, base64 cap) before any send; escaped/chunked HTML text ≤4000 UTF-16 with last-chunk signature and caption ≤1000 UTF-16; direct best-effort `sendMessage`/`sendPhoto` (never durable outbox); cursor persisted only after delivered/permanently skipped; exact session/project availability check with one static pause notice and explicit resume only; no content/base64/signature/path in SQLite/logs/`Debug`. Transient/ambiguous sends can duplicate at-least-once and a crash can lose an in-flight message; unsupported files are skipped with static logs; unavailable sessions pause until explicit `/resume`, `/new`, or `/mode`; manual mirror smoke completed in the P1.7 pilot; mirroring is owner-authorized outbound content from the bound session only. |
 | systemd notify/watchdog failure or hung daemon | Minimal datagram `sd_notify` with static one-time error logging; `READY=1` only after startup is ready; `WATCHDOG=1` at bounded `WATCHDOG_USEC/3` interval; unit `WatchdogSec=60`/`Restart=on-failure`. Notifications never fail the daemon or a run and never bypass authorization/confirmation invariants. A hung daemon is restarted by systemd, then reconciles persisted state on startup. |
 | SIGTERM/SIGINT graceful shutdown vs crash (`kill -9`) | Signal cancels poll/event loops and backoffs, stops inhibitor/outbox/watchdog tasks, persists clean marker `1`, and exits 0; a crash/SIGKILL cannot set the marker and leaves `clean_shutdown=0`. Pending outbox rows and active runs persist; restart reconciles runs/open confirmations and enqueues one deduplicated content-free restart notice per allowlisted private chat. A crash in the narrow window after startup marker update but before `READY=1` may notify once. |
 | Active-run sleep inhibition unavailable | Best-effort `systemd-inhibit` with cleared child environment, piped stdin, `/dev/null` output; spawn errors/early exits logged once with static kind/status and retried only on the next idle→active transition; release/reap on idle/shutdown. Without a working inhibitor the laptop may sleep during a run, which recovery handles via reconnect/reconciliation, stale confirmation, and >24h gap reporting. |

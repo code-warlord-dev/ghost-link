@@ -58,13 +58,13 @@ gate** completes. The ideas intentionally reuse that work instead of creating pa
 | P1.4 | Per-chat `pult`/`bridge` mode, `/mode`, unified daemon pipeline, and `/status`/`/help` fields provide mode and bridge context. |
 | P1.5 | Session-aware reverse-mirror cursors and pause/unavailable state provide the mirror state reported by status and `/where`. |
 | P1.6 | Chat-scoped session aliases, `/sessions` labels, `/resume` by alias or session ID, and switch markers via the durable outbox are the base for interactive `/resume`/`/alias` selection and for workspaces, pins, and recent history. |
-| P1.7 | Cutover/fallback safeguards establish `ghost-linkd` as the sole poller and remove the manual handoff window before health/idle semantics are defined. |
-| P1.8 | Final I1–I15 security review, log/SQLite scans, and sanitized evidence are required before any new feature work, including new callback/waiting-state handlers. |
+| P1.7 | Cutover/fallback safeguards (executed on the target host 2027-01-02: `ghost-linkd` sole poller, owner bridge inactive+disabled, legacy port `49374` retired, P1.5/P1.6 pilot smoke completed; fallback safeguards/smoke recorded with legacy-target follow-up) remove the manual handoff window before health/idle semantics are defined. |
+| P1.8 | Final I1–I15 security review, log/SQLite scans, and sanitized evidence remain pending and are required before any new feature work, including new callback/waiting-state handlers. |
 
 Additional reuse notes:
 
 - Interactive command input UX must reuse the existing `pending_actions`/one-time TTL machinery
-  (currently schema v9 with `busy_choice`, `permission_choice`,
+  (currently schema v10 with `busy_choice`, `permission_choice`,
   `permission_always_confirm`, `form_choice`, and `stale_message` actions), the strict 64-byte
   callback parser, and P1.2/I15, P1.3, and P1.6; never weaken existing permission/form/stale/busy
   callback semantics or add a second confirmation mechanism.
@@ -105,7 +105,7 @@ explicit-argument command working.
 **Current baseline (for accuracy):** `/project`, `/resume`, `/model`, and `/variant` exist today
 and require exactly one validated argument; bare forms currently return static usage replies.
 `/alias` arrives with ADR-0007 P1.6; `/ws`, `/pins`, and `/recent` belong to backlog items 1, 3,
-and 9. Existing `pending_actions` (currently schema v9) already backs one-time TTL callbacks for
+and 9. Existing `pending_actions` (currently schema v10) already backs one-time TTL callbacks for
 busy choice, permissions, forms, and stale-message confirmation with `chat_id`/`from.id` binding,
 atomic consumption, and a strict 64-byte `callback_data` parser (`q`, `x`, `po`, `pa`, `pd`,
 `ya`, `yn`, `fo`, `fc`, `sa`, `sd`). This design extends those patterns without weakening existing
@@ -746,8 +746,8 @@ no raw values or secrets.
 
 #### Rollout order
 
-1. Finish the current ADR-0007 single-poller plan (P1.7 cutover/fallback/manual smoke, P1.8
-   security gate, P2 follow-ups).
+1. Finish the current ADR-0007 single-poller plan (P1.7 host cutover/fallback/manual smoke
+   recorded 2027-01-02; P1.8 security gate and P2 follow-ups remain pending).
 2. Refactor the repository: introduce the `AgentBackend` port/trait and move current OpenCode code
    behind `OpenCodeAdapter` with zero behavior change; update tests and docs accordingly.
 3. Write and accept a separate ADR "Multi-backend support" (port semantics, capability degradation,

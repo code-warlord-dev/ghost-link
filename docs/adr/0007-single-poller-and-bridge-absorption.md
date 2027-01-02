@@ -11,17 +11,23 @@
 
 ## Context
 
-GhostLink currently runs in a hybrid mode with two separate Telegram consumers for the same bot
-token. The local TUI bridge (`ghostlink-telegram-bridge.py`) is an owner-user service outside this
-repository and is active by default. `ghost-linkd` is a system service under the `ghostlink` OS
-user, is `disabled`/`inactive` at boot, and is started manually only for command or management
-windows while the bridge is stopped. `opencode.service` runs as the `agent` OS user. The owner's
-current target-host state after the P0.1 media deploy/live verification on release `f5d64a4` is:
-schema v9; multi-image albums and single PDF documents live-verified (a two-image album and a
-622-byte PDF with 47 extracted characters, delivered through the durable outbox); voice postponed
-and disabled (configuration returned to pre-media without `[voice]`); local bridge active;
-`opencode.service` enabled+active; `ghost-linkd.service` disabled/inactive. The sanitized detailed
-P0.1 report is published at
+GhostLink previously ran in a hybrid mode with two separate Telegram consumers for the same bot
+token. The local TUI bridge (`ghostlink-telegram-bridge.py`) was an owner-user service outside
+this repository and active by default; `ghost-linkd` is a system service under the `ghostlink` OS
+user and was disabled/inactive at boot, started manually only for command or management windows
+while the bridge was stopped. `opencode.service` runs as the `agent` OS user.
+
+After the P1.7 host execution on 2027-01-02, the target host runs the release built from main
+`d1f1e43` with SQLite schema v10 (migrated from v9) and P1.7 cutover completed: `ghost-linkd.service`
+is enabled+active as the sole Telegram poller, `opencode.service` is enabled+active on loopback
+`127.0.0.1:4096`, the owner local `ghostlink-telegram-bridge.service` is inactive+disabled as an
+emergency-only fallback, and the legacy user-local OpenCode port `49374` is
+stopped/decommissioned. The P1.5/P1.6 manual smoke was completed in the P1.7 pilot; voice remains
+disabled/postponed (no `[voice]`), and the model (`opencode-go/deepseek-v4.1-flash`), no `--auto`,
+10-rule OpenCode permission baseline, and hardening are unchanged. P1.8 security gate and
+P2.1–P2.3 remain pending. The sanitized P1.7 report is published at
+[2027-01-02 P1.7 cutover/fallback/reboot report](../isolation/2027-01-02-p17-cutover-reboot.md);
+the earlier P0.1 report is at
 [2027-01-02 media albums/PDF live verification](../isolation/2027-01-02-media-albums-pdf-live.md)
 (Issue #102 closed by that docs-only PR).
 
@@ -296,9 +302,16 @@ The initial `[rate_limits]` keys are `message_capacity = 20`,
     clears the Telegram command menu, sends an explicit static warning that fallback is active,
     the daemon is stopped, the menu was cleared, and the owner should stop the fallback and
     enable/check the daemon afterwards, and only then begins polling.
-- Fallback tests/manual smoke are planned in P1.7: refusal when the daemon is active or lock is
-  held, inactive-path lock/menu/warning sequence, absence of autostart, and single-poller
-  verification. The fallback remains a temporary emergency path and is retired later.
+- P1.7 fallback evidence (2027-01-02): the owner-local script outside the repository was updated
+  with backups outside the repository, passed 16 loopback mock tests, refused with exit 3 while
+  the daemon was active (static warning, daemon PID/state unchanged), and on the inactive path
+  acquired its own lock, cleared the scoped Telegram menu, sent the static fallback-active
+  warning, and started the forwarder/poller; the daemon then restarted cleanly with 16 commands
+  and no crash notice. The lock-file check is best-effort under OS isolation (service/process
+  detection covers a live daemon), and the fallback's own OpenCode service/session configuration
+  still targets the retired legacy local port and must be re-pointed to `4096` or retired before
+  relying on fallback (keep the primary daemon active meanwhile). The fallback remains a
+  temporary emergency path and is retired later.
 
 ### 9. Security and operations
 
@@ -335,19 +348,19 @@ Phased plan (each P1/P2 item is a separate atomic Issue/PR unless noted; docs-on
 | Step | Status | Scope and gate |
 | --- | --- | --- |
 | P0.1 | Done | Media deploy/live verification on release `f5d64a4`: albums and PDF live-verified; voice postponed/disabled (config pre-media, no `[voice]`); schema v9; [report](../isolation/2027-01-02-media-albums-pdf-live.md) |
-| P0.2 | This ADR | Accept single-poller architecture and bridge absorption; index/state/docs only; no code/config changes |
-| P0.3 | Next | Stabilize flaky SSE with tests; no scope creep, secret, or hardening changes |
-| P1.1 | Planned | Schema v10 migration, mandatory verified pre-migration backup, `integrity_check`/`quick_check`/row counts/legacy `attachment_json` read verification, health-check default 10 plus `--expected-schema 9`, tests/docs |
-| P1.2 | Planned | `[rate_limits]` config/defaults, I15 enforcement after admission before inbox/parse/backend/actions, album one-token rule, bounded maps/GC, tests/logs |
-| P1.3 | Planned | Scoped command-menu lifecycle: ready/mode/command-list `setMyCommands`, graceful-shutdown delete with bounded timeout, fallback clear, tests |
-| P1.4 | Planned | Bridge inbound: per-chat `pult`/`bridge`, `/mode`, bridge-without-session guidance, daemon pipeline, `└─ Отправлено из Telegram`, outbox final answers, `/status`/`/help` fields, media parity |
-| P1.5 | Planned | Reverse mirror: session-aware cursors/bootstrap, user text/images bounds/magic, signature/`instance_label`, echo skip, pause/unavailable handling, poll/backoff/concurrency config, no leaks; **mandatory manual smoke before cutover** |
-| P1.6 | Planned | Aliases (`/alias`, `/aliases`, `/unalias`, `/resume <alias or id>`, `/sessions` labels) and switch markers via outbox; no model/prompt marker leakage |
-| P1.7 | Repo readiness (Issue #128); host execution pending | Cutover and fallback safeguards: pilot manual window with bridge stopped, disable bridge/enable+start `ghost-linkd`, reboot smoke, fallback refusal/clear/warning smoke, rollback procedure; local admin only. Repository readiness adds `health-check.py --mode cutover` and the ordered runbook section; actual host deploy/cutover/fallback script update/reboot/rollback smoke remain pending the owner's local-admin window |
-| P1.8 | Planned | Final security gate: I1–I15 review, security/isolation checks, log/SQLite scans, no secrets/hardening changes, record sanitized evidence |
-| P2.1 | Planned | Verify `ProtectHome=read-only` symlink edge cases under `ghostlink`; document/mitigate without hardening relaxation |
-| P2.2 | Planned | Reconfirm `systemd-inhibit` honest-denial policy (or narrow reviewed exception only with security review + live verification) |
-| P2.3 | Planned | Docs/health-check cleanup after cutover: runbook, guide, remaining hybrid references, health-check expectations, retire fallback later |
+| P0.2 | Done | Accepted this ADR: single-poller architecture and bridge absorption; index/state/docs only; no code/config changes |
+| P0.3 | Done | Stabilized flaky SSE reconnect test (`c5010c3`, Issue #107/PR #108); no scope creep, secret, or hardening changes |
+| P1.1 | Done | Schema v10 migration, mandatory verified pre-migration backup, `integrity_check`/`quick_check`/row counts/legacy `attachment_json` read verification, health-check default 10 plus `--expected-schema 9`, tests/docs (Issue #109/PR #112, `51a4884`) |
+| P1.2 | Done | `[rate_limits]` config/defaults, I15 enforcement after admission before inbox/parse/backend/actions, album one-token rule, bounded maps/GC, tests/logs (Issue #117/PR #118, `7643024`) |
+| P1.3 | Done | Scoped command-menu lifecycle: ready/mode/command-list `setMyCommands`, graceful-shutdown delete with bounded timeout, fallback clear, tests (Issue #119/PR #120, `60c92a1`) |
+| P1.4 | Done | Bridge inbound: per-chat `pult`/`bridge`, `/mode`, bridge-without-session guidance, daemon pipeline, `└─ Отправлено из Telegram`, outbox final answers, `/status`/`/help` fields, media parity (Issue #121/PR #122, `0a3cf7e`) |
+| P1.5 | Done | Reverse mirror: session-aware cursors/bootstrap, user text/images bounds/magic, signature/`instance_label`, echo skip, pause/unavailable handling, poll/backoff/concurrency config, no leaks (Issue #123/PR #124, `6583ac5`); mandatory manual smoke completed in P1.7 pilot |
+| P1.6 | Done | Aliases (`/alias`, `/aliases`, `/unalias`, `/resume <alias or id>`, `/sessions` labels) and switch markers via outbox; no model/prompt marker leakage (Issue #125/PR #126, `c957b0c`); pilot checklist completed in P1.7 |
+| P1.7 | Host executed (2027-01-02); P1.8 pending | Cutover and fallback safeguards executed from the local admin console: release from main `d1f1e43`, schema v10 migration with verified pre-v10 backup, pilot manual smoke (P1.5/P1.6 checklists), bridge disable + `ghost-linkd` enable/start as sole poller, legacy port `49374` retired, owner TUI routing to `4096` (operational issue #133), fallback safeguards/smoke (operational issue #132), reboot smoke all PASS, rollback readiness (backup verified; destructive rehearsal not executed). Report: [P1.7 host cutover/reboot](../isolation/2027-01-02-p17-cutover-reboot.md) |
+| P1.8 | Pending | Final security gate: I1–I15 review, security/isolation checks, log/SQLite scans, no secrets/hardening changes, record sanitized evidence |
+| P2.1 | Pending | Verify `ProtectHome=read-only` symlink edge cases under `ghostlink`; document/mitigate without hardening relaxation |
+| P2.2 | Pending | Reconfirm `systemd-inhibit` honest-denial policy (or narrow reviewed exception only with security review + live verification) |
+| P2.3 | Pending | Docs/health-check cleanup after cutover: runbook, guide, remaining hybrid references, health-check expectations, retire fallback later (re-point fallback OpenCode config to `4096` or retire it) |
 
 The deploy and verification order, restricted to the local admin console, is:
 
@@ -390,11 +403,19 @@ before the old release runs. During rollback/transition use
 `scripts/health-check.py --expected-schema 9`. Re-enable the local bridge only via the fallback
 single-poller procedure after the daemon is stopped; verify OpenCode and exactly one poller.
 Data written after the backup is lost on rollback; this is an accepted local-admin recovery
-trade-off. Repository-side P1.7 readiness (Issue #128) adds `scripts/health-check.py --mode
-cutover` and the ordered cutover/reboot/fallback-safeguards/rollback runbook section; the actual
-host deploy, cutover, fallback script update/smoke, reboot smoke, and rollback smoke are not
-executed yet and remain pending the owner's local-admin window (host remains
-`f5d64a4`/schema v9/hybrid until then).
+trade-off.
+
+P1.7 host execution was completed on 2027-01-02 (release from main `d1f1e43`, schema v10,
+cutover/fallback/reboot evidence in
+[the P1.7 report](../isolation/2027-01-02-p17-cutover-reboot.md)); repository readiness from
+Issue #128 remains the supporting `scripts/health-check.py --mode cutover` and runbook section.
+Cutover is **not** declared complete or production-ready while the P1.8 security gate (I1–I15)
+and P2.1–P2.3 remain pending. The destructive rollback rehearsal was not executed in production
+(would discard post-backup data); the schema-9 pre-v10 backup was verified read-only with
+integrity/`quick_check` ok, and the rollback procedure plus `--expected-schema 9` are documented
+and tested. The guarded fallback remains disabled/no-autostart and requires its own OpenCode
+target to be re-pointed to `4096` (or retired) before relying on it; keep the primary daemon
+active meanwhile.
 
 ### 11. Non-goals
 
@@ -452,16 +473,20 @@ exception; and live config reload (rate-limit/bridge config uses file + restart)
 
 - Implement P0.3 and P1.1–P1.8 as separate atomic Issues/PRs in the stated order; each updates
   tests, architecture/configuration/runbook/security docs as applicable and preserves I1–I15.
-- Complete P2.1 ProtectHome symlink verification, P2.2 systemd-inhibit policy confirmation, and
-  P2.3 documentation/health-check cleanup. The detailed P0.1 report was published under Issue
-  #102 ([report](../isolation/2027-01-02-media-albums-pdf-live.md)).
-- Perform the mandatory P1.5 manual mirror smoke and P1.7 pilot/cutover/reboot/rollback smoke on
-  the target host only from the local admin console, then record sanitized evidence.
+- Complete P1.8 final I1–I15 security gate with sanitized evidence, then P2.1 ProtectHome
+  symlink verification, P2.2 systemd-inhibit policy confirmation, and P2.3 documentation/
+  health-check cleanup and fallback retirement/re-pointing. The P1.7 host execution report is
+  [published](../isolation/2027-01-02-p17-cutover-reboot.md); the earlier P0.1 report is
+  [the P0.1 media report](../isolation/2027-01-02-media-albums-pdf-live.md).
+- P1.5 manual mirror smoke and P1.6 pilot checks were completed in the P1.7 pilot; P1.7
+  pilot/cutover/fallback/reboot evidence is recorded, while P1.8 security gate and P2.1–P2.3
+  remain pending.
 
 ## References
 
 - [Issue #105: ADR-0007 single-poller architecture and bridge absorption](https://github.com/code-warlord-dev/ghost-link/issues/105)
 - [Issue #128: prepare cutover health-check mode and P1.7 runbook](https://github.com/code-warlord-dev/ghost-link/issues/128)
+- [P1.7 host cutover, fallback, and reboot operational report](../isolation/2027-01-02-p17-cutover-reboot.md)
 - [ADR-0006: Media attachments for albums, PDF, and voice](0006-media-attachments-albums-pdf-voice.md)
 - [Owner guide: bridge, ghost-linkd, and session selection](../../Мост_и_ghost-linkd.md)
 - [Architecture](../architecture.md), [Security model](../security.md), and

@@ -1,43 +1,59 @@
 Обновлено: 2027-01-02
-Текущий этап: Issue #129 (`docs/129-multibackend-backlog`, base main `f38e79f`) — docs-only
-добавление multi-backend архитектуры (`AgentBackend` port + adapters) в `docs/backlog.md`
-(Section 16, статус backlog/not implemented/not accepted/not scheduled; planning reference
-Issue #129), минимальное обновление prerequisites/reuse notes (будущая архитектура после завершения
-ADR-0007 cutover/security gate и отдельного принятого ADR «Multi-backend support»; не часть
-P1.7/P1.8 или Priority 0 interactive UX) и синхронизация STATE/NEXT/CHANGELOG. Код/config/
-schema/ADR acceptance/host не менялись; multi-backend — только backlog, без реализации/ADR
-сейчас. PR открывается/ожидает 5 зелёных CI и ревью, merge не выполнен, PR закрывает Issue #129.
-Текущий main `f38e79f` включает P1.7 repository-side readiness (Issue #128, PR #130, merge
-`f38e79f`), P0.1 media deploy/live report (Issue #102, PR #127), P1.1–P1.6 code/tests (P1.6
-session aliases/durable switch markers Issue #125 PR #126 `c957b0c`, P1.5 mirror `6583ac5`, P1.4
+Текущий этап: Issue #134 — docs-only PR с санитизированным отчётом
+`docs/isolation/2027-01-02-p17-cutover-reboot.md` и синхронизацией статус-документов после
+P1.7 host execution на целевом хосте (release из main `d1f1e43`, SQLite schema v10,
+cutover/fallback/reboot smoke). PR закрывает Issue #134 и operational Issue #132/#133.
+Следующий этап — P1.8 security gate (I1–I15), затем P2.1–P2.3. Статус проекта: pre-alpha.
+Текущий main `d1f1e43` (docs(backlog) #131, merge `d1f1e43`) включает P1.7 repository-side
+readiness (Issue #128, PR #130, merge `f38e79f`), P0.1 media deploy/live report (Issue #102,
+PR #127), P1.1–P1.6 code/tests (P1.6 Issue #125 PR #126 `c957b0c`, P1.5 mirror `6583ac5`, P1.4
 pult/bridge `0a3cf7e`, P1.3 menu `60c92a1`, P1.2 rate limits/I15 `7643024`, P1.1 schema v10
 `51a4884`), P0.3 flaky SSE fix (`c5010c3`), ADR-0007 (`379287c`), запрет смены моделей
-(`56ca024`) и media-изменения ADR-0006 (schema v9 без миграции; release `f5d64a4`). Хост
-остаётся на release `f5d64a4`/schema v9: P1.1–P1.6 и P1.7 repository-side readiness
-присутствуют только в коде/тестах/документации репозитория, не задеплоены и не исполнены на
-хосте; `opencode.service` enabled+active, `ghost-linkd.service` disabled/inactive (hybrid
-manual), локальный TUI bridge active; voice disabled/отложен и не live-verified. Фактические
-P1.7 host deploy/schema v10 migration/cutover/fallback script update/reboot/rollback smoke всё
-ещё pending owner local-admin window; P1.5 manual mirror smoke и P1.6 pilot checklist тоже
-pending. Следующие шаги — в `NEXT.md`: local-admin P1.7 execution с P1.5/P1.6 manual smoke,
-затем P1.8 security gate и P2.1–P2.3; optional Phase 5 остаётся optional/not implemented.
+(`56ca024`) и multi-backend backlog (Issue #129, PR #131, `d1f1e43`). Целевой хост задеплоен и
+переведён на P1.7: release из main `d1f1e43`, SQLite schema v10 (миграция v9→v10), `ghost-linkd.service`
+enabled+active sole poller, `opencode.service` enabled+active на loopback
+`127.0.0.1:4096`, owner local `ghostlink-telegram-bridge.service` inactive+disabled,
+legacy user-local OpenCode на порту `49374` остановлен/decommissioned, owner TUI wrapper вне
+репозитория направлен на system server `4096`. P1.5 manual mirror smoke и P1.6 alias/marker
+pilot завершены в P1.7 pilot. Voice disabled/отложен (без `[voice]`), модель
+`opencode-go/deepseek-v4.1-flash` не менялась, `--auto` и hardening не менялись. P1.8 security
+gate и P2.1–P2.3 ещё впереди; optional Phase 5 остаётся optional/not implemented.
 Multi-backend — backlog only, без реализации и без принятого ADR.
 
 ## Сейчас
 
-- Текущий шаг — Issue #129 (`docs/129-multibackend-backlog`, base main `f38e79f`, docs-only) —
-  в `docs/backlog.md` добавлена заметная Section 16 «Multi-backend agent support (`AgentBackend`
-  port + adapters)» со статусом Backlog / not implemented / not accepted scope / not scheduled:
-  проблема/таблица различий agent world models (OpenCode vs Codex/Claude Code/Aider/Cursor-like),
-  архитектура port + adapters, операции `AgentBackend`, opaque refs, нормализованные типы,
-  state/schema implications, configuration direction (`[backends.<id>]`, trusted
-  `[[workspaces]]`, credentials via systemd), hard parts/open questions, rollout order и
-  guardrails (I1–I15, no hardening relaxation, no `--auto`, local-admin-only, no arbitrary paths,
-  no implementation before accepted ADR). Минимально обновлены prerequisites/reuse notes
-  (зависимость от завершённых ADR-0007 cutover/security gate и собственного ADR; не часть
-  P1.7/P1.8 и Priority 0 interactive UX) и ссылки STATE/NEXT/CHANGELOG. Код/config/schema/ADR
-  acceptance/host не менялись; multi-backend — только backlog, реализация/ADR сейчас не
-  начинаются. PR ожидает 5 зелёных CI и ревью, merge не выполнен, closes #129.
+- Текущий шаг — Issue #134: docs-only PR с P1.7 operational report
+  `docs/isolation/2027-01-02-p17-cutover-reboot.md` и синхронизацией текущего состояния
+  README/docs/ADR-0007/STATE/NEXT/CHANGELOG; PR закрывает Issue #134 и operational Issue
+  #132/#133. Отчёт фиксирует sanitized evidence: release из main
+  `d1f1e43` (SHA256 `a71f5246eaba2f9755a88e7e38e7bf041484ae2dd0ffa125cf30d60972b9e273`),
+  миграцию schema v9→v10, проверенный pre-v10 backup
+  `/var/lib/ghostlink/ghost-link.db.pre-v10.bak`, root-only backups
+  `/var/backups/ghostlink-4/` (`pre-p17-20270102-1600`), успешный `--check-config` как
+  `ghostlink`, pilot/cutover/fallback/reboot smoke и rollback readiness (destructive rollback
+  rehearsal в production не выполнялся).
+- Хост сейчас: `ghost-linkd.service` enabled+active sole poller; `opencode.service` enabled+active
+  на loopback `127.0.0.1:4096`; owner local `ghostlink-telegram-bridge.service` inactive+disabled;
+  legacy user-local OpenCode на `49374` остановлен/decommissioned; owner local wrapper (вне
+  репозитория) направляет `opencode` TUI владельца на system server `4096` с owner-only
+  credential (`0600`); owner TUI-сессия мигрирована на system server, Telegram `/resume` привязал
+  приватный чат к той же сессии (switch marker + Resumed), режим по умолчанию `pult`.
+- P1.5/P1.6 manual smoke завершены в P1.7 pilot; отчёт и детали — в
+  `docs/isolation/2027-01-02-p17-cutover-reboot.md`. P1.8 security gate (I1–I15) и P2.1–P2.3
+  pending; voice disabled/отложен, модель и 10-rule OpenCode baseline не менялись, hardening не
+  ослаблен; полная production readiness не заявлена.
+- Fallback caveat: owner-local fallback script (вне репозитория, disabled/no autostart)
+  обновлён по ADR-0007 §8 и проверен, но его собственный OpenCode service/session config всё ещё
+  указывает на остановленный legacy local port; перед использованием fallback его нужно
+  перенаправить на `4096` либо вывести из эксплуатации. Пока fallback не исправлен — держать
+  основной `ghost-linkd` active.
+- Ранее — P1.7 host execution (2027-01-02): deploy release из main `d1f1e43`, schema v9→v10,
+  pilot manual smoke (`/status` default `pult`, `/new`, aliases, `/resume`, `/mode`, synthetic
+  `PILOT_OK` via durable outbox, bounded reverse mirror with signature, switch markers, schema/v10
+  and legacy attachment decode checks, metadata rows 7/base64-data-URL 0, active runs 0, outbox
+  pending/sending 0), cutover, fallback safeguards/smoke (Issue #132), owner TUI wrapper routing
+  to `4096` (Issue #133), reboot health checks all PASS; sanitized report
+  `docs/isolation/2027-01-02-p17-cutover-reboot.md`.
 
 - Ранее — Issue #128 (`chore/128-p1-7-prep`, base main `4eec820`, repository-side P1.7
   readiness, PR #130 смержен в main `f38e79f`) — добавлены явный `--mode {hybrid,cutover}` в
@@ -70,7 +86,8 @@ Multi-backend — backlog only, без реализации и без приня
   checklist, security additional limits/threat row (I1–I15 preserved, no new invariant),
   isolation, roadmap, README, STATE/NEXT/CHANGELOG. SQLite schema не менялась (v10; используются
   существующие `session_aliases` metadata APIs), модель/units/host/deploy/voice не затронуты;
-  ADR-0007 не менялся; хост остаётся `f5d64a4`/schema v9; P1.5 manual smoke pending deploy.
+  ADR-0007 не менялся; на тот момент хост оставался `f5d64a4`/schema v9, P1.5 manual smoke был
+  pending deploy (историческая запись; позже выполнен в P1.7 pilot).
 
 - Ранее — Issue #123 (`feat/123-reverse-mirror`, P1.5 bounded reverse TUI→Telegram mirror,
   PR #124 смержен в main `6583ac5`) — реализованы `[bridge]` config
@@ -84,7 +101,8 @@ Multi-backend — backlog only, без реализации и без приня
   example config/STATE/NEXT/CHANGELOG). SQLite schema не менялась (v10; используются существующие
   `chat_settings`/`bridge_cursors` metadata APIs), запись mirror payload в SQLite/outbox
   отсутствует, модель/units/host/deploy/voice не затронуты; ADR-0007 не менялся; PR #124
-  смержен в main `6583ac5`; хост остаётся `f5d64a4`/schema v9; P1.5 manual smoke pending deploy.
+  смержен в main `6583ac5`; на тот момент хост оставался `f5d64a4`/schema v9, P1.5 manual smoke
+  был pending deploy (историческая запись; позже выполнен в P1.7 pilot).
 
 - Ранее — Issue #121 (`feat/121-bridge-mode`, P1.4 pult/bridge modes and Telegram prompt marker,
   PR #122 смержен в main `0a3cf7e`) — реализованы строгий `/mode` и `ModeArg` в core, menu
@@ -97,14 +115,15 @@ Multi-backend — backlog only, без реализации и без приня
   `MirrorState::placeholder` с not-started state, заменён P1.5 на live disabled/active/paused),
   `Mode: pult.`/`Mode: bridge.` static подтверждение, смена режима во время active run без
   смены binding/истории. Тесты и docs обновлены; SQLite schema не менялась (v10); reverse
-  mirror/P1.5, aliases/P1.6, cutover/P1.7, model/host/deploy/config/units не затронуты; хост
-  остаётся `f5d64a4`/schema v9.
+  mirror/P1.5, aliases/P1.6, cutover/P1.7, model/host/deploy/config/units не затронуты; на тот
+  момент хост оставался `f5d64a4`/schema v9 (историческая запись; позже выполнен P1.7).
 
 - Ранее — Issue #119 (`feat/119-command-menu-lifecycle`, P1.3 scoped command-menu lifecycle, PR
   #120 смержен в main `60c92a1`) — добавлены scoped `setMyCommands`/`deleteMyCommands` в
   `ghost-link-tg`, `ghost-linkd::menu` helpers с bounded 5 с best-effort sync/clear и static
   логами, startup scoped menu только для allowlisted owner chats, graceful shutdown clear до
-  `clean_shutdown=1`/exit 0, тесты и docs; fallback clear остаётся P1.7; хост `f5d64a4`/schema v9.
+  `clean_shutdown=1`/exit 0, тесты и docs; на тот момент fallback clear оставался P1.7, хост —
+  `f5d64a4`/schema v9 (историческая запись; позже выполнен P1.7).
 
 - Ранее — Issue #117 (`feat/117-rate-limits`, P1.2 ingress rate limits/I15, PR #118 смержен в main
   `7643024`) — добавлены optional `[rate_limits]` config и fail-fast validation/safe summary,
@@ -114,7 +133,8 @@ Multi-backend — backlog only, без реализации и без приня
   bucket, album one-token reservation и best-effort static warning, тесты и
   docs/security I15/architecture/configuration/runbook/isolation/README/STATE/NEXT/CHANGELOG.
   SQLite schema не менялась; bridge/menu/aliases/mirror/cutover, model defaults,
-  host/deploy/config/units не затронуты; хост остаётся `f5d64a4`/schema v9.
+  host/deploy/config/units не затронуты; на тот момент хост оставался `f5d64a4`/schema v9
+  (историческая запись; позже выполнен P1.7).
 
 - Ранее — Issue #109 (`feat/109-schema-v10`, P1.1 schema v10, PR #112 смержен в main `51a4884`) —
   добавлены schema v10 таблицы `chat_settings`, `session_aliases`, `bridge_cursors`, store APIs
@@ -971,13 +991,19 @@ Multi-backend — backlog only, без реализации и без приня
 
 ## Последний значимый шаг
 
+- 2027-01-02 — P1.7 host execution завершён (release из main `d1f1e43`, schema v10, cutover,
+  fallback safeguards и reboot smoke); sanitized отчёт
+  `docs/isolation/2027-01-02-p17-cutover-reboot.md` и синхронизация статус-документов в docs-only
+  PR по Issue #134 (закрывает Issue #134 и operational Issue #132/#133); P1.8 security gate
+  остаётся следующим этапом.
+
 - 2026-12-31 — Issue #91 (`docs/91-adr-media-attachments`, docs-only): добавлен принятый
   ADR-0006 `docs/adr/0006-media-attachments-albums-pdf-voice.md` (Status Accepted, Date
   2026-12-31) для albums/PDF/voice на основании spike #88; зафиксированы точные лимиты,
   local `pdftotext`, opt-in экспериментальная voice transcription, schema v9 `attachment_json`
   v2 list с обратной совместимостью, I13/I14, out-of-scope и отдельные implementation PR;
   обновлены `docs/adr/README.md` (следующий номер 0007) и STATE/NEXT/CHANGELOG. Код/config/
-  units/scripts/host state не менялись; PR ожидает CI/ревью, merge не выполнен.
+  units/scripts/host state не менялись; PR впоследствии смержен.
 
 - 2026-12-31 — Issue #88 (`docs/88-media-spike`, PR #90 смержен в main `a0bdad6`):
   опубликован отчёт `docs/spikes/2026-12-31-opencode-media-attachments/README.md` и 15
@@ -1154,19 +1180,31 @@ Multi-backend — backlog only, без реализации и без приня
 
 - Блокеров для разработки нет; обязательной незавершённой работы по изображениям/albums/PDF
   нет.
-- P1.1–P1.6 (schema v10, ingress rate limits/I15, scoped command-menu lifecycle, pult/bridge
-  modes, bounded reverse mirror, session aliases/durable switch markers) смержены в main (до
-  `c957b0c`), P0.1 отчёт в main `4eec820`; P1.7 repository-side readiness (cutover health-check
-  mode и runbook) выполняется в Issue #128. Всё это присутствует только в коде/тестах/docs
-  репозитория; деплой/исполнение на хосте не выполнялись, хост остаётся `f5d64a4`/schema v9 до
-  local-admin P1.7 window.
-- P0.1 deploy/live verification media-релиза (`f5d64a4`) выполнен: albums/PDF live-verified,
-  schema v9; voice live gate не завершён и отложен владельцем (конфиг возвращён к pre-media без
-  `[voice]`, production voice disabled). Детальный отчёт:
-  `docs/isolation/2027-01-02-media-albums-pdf-live.md` (Issue #102, docs-only PR закрывает
-  Issue).
+- P1.7 host execution выполнен: на хосте release из main `d1f1e43`/schema v10, `ghost-linkd`
+  enabled+active sole poller, `opencode` enabled+active, локальный bridge inactive+disabled,
+  legacy `49374` остановлен; P1.5/P1.6 manual smoke завершены в P1.7 pilot. Открытые этапы:
+  P1.8 security gate (I1–I15) и P2.1–P2.3.
+- Известный fallback caveat (не блокер текущей работы): owner-local fallback script (вне
+  репозитория, disabled/no autostart) требует перенаправления собственного OpenCode
+  service/session config с остановленного legacy local port на `4096` либо вывода из
+  эксплуатации перед использованием fallback; держать основной `ghost-linkd` active.
 - Production readiness (caveats, не блокеры):
-  - Target host (2027-01-02, P0.1): deployed media release из main `f5d64a4`, SQLite schema
+  - Target host (2027-01-02, P1.7): release из main `d1f1e43` (binary SHA256
+    `a71f5246eaba2f9755a88e7e38e7bf041484ae2dd0ffa125cf30d60972b9e273`), SQLite schema v10
+    (v9→v10), verified pre-v10 backup `/var/lib/ghostlink/ghost-link.db.pre-v10.bak`,
+    root-only backups `/var/backups/ghostlink-4/` (`pre-p17-20270102-1600`). Final state:
+    `ghost-linkd.service` enabled+active sole poller, `opencode.service` enabled+active на
+    loopback `127.0.0.1:4096`, owner local `ghostlink-telegram-bridge.service`
+    inactive+disabled, legacy user-local OpenCode на `49374` stopped/decommissioned; owner TUI
+    wrapper вне репозитория направлен на `4096`, owner TUI session мигрирована, `/resume`
+    привязал приватный чат к той же сессии (switch marker + Resumed), режим `pult`; voice
+    disabled/отложен (без `[voice]`), model `opencode-go/deepseek-v4.1-flash` не менялась,
+    `--auto`/10-rule baseline/hardening не менялись. Отчёт:
+    `docs/isolation/2027-01-02-p17-cutover-reboot.md`. P1.8 security gate и P2.1–P2.3 pending;
+    destructive rollback rehearsal в production не выполнялся (backup verified, procedure и
+    `--expected-schema 9` проверены). Детали: отчёт P1.7 и этот PR.
+  - Ранее (2027-01-02, P0.1, историческая запись): deployed media release из main `f5d64a4`,
+    SQLite schema
     v9; albums/PDF live-verified (альбом 2 изображения; PDF 622 байта, извлечено 47 символов;
     outbox delivered); voice live gate не завершён и отложен владельцем — конфиг возвращён к
     pre-media без `[voice]`, voice disabled, локальный TUI bridge восстановлен active;
@@ -1277,12 +1315,14 @@ Multi-backend — backlog only, без реализации и без приня
   deploy/live verification albums/PDF выполнен, voice live gate отложен владельцем
   (disabled); P0.1 отчёт опубликован:
   `docs/isolation/2027-01-02-media-albums-pdf-live.md` (Issue #102, PR #127, main `4eec820`);
-  main `4eec820` включает ADR-0007 P1.1–P1.6, Issue #128 добавляет P1.7 repository-side readiness
-  (cutover health-check mode и runbook), но хост остаётся `f5d64a4`/schema v9 и P1.7 host
-  deploy/cutover/reboot/fallback smoke/final rollback smoke ждут owner local-admin window; hybrid
-  manual `ghost-linkd` сохранён по дизайну; optional Phase 5 Cloudflare
-  heartbeat остаётся optional/not implemented. Открытых архитектурных решений нет; оставшиеся
-  optional/backlog пункты — в разделе «Блокеры»:
+  P1.7 host execution выполнен 2027-01-02 (release `d1f1e43`/schema v10, cutover, fallback и
+  reboot smoke; отчёт `docs/isolation/2027-01-02-p17-cutover-reboot.md`); `ghost-linkd.service`
+  enabled+active sole poller, `opencode.service` enabled+active, локальный bridge
+  inactive+disabled, legacy `49374` остановлен; P1.8 security gate и P2.1–P2.3 остаются
+  открытыми шагами; голос disabled/отложен, модель не менялась; fallback caveat (legacy target
+  config) — в разделе «Блокеры»; optional Phase 5 Cloudflare heartbeat остаётся
+  optional/not implemented. Открытых архитектурных решений нет; оставшиеся optional/backlog
+  пункты — в разделе «Блокеры»:
   - D1 — собственный Rust-демон `ghost-linkd`, без adopt/fork
     ([ADR-0003](docs/adr/0003-build-custom-rust-daemon.md)).
   - D2 — прямой OpenCode V2 HTTP API (пин 2.7.0), Open WebUI исключён
