@@ -1,36 +1,46 @@
 Обновлено: 2027-01-02
-Текущий этап: Issue #128 (`chore/128-p1-7-prep`, base main `4eec820`) — repository-side P1.7
-readiness: добавлены `scripts/health-check.py --mode {hybrid,cutover}` (default `hybrid` с
-сохранённым поведением/именами/detail/JSON; `cutover` проверяет `opencode.service` и
-`ghost-linkd.service` active+enabled, user bridge inactive+disabled, `single_poller` sole
-`ghost-linkd`/конфликт/fallback WARN, skip flags, DB schema 10/`--expected-schema 9`, статические
-детали), cutover-тесты в `tests/test_health_check.py` (50 tests OK), и выделенный runbook-раздел
-«P1.7 cutover, reboot smoke, fallback safeguards, and rollback (local admin console only; pending
-owner window)» с preflight/backups, `--check-config`, quiet window, pilot, обязательными P1.5
-manual mirror smoke и P1.6 alias/marker checklist, cutover, post-cutover проверкой, reboot smoke,
-fallback safeguards/manual smoke cases и rollback. Обновлены health-check заметки
-README/configuration/isolation, ADR-0007 (P1.7 status/clarity), roadmap, STATE/NEXT/CHANGELOG.
-Код daemon/config/units/schema/model не менялся; host/systemd/config/DB/sudo/local bridge не
-затрагивались, cutover/fallback script update не выполнялись. PR открывается/ожидает 5 зелёных CI
-и ревью, merge не выполнен, PR закрывает Issue #128. Текущий main `4eec820` включает P0.1 media
-deploy/live report (Issue #102, PR #127), ранее P1.6 session aliases/durable switch markers
-(Issue #125, PR #126, merge `c957b0c`), P1.5 bounded reverse TUI→Telegram mirror (`6583ac5`), P1.4
-pult/bridge modes (`0a3cf7e`), P1.3 scoped command-menu lifecycle (`60c92a1`), P1.2 ingress rate
-limits/I15 (`7643024`), P1.1 schema v10 (`51a4884`), P0.3 flaky SSE fix (`c5010c3`), ADR-0007
-(`379287c`), запрет смены моделей (`56ca024`) и media-изменения ADR-0006 (schema v9 без миграции;
-release `f5d64a4`). Хост остаётся на release `f5d64a4`/schema v9: P1.1–P1.6 и P1.7
-repository-side readiness присутствуют только в коде/тестах/документации репозитория, не
-задеплоены и не исполнены на хосте; `opencode.service` enabled+active, `ghost-linkd.service`
-disabled/inactive (hybrid manual), локальный TUI bridge active; voice disabled/отложен и не
-live-verified. Фактические P1.7 host deploy/schema v10 migration/cutover/fallback script
-update/reboot/rollback smoke всё ещё pending owner local-admin window. Следующие шаги — в
-`NEXT.md`: local-admin P1.7 execution с P1.5/P1.6 manual smoke, затем P1.8 security gate и
-P2.1–P2.3; optional Phase 5 остаётся optional/not implemented.
+Текущий этап: Issue #129 (`docs/129-multibackend-backlog`, base main `f38e79f`) — docs-only
+добавление multi-backend архитектуры (`AgentBackend` port + adapters) в `docs/backlog.md`
+(Section 16, статус backlog/not implemented/not accepted/not scheduled; planning reference
+Issue #129), минимальное обновление prerequisites/reuse notes (будущая архитектура после завершения
+ADR-0007 cutover/security gate и отдельного принятого ADR «Multi-backend support»; не часть
+P1.7/P1.8 или Priority 0 interactive UX) и синхронизация STATE/NEXT/CHANGELOG. Код/config/
+schema/ADR acceptance/host не менялись; multi-backend — только backlog, без реализации/ADR
+сейчас. PR открывается/ожидает 5 зелёных CI и ревью, merge не выполнен, PR закрывает Issue #129.
+Текущий main `f38e79f` включает P1.7 repository-side readiness (Issue #128, PR #130, merge
+`f38e79f`), P0.1 media deploy/live report (Issue #102, PR #127), P1.1–P1.6 code/tests (P1.6
+session aliases/durable switch markers Issue #125 PR #126 `c957b0c`, P1.5 mirror `6583ac5`, P1.4
+pult/bridge `0a3cf7e`, P1.3 menu `60c92a1`, P1.2 rate limits/I15 `7643024`, P1.1 schema v10
+`51a4884`), P0.3 flaky SSE fix (`c5010c3`), ADR-0007 (`379287c`), запрет смены моделей
+(`56ca024`) и media-изменения ADR-0006 (schema v9 без миграции; release `f5d64a4`). Хост
+остаётся на release `f5d64a4`/schema v9: P1.1–P1.6 и P1.7 repository-side readiness
+присутствуют только в коде/тестах/документации репозитория, не задеплоены и не исполнены на
+хосте; `opencode.service` enabled+active, `ghost-linkd.service` disabled/inactive (hybrid
+manual), локальный TUI bridge active; voice disabled/отложен и не live-verified. Фактические
+P1.7 host deploy/schema v10 migration/cutover/fallback script update/reboot/rollback smoke всё
+ещё pending owner local-admin window; P1.5 manual mirror smoke и P1.6 pilot checklist тоже
+pending. Следующие шаги — в `NEXT.md`: local-admin P1.7 execution с P1.5/P1.6 manual smoke,
+затем P1.8 security gate и P2.1–P2.3; optional Phase 5 остаётся optional/not implemented.
+Multi-backend — backlog only, без реализации и без принятого ADR.
 
 ## Сейчас
 
-- Текущий шаг — Issue #128 (`chore/128-p1-7-prep`, base main `4eec820`, repository-side P1.7
-  readiness, PR закрывает Issue #128) — добавлены явный `--mode {hybrid,cutover}` в
+- Текущий шаг — Issue #129 (`docs/129-multibackend-backlog`, base main `f38e79f`, docs-only) —
+  в `docs/backlog.md` добавлена заметная Section 16 «Multi-backend agent support (`AgentBackend`
+  port + adapters)» со статусом Backlog / not implemented / not accepted scope / not scheduled:
+  проблема/таблица различий agent world models (OpenCode vs Codex/Claude Code/Aider/Cursor-like),
+  архитектура port + adapters, операции `AgentBackend`, opaque refs, нормализованные типы,
+  state/schema implications, configuration direction (`[backends.<id>]`, trusted
+  `[[workspaces]]`, credentials via systemd), hard parts/open questions, rollout order и
+  guardrails (I1–I15, no hardening relaxation, no `--auto`, local-admin-only, no arbitrary paths,
+  no implementation before accepted ADR). Минимально обновлены prerequisites/reuse notes
+  (зависимость от завершённых ADR-0007 cutover/security gate и собственного ADR; не часть
+  P1.7/P1.8 и Priority 0 interactive UX) и ссылки STATE/NEXT/CHANGELOG. Код/config/schema/ADR
+  acceptance/host не менялись; multi-backend — только backlog, реализация/ADR сейчас не
+  начинаются. PR ожидает 5 зелёных CI и ревью, merge не выполнен, closes #129.
+
+- Ранее — Issue #128 (`chore/128-p1-7-prep`, base main `4eec820`, repository-side P1.7
+  readiness, PR #130 смержен в main `f38e79f`) — добавлены явный `--mode {hybrid,cutover}` в
   `scripts/health-check.py` (default `hybrid` без изменения существующего поведения/check names/
   statuses/details/JSON; `cutover`: `opencode_service`, `ghost_linkd_service`,
   `bridge_service` inactive+disabled, `single_poller` sole poller/конфликт/fallback WARN, safe
@@ -39,8 +49,8 @@ P2.1–P2.3; optional Phase 5 остаётся optional/not implemented.
   runbook раздел P1.7 cutover/reboot smoke/fallback safeguards/rollback с командами и проверками;
   обновлены README/configuration/isolation/roadmap/ADR-0007/STATE/NEXT/CHANGELOG. Код daemon,
   config, units, schema, model, local bridge и host не менялись; host/systemd/config/DB/sudo/
-  cutover/fallback script update не выполнялись — это только repository readiness. PR ожидает 5
-  зелёных CI и ревью, merge не выполнен.
+  cutover/fallback script update не выполнялись — это только repository readiness. PR #130
+  смержен в main `f38e79f`.
 
 - Ранее — Issue #102 (`docs/102-p0-1-media-report`, docs-only P0.1 media deploy/live report, PR
   #127 смержен в main `4eec820`) — опубликован санитизированный отчёт

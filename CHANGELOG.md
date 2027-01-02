@@ -9,6 +9,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Multi-backend agent support added to future backlog (2027-01-02, Issue #129): added Section 16
+  "Multi-backend agent support (`AgentBackend` port + adapters)" to `docs/backlog.md` with
+  explicit Backlog / not implemented / not accepted scope / not scheduled status and planning
+  reference [Issue #129](https://github.com/code-warlord-dev/ghost-link/issues/129). Records the
+  different agent world models (OpenCode, Codex/Claude Code, Aider, Cursor-like), `ghost-linkd`
+  core/port/adapter architecture, `AgentBackend` operations (identity/capabilities, trusted
+  projects/workspaces, sessions, prompt/interrupt/run status, `EventStream` subscription, optional
+  models returning `NotSupported`, permissions/forms), opaque refs (`ProjectRef`, `SessionRef`,
+  `RunRef`, `PermissionRef`; core never parses `opaque`), normalized types (`ProjectInfo`,
+  `SessionInfo`, `ModelInfo`, `ModelRef`, `RunStatus`, `PromptInput`/`MessageOrigin`, `AgentEvent`/
+  `PermissionOption`, `BackendCapabilities`, `EventStream`), state/storage implications
+  (`chat_state` backend/project/session/mode, `(backend_id, project_name, alias)` aliases,
+  `(chat_id, session_ref)` mirror cursors, backend-switch reset, verified backup/rollback
+  migration), configuration direction (`[backends.<id>]` with systemd-managed credentials,
+  trusted `[[workspaces]]`/roots and no arbitrary user paths), hard parts/open questions (event
+  normalization, fail-closed permissions without `--auto`, honest bridge-mirror capabilities,
+  session identity, filesystem validation, no persisted model values/model switches only with
+  owner approval, per-backend isolation), rollout order (finish ADR-0007 first, OpenCode behind
+  the port with zero behavior change, accept separate "Multi-backend support" ADR, then a second
+  backend such as Codex/Claude Code, later Aider/others), and guardrails (I1–I15, local-admin-only
+  credentials, no hardening relaxation, static safe errors/logs, no implementation before an
+  accepted ADR). Minimally updated prerequisites/additional reuse notes to state that
+  multi-backend work depends on the completed ADR-0007 cutover/security gate and its own ADR, is
+  future architecture outside current P1.7/P1.8 and Priority 0 interactive command input UX, and
+  must account for adapter/alias/mirror reuse in the future ADR. Updated `STATE.md` and `NEXT.md`
+  links/status for merged PR #130/main `f38e79f` and this Issue #129 PR. Docs-only: no
+  code/config/schema/ADR acceptance/host changes; multi-backend remains backlog only with no
+  implementation or ADR now, and existing priorities are unchanged.
+
 - Cutover health-check mode and P1.7 runbook readiness (2027-01-02, Issue #128): added explicit
   `--mode {hybrid,cutover}` to `scripts/health-check.py` with `hybrid` as the unchanged default
   (existing check names/statuses/details/JSON and all existing tests preserved). Cutover mode adds
