@@ -99,7 +99,13 @@
 > Repository schema is now v10 (Issue #109 / ADR-0007 P1.1: metadata-only `chat_settings`,
 > `session_aliases`, and `bridge_cursors` with verified pre-v10 backup and migration checks;
 > health-check default 10, `--expected-schema 9` rollback support; code/tests only, host remains
-> `f5d64a4`/schema v9 until deploy). Schema v9 had added the attachment metadata columns; Phase
+> `f5d64a4`/schema v9 until deploy). ADR-0007 P1.2 ingress rate limits/I15 (Issue #117), P1.3 scoped
+> command-menu lifecycle (Issue #119), and P1.4 pult/bridge modes `/mode` (Issue #121: bridge
+> no-session guidance, daemon pipeline with transient `└─ Отправлено из Telegram` marker, durable
+> outbox final answers, `/status`/`/help` mode/binding/mirror-placeholder fields, `/mode` in menu)
+> are implemented in repository code/tests but not yet deployed to the target host; reverse mirror
+> (P1.5), aliases/switch markers (P1.6), and cutover/fallback (P1.7) remain planned. Schema v9 had
+> added the attachment metadata columns; Phase
 > 4.3.1, native draft Stop, and Phase 4.4 added no migration. The Phase 4
 > live redeploy to main `03df7c2` completed on 2026-12-30: SQLite migrated in place from v6 to v8
 > preserving existing rows, and the startup plus non-interactive Gate G4 technical smoke passed

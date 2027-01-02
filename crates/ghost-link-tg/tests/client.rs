@@ -368,8 +368,8 @@ async fn set_my_commands_serializes_commands() {
     assert_eq!(
         names,
         [
-            "start", "help", "projects", "project", "new", "sessions", "resume", "models", "model",
-            "variant", "status", "cancel"
+            "start", "help", "mode", "projects", "project", "new", "sessions", "resume", "models",
+            "model", "variant", "status", "cancel"
         ]
     );
     assert!(
@@ -384,6 +384,7 @@ async fn set_my_commands_serializes_commands() {
     let parser_samples = [
         ("start", "/start"),
         ("help", "/help"),
+        ("mode", "/mode bridge"),
         ("projects", "/projects"),
         ("project", "/project ghostlink"),
         ("new", "/new"),
@@ -402,7 +403,7 @@ async fn set_my_commands_serializes_commands() {
             "/{name} sample should parse as a command"
         );
     }
-    for unsupported in ["mode", "alias", "aliases", "unalias", "mirror"] {
+    for unsupported in ["alias", "aliases", "unalias", "mirror"] {
         assert!(
             !names.contains(&unsupported),
             "{unsupported} is not implemented yet"

@@ -790,7 +790,7 @@ mod tests {
     };
     use ghost_link_opencode::ServerEvent;
     use ghost_link_store::{
-        InboxEntry, InboxStatus, NewInboxEntry, NewOutboxMessage, NewPendingAction,
+        ChatMode, InboxEntry, InboxStatus, NewInboxEntry, NewOutboxMessage, NewPendingAction,
         PENDING_ACTION_KIND_BUSY_CHOICE, PENDING_ACTION_KIND_STALE_MESSAGE,
         RUNTIME_STATE_LAST_POLL_AT, RunRecord, Store,
     };
@@ -800,15 +800,16 @@ mod tests {
     use crate::config::RateLimitsConfig;
     use crate::dialogue::{
         ALBUM_PROMPT_FALLBACK_TEXT, ALBUM_TOO_LARGE_REPLY, ALBUM_TOO_MANY_IMAGES_REPLY,
-        BUSY_SESSION_REPLY, CALLBACK_FORM_SUBMITTED_REPLY, CALLBACK_INTERRUPT_FAILED_REPLY,
-        CALLBACK_INTERRUPTING_REPLY, CALLBACK_PERMISSION_ONCE_ALLOWED_REPLY, CALLBACK_QUEUED_REPLY,
+        BRIDGE_NO_SESSION_REPLY, BUSY_SESSION_REPLY, CALLBACK_FORM_SUBMITTED_REPLY,
+        CALLBACK_INTERRUPT_FAILED_REPLY, CALLBACK_INTERRUPTING_REPLY,
+        CALLBACK_PERMISSION_ONCE_ALLOWED_REPLY, CALLBACK_QUEUED_REPLY,
         CALLBACK_STALE_CONFIRMED_REPLY, CALLBACK_STALE_DISCARDED_REPLY, CALLBACK_UNAVAILABLE_REPLY,
         CANCEL_FAILED_REPLY, CANCEL_NO_ACTIVE_REPLY, CANCEL_REQUESTED_REPLY, Dialogue,
         IMAGE_DOWNLOAD_FAILED_REPLY, IMAGE_INVALID_REPLY, IMAGE_PROMPT_FALLBACK_TEXT,
         IMAGE_TOO_LARGE_REPLY, ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY, PDF_TEXT_BEGIN_DELIMITER,
         PDF_TEXT_END_DELIMITER, PROMPT_FAILED_REPLY, RUN_ABORTED_NOTICE,
         STALE_MESSAGE_DELIVERY_FAILED_DISCARDED_NOTICE, STALE_MESSAGE_DISCARD_BUTTON_TEXT,
-        STALE_MESSAGE_SEND_BUTTON_TEXT, START_REPLY, STOP_FAILED_NOTICE,
+        STALE_MESSAGE_SEND_BUTTON_TEXT, START_REPLY, STOP_FAILED_NOTICE, TELEGRAM_ORIGIN_MARKER,
     };
     use crate::pdf::{FakePdfExtractor, PdfExtractor};
     use crate::test_support::{
@@ -6463,6 +6464,175 @@ mod tests {
                 .map(|row| row.update_id)
                 .collect::<Vec<_>>(),
             vec![601, 603]
+        );
+    }
+
+    #[tokio::test]
+    async fn bridge_mode_poll_once_keeps_original_inbox_text_and_tags_prompt_only() {
+        let capture = LogCapture::start();
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        {
+            let store = lock_store(&rig.store);
+            store
+                .set_mode(CHAT_ID, ChatMode::Bridge)
+                .expect("set bridge mode");
+            store
+                .set_session(CHAT_ID, "ses_poller_bridge")
+                .expect("bind session");
+        }
+        let secret = "SECRET_POLLER_BRIDGE_TEXT";
+        rig.telegram.push_updates(json!([message_update(
+            701,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some(secret)
+        )]));
+        let report = rig.poll_once().await.expect("bridge poll");
+        assert_eq!(report.fetched, 1);
+        assert_eq!(report.inserted, 1);
+        assert_eq!(report.dispatched, 1);
+        let row = rig.row(701);
+        assert_eq!(row.status, InboxStatus::Done);
+        assert_eq!(row.text.as_deref(), Some(secret));
+        assert!(
+            !row.text
+                .as_deref()
+                .unwrap_or_default()
+                .contains(TELEGRAM_ORIGIN_MARKER)
+        );
+        let prompts = rig.opencode.prompt_requests();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].target, "/api/session/ses_poller_bridge/prompt");
+        assert_eq!(
+            prompts[0].json()["text"],
+            json!(format!("{secret}\n{TELEGRAM_ORIGIN_MARKER}"))
+        );
+        assert!(rig.opencode.session_create_requests().is_empty());
+        assert!(
+            rig.telegram
+                .sent_texts()
+                .iter()
+                .all(|text| !text.contains(TELEGRAM_ORIGIN_MARKER))
+        );
+        let logs = capture.contents();
+        for value in [secret, TELEGRAM_ORIGIN_MARKER, TEST_TELEGRAM_TOKEN] {
+            assert!(!logs.contains(value), "log leaked {value}: {logs}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_without_session_via_poller_guides_without_download_or_backend() {
+        let mut rig = TestRig::new(vec![OWNER_ID]).await;
+        lock_store(&rig.store)
+            .set_mode(CHAT_ID, ChatMode::Bridge)
+            .expect("set bridge mode");
+        let bytes = image_bytes_for(ImageMime::Png);
+        let byte_len = bytes.len() as u64;
+        let file_id = "bridge-poll-no-session-file";
+        rig.telegram
+            .set_image_file(file_id, "documents/bridge-no-session.png", bytes);
+        let update = image_message_update(
+            711,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("bridge caption without session"),
+            document_payload(
+                file_id,
+                "image/png",
+                Some(byte_len),
+                Some("bridge-no-session.png"),
+            ),
+            unix_now_secs(),
+        );
+        rig.telegram.push_updates(json!([update]));
+
+        let report = rig.poll_once().await.expect("bridge no-session poll");
+        assert_eq!(report.fetched, 1);
+        assert_eq!(report.inserted, 1);
+        assert_eq!(report.dispatched, 1);
+        let row = rig.row(711);
+        assert_eq!(row.status, InboxStatus::Done);
+        assert_eq!(row.text.as_deref(), Some("bridge caption without session"));
+        assert_eq!(row.attachments.len(), 1);
+        assert!(
+            !row.text
+                .as_deref()
+                .unwrap_or_default()
+                .contains(TELEGRAM_ORIGIN_MARKER)
+        );
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![BRIDGE_NO_SESSION_REPLY.to_owned()]
+        );
+        assert!(rig.telegram.get_file_requests().is_empty());
+        assert!(rig.telegram.file_download_requests().is_empty());
+        assert!(rig.opencode.requests().is_empty());
+        assert!(rig.opencode.session_create_requests().is_empty());
+        assert!(rig.active_runs().is_empty());
+        assert!(
+            lock_store(&rig.store)
+                .get_session(CHAT_ID)
+                .expect("session lookup")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limit_mode_command_uses_message_bucket_in_both_modes() {
+        let mut rig = TestRig::with_rate_limits(vec![OWNER_ID], rate_config(1, 1)).await;
+        lock_store(&rig.store)
+            .set_mode(CHAT_ID, ChatMode::Bridge)
+            .expect("set bridge mode");
+        rig.telegram.push_updates(json!([
+            message_update(720, OWNER_ID, CHAT_ID, "private", Some("/mode")),
+            message_update(721, OWNER_ID, CHAT_ID, "private", Some("/mode pult")),
+            message_update(722, OWNER_ID, CHAT_ID, "private", Some("/cancel")),
+        ]));
+        let report = rig.poll_once().await.expect("bridge mode rate poll");
+        assert_eq!(report.fetched, 3);
+        assert_eq!(report.inserted, 2);
+        assert_eq!(report.dispatched, 2);
+        assert_eq!(report.rate_limited, 1);
+        assert_eq!(
+            rig.rows()
+                .iter()
+                .map(|row| row.update_id)
+                .collect::<Vec<_>>(),
+            vec![720, 722]
+        );
+        let texts = rig.telegram.sent_texts();
+        assert!(texts.contains(&"Mode: bridge.".to_owned()), "{texts:?}");
+        assert!(
+            texts.contains(&CANCEL_NO_ACTIVE_REPLY.to_owned()),
+            "{texts:?}"
+        );
+        assert_eq!(
+            lock_store(&rig.store).get_mode(CHAT_ID).expect("mode"),
+            ChatMode::Bridge
+        );
+
+        let mut pult = TestRig::with_rate_limits(vec![OWNER_ID], rate_config(1, 1)).await;
+        pult.telegram.push_updates(json!([
+            message_update(730, OWNER_ID, CHAT_ID, "private", Some("/mode")),
+            message_update(731, OWNER_ID, CHAT_ID, "private", Some("/mode bridge")),
+        ]));
+        let report = pult.poll_once().await.expect("pult mode rate poll");
+        assert_eq!(report.fetched, 2);
+        assert_eq!(report.inserted, 1);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.rate_limited, 1);
+        assert_eq!(
+            pult.rows()
+                .iter()
+                .map(|row| row.update_id)
+                .collect::<Vec<_>>(),
+            vec![730]
+        );
+        assert_eq!(
+            lock_store(&pult.store).get_mode(CHAT_ID).expect("mode"),
+            ChatMode::Pult
         );
     }
 }

@@ -93,10 +93,13 @@
 > attachment checks, and health-check default schema 10 with `--expected-schema 9` rollback
 > support; ingress rate limits (Issue #117, invariant I15, §5.15) and the scoped command-menu
 > lifecycle (Issue #119, §5.16) are implemented in repository code/tests with `[rate_limits]`
-> config, in-memory bounded token buckets, and scoped `setMyCommands`/`deleteMyCommands`, while
-> daemon mode/alias/mirror behavior is not implemented yet and the host has not been deployed with
-> schema v10 or P1.2/P1.3 features (host remains release `f5d64a4`/schema v9 until the P1.1
-> deploy step). Historical
+> config, in-memory bounded token buckets, and scoped `setMyCommands`/`deleteMyCommands`;
+> pult/bridge modes (Issue #121, P1.4, §5.17) add per-chat `/mode`, bridge no-session guidance,
+> the daemon pipeline with transient `└─ Отправлено из Telegram` marker, outbox final answers,
+> `/status`/`/help` mode/binding/mirror-placeholder fields, and `/mode` in the scoped menu, while
+> reverse mirror (P1.5), aliases/switch markers (P1.6), and cutover (P1.7) are not implemented
+> yet. The host has not been deployed with schema v10 or P1.2–P1.4 features (host remains release
+> `f5d64a4`/schema v9 until the P1.1 deploy step). Historical
 > sections below that mention schema v9 describe the deployed host or earlier release; the
 > repository schema is v10. No full production-readiness claim. `ghost-link-core`
 > has the pure run state machine and callback/command ingress rules, and the
@@ -1068,10 +1071,11 @@ insertion, parsing, backend calls, or actions, and strictly after allowlist/priv
   summary logs only the enabled flag and numeric limits, and `enabled = false` bypasses limits for
   rollback.
 - Bounded in-memory token buckets keyed by `(from_id, chat_id)` for three independent streams:
-  Message (text, media, non-emergency commands), Callback (callback queries), and Emergency
-  (`/cancel` and `/stop`, including the optional valid `@bot` suffix and no extra arguments;
-  matched before general command parsing). Rates are continuously refilled per second from
-  per-minute rates (`tokens += elapsed_seconds * refill_per_min / 60`), capped at capacity.
+  Message (text, media, non-emergency commands including `/mode` in both modes), Callback
+  (callback queries), and Emergency (`/cancel` and `/stop`, including the optional valid `@bot`
+  suffix and no extra arguments; matched before general command parsing). Rates are continuously
+  refilled per second from per-minute rates (`tokens += elapsed_seconds * refill_per_min / 60`),
+  capped at capacity.
 - Album media-group items reserve one Message token per `(chat_id, media_group_id)` on the first
   item. Members covered by the active reservation are admitted without consuming additional tokens
   even if the bucket is empty. If the first item has no token, the group is marked denied for a
@@ -1106,9 +1110,10 @@ non-working command hints:
   digits, or underscores for the command name; 1–256 non-whitespace, non-control characters for
   the description; at most 100 commands; empty command arrays are serialized as `[]`).
 - `BotCommand::default_commands()` contains only commands implemented by the unified daemon
-  (`start`, `help`, `projects`, `project`, `new`, `sessions`, `resume`, `models`, `model`,
-  `variant`, `status`, `cancel`; `/stop` remains an alias) and all entries pass validation. P1.4
-  may update the list when mode or other commands are implemented, using the same helper.
+  (`start`, `help`, `mode`, `projects`, `project`, `new`, `sessions`, `resume`, `models`, `model`,
+  `variant`, `status`, `cancel`; `/stop` remains an alias) and all entries pass validation.
+  Issue #121 P1.4 added `/mode`; both modes use the same command list because commands work in
+  both modes.
 - `ghost-linkd::menu` exposes `sync_command_menu(telegram, owner_chat_ids, commands, timeout)` and
   `clear_command_menu(telegram, owner_chat_ids, timeout)`. It converts `allowed_user_ids` through
   `allowed_private_chat_ids` (positive, sorted, deduplicated `i64` IDs) and ignores non-positive
@@ -1132,6 +1137,68 @@ non-working command hints:
   and graceful-stop operation never advertises non-working commands. The fallback clear remains
   P1.7 operational work. No config fields, SQLite schema changes, systemd unit changes, or model
   changes are part of this step.
+
+### 5.17 Pult and bridge modes (Issue #121)
+
+ADR-0007 §1–§2 / P1.4 implements per-chat modes and bridge inbound routing inside `ghost-linkd`
+without reverse mirror (P1.5), aliases/switch markers (P1.6), cutover/fallback (P1.7), schema
+changes, or model changes:
+
+- **Mode state and `/mode`.** Every chat has `pult` (default for missing `chat_settings` rows and
+  new chats) or `bridge`, read/written through existing store `get_mode`/`set_mode` APIs. Core
+  command parsing accepts strict `/mode` (show current), `/mode pult`, and `/mode bridge`
+  (exact lowercase, optional valid `@bot` suffix); invalid arguments, extra tokens, uppercase or
+  malformed slash forms become static invalid/usage replies without echoing raw input. `/mode`
+  is a normal Message-stream update in both modes (not Emergency). A successful set stores the
+  mode and replies with a static confirmation such as `Mode: bridge.`; it does not auto-switch
+  projects/sessions or replay history, is allowed during an active run, and emits no switch marker
+  yet (P1.6).
+- **Commands are unified in both modes.** All commands (`/start`, `/help`, `/mode`, `/projects`,
+  `/project`, `/new`, `/sessions`, `/resume`, `/models`, `/model`, `/variant`, `/status`,
+  `/cancel`/`/stop`) are parsed and handled by the daemon in both modes; unknown slash commands
+  and malformed commands receive static replies and are never forwarded as prompts. Messages
+  carrying attachments/captions still bypass slash-command and free-text-form parsing.
+- **Pult mode** preserves existing behavior: ordinary text, media, PDF, and voice auto-create a session
+  when none is bound, and prompts carry no Telegram marker.
+- **Bridge mode without a bound session.** Ordinary non-command text/media receives the static
+  instruction `No session is bound in bridge mode. Use /resume <session-id> or /new to bind a
+  session first.` before media metadata refusal, download/preparation, OpenCode calls, session
+  creation, run creation, or queueing. Stale messages still require the normal Send anyway /
+  Discard confirmation before dispatch; confirming with no bound session yields the same static
+  instruction after the one-time action is consumed, with no prompt/run. `/new` and `/resume`
+  explicitly bind a session; `/mode` does not auto-create one.
+- **Bridge mode with a bound session.** Ordinary text and images/albums/PDF/voice use the existing
+  daemon pipeline (allowlist/private admission, rate limits, inbox, stale confirmation,
+  busy-session Queue/Interrupt, queued dispatch, one run per session, permissions/forms,
+  media limits, and durable outbox) targeting the exact bound session; bridge never auto-creates
+  a session. Prompt text gets the plain-text final line `└─ Отправлено из Telegram` appended
+  transiently at request build/dispatch: text `text\nmarker`; image/album caption or fallback plus
+  marker; PDF caption/fallback, fixed delimiters/extracted text, then marker; voice transcript
+  plus marker. The marker is appended exactly once, is never persisted in SQLite
+  inbox/`prompt_text`/pending/queued rows, never logged with content, and never executes commands
+  or forms. Pult prompts carry no marker. Queued, busy-callback, and stale-confirmed prompts keep
+  their original stored caption/text and compute the marker from the chat's current mode when
+  dispatch actually builds the prompt request (so switching modes before dispatch changes the
+  marker deterministically; no schema change is needed).
+- **Outbox semantics.** Final answers, run notices, static replies, permissions, forms, busy UI,
+  stale confirmation, and media flows behave exactly as in pult mode; Telegram-originated runs in
+  bridge mode deliver final answers/notices through the existing durable outbox with retries,
+  429 handling, FIFO/dedupe, and terminal payload scrubbing (an explicit improvement over the old
+  local bridge's direct prompt/reply path).
+- **`/status` and `/help`.** Both show `Mode: pult|bridge`, the current trusted project
+  (`Project: <name>` or `none`), bound session (`Session: <id>` or `none`), and a mirror state
+  line; never filesystem paths. Until P1.5 wires the reverse-mirror worker, a structured
+  `MirrorState::placeholder(mode, has_bound_session)` reports an honest static state:
+  `Mirror: disabled` in pult/unbound state and `Mirror: not started` for a bound bridge session
+  (P1.5 will replace the placeholder with live `active`/`paused: session unavailable` state).
+  `/status` keeps backend, model, active-run, pending-confirmation, and pending-form lines
+  unchanged otherwise; mode changes during an active run are reflected immediately while the
+  run's final answer is unaffected. `/help` includes `/mode` usage and the bridge
+  binding/outbox note.
+- **Menu and scope.** `BotCommand::default_commands()` includes `/mode`
+  (`mode` — "Show or switch pult or bridge mode"); the scoped menu helper and lifecycle are
+  unchanged and both modes advertise the same working command list. No aliases/mirror/switch
+  markers/cutover, no new tables/columns, no config/unit/host changes, and no model changes.
 
 ## 6. State and persistence
 

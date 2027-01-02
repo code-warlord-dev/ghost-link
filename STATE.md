@@ -1,51 +1,72 @@
 Обновлено: 2027-01-02
-Текущий этап: Issue #119 (`feat/119-command-menu-lifecycle`, base main `7643024`) — P1.3
-scoped command-menu lifecycle по ADR-0007 §6/10: в `ghost-link-tg` добавлены
-`set_my_commands_for_chat`/`delete_my_commands_for_chat` с точным `setMyCommands`/`deleteMyCommands`
-JSON (`commands` + `scope:{type:"chat", chat_id}`), проверкой положительного `chat_id` и лимитов
-`BotCommand` (имя 1–32 lowercase ASCII/цифры/подчёркивания, описание 1–256 без control, ≤100
-команд, пустой список допустим) до сети, token-scrubbed ошибками и сохранённым unscoped
-`set_my_commands`; `BotCommand::default_commands()` содержит только реализованные команды и
-проходит валидацию. В `ghost-linkd` добавлен `menu.rs` (`sync_command_menu`/`clear_command_menu`,
-`MenuTimeouts`, отчёт-счётчики): startup после `deleteWebhook` синхронизирует scoped-меню только
-для положительных allowlisted owner private chats (`allowed_user_ids` → positive i64,
-сортировка/dedupe, неположительные игнорируются) с bounded total timeout 5 с; ошибки/таймауты
-best-effort, static-логи только operation/error_kind/numeric status/счётчики без chat IDs,
-токенов, описаний и raw error descriptions, не валят startup и не мешают `READY=1`; graceful
-shutdown после остановки poll/event loops, background tasks, inhibitor/watchdog и outbox
-очищает то же scoped-меню `deleteMyCommands` с bounded total timeout 5 с, затем пишет
-`clean_shutdown=1` и выходит 0; ошибки/таймауты delete не валят shutdown, повторная очистка
-идемпотентна. Тесты tg mock (exact payloads, empty/multiple commands, validation before network,
-API/network redaction, default commands parser parity), menu helpers (scoped/only positive/
-idempotent/failure/timeout static bounded logs) и full daemon composition с mock Telegram
-(startup scoped set для allowlisted, non-allowlisted никогда, delete не до shutdown, set/delete
-failure/timeout → ready/clean_shutdown=1/exit ok без token/description leaks). Обновлены
-architecture §5.16/failure semantics, security additional limits/threat, configuration/runbook
-(menu lifecycle, crash edge, bounded shutdown), isolation, README, STATE/NEXT/CHANGELOG; ADR не
-менялся. PR открывается/ожидает 5 зелёных CI и ревью, merge не выполнен. Текущий main `7643024`
-включает P1.2 ingress rate limits/I15 (Issue #117, PR #118, merge `7643024`) и P1.1 schema v10
+Текущий этап: Issue #121 (`feat/121-bridge-mode`, base main `60c92a1`) — P1.4 pult/bridge modes
+по ADR-0007 §1–§2/§6–§7: в `ghost-link-core` добавлен строгий парсер `/mode` (`/mode` показывает
+режим, `/mode pult`/`/mode bridge` — точные lowercase аргументы, невалидные/лишние/сломанные
+slash-формы дают static invalid/usage; `/mode` идёт в Message rate-limit stream, не Emergency) и
+`ModeArg`; `/help`/menu обновлены, `BotCommand::default_commands()` включает `/mode` в обоих
+режимах. В `ghost-link-store` режимы читаются/пишутся через существующие `chat_settings` APIs
+(`ChatMode::default()` = Pult для отсутствующих/новых чатов, schema не менялась). В
+`ghost-linkd` команды парсятся/исполняются демоном в обоих режимах (unknown slash — static
+ответ, никогда не prompt; captions/attachments не команды/формы); pult сохраняет авто-создание
+сессии и prompts без маркера; bridge без bound session отвечает static инструкцией
+`/resume`/`/new` до metadata/download/backend/session/run/queue (stale сначала проходит обычное
+Send anyway/Discard подтверждение, затем при отсутствии сессии та же инструкция); bridge с bound
+session использует существующий pipeline (allowlist/rate-limit/inbox/stale/busy Queue-Interrupt/
+queue/permissions/forms/outbox/media) для точной trusted-сессии и никогда не авто-создаёт
+сессию; финальная plain-text строка `└─ Отправлено из Telegram` добавляется транзиентно при
+сборке prompt request ровно один раз для text/image/album/PDF/voice (PDF после delimiters/текста,
+voice после транскрипта), не пишется в SQLite inbox/`prompt_text`/pending/queued и не логируется
+с контентом; queued/busy/stale dispatch вычисляет маркер по текущему режиму чата на dispatch;
+pult prompts без маркера; final answers/notices/permissions/forms/outbox ведут себя как в pult
+(durable outbox). `/mode` обновляет store/static подтверждение (`Mode: pult.`/`Mode: bridge.`),
+`/status` и `/help` показывают `Mode:`, trusted `Project:`, bound `Session:`/none и mirror state
+(`Mirror: disabled` в pult/unbound, `Mirror: not started` для bound bridge как честный placeholder
+до P1.5, структурированный `MirrorState::placeholder`), без путей; смена режима разрешена во
+время active run, не меняет project/session и не переигрывает историю; switch marker ещё нет
+(P1.6). Тесты core/store/tg/daemon/poller/ratelimit: parser valid/invalid/case/args, default
+Pult, menu sync/validation, bridge no-session text/media без download/backend/session/run (включая
+stale confirm и poller), pult регрессии, маркеры text/image/album/PDF/voice (exact final line,
+once, no files для PDF/voice, не в DB/логах), команды/unknown slash/captions в bridge, busy/
+queue/interrupt, stale Send/Discard, permissions/forms/outbox, mode switching + status/help +
+active-run, mode-at-dispatch в обе стороны, `/mode` Message stream в обоих режимах, no leaks.
+Обновлены architecture §5.17/§5.16, security additional limits/threat (I1–I15 preserved, no new
+invariant/schema), configuration/runbook, isolation, roadmap, README, STATE/NEXT/CHANGELOG;
+ADR-0007 не менялся. PR открывается/ожидает 5 зелёных CI и ревью, merge не выполнен. Текущий main
+`60c92a1` включает P1.3 scoped command-menu lifecycle (Issue #119, PR #120, merge `60c92a1`),
+P1.2 ingress rate limits/I15 (Issue #117, PR #118, merge `7643024`) и P1.1 schema v10
 (Issue #109, PR #112, merge `51a4884`), ранее P0.3 flaky SSE fix (`c5010c3`), ADR-0007 (`379287c`),
 запрет смены моделей (`56ca024`) и media-изменения ADR-0006 (schema v9 без миграции; release
-`f5d64a4`). Хост ещё не задеплоен на schema v10, rate limits или menu lifecycle: он остаётся на
-release `f5d64a4`/schema v9 до отдельного deploy-шага; schema v10, rate limits и scoped menu
-присутствуют только в коде/тестах/документации репозитория. `opencode.service` enabled+active,
+`f5d64a4`). Хост ещё не задеплоен на schema v10, rate limits, menu lifecycle или bridge modes:
+он остаётся на release `f5d64a4`/schema v9 до отдельного deploy-шага; P1.1–P1.4 присутствуют
+только в коде/тестах/документации репозитория. `opencode.service` enabled+active,
 `ghost-linkd.service` disabled/inactive (hybrid manual), локальный TUI bridge active; voice
 disabled/отложен, детальный отчёт P0.1 ещё предстоит отдельным docs PR (Issue #102 открыт).
-Следующие шаги — в `NEXT.md`: P1.4 bridge inbound/`/mode`, P1.5 reverse mirror, P0.1 report #102,
-затем P1.6+/P1.7+/deploy/P1.8/P2 по ADR-0007; optional Phase 5 остаётся optional/not implemented.
+Следующие шаги — в `NEXT.md`: P1.5 reverse mirror, P1.6 aliases/switch markers, P0.1 report #102,
+затем P1.7+/deploy/P1.8/P2 по ADR-0007; optional Phase 5 остаётся optional/not implemented.
 
 ## Сейчас
 
-- Текущий шаг — Issue #119 (`feat/119-command-menu-lifecycle`, P1.3 scoped command-menu lifecycle,
-  PR открывается/ожидает 5 зелёных CI и ревью, не смержен) — реализованы scoped
-  `setMyCommands`/`deleteMyCommands` в `ghost-link-tg` с валидацией и token-safe ошибками,
-  testable `ghost-linkd::menu` helpers с bounded total timeout 5 с и static best-effort логами,
-  startup sync только для положительных allowlisted owner chats (не валит `READY`), graceful
-  shutdown clear после остановки задач перед `clean_shutdown=1`/exit 0, тесты (включая mock
-  failure/timeout/redaction и full daemon composition), docs/security/architecture/
-  configuration/runbook/isolation/README/STATE/NEXT/CHANGELOG. SQLite schema не менялась;
-  bridge/mode/aliases/mirror/cutover, model defaults, host/deploy/config/units не затронуты;
-  fallback clear остаётся P1.7; хост остаётся `f5d64a4`/schema v9.
+- Текущий шаг — Issue #121 (`feat/121-bridge-mode`, P1.4 pult/bridge modes and Telegram prompt
+  marker, PR открывается/ожидает 5 зелёных CI и ревью, не смержен) — реализованы строгий
+  `/mode` и `ModeArg` в core, menu `/mode` в `BotCommand::default_commands()`, чтение/запись
+  `ChatMode` через существующий store, routed pult/bridge dialogue в `ghost-linkd`: команды в
+  обоих режимах, bridge без bound session static `/resume`/`/new` без download/backend/session/
+  run/queue (stale подтверждается и затем та же инструкция), bridge с bound session через
+  существующий pipeline с транзиентным plain-text маркером `└─ Отправлено из Telegram` в конце
+  text/image/album/PDF/voice prompt (ровно один раз, не в SQLite/logs с контентом, mode-at-
+  dispatch для queued/stale/busy, pult без маркера), durable outbox/perms/forms как pult,
+  `/status`/`/help` с Mode/Project/Session/Mirror placeholder (`MirrorState::placeholder`,
+  P1.5 заменит на live active/paused), `Mode: pult.`/`Mode: bridge.` static подтверждение,
+  смена режима во время active run без смены binding/истории. Тесты и docs/security/architecture/
+  configuration/runbook/isolation/roadmap/README/STATE/NEXT/CHANGELOG обновлены. SQLite schema
+  не менялась (v10); reverse mirror/P1.5, aliases/switch markers/P1.6, cutover/P1.7, model
+  defaults, host/deploy/config/units не затронуты; хост остаётся `f5d64a4`/schema v9.
+
+- Ранее — Issue #119 (`feat/119-command-menu-lifecycle`, P1.3 scoped command-menu lifecycle, PR
+  #120 смержен в main `60c92a1`) — добавлены scoped `setMyCommands`/`deleteMyCommands` в
+  `ghost-link-tg`, `ghost-linkd::menu` helpers с bounded 5 с best-effort sync/clear и static
+  логами, startup scoped menu только для allowlisted owner chats, graceful shutdown clear до
+  `clean_shutdown=1`/exit 0, тесты и docs; fallback clear остаётся P1.7; хост `f5d64a4`/schema v9.
 
 - Ранее — Issue #117 (`feat/117-rate-limits`, P1.2 ingress rate limits/I15, PR #118 смержен в main
   `7643024`) — добавлены optional `[rate_limits]` config и fail-fast validation/safe summary,
