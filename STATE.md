@@ -1,34 +1,59 @@
 Обновлено: 2027-01-02
-Текущий этап: Issue #134 — docs-only PR с санитизированным отчётом
-`docs/isolation/2027-01-02-p17-cutover-reboot.md` и синхронизацией статус-документов после
-P1.7 host execution на целевом хосте (release из main `d1f1e43`, SQLite schema v10,
-cutover/fallback/reboot smoke). PR закрывает Issue #134 и operational Issue #132/#133.
-Следующий этап — P1.8 security gate (I1–I15), затем P2.1–P2.3. Статус проекта: pre-alpha.
-Текущий main `d1f1e43` (docs(backlog) #131, merge `d1f1e43`) включает P1.7 repository-side
-readiness (Issue #128, PR #130, merge `f38e79f`), P0.1 media deploy/live report (Issue #102,
-PR #127), P1.1–P1.6 code/tests (P1.6 Issue #125 PR #126 `c957b0c`, P1.5 mirror `6583ac5`, P1.4
-pult/bridge `0a3cf7e`, P1.3 menu `60c92a1`, P1.2 rate limits/I15 `7643024`, P1.1 schema v10
-`51a4884`), P0.3 flaky SSE fix (`c5010c3`), ADR-0007 (`379287c`), запрет смены моделей
-(`56ca024`) и multi-backend backlog (Issue #129, PR #131, `d1f1e43`). Целевой хост задеплоен и
-переведён на P1.7: release из main `d1f1e43`, SQLite schema v10 (миграция v9→v10), `ghost-linkd.service`
-enabled+active sole poller, `opencode.service` enabled+active на loopback
-`127.0.0.1:4096`, owner local `ghostlink-telegram-bridge.service` inactive+disabled,
-legacy user-local OpenCode на порту `49374` остановлен/decommissioned, owner TUI wrapper вне
-репозитория направлен на system server `4096`. P1.5 manual mirror smoke и P1.6 alias/marker
-pilot завершены в P1.7 pilot. Voice disabled/отложен (без `[voice]`), модель
-`opencode-go/deepseek-v4.1-flash` не менялась, `--auto` и hardening не менялись. P1.8 security
-gate и P2.1–P2.3 ещё впереди; optional Phase 5 остаётся optional/not implemented.
+Текущий этап: Issue #136 — full-session conversation mirror в Telegram для любой bound-сессии в
+обоих режимах `pult` и `bridge` (ADR-0008) плюс безусловный Telegram-origin marker
+`└─ Отправлено из Telegram` в обоих режимах. Работа идёт в ветке
+`feat/136-full-session-mirror` от main `2c0db43` (docs(isolation) #135). Реализация и тесты в
+репозитории; host deploy ожидает owner local-admin window. Следующий этап — P1.8 security gate
+(I1–I15), который обязан включить расширенный review полного mirror (assistant mirror, pult
+active semantics, origin/pagination, marker/echo edges), затем P2.1–P2.3. Статус проекта:
+pre-alpha. Целевой хост остаётся на P1.7 release `d1f1e43`/schema v10:
+`ghost-linkd.service` enabled+active sole poller, `opencode.service` enabled+active на loopback
+`127.0.0.1:4096`, owner local `ghostlink-telegram-bridge.service` inactive+disabled, legacy
+user-local OpenCode на порту `49374` остановлен/decommissioned, owner TUI wrapper вне
+репозитория направлен на system server `4096`. P1.5/P1.6 manual smoke завершены в P1.7 pilot
+(историческое user-only mirror поведение до ADR-0008). Voice disabled/отложен (без `[voice]`),
+модель `opencode-go/deepseek-v4.1-flash` не менялась, `--auto` и hardening не менялись.
+P1.8 security gate и P2.1–P2.3 ещё впереди; optional Phase 5 остаётся optional/not implemented.
 Multi-backend — backlog only, без реализации и без принятого ADR.
 
 ## Сейчас
 
-- Текущий шаг — Issue #134: docs-only PR с P1.7 operational report
-  `docs/isolation/2027-01-02-p17-cutover-reboot.md` и синхронизацией текущего состояния
-  README/docs/ADR-0007/STATE/NEXT/CHANGELOG; PR закрывает Issue #134 и operational Issue
-  #132/#133. Отчёт фиксирует sanitized evidence: release из main
-  `d1f1e43` (SHA256 `a71f5246eaba2f9755a88e7e38e7bf041484ae2dd0ffa125cf30d60972b9e273`),
-  миграцию schema v9→v10, проверенный pre-v10 backup
-  `/var/lib/ghostlink/ghost-link.db.pre-v10.bak`, root-only backups
+- Текущий шаг — Issue #136 (`feat/136-full-session-mirror`, base main `2c0db43`):
+  full-session mirror в обоих режимах `pult`/`bridge` при bound trusted session (disabled только
+  без сессии; paused semantics сохранены); selection `type=user` + `type=assistant`, свежий
+  bootstrap по новейшему user/assistant без истории, существующие `bridge_cursors` schema v10
+  без миграции; user text/images с прежними bounds/валидацией/подписью; finalized assistant
+  text через `assistant_text()` с отдельной подписью, partial без `finish` блокирует cursor до
+  финализации; origin dedupe по ближайшему предыдущему user (Telegram-origin run assistant
+  entries пропускаются, final answer идёт один раз через durable outbox) с bounded OpenCode
+  pagination (≤4 message pages + ≤4 older origin-lookup pages по той же unfiltered cursor
+  chain, cursor-страницы без order и с тем же optional type, только user nodes; unknown origin
+  fail-safe skip); безусловный transient marker `└─ Отправлено из Telegram` в обоих режимах для
+  text/image/album/PDF/voice/queued/stale dispatch; docs/ADR-0008, security/architecture/
+  configuration/runbook/README/roadmap/isolation/backlog и тесты обновлены. Без изменений
+  schema/config/model/voice/hardening; host deploy ожидает owner local-admin window; P1.8
+  остаётся pending и должен включить расширенный mirror security review.
+- Хост сейчас: `ghost-linkd.service` enabled+active sole poller; `opencode.service` enabled+active
+  на loopback `127.0.0.1:4096`; owner local `ghostlink-telegram-bridge.service` inactive+disabled;
+  legacy user-local OpenCode на `49374` остановлен/decommissioned; owner local wrapper (вне
+  репозитория) направляет `opencode` TUI владельца на system server `4096` с owner-only
+  credential (`0600`); owner TUI-сессия мигрирована на system server, Telegram `/resume` привязал
+  приватный чат к той же сессии (switch marker + Resumed), режим по умолчанию `pult`.
+- P1.5/P1.6 manual smoke завершены в P1.7 pilot; отчёт и детали — в
+  `docs/isolation/2027-01-02-p17-cutover-reboot.md`. P1.8 security gate (I1–I15, включая
+  расширенный full-session mirror review) и P2.1–P2.3 pending; voice disabled/отложен, модель и
+  10-rule OpenCode baseline не менялись, hardening не ослаблен; полная production readiness не
+  заявлена.
+- Fallback caveat: owner-local fallback script (вне репозитория, disabled/no autostart)
+  обновлён по ADR-0007 §8 и проверен, но его собственный OpenCode service/session config всё ещё
+  указывает на остановленный legacy local port; перед использованием fallback его нужно
+  перенаправить на `4096` либо вывести из эксплуатации. Пока fallback не исправлен — держать
+  основной `ghost-linkd` active.
+- Ранее — Issue #135 / #134: docs-only P1.7 operational report
+  `docs/isolation/2027-01-02-p17-cutover-reboot.md` и синхронизация статус-документов (main
+  `2c0db43`). Отчёт фиксирует sanitized evidence: release из main `d1f1e43` (SHA256
+  `a71f5246eaba2f9755a88e7e38e7bf041484ae2dd0ffa125cf30d60972b9e273`), миграцию schema v9→v10,
+  проверенный pre-v10 backup `/var/lib/ghostlink/ghost-link.db.pre-v10.bak`, root-only backups
   `/var/backups/ghostlink-4/` (`pre-p17-20270102-1600`), успешный `--check-config` как
   `ghostlink`, pilot/cutover/fallback/reboot smoke и rollback readiness (destructive rollback
   rehearsal в production не выполнялся).

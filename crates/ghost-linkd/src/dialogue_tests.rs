@@ -555,7 +555,10 @@ fn assert_success_prompt_was_sent(opencode: &MockOpencode, session_id: &str, tex
         format!("/api/session/{session_id}/prompt")
     );
     let body = prompts[0].json();
-    assert_eq!(body["text"], json!(text));
+    assert_eq!(
+        body["text"],
+        json!(format!("{text}\n{TELEGRAM_ORIGIN_MARKER}"))
+    );
     assert_eq!(body["delivery"], json!("queue"));
     assert_eq!(body["resume"], json!(true));
     let prompt_id = body["id"].as_str().expect("prompt id");
@@ -600,6 +603,11 @@ async fn start_and_help_replies_are_static_and_do_not_touch_opencode() {
     assert!(HELP_REPLY.contains("prompt"));
     assert!(HELP_REPLY.contains("/mode [pult|bridge]"));
     assert!(HELP_REPLY.contains("durable outbox"));
+    assert!(HELP_REPLY.contains("Every Telegram-originated prompt in both pult and bridge modes"));
+    assert!(HELP_REPLY.contains("└─ Отправлено из Telegram"));
+    assert!(HELP_REPLY.contains("└─ Отправлено с <label>.OpenCode.TUI"));
+    assert!(HELP_REPLY.contains("└─ Ответ из <label>.OpenCode.TUI"));
+    assert!(HELP_REPLY.contains("finalized TUI-originated assistant text"));
     assert!(HELP_REPLY.contains("/model <provider/model[#variant]>"));
     assert!(HELP_REPLY.contains("/variant <name>"));
     assert!(HELP_REPLY.contains("/resume <alias|session-id>"));
@@ -631,7 +639,7 @@ fn mirror_state_reports_disabled_active_and_paused_lines() {
         control
             .state_for(CHAT_ID, ChatMode::Pult, Some("ses_test_1"))
             .status_line(),
-        "Mirror: disabled"
+        "Mirror: active"
     );
     assert_eq!(
         control
@@ -649,6 +657,12 @@ fn mirror_state_reports_disabled_active_and_paused_lines() {
     assert_eq!(
         control
             .state_for(CHAT_ID, ChatMode::Bridge, Some("ses_test_1"))
+            .status_line(),
+        "Mirror: paused: session unavailable"
+    );
+    assert_eq!(
+        control
+            .state_for(CHAT_ID, ChatMode::Pult, Some("ses_test_1"))
             .status_line(),
         "Mirror: paused: session unavailable"
     );
@@ -768,7 +782,10 @@ async fn plain_text_creates_session_once_and_reuses_it_after_completion() {
         prompts[1].target,
         format!("/api/session/{session_id}/prompt")
     );
-    assert_eq!(prompts[1].json()["text"], json!("second prompt"));
+    assert_eq!(
+        prompts[1].json()["text"],
+        json!(format!("second prompt\n{TELEGRAM_ORIGIN_MARKER}"))
+    );
     assert_eq!(rig.session().as_deref(), Some(session_id.as_str()));
     assert_eq!(rig.telegram.sent_non_marker_texts().len(), 0);
 }
@@ -977,7 +994,10 @@ async fn queue_callback_enqueues_once_starts_after_success_and_ignores_double_cl
     let prompts = rig.opencode.prompt_requests();
     assert_eq!(prompts.len(), 2);
     assert_eq!(prompts[1].json()["id"], json!(queued[0].prompt_message_id));
-    assert_eq!(prompts[1].json()["text"], json!("queued prompt"));
+    assert_eq!(
+        prompts[1].json()["text"],
+        json!(format!("queued prompt\n{TELEGRAM_ORIGIN_MARKER}"))
+    );
     assert_eq!(prompts[1].json()["delivery"], json!("queue"));
     assert_eq!(prompts[1].json()["resume"], json!(true));
     assert_eq!(
@@ -1074,7 +1094,10 @@ async fn interrupt_and_send_callback_interrupts_then_starts_queued_after_interru
     let prompts = rig.opencode.prompt_requests();
     assert_eq!(prompts.len(), 2);
     assert_eq!(prompts[1].json()["id"], json!(queued[0].prompt_message_id));
-    assert_eq!(prompts[1].json()["text"], json!("urgent second"));
+    assert_eq!(
+        prompts[1].json()["text"],
+        json!(format!("urgent second\n{TELEGRAM_ORIGIN_MARKER}"))
+    );
     let active = rig.active_runs();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].id, 2);
@@ -1138,7 +1161,7 @@ async fn interrupt_failure_answers_queued_and_prompt_starts_after_old_run_finish
     assert_eq!(rig.opencode.prompt_requests().len(), 2);
     assert_eq!(
         rig.opencode.prompt_requests()[1].json()["text"],
-        json!("queued after failure")
+        json!(format!("queued after failure\n{TELEGRAM_ORIGIN_MARKER}"))
     );
 }
 
@@ -1439,7 +1462,10 @@ async fn concurrent_success_event_and_reconcile_start_queued_prompt_once_and_del
     let prompts = rig.opencode.prompt_requests();
     assert_eq!(prompts.len(), 2);
     assert_eq!(prompts[1].json()["id"], json!("msg_queued_once"));
-    assert_eq!(prompts[1].json()["text"], json!("queued once"));
+    assert_eq!(
+        prompts[1].json()["text"],
+        json!(format!("queued once\n{TELEGRAM_ORIGIN_MARKER}"))
+    );
     assert_eq!(
         lock_store(&rig.store)
             .queued_prompt_count(&session_id)
@@ -1491,7 +1517,10 @@ async fn queued_prompt_failure_marks_failed_notifies_and_stops_chain() {
         2,
         "initial prompt + one failed queued attempt, no retry or further auto-start"
     );
-    assert_eq!(prompts[1].json()["text"], json!("queued one"));
+    assert_eq!(
+        prompts[1].json()["text"],
+        json!(format!("queued one\n{TELEGRAM_ORIGIN_MARKER}"))
+    );
     assert_eq!(prompts[1].json()["id"], json!("msg_queued_0"));
     assert_eq!(
         lock_store(&rig.store)
@@ -1566,8 +1595,20 @@ async fn status_online_reports_version_and_active_run_states() {
         rig.telegram.sent_non_marker_texts(),
         vec![
             status_text(backend, PROJECT_NAME, "none", "none", "none", 0, 0),
-            status_text(backend, PROJECT_NAME, &session_id, "none", "running", 0, 0),
-            status_text(
+            status_text_for_mode(
+                "pult",
+                "active",
+                backend,
+                PROJECT_NAME,
+                &session_id,
+                "none",
+                "running",
+                0,
+                0
+            ),
+            status_text_for_mode(
+                "pult",
+                "active",
                 backend,
                 PROJECT_NAME,
                 &session_id,
@@ -1576,7 +1617,17 @@ async fn status_online_reports_version_and_active_run_states() {
                 0,
                 0
             ),
-            status_text(backend, PROJECT_NAME, &session_id, "none", "none", 0, 0),
+            status_text_for_mode(
+                "pult",
+                "active",
+                backend,
+                PROJECT_NAME,
+                &session_id,
+                "none",
+                "none",
+                0,
+                0
+            ),
         ]
     );
     let health_requests = rig
@@ -1642,7 +1693,9 @@ async fn status_works_when_opencode_is_offline_and_shows_active_run() {
 
     assert_eq!(
         telegram.sent_non_marker_texts(),
-        vec![status_text(
+        vec![status_text_for_mode(
+            "pult",
+            "active",
             "OpenCode: unavailable",
             PROJECT_NAME,
             "ses_offline",
@@ -6223,7 +6276,9 @@ async fn status_shows_project_session_pending_counts_without_paths_or_contents()
     rig.prepare_active_run(CHAT_ID, &session_id, "msg_status_active");
 
     rig.handle(3, Some("/status")).await;
-    let expected = status_text(
+    let expected = status_text_for_mode(
+        "pult",
+        "active",
         "OpenCode: connected (version 2.7.0)",
         SECOND_PROJECT_NAME,
         &session_id,
@@ -8604,7 +8659,10 @@ async fn native_draft_stop_interrupt_failure_notifies_once_without_retry_and_kee
         prompts[1].json()["id"],
         json!("msg_kept_after_stop_failure")
     );
-    assert_eq!(prompts[1].json()["text"], json!("kept queued"));
+    assert_eq!(
+        prompts[1].json()["text"],
+        json!(format!("kept queued\n{TELEGRAM_ORIGIN_MARKER}"))
+    );
     let active = rig.active_runs();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].id, 2);
@@ -8818,7 +8876,10 @@ async fn stale_plain_text_is_escaped_and_confirmed_prompt_runs_once_with_no_retr
     rig.drain_outbox().await;
     let prompts = rig.opencode.prompt_requests();
     assert_eq!(prompts.len(), 1);
-    assert_eq!(prompts[0].json()["text"], json!(original));
+    assert_eq!(
+        prompts[0].json()["text"],
+        json!(format!("{original}\n{TELEGRAM_ORIGIN_MARKER}"))
+    );
     assert_eq!(rig.opencode.session_create_requests().len(), 1);
     assert_eq!(rig.active_runs().len(), 1);
     assert_eq!(permission_pending(&rig, &key).consumed_at, Some(base));
@@ -9219,7 +9280,9 @@ async fn stale_confirmation_rejects_wrong_user_and_ttl_boundary_and_reconciles_e
     assert_eq!(rig.opencode.prompt_requests().len(), 1);
     assert_eq!(
         rig.opencode.prompt_requests()[0].json()["text"],
-        json!("last chance stale prompt")
+        json!(format!(
+            "last chance stale prompt\n{TELEGRAM_ORIGIN_MARKER}"
+        ))
     );
 }
 
@@ -9280,7 +9343,10 @@ async fn stale_confirmation_persists_across_restart_and_reconcile() {
     rig.drain_outbox().await;
     let prompts = rig.opencode.prompt_requests();
     assert_eq!(prompts.len(), 1);
-    assert_eq!(prompts[0].json()["text"], json!("persisted stale prompt"));
+    assert_eq!(
+        prompts[0].json()["text"],
+        json!(format!("persisted stale prompt\n{TELEGRAM_ORIGIN_MARKER}"))
+    );
     assert_eq!(permission_pending(&rig, &key).consumed_at, Some(base));
 }
 
@@ -11316,7 +11382,7 @@ fn assert_pdf_prompt_request(
     assert_eq!(request.target, format!("/api/session/{session_id}/prompt"));
     let body = request.json();
     let expected = format!(
-        "{base_text}\n\n{PDF_TEXT_BEGIN_DELIMITER}\n{extracted_text}\n{PDF_TEXT_END_DELIMITER}"
+        "{base_text}\n\n{PDF_TEXT_BEGIN_DELIMITER}\n{extracted_text}\n{PDF_TEXT_END_DELIMITER}\n{TELEGRAM_ORIGIN_MARKER}"
     );
     assert_eq!(body["text"], json!(expected));
     assert_eq!(body["delivery"], json!("queue"));
@@ -11372,7 +11438,10 @@ fn assert_image_prompt_request(
 ) {
     assert_eq!(request.target, format!("/api/session/{session_id}/prompt"));
     let body = request.json();
-    assert_eq!(body["text"], json!(text));
+    assert_eq!(
+        body["text"],
+        json!(format!("{text}\n{TELEGRAM_ORIGIN_MARKER}"))
+    );
     assert_eq!(body["delivery"], json!("queue"));
     assert_eq!(body["resume"], json!(true));
     let id = body["id"].as_str().expect("prompt id");
@@ -11721,7 +11790,9 @@ async fn image_prompt_failure_marks_run_failed_without_retry_and_releases_in_fli
     assert_eq!(rig.opencode.prompt_requests().len(), 2);
     assert_eq!(
         rig.opencode.prompt_requests()[1].json()["text"],
-        json!("text after image failure")
+        json!(format!(
+            "text after image failure\n{TELEGRAM_ORIGIN_MARKER}"
+        ))
     );
     assert_eq!(rig.active_runs().len(), 1);
     assert_eq!(rig.run(1).status, RunStatus::Failed);
@@ -12377,7 +12448,10 @@ fn assert_album_prompt_request(
 ) {
     assert_eq!(request.target, format!("/api/session/{session_id}/prompt"));
     let body = request.json();
-    assert_eq!(body["text"], json!(text));
+    assert_eq!(
+        body["text"],
+        json!(format!("{text}\n{TELEGRAM_ORIGIN_MARKER}"))
+    );
     assert_eq!(body["delivery"], json!("queue"));
     assert_eq!(body["resume"], json!(true));
     let id = body["id"].as_str().expect("prompt id");
@@ -14241,7 +14315,10 @@ fn assert_voice_prompt_request(
 ) {
     assert_eq!(request.target, format!("/api/session/{session_id}/prompt"));
     let body = request.json();
-    assert_eq!(body["text"], json!(transcript));
+    assert_eq!(
+        body["text"],
+        json!(format!("{transcript}\n{TELEGRAM_ORIGIN_MARKER}"))
+    );
     assert_eq!(body["delivery"], json!("queue"));
     assert_eq!(body["resume"], json!(true));
     let id = body["id"].as_str().expect("prompt id");
@@ -15776,7 +15853,7 @@ async fn mode_command_switches_modes_updates_status_help_and_allows_active_run()
         "{status}"
     );
     assert!(status.contains("Active run: running\n"), "{status}");
-    assert!(status.ends_with("Mirror: disabled"), "{status}");
+    assert!(status.ends_with("Mirror: active"), "{status}");
 
     // Existing active run final answer is unchanged by the mode switch.
     rig.complete_with_answer(&session_id, FINAL_ANSWER).await;
@@ -15967,7 +16044,7 @@ async fn live_mirror_pause_state_resumes_only_after_successful_resume_new_or_mod
         .cloned()
         .expect("status");
     assert!(status.contains("Mode: pult\n"), "{status}");
-    assert!(status.ends_with("Mirror: disabled"), "{status}");
+    assert!(status.ends_with("Mirror: active"), "{status}");
     rig.handle(16, Some("/mode bridge")).await;
     rig.handle(17, Some("/status")).await;
     let status = rig
@@ -16067,14 +16144,17 @@ async fn bridge_without_session_refuses_text_and_media_without_side_effects() {
             .is_empty()
     );
 
-    // Switching back to pult restores auto-create and omits the bridge marker.
+    // Switching back to pult restores auto-create; the marker is appended in both modes.
     rig.set_mode(ChatMode::Pult);
     rig.handle(7, Some("pult auto create")).await;
     assert!(rig.session().is_some());
     assert_eq!(rig.opencode.session_create_requests().len(), 1);
     let prompts = rig.opencode.prompt_requests();
     assert_eq!(prompts.len(), 1);
-    assert_eq!(prompts[0].json()["text"], json!("pult auto create"));
+    assert_eq!(
+        prompts[0].json()["text"],
+        json!(format!("pult auto create\n{TELEGRAM_ORIGIN_MARKER}"))
+    );
 }
 
 #[tokio::test]
@@ -16145,42 +16225,75 @@ async fn bridge_without_session_stale_confirm_then_shows_guidance_without_downlo
 }
 
 #[tokio::test]
-async fn bridge_bound_session_text_prompt_appends_marker_transiently_and_pult_omits_it() {
+async fn text_prompts_append_marker_transiently_in_both_modes() {
     let capture = LogCapture::start();
-    let rig = DialogueRig::new().await;
-    rig.set_mode(ChatMode::Bridge);
-    rig.bind_session("ses_bound_bridge");
-    let secret = "SECRET_BRIDGE_TEXT_CONTENT";
+    for (case, mode, session_id, secret) in [
+        (
+            "bridge",
+            ChatMode::Bridge,
+            "ses_bound_bridge",
+            "SECRET_BRIDGE_TEXT_CONTENT",
+        ),
+        (
+            "pult",
+            ChatMode::Pult,
+            "ses_bound_pult",
+            "SECRET_PULT_TEXT_CONTENT",
+        ),
+    ] {
+        let rig = DialogueRig::new().await;
+        rig.set_mode(mode);
+        rig.bind_session(session_id);
+        rig.handle(1, Some(secret)).await;
 
-    rig.handle(1, Some(secret)).await;
-
-    let prompts = rig.opencode.prompt_requests();
-    assert_eq!(prompts.len(), 1);
-    assert_eq!(prompts[0].target, "/api/session/ses_bound_bridge/prompt");
-    let body = prompts[0].json();
-    let expected = format!("{secret}\n{TELEGRAM_ORIGIN_MARKER}");
-    assert_eq!(body["text"], json!(expected));
-    let text = body["text"].as_str().expect("prompt text");
-    assert_eq!(text.matches(TELEGRAM_ORIGIN_MARKER).count(), 1);
-    assert_eq!(text.lines().last(), Some(TELEGRAM_ORIGIN_MARKER));
-    assert_eq!(body["delivery"], json!("queue"));
-    assert_eq!(body["resume"], json!(true));
-    assert!(rig.opencode.session_create_requests().is_empty());
-    assert_eq!(
-        rig.active_runs()[0].session_id,
-        "ses_bound_bridge".to_owned()
-    );
-    assert!(lock_store(&rig.store).list_all().expect("inbox").is_empty());
-    assert!(
-        lock_store(&rig.store)
-            .list_unconsumed_stale_message_actions()
-            .expect("stale actions")
-            .is_empty()
-    );
+        let prompts = rig.opencode.prompt_requests();
+        assert_eq!(prompts.len(), 1, "{case}");
+        assert_eq!(
+            prompts[0].target,
+            format!("/api/session/{session_id}/prompt"),
+            "{case}"
+        );
+        let body = prompts[0].json();
+        let expected = format!("{secret}\n{TELEGRAM_ORIGIN_MARKER}");
+        assert_eq!(body["text"], json!(expected), "{case}");
+        let text = body["text"].as_str().expect("prompt text");
+        assert_eq!(text.matches(TELEGRAM_ORIGIN_MARKER).count(), 1, "{case}");
+        assert_eq!(text.lines().last(), Some(TELEGRAM_ORIGIN_MARKER), "{case}");
+        assert_eq!(body["delivery"], json!("queue"), "{case}");
+        assert_eq!(body["resume"], json!(true), "{case}");
+        assert!(rig.opencode.session_create_requests().is_empty(), "{case}");
+        assert_eq!(rig.active_runs()[0].session_id, session_id, "{case}");
+        assert!(
+            lock_store(&rig.store).list_all().expect("inbox").is_empty(),
+            "{case}"
+        );
+        assert!(
+            lock_store(&rig.store)
+                .list_unconsumed_stale_message_actions()
+                .expect("stale actions")
+                .is_empty(),
+            "{case}"
+        );
+        let stored_text = lock_store(&rig.store)
+            .list_queued_prompts(session_id)
+            .expect("queued")
+            .into_iter()
+            .all(|queued| !queued.prompt_text.contains(TELEGRAM_ORIGIN_MARKER));
+        assert!(stored_text, "{case}: marker persisted in queued prompt");
+        assert!(
+            lock_store(&rig.store)
+                .list_all()
+                .expect("inbox")
+                .iter()
+                .all(|row| !format!("{row:?}").contains(TELEGRAM_ORIGIN_MARKER)),
+            "{case}: marker persisted in inbox"
+        );
+    }
 
     let logs = capture.contents();
     for secret_value in [
-        secret,
+        "SECRET_BRIDGE_TEXT_CONTENT",
+        "SECRET_PULT_TEXT_CONTENT",
         TELEGRAM_ORIGIN_MARKER,
         TEST_TELEGRAM_TOKEN,
         TEST_OPENCODE_PASSWORD,
@@ -16190,19 +16303,6 @@ async fn bridge_bound_session_text_prompt_appends_marker_transiently_and_pult_om
             "log leaked {secret_value}: {logs}"
         );
     }
-
-    let pult = DialogueRig::new().await;
-    pult.bind_session("ses_bound_pult");
-    pult.handle(2, Some("pult text")).await;
-    let prompts = pult.opencode.prompt_requests();
-    assert_eq!(prompts.len(), 1);
-    assert_eq!(prompts[0].json()["text"], json!("pult text"));
-    assert!(
-        !prompts[0].json()["text"]
-            .as_str()
-            .unwrap_or_default()
-            .contains(TELEGRAM_ORIGIN_MARKER)
-    );
 }
 
 #[tokio::test]
@@ -16434,6 +16534,69 @@ async fn bridge_bound_session_pdf_and_voice_append_marker_at_end_without_files_o
 }
 
 #[tokio::test]
+async fn pult_bound_session_image_pdf_voice_append_marker_exactly_once() {
+    let extracted = "Extracted pult PDF body";
+    let rig = DialogueRig::with_pdf_extractor(Arc::new(FakePdfExtractor::success(extracted))).await;
+    rig.bind_session("ses_pult_media");
+    let jpeg = jpeg_bytes();
+    let image = image_attachment_for("pult-image", ImageMime::Jpeg, &jpeg, None);
+    rig.telegram
+        .set_image_file("pult-image", "photos/pult.jpg", jpeg.clone());
+    dispatch_accepted(&rig, &accepted_image(1, Some("pult image caption"), &image)).await;
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    let expected = format!("pult image caption\n{TELEGRAM_ORIGIN_MARKER}");
+    assert_eq!(prompts[0].json()["text"], json!(expected));
+    assert_eq!(prompts[0].target, "/api/session/ses_pult_media/prompt");
+    assert_eq!(prompts[0].json()["files"].as_array().map(Vec::len), Some(1));
+    assert!(
+        lock_store(&rig.store)
+            .transition_run(1, RunStatus::Done, unix_now_secs() + 1_000)
+            .expect("finish pult image run")
+    );
+
+    let pdf_bytes = pdf_bytes();
+    let pdf = pdf_attachment_for("pult-pdf", Some(pdf_bytes.len() as u64), None);
+    rig.telegram
+        .set_image_file("pult-pdf", "documents/pult.pdf", pdf_bytes);
+    dispatch_accepted(&rig, &accepted_pdf(2, Some("pult pdf caption"), &pdf)).await;
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 2);
+    let expected = format!(
+        "pult pdf caption\n\n{PDF_TEXT_BEGIN_DELIMITER}\n{extracted}\n{PDF_TEXT_END_DELIMITER}\n{TELEGRAM_ORIGIN_MARKER}"
+    );
+    assert_eq!(prompts[1].json()["text"], json!(expected));
+    assert!(prompts[1].json().get("files").is_none());
+
+    let voice_rig = DialogueRig::with_voice_model(Some(VOICE_MODEL_REF)).await;
+    voice_rig.opencode.set_models(&[voice_model_value()]);
+    voice_rig.bind_session("ses_pult_voice");
+    let audio = voice_bytes();
+    let voice = voice_attachment_for(VOICE_SECRET_FILE_ID, Some(audio.len() as u64), 7);
+    voice_rig
+        .telegram
+        .set_image_file(VOICE_SECRET_FILE_ID, "voice/pult.ogg", audio);
+    let transcript = format!("{VOICE_SECRET_TRANSCRIPT} pult voice");
+    voice_rig.opencode.set_transcription_response(json!({
+        "data": { "text": format!("  {transcript} \n") }
+    }));
+    dispatch_accepted(
+        &voice_rig,
+        &accepted_voice(3, Some("ignored pult caption"), &voice),
+    )
+    .await;
+    let prompts = voice_rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    let expected = format!("{transcript}\n{TELEGRAM_ORIGIN_MARKER}");
+    assert_eq!(prompts[0].json()["text"], json!(expected));
+    assert!(prompts[0].json().get("files").is_none());
+    let text = prompts[0].json()["text"].as_str().expect("text").to_owned();
+    assert_eq!(text.matches(TELEGRAM_ORIGIN_MARKER).count(), 1);
+    assert_eq!(text.lines().last(), Some(TELEGRAM_ORIGIN_MARKER));
+    assert_eq!(prompts[0].target, "/api/session/ses_pult_voice/prompt");
+}
+
+#[tokio::test]
 async fn bridge_commands_and_unknown_slashes_stay_daemon_static_and_captions_are_prompts() {
     let rig = DialogueRig::new().await;
     rig.set_mode(ChatMode::Bridge);
@@ -16611,8 +16774,8 @@ async fn bridge_busy_queue_and_interrupt_preserve_bound_session_and_apply_marker
 }
 
 #[tokio::test]
-async fn queued_prompt_marker_uses_mode_at_dispatch_for_both_directions() {
-    // Queued while bridge, dispatched after switching to pult: no marker.
+async fn queued_prompt_marker_is_appended_once_after_mode_switch_in_both_directions() {
+    // Queued while bridge, dispatched after switching to pult: still one marker.
     let rig = DialogueRig::new().await;
     rig.set_mode(ChatMode::Bridge);
     rig.bind_session("ses_queue_mode");
@@ -16656,21 +16819,21 @@ async fn queued_prompt_marker_uses_mode_at_dispatch_for_both_directions() {
     rig.drain_outbox().await;
     let prompts = rig.opencode.prompt_requests();
     assert_eq!(prompts.len(), 2);
-    assert_eq!(prompts[1].json()["text"], json!("queued while bridge"));
-    assert!(
-        !prompts[1].json()["text"]
-            .as_str()
-            .unwrap_or_default()
-            .contains(TELEGRAM_ORIGIN_MARKER)
+    let queued_body = prompts[1].json();
+    let queued_text = queued_body["text"].as_str().expect("queued text");
+    assert_eq!(
+        queued_text,
+        format!("queued while bridge\n{TELEGRAM_ORIGIN_MARKER}")
     );
+    assert_eq!(queued_text.matches(TELEGRAM_ORIGIN_MARKER).count(), 1);
 
-    // Queued while pult, dispatched after switching to bridge: marker is added.
+    // Queued while pult, dispatched after switching to bridge: still one marker.
     let rig = DialogueRig::new().await;
     rig.bind_session("ses_queue_pult");
     rig.handle(1, Some("first pult")).await;
     assert_eq!(
         rig.opencode.prompt_requests()[0].json()["text"],
-        json!("first pult")
+        json!(format!("first pult\n{TELEGRAM_ORIGIN_MARKER}"))
     );
     rig.handle(2, Some("queued while pult")).await;
     let keyboard = rig.telegram.last_reply_markup().expect("busy keyboard");
@@ -16711,10 +16874,13 @@ async fn queued_prompt_marker_uses_mode_at_dispatch_for_both_directions() {
     rig.drain_outbox().await;
     let prompts = rig.opencode.prompt_requests();
     assert_eq!(prompts.len(), 2);
+    let queued_body = prompts[1].json();
+    let queued_text = queued_body["text"].as_str().expect("queued text");
     assert_eq!(
-        prompts[1].json()["text"],
-        json!(format!("queued while pult\n{TELEGRAM_ORIGIN_MARKER}"))
+        queued_text,
+        format!("queued while pult\n{TELEGRAM_ORIGIN_MARKER}")
     );
+    assert_eq!(queued_text.matches(TELEGRAM_ORIGIN_MARKER).count(), 1);
 }
 
 #[tokio::test]
@@ -18031,7 +18197,9 @@ async fn status_and_help_show_project_scoped_alias_alongside_safe_id_and_keep_mi
     let status = rig.telegram.sent_texts().last().cloned().expect("status");
     assert_eq!(
         status,
-        status_text(
+        status_text_for_mode(
+            "pult",
+            "active",
             "OpenCode: connected (version 2.7.0)",
             PROJECT_NAME,
             "work (ses_status_alias_1234)",
@@ -18052,7 +18220,7 @@ async fn status_and_help_show_project_scoped_alias_alongside_safe_id_and_keep_mi
             "pult",
             PROJECT_NAME,
             "work (ses_status_alias_1234)",
-            "disabled"
+            "active"
         )
     );
 
@@ -18061,7 +18229,9 @@ async fn status_and_help_show_project_scoped_alias_alongside_safe_id_and_keep_mi
     let status = rig.telegram.sent_texts().last().cloned().expect("status");
     assert_eq!(
         status,
-        status_text(
+        status_text_for_mode(
+            "pult",
+            "active",
             "OpenCode: connected (version 2.7.0)",
             PROJECT_NAME,
             "ses_status_alias_1234",
@@ -18075,7 +18245,7 @@ async fn status_and_help_show_project_scoped_alias_alongside_safe_id_and_keep_mi
     let help = rig.telegram.sent_texts().last().cloned().expect("help");
     assert_eq!(
         help,
-        help_text("pult", PROJECT_NAME, "ses_status_alias_1234", "disabled")
+        help_text("pult", PROJECT_NAME, "ses_status_alias_1234", "active")
     );
 
     {
@@ -18092,7 +18262,9 @@ async fn status_and_help_show_project_scoped_alias_alongside_safe_id_and_keep_mi
     let status = rig.telegram.sent_texts().last().cloned().expect("status");
     assert_eq!(
         status,
-        status_text(
+        status_text_for_mode(
+            "pult",
+            "active",
             "OpenCode: connected (version 2.7.0)",
             PROJECT_NAME,
             "ses_status_alias_1234",
@@ -18347,10 +18519,12 @@ async fn auto_created_pult_session_emits_one_marker_before_prompt_without_db_or_
 
     let prompts = rig.opencode.prompt_requests();
     assert_eq!(prompts.len(), 1);
-    assert_eq!(prompts[0].json()["text"], json!("hello automatic"));
-    assert!(!prompts[0].json().to_string().contains("переключено"));
-    assert!(!prompts[0].json().to_string().contains(SWITCH_MARKER_PREFIX));
-    assert!(!prompts[0].json().to_string().contains(&session));
+    let prompt_text = format!("hello automatic\n{TELEGRAM_ORIGIN_MARKER}");
+    assert_eq!(prompts[0].json()["text"], json!(prompt_text));
+    assert_eq!(prompt_text.matches(TELEGRAM_ORIGIN_MARKER).count(), 1);
+    assert!(!prompt_text.contains("переключено"));
+    assert!(!prompt_text.contains(SWITCH_MARKER_PREFIX));
+    assert!(!prompt_text.contains(&session));
 
     let store = lock_store(&rig.store);
     let inbox = store.list_all().expect("inbox");

@@ -7,10 +7,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ghost_link_core::Redacted;
 use ghost_link_opencode::{
-    CreateSessionRequest, Delivery, InterruptResult, MAX_TRANSCRIPTION_AUDIO_BYTES, ModelInfo,
-    ModelRef, OpencodeClient, OpencodeError, PINNED_OPENCODE_VERSION, PermissionDecision,
-    PromptInboxItem, PromptRequest, SavedPermission, ServerEvent, ServerInfo, Session, SessionInfo,
-    SessionLocation, SessionMessage, Url, assistant_text,
+    CreateSessionRequest, Delivery, InterruptResult, MAX_SESSION_MESSAGE_CURSOR_BYTES,
+    MAX_SESSION_MESSAGE_LIMIT, MAX_TRANSCRIPTION_AUDIO_BYTES, ModelInfo, ModelRef, OpencodeClient,
+    OpencodeError, PINNED_OPENCODE_VERSION, PermissionDecision, PromptInboxItem, PromptRequest,
+    SavedPermission, ServerEvent, ServerInfo, Session, SessionInfo, SessionLocation,
+    SessionMessage, SessionMessageKind, SessionMessageOrder, Url, assistant_text,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1312,6 +1313,199 @@ async fn session_messages_handles_empty_malformed_and_api_errors_without_retry()
         assert!(request.body.is_empty());
         assert_authorized(request);
     }
+}
+
+#[tokio::test]
+async fn session_messages_page_follows_cursor_without_order_and_with_same_type() {
+    let (base_url, server) = start_mock(vec![
+        MockResponse::json(
+            200,
+            json!({
+                "data": [
+                    { "id": "msg_user_1", "type": "user", "text": "first page" }
+                ],
+                "cursor": { "previous": null, "next": "next/page=1" }
+            }),
+        ),
+        MockResponse::json(
+            200,
+            json!({
+                "data": [
+                    { "id": "msg_user_2", "type": "user", "text": "second page" }
+                ],
+                "cursor": { "previous": null, "next": null }
+            }),
+        ),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    let first = await_call(client.session_messages_page(
+        "ses_test_1",
+        MAX_SESSION_MESSAGE_LIMIT,
+        SessionMessageOrder::Asc,
+        Some(SessionMessageKind::User),
+        None,
+    ))
+    .await
+    .expect("first message page succeeds");
+    assert_eq!(first.messages[0].id, "msg_user_1");
+    assert_eq!(first.cursor.previous, None);
+    assert_eq!(first.cursor.next.as_deref(), Some("next/page=1"));
+
+    let second = await_call(client.session_messages_page(
+        "ses_test_1",
+        50,
+        SessionMessageOrder::Asc,
+        Some(SessionMessageKind::User),
+        Some("next/page=1"),
+    ))
+    .await
+    .expect("second message page succeeds");
+    assert_eq!(second.messages[0].id, "msg_user_2");
+    assert_eq!(second.cursor.next, None);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(request.method, "GET");
+        assert!(
+            request
+                .target
+                .starts_with("/api/session/ses_test_1/message?")
+        );
+        assert!(request.body.is_empty());
+        assert_authorized(request);
+    }
+    let first_target =
+        Url::parse(&format!("http://127.0.0.1:1{}", requests[0].target)).expect("parse target");
+    let first_params: HashMap<String, String> = first_target.query_pairs().into_owned().collect();
+    assert_eq!(
+        first_params.get("limit").map(String::as_str),
+        Some(MAX_SESSION_MESSAGE_LIMIT.to_string().as_str())
+    );
+    assert_eq!(first_params.get("order").map(String::as_str), Some("asc"));
+    assert_eq!(first_params.get("type").map(String::as_str), Some("user"));
+    assert!(!first_params.contains_key("cursor"));
+
+    let second_target =
+        Url::parse(&format!("http://127.0.0.1:1{}", requests[1].target)).expect("parse target");
+    let second_params: HashMap<String, String> = second_target.query_pairs().into_owned().collect();
+    assert_eq!(second_params.get("limit").map(String::as_str), Some("50"));
+    assert_eq!(
+        second_params.get("cursor").map(String::as_str),
+        Some("next/page=1")
+    );
+    assert_eq!(second_params.get("type").map(String::as_str), Some("user"));
+    assert!(!second_params.contains_key("order"));
+}
+
+#[tokio::test]
+async fn session_messages_page_maps_invalid_cursor_api_error_without_retry() {
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        400,
+        json!({
+            "_tag": "InvalidCursorError",
+            "message": "Cursor cannot be combined with order"
+        }),
+    )])
+    .await;
+    let client = test_client(base_url);
+
+    let error = await_call(client.session_messages_page(
+        "ses_test_1",
+        2,
+        SessionMessageOrder::Desc,
+        None,
+        Some("cursor-1"),
+    ))
+    .await
+    .expect_err("cursor error mapped");
+    match &error {
+        OpencodeError::Api {
+            status,
+            tag,
+            message,
+        } => {
+            assert_eq!(*status, 400);
+            assert_eq!(tag.as_deref(), Some("InvalidCursorError"));
+            assert!(
+                message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("Cursor cannot be combined with order")
+            );
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    assert_sanitized_error(&error, &[]);
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1, "no automatic retry");
+    let parsed =
+        Url::parse(&format!("http://127.0.0.1:1{}", requests[0].target)).expect("parse target");
+    let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    assert_eq!(params.get("limit").map(String::as_str), Some("2"));
+    assert_eq!(params.get("cursor").map(String::as_str), Some("cursor-1"));
+    assert!(!params.contains_key("order"));
+    assert!(!params.contains_key("type"));
+}
+
+#[tokio::test]
+async fn session_messages_page_validates_local_limits_cursor_and_server_cursor() {
+    let (base_url, server) = start_mock(vec![MockResponse::json(
+        200,
+        json!({
+            "data": [],
+            "cursor": { "previous": null, "next": "bad cursor with spaces" }
+        }),
+    )])
+    .await;
+    let client = test_client(base_url);
+
+    for (limit, cursor) in [
+        (0, None),
+        (MAX_SESSION_MESSAGE_LIMIT + 1, None),
+        (1, Some("")),
+        (1, Some("has space")),
+    ] {
+        let error = client
+            .session_messages_page("ses_test_1", limit, SessionMessageOrder::Asc, None, cursor)
+            .await
+            .expect_err("invalid local message page request rejected");
+        assert!(
+            matches!(error, OpencodeError::InvalidRequest(_)),
+            "{error:?}"
+        );
+    }
+    let oversized = "a".repeat(MAX_SESSION_MESSAGE_CURSOR_BYTES + 1);
+    let error = client
+        .session_messages_page(
+            "ses_test_1",
+            1,
+            SessionMessageOrder::Asc,
+            None,
+            Some(&oversized),
+        )
+        .await
+        .expect_err("oversized cursor rejected");
+    assert!(matches!(error, OpencodeError::InvalidRequest(_)));
+
+    let error = await_call(client.session_messages_page(
+        "ses_test_1",
+        1,
+        SessionMessageOrder::Asc,
+        None,
+        None,
+    ))
+    .await
+    .expect_err("invalid server cursor rejected");
+    assert!(matches!(error, OpencodeError::InvalidResponse(_)));
+    assert_sanitized_error(&error, &[]);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1, "local validation must not hit network");
+    assert_eq!(requests[0].method, "GET");
+    assert_authorized(&requests[0]);
 }
 
 #[tokio::test]

@@ -1779,7 +1779,12 @@ mod tests {
         let prompts = rig.opencode.prompt_requests();
         assert_eq!(prompts.len(), 2);
         assert_eq!(prompts[1].json()["id"], json!("msg_queued_failed_stop"));
-        assert_eq!(prompts[1].json()["text"], json!("queued after failed stop"));
+        assert_eq!(
+            prompts[1].json()["text"],
+            json!(format!(
+                "queued after failed stop\n{TELEGRAM_ORIGIN_MARKER}"
+            ))
+        );
         let active = rig.active_runs();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].id, 2);
@@ -1841,7 +1846,10 @@ mod tests {
         let prompt_id = prompt_body["id"].as_str().expect("prompt id").to_owned();
         assert!(prompt_id.starts_with("msg_"), "{prompt_id}");
         assert_eq!(prompt_id.len(), "msg_".len() + 32);
-        assert_eq!(prompt_body["text"], json!(PROMPT));
+        assert_eq!(
+            prompt_body["text"],
+            json!(format!("{PROMPT}\n{TELEGRAM_ORIGIN_MARKER}"))
+        );
         assert_eq!(prompt_body["delivery"], json!("queue"));
         assert_eq!(prompt_body["resume"], json!(true));
 
@@ -1932,7 +1940,10 @@ mod tests {
         );
         let prompts = rig.opencode.prompt_requests();
         assert_eq!(prompts.len(), 1);
-        assert_eq!(prompts[0].json()["text"], json!("hello"));
+        assert_eq!(
+            prompts[0].json()["text"],
+            json!(format!("hello\n{TELEGRAM_ORIGIN_MARKER}"))
+        );
         let rows = rig.rows();
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| row.status == InboxStatus::Done));
@@ -2040,7 +2051,10 @@ mod tests {
         assert_eq!(rig.opencode.session_create_requests().len(), 1);
         let prompts = rig.opencode.prompt_requests();
         assert_eq!(prompts.len(), 1);
-        assert_eq!(prompts[0].json()["text"], json!("first prompt"));
+        assert_eq!(
+            prompts[0].json()["text"],
+            json!(format!("first prompt\n{TELEGRAM_ORIGIN_MARKER}"))
+        );
         assert_eq!(
             rig.telegram.sent_non_marker_texts(),
             vec![BUSY_SESSION_REPLY.to_owned()]
@@ -2187,7 +2201,10 @@ mod tests {
         let prompts = rig.opencode.prompt_requests();
         assert_eq!(prompts.len(), 2);
         assert_eq!(prompts[1].json()["id"], json!(queued[0].prompt_message_id));
-        assert_eq!(prompts[1].json()["text"], json!("second prompt"));
+        assert_eq!(
+            prompts[1].json()["text"],
+            json!(format!("second prompt\n{TELEGRAM_ORIGIN_MARKER}"))
+        );
         assert_eq!(prompts[1].json()["delivery"], json!("queue"));
         assert_eq!(prompts[1].json()["resume"], json!(true));
         assert_eq!(
@@ -2370,7 +2387,10 @@ mod tests {
         let prompts = rig.opencode.prompt_requests();
         assert_eq!(prompts.len(), 2);
         assert_eq!(prompts[1].json()["id"], json!(queued[0].prompt_message_id));
-        assert_eq!(prompts[1].json()["text"], json!("urgent second"));
+        assert_eq!(
+            prompts[1].json()["text"],
+            json!(format!("urgent second\n{TELEGRAM_ORIGIN_MARKER}"))
+        );
         assert_eq!(
             lock_store(&rig.store)
                 .queued_prompt_count(&session_id)
@@ -2461,7 +2481,7 @@ mod tests {
         assert_eq!(rig.opencode.prompt_requests().len(), 2);
         assert_eq!(
             rig.opencode.prompt_requests()[1].json()["text"],
-            json!("queued after failure")
+            json!(format!("queued after failure\n{TELEGRAM_ORIGIN_MARKER}"))
         );
         assert!(
             rig.active_runs()
@@ -2497,7 +2517,10 @@ mod tests {
         );
         let prompts = rig.opencode.prompt_requests();
         assert_eq!(prompts.len(), 2);
-        assert_eq!(prompts[1].json()["text"], json!("race prompt"));
+        assert_eq!(
+            prompts[1].json()["text"],
+            json!(format!("race prompt\n{TELEGRAM_ORIGIN_MARKER}"))
+        );
         assert_eq!(
             lock_store(&rig.store)
                 .queued_prompt_count(&session_id)
@@ -3017,7 +3040,10 @@ mod tests {
         let prompts = rig.opencode.prompt_requests();
         assert_eq!(prompts.len(), 2);
         assert_eq!(prompts[1].json()["id"], json!(queued[0].prompt_message_id));
-        assert_eq!(prompts[1].json()["text"], json!("queued after reconcile"));
+        assert_eq!(
+            prompts[1].json()["text"],
+            json!(format!("queued after reconcile\n{TELEGRAM_ORIGIN_MARKER}"))
+        );
         assert_eq!(
             lock_store(&rig.store)
                 .queued_prompt_count(&session_id)
@@ -3418,7 +3444,7 @@ mod tests {
         assert_eq!(rig.opencode.prompt_requests().len(), 1);
         assert_eq!(
             rig.opencode.prompt_requests()[0].json()["text"],
-            json!("stale prompt via poller")
+            json!(format!("stale prompt via poller\n{TELEGRAM_ORIGIN_MARKER}"))
         );
         assert_eq!(rig.opencode.session_create_requests().len(), 1);
         assert_eq!(
@@ -4162,7 +4188,10 @@ mod tests {
         bytes: &[u8],
     ) {
         let body = request.json();
-        assert_eq!(body["text"], json!(text));
+        assert_eq!(
+            body["text"],
+            json!(format!("{text}\n{TELEGRAM_ORIGIN_MARKER}"))
+        );
         assert_eq!(body["delivery"], json!("queue"));
         assert_eq!(body["resume"], json!(true));
         assert_eq!(
@@ -4924,7 +4953,12 @@ mod tests {
         assert_eq!(rig.opencode.session_create_requests().len(), 1);
         assert_eq!(rig.active_runs().len(), 1);
         let body = prompts[0].json();
-        assert_eq!(body["text"], json!(format!("{caption_2}\n\n{caption_1}")));
+        assert_eq!(
+            body["text"],
+            json!(format!(
+                "{caption_2}\n\n{caption_1}\n{TELEGRAM_ORIGIN_MARKER}"
+            ))
+        );
         assert_eq!(
             body["files"],
             json!([
@@ -5007,7 +5041,12 @@ mod tests {
         assert_eq!(flushed.dispatched, 2);
         let prompts = rig.opencode.prompt_requests();
         assert_eq!(prompts.len(), 1);
-        assert_eq!(prompts[0].json()["text"], json!(ALBUM_PROMPT_FALLBACK_TEXT));
+        assert_eq!(
+            prompts[0].json()["text"],
+            json!(format!(
+                "{ALBUM_PROMPT_FALLBACK_TEXT}\n{TELEGRAM_ORIGIN_MARKER}"
+            ))
+        );
         assert_eq!(prompts[0].json()["files"][0]["name"], json!("image-1.jpg"));
         assert_eq!(prompts[0].json()["files"][1]["name"], json!("image-2.jpg"));
         assert_eq!(rig.row(211).status, InboxStatus::Done);
@@ -5117,7 +5156,10 @@ mod tests {
         assert_eq!(files.len(), 10);
         assert_eq!(files[0]["name"], json!("image-1.jpg"));
         assert_eq!(files[9]["name"], json!("image-10.jpg"));
-        assert_eq!(prompts[0].json()["text"], json!("ten caption"));
+        assert_eq!(
+            prompts[0].json()["text"],
+            json!(format!("ten caption\n{TELEGRAM_ORIGIN_MARKER}"))
+        );
         for index in 0..10 {
             assert_eq!(rig.row(300 + index).status, InboxStatus::Done);
         }
@@ -5190,7 +5232,10 @@ mod tests {
         rig.poll_once().await.expect("flush + text");
         let prompts = rig.opencode.prompt_requests();
         assert_eq!(prompts.len(), 1);
-        assert_eq!(prompts[0].json()["text"], json!("album caption"));
+        assert_eq!(
+            prompts[0].json()["text"],
+            json!(format!("album caption\n{TELEGRAM_ORIGIN_MARKER}"))
+        );
         assert_eq!(
             prompts[0].json()["files"].as_array().expect("files").len(),
             1
@@ -5651,7 +5696,7 @@ mod tests {
         assert_eq!(prompts.len(), 1);
         let body = prompts[0].json();
         let expected_text = format!(
-            "{caption}\n\n{PDF_TEXT_BEGIN_DELIMITER}\n{extracted}\n{PDF_TEXT_END_DELIMITER}"
+            "{caption}\n\n{PDF_TEXT_BEGIN_DELIMITER}\n{extracted}\n{PDF_TEXT_END_DELIMITER}\n{TELEGRAM_ORIGIN_MARKER}"
         );
         assert_eq!(body["text"], json!(expected_text));
         assert!(body.get("files").is_none(), "{body}");
@@ -5907,7 +5952,10 @@ mod tests {
         }
         let prompts = rig.opencode.prompt_requests();
         assert_eq!(prompts.len(), 1);
-        assert_eq!(prompts[0].json()["text"], json!("SECRET_NORMAL_PROMPT"));
+        assert_eq!(
+            prompts[0].json()["text"],
+            json!(format!("SECRET_NORMAL_PROMPT\n{TELEGRAM_ORIGIN_MARKER}"))
+        );
         let texts = rig.telegram.sent_non_marker_texts();
         assert_eq!(texts.iter().filter(|text| *text == START_REPLY).count(), 2);
         assert_eq!(

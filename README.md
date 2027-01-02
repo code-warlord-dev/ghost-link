@@ -78,9 +78,12 @@
 > stopped/decommissioned, and the owner TUI wrapper outside this repository routed to the system
 > server `4096`. P1.5 manual mirror smoke and P1.6 alias/marker pilot checks completed in the
 > P1.7 pilot; P1.7 host deploy/migration/cutover/fallback/reboot evidence is in the
-> [P1.7 operational report](docs/isolation/2027-01-02-p17-cutover-reboot.md). P1.8 security gate
-> and P2.1–P2.3 remain pending; voice stays disabled/postponed (no `[voice]`), the model remains
-> `opencode-go/deepseek-v4.1-flash`, and hardening/no-`--auto`/10-rule baseline are unchanged.
+> [P1.7 operational report](docs/isolation/2027-01-02-p17-cutover-reboot.md). Issue #136
+> full-session TUI/GUI↔Telegram mirror (ADR-0008) and unconditional Telegram-origin marker in both
+> modes are implemented repository-side with host deployment pending an owner local-admin window;
+> P1.8 security gate (including expanded mirror review) and P2.1–P2.3 remain pending; voice stays
+> disabled/postponed (no `[voice]`), the model remains `opencode-go/deepseek-v4.1-flash`, and
+> hardening/no-`--auto`/10-rule baseline are unchanged.
 > Ingress rate limits (Issue #117 / invariant I15:
 > optional `[rate_limits]`, per-chat Message/Callback/Emergency token buckets, album one-token
 > reservations, at most one static warning per chat/60 s, bounded memory maps), the scoped
@@ -88,11 +91,14 @@
 > scopes only, validated implemented commands, bounded best-effort startup sync and
 > graceful-shutdown clear, static logs), pult/bridge chat modes (Issue #121 / ADR-0007 P1.4:
 > `/mode [pult|bridge]` default `pult`, bridge no-session guidance, daemon pipeline with
-> transient `└─ Отправлено из Telegram` marker, durable outbox final answers, live
+> transient `└─ Отправлено из Telegram` marker in both modes, durable outbox final answers, live
 > `/status`/`/help` mode/binding/mirror fields, `/mode` in the scoped menu), P1.5 bounded reverse
-> TUI→Telegram mirror (Issue #123: optional `[bridge]` config, session-aware `bridge_cursors`,
-> bounded user text/images with signature/`instance_label`, echo/assistant skip, pause/resume,
-> Telegram `sendPhoto`, live disabled/active/paused state, static logs/no payload persistence),
+> TUI→Telegram mirror (Issue #123) extended by Issue #136/ADR-0008 to full-session mirroring in
+> both modes (optional `[bridge]` config, session-aware `bridge_cursors`, bounded user
+> text/images with user signature/`instance_label`, finalized TUI-origin assistant text with
+> distinct assistant signature, partial-assistant finish gating, bounded pagination/origin
+> dedupe against Telegram-originated runs, pause/resume, Telegram `sendPhoto`, live
+> disabled/active/paused state, static logs/no payload persistence),
 > and P1.6 session aliases/durable switch markers (Issue #125: strict
 > `/alias`/`/aliases`/`/unalias`, `/resume <alias|session-id>` resolution, exact trusted-project
 > validation, safe alias/short labels, one durable outbox switch marker per successful state
@@ -322,32 +328,45 @@ Chat modes default to `pult` for every chat/new chat; `/mode bridge` switches th
 private chat, and commands run in the daemon in both modes (unknown slash commands get static
 replies and are never sent as prompts). In bridge mode without a bound session, ordinary
 text/media gets a static `/resume`/`/new` instruction with no download, session, or run; with a
-bound session it uses the normal daemon pipeline and appends the plain-text final line
-`└─ Отправлено из Telegram` transiently (never stored in SQLite or logged with content) to text,
-image/album, PDF, and voice prompts, while final answers/notices use the durable outbox exactly
-like pult mode. In bridge mode the daemon also mirrors new `type=user` text and bounded inline
-JPEG/PNG/WebP images (≤4 valid images, ≤10 MiB each, MIME+magic, HTML-escaped/chunked text ≤4000
-UTF-16, italic signature with configured `[bridge] instance_label` default `GhostLink`) from the
-bound session to Telegram directly best-effort; assistant messages and Telegram-origin echoes are
-skipped, images/captions are bounded (first caption ≤1000 UTF-16), cursors are session-aware
-`bridge_cursors` metadata (bootstrap/session switch without history, same-session/restart resume),
+bound session it uses the normal daemon pipeline. Every Telegram-originated prompt in both `pult`
+and `bridge` modes appends the plain-text final line `└─ Отправлено из Telegram` transiently
+exactly once (never stored in SQLite or logged with content) to text, image/album, PDF, voice,
+and queued/stale-confirmed dispatch, while final answers/notices use the durable outbox in both
+modes. The daemon mirrors the full conversation of any bound trusted session in both `pult` and
+`bridge` modes: new user text and bounded inline JPEG/PNG/WebP images (≤4 valid images, ≤10 MiB
+each, MIME+magic, HTML-escaped/chunked text ≤4000 UTF-16, escaped italic user signature
+`└─ Отправлено с <instance_label>.OpenCode.TUI`, configured `[bridge] instance_label` default
+`GhostLink`) and finalized TUI-origin assistant text (text content parts only, streaming partials
+wait for `finish`, empty/tool-only steps skipped, escaped/chunked ≤4000 UTF-16 with distinct
+assistant signature `└─ Ответ из <instance_label>.OpenCode.TUI` on the last chunk only; no
+assistant images) go to Telegram directly best-effort. Telegram-origin user echoes and all
+assistant entries after their Telegram user prompt are skipped via nearest-preceding-user origin
+dedupe with bounded OpenCode pagination (≤4 message pages + ≤4 older origin-lookup pages per
+cycle; cursor pages omit `order` and keep the same optional type, only user nodes retained;
+unknown origin fails safe with a static skip), so Telegram final answers arrive once through the
+durable outbox without duplicates. User images/captions are bounded (first caption ≤1000 UTF-16),
+cursors are session-aware `bridge_cursors` metadata (unchanged schema v10; bootstrap newest
+mirrorable user/assistant without history, session switch reset, same-session/restart resume),
 and an unavailable/archived/wrong-location session pauses with one static notice and status
 `Mirror: paused: session unavailable` until an explicit successful `/resume`, `/new`, or `/mode`
 change. `/status` and `/help` show mode, trusted project, bound session (or `none`), and live
-mirror state (`disabled` in pult/unbound, `active` in bound bridge, or `paused: session
-unavailable`), never paths, with alias labels alongside safe IDs when configured. Aliases are
+mirror state (`disabled` only when unbound, `active` for any bound session in pult or bridge, or
+`paused: session unavailable`), never paths, with alias labels alongside safe IDs when
+configured. Aliases are
 chat-scoped (`/alias <name> [session-id]`, `/aliases` capped at 50 with trusted project key and
 short safe IDs, `/unalias <name>`), `/resume <alias|session-id>` resolves current-project aliases
 first and rejects other-project aliases without falling back, and successful `/project` changes,
 `/resume`, `/new`/automatic pult session creation, and actual `/mode` changes enqueue one durable
 outbox plain-text marker `─── переключено на <project> / <label> ───` (alias or short ID or
 `none`) after validation and before the reply, while failures/blocked/no-ops/alias CRUD emit none;
-markers never enter prompts/OpenCode/captions/queued/pending/inbox or logs. Reverse mirror
-delivery is not durable (duplicates/loss possible on crash/ambiguous send); mirror payloads are
+markers never enter prompts/OpenCode/captions/queued/pending/inbox or logs. Mirror delivery is
+not durable (duplicates/loss possible on crash/ambiguous send); mirror payloads/markers are
 never stored in SQLite or logged. P1.1–P1.6 and the P1.7 cutover are deployed on the target host
 (2027-01-02, release from main `d1f1e43`/schema v10); P1.5/P1.6 manual smoke completed in the
-P1.7 pilot, cutover/fallback/reboot evidence is in the
-[P1.7 report](docs/isolation/2027-01-02-p17-cutover-reboot.md), and P1.8 security gate plus
+P1.7 pilot, Issue #136 full-session mirror/marker implementation is repository-side with host
+deploy pending an owner local-admin window, cutover/fallback/reboot evidence is in the
+[P1.7 report](docs/isolation/2027-01-02-p17-cutover-reboot.md), and P1.8 security gate
+(including expanded full-session mirror review) plus
 P2.1–P2.3 remain pending.
 Active runs also emit throttled ephemeral `sendMessageDraft` previews in private chats with a short
 tool status line and native Stop (`can_stop`/`keep_on_stop`): pressing Stop sends
@@ -393,7 +412,7 @@ interactive live Telegram verification of these paths also completed on 2026-12-
 | `/models` | List enabled chat models for the current trusted project (sorted, capped at 30 with a count/hint, current marker when available). |
 | `/model <provider/model[#variant]>` | Set the model and optional advertised variant for the verified current session from the current project's enabled catalog (`#default` resets the variant); blocked during an active run; unknown/disabled models and unavailable variants are refused. |
 | `/variant <name>` | Switch the verified current session model to an advertised catalog variant without changing the model, or reset it with `default`; blocked during an active run; unknown/unavailable variants are refused with a bounded list of available variants. |
-| `/status` | Show backend health, current mode (`pult`/`bridge`), current trusted project name, current bound session (`<alias> (<id>)` when a chat/project alias exists, else ID or `none`), session model (`provider/model[#variant]`, `none`, or `unavailable`), active run, pending confirmation/form counts, and live mirror state (`disabled` in pult/unbound, `active` in bound bridge, or `paused: session unavailable`). |
+| `/status` | Show backend health, current mode (`pult`/`bridge`), current trusted project name, current bound session (`<alias> (<id>)` when a chat/project alias exists, else ID or `none`), session model (`provider/model[#variant]`, `none`, or `unavailable`), active run, pending confirmation/form counts, and live mirror state (`disabled` only when unbound, `active` for any bound session in pult or bridge, or `paused: session unavailable`). |
 | `/cancel` (`/stop`) | Interrupt the active run and clear queued prompts for the session. |
 | Any text | Send a prompt to the agent (busy sessions offer Queue or Interrupt and send) or answer a free-text form question while one awaits text. Stale messages (older than `timeouts.stale_message_secs`) require Send anyway / Discard first. |
 | Any image, album, PDF, or voice | Send one photo or JPEG/PNG/WebP image document (up to 10 MiB) with an optional caption (default `Please analyze the attached image.` if omitted), a Telegram media-group album of up to 10 such images (10 MiB each, 30 MiB total; captions combined in order or default `Please analyze the attached images.`), one non-album `application/pdf` document (up to 10 MiB; caption or default `Please analyze the attached PDF document.` plus transient locally extracted text in a fixed delimiter section; no raw PDF `files`), or one non-album Telegram `voice` message (Ogg/Opus up to 10 MiB and 1–300 s; requires explicit `[voice] transcription_model`; transcript becomes transient plain prompt text with no `files`). Media messages bypass form text routing; busy sessions offer Queue or Interrupt and send with attachment metadata preserved; stale media require Send anyway / Discard first. Voice without opt-in gets `Voice messages are not enabled.`; unavailable/non-audio transcription models get `Voice transcription is not available right now.`; `audio` music files, voice/PDF in albums, albums over 10 items, oversized/invalid media, and failed downloads/magic/extraction/transcription get a polite static refusal with no automatic retry. |

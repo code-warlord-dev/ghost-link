@@ -97,67 +97,86 @@ Additional limits:
   idempotent. A crash/SIGKILL/power loss can leave the scoped menu visible until the next daemon
   start or P1.7 fallback clear; normal startup/graceful stop never leaves non-working commands.
   No config, schema, unit, or model changes are involved.
-- Pult/bridge modes and Telegram prompt marker (Issue #121, ADR-0007 §1–§2): per-chat
-  `pult`/`bridge` lives in existing schema v10 `chat_settings` (`pult` default for missing/new
-  chats); `/mode` is strict core parsing handled in both modes on the Message rate-limit stream
-  (never Emergency). Commands are parsed by the daemon in both modes and unknown/malformed slash
-  input gets static replies, never a prompt; captions/attachments still never execute commands or
-  forms. Bridge mode without a bound session returns a static `/resume`/`/new` instruction before
-  media metadata/download/preparation, backend calls, session creation, runs, or queueing; stale
-  input still confirms through the normal one-time TTL flow and yields the same instruction on
-  Send anyway. Bridge mode with a bound session uses the existing daemon pipeline targeting the
-  exact trusted bound session (no bridge-only shortcut or auto-create) and applies the
-  `└─ Отправлено из Telegram` marker as a plain-text final line transiently at prompt
-  request build/dispatch exactly once (text/caption/fallback/PDF/voice); it never enters SQLite
-  inbox/`prompt_text`/pending/queued rows, logs, or `Debug` with content, and cannot trigger
-  commands/actions. Queued/busy/stale dispatch uses current chat mode at dispatch. Final answers
-  and notices use the same durable outbox/permission/form semantics as pult mode. `/status` and
-  `/help` show mode/trusted project/session/none and the live shared mirror state
-  (`Mirror: disabled` in pult/unbound, `Mirror: active` in bound bridge, or `Mirror: paused:
-  session unavailable`), never paths. **No new security invariant is added: I1–I15 remain
-  preserved**, and this P1.4 step added no schema, config, unit, model, host, alias, switch-marker,
-  or cutover changes; the reverse mirror is the separate P1.5 bullet below.
-- Reverse TUI→Telegram mirror (Issue #123, ADR-0007 §3 / P1.5): only allowlisted positive
-  private chats in `bridge` mode with a bound safe session are polled every
-  `[bridge] mirror_poll_ms` (default 1000, valid 750–5000) with global
+- Pult/bridge modes and unconditional Telegram prompt marker (Issues #121/#136, ADR-0007
+  §1–§2, ADR-0008): per-chat `pult`/`bridge` lives in existing schema v10 `chat_settings` (`pult`
+  default for missing/new chats); `/mode` is strict core parsing handled in both modes on the
+  Message rate-limit stream (never Emergency). Commands are parsed by the daemon in both modes
+  and unknown/malformed slash input gets static replies, never a prompt; captions/attachments
+  still never execute commands or forms. Bridge mode without a bound session returns a static
+  `/resume`/`/new` instruction before media metadata/download/preparation, backend calls, session
+  creation, runs, or queueing; stale input still confirms through the normal one-time TTL flow
+  and yields the same instruction on Send anyway. Bridge mode with a bound session uses the
+  existing daemon pipeline targeting the exact trusted bound session (no bridge-only shortcut or
+  auto-create); pult auto-create behavior is unchanged. **Every Telegram-originated prompt that
+  reaches OpenCode in either mode** carries the plain-text final line `└─ Отправлено из
+  Telegram` appended exactly once transiently at prompt request build/dispatch (text,
+  image/album caption or fallback, PDF extracted-text block, voice transcript, and
+  queued/busy/stale-confirmed dispatch); it never enters SQLite inbox/`prompt_text`/pending/
+  queued/outbox rows, logs, or `Debug` with content, and cannot trigger commands/actions. Final
+  answers and notices use the same durable outbox/permission/form semantics in both modes.
+  `/status` and `/help` show mode/trusted project/session/none and live shared mirror state
+  (`Mirror: disabled` only when no session is bound, `Mirror: active` for a bound session in
+  `pult` or `bridge`, or `Mirror: paused: session unavailable`), never paths. **No new security
+  invariant is added: I1–I15 remain preserved**, and this step adds no schema, config, unit,
+  model, host, alias, switch-marker, or cutover changes; the full-session mirror is the separate
+  ADR-0008 bullet below.
+- Full-session TUI/GUI↔Telegram mirror (Issues #123/#136, ADR-0007 §3, ADR-0008): only
+  allowlisted positive private chats with a bound safe session are polled, in **both `pult` and
+  `bridge` modes**, every `[bridge] mirror_poll_ms` (default 1000, valid 750–5000) with global
   `max_concurrent_mirrors` (default 4, valid 1–32) bounded tasks and error backoff 1/2/4/8/15 s
-  capped at 15 s; pult/unbound chats never mirror-poll, idle sessions continue mirroring, and
-  shutdown cancels/joins bounded. Only new `type=user` text and inline images are mirrored;
-  assistant/system/synthetic/shell/skill/compaction/switching and other non-user messages are
-  never mirrored. Echo suppression skips `└─ Отправлено из Telegram` markers, legacy
-  `Отправлено из Telegram:` prefixes, legacy `msg_tg_<update_id>` and daemon
-  `msg_<32 lowercase hex>` prompt IDs, and own bot messages; skipped user messages advance the
-  cursor and logs carry static reasons only. Images must be inline JPEG/PNG/WebP with declared
-  MIME parsing `ImageMime` and matching magic; base64 length is bounded before decode, decoded
-  size ≤10 MiB each, at most 4 valid images per message; malformed/non-inline/unsupported/
-  oversize/magic-mismatch files are skipped statically while valid text/images still mirror;
-  nothing supported means permanent skip. `[bridge] instance_label` defaults to `GhostLink`,
-  must be 1–32 ASCII `[A-Za-z0-9._-]`, never auto-detected from the hostname, validated
-  fail-fast with no raw value echo, and HTML-escaped in the italic signature
-  `<i>└─ Отправлено с <instance_label>.OpenCode.TUI</i>` appended only to the last chunk
-  (text HTML-escaped, chunks ≤4000 UTF-16 without splitting surrogates/entities; first image
-  caption ≤1000 UTF-16 budget with escaped text + signature, else signature-only caption and
-  separate text chunks; later images captionless). Session auth uses the exact trusted project
-  path comparison (`location.directory`, no canonicalization) before syncing; 404/deleted,
-  archived, missing/mismatched location, or invalid session IDs pause that chat/session with
-  `Mirror: paused: session unavailable` and one static content-free notice per pause event
-  (best-effort direct, no spam, no auto-switch); transient 5xx/network errors back off without
-  pausing. Resume occurs only after an explicit successful `/resume`, `/new`, or `/mode` change
-  (failed commands do not clear pause); `/mode pult` stops and `/mode bridge` rechecks. Cursors
-  are session-aware `bridge_cursors` metadata only (`last_message_id`/`last_created`), with
-  bootstrap/session-switch newest-without-history, same-session/pult/restart resume, oldest→
-  newest selection, ID-then-timestamp fallback, and cursor advance only after delivered or
-  permanently skipped; no mirror text/caption/bytes/base64/signature enters SQLite
-  inbox/outbox/pending/queued, logs, or `Debug`. Direct delivery is best-effort and not the
-  durable outbox (ambiguous sends/crash may duplicate at-least-once or lose a message).
-  `SessionMessage`/`SessionFile` `Debug` and `send_photo` errors redact text/content/data/names/
-  captions/bytes/token; logs contain only static kinds/reasons/counts/safe IDs/error kinds/HTTP
-  statuses, never content, filenames, base64, paths, tokens/passwords, or the full signature.
-  OpenCode archived markers are parsed tolerantly (`archived`/`time.archived`); when absent,
-  archived sessions manifest as unavailable/404. No additional schema, model, or unit changes;
-  I1–I15 remain preserved with no new invariant; deployed on the target host in the 2027-01-02
-  P1.7 release (`d1f1e43`/schema v10) and the bounded reverse-mirror smoke (with signature; no
-  echo/assistant mirror) completed in the P1.7 pilot.
+  capped at 15 s; unbound chats never mirror-poll, idle sessions continue mirroring, and shutdown
+  cancels/joins bounded. Selection includes both `type=user` and `type=assistant` messages
+  (newest-first pages sorted oldest→newest); idle/system/synthetic/skill/shell/compaction/switching
+  messages are ignored. Existing schema v10 `bridge_cursors` (`last_message_id`/`last_created`)
+  metadata stays unchanged (no schema migration, no new config field): fresh bootstrap stores the
+  newest mirrorable user/assistant message without forwarding history, existing cursors resume,
+  session changes reset/bootstrap, and the cursor advances only after delivery or permanent skip.
+  User messages preserve existing text and inline JPEG/PNG/WebP image mirroring (≤4 valid images,
+  ≤10 MiB decoded each, MIME+magic validation, base64 length bound, HTML escape/chunking ≤4000
+  UTF-16, caption budget ≤1000, escaped italic signature
+  `<i>└─ Отправлено с <instance_label>.OpenCode.TUI</i>` last-chunk only) and echo suppression via
+  existing `telegram_origin_skip_reason` (`└─ Отправлено из Telegram`, legacy prefix/ID, daemon
+  `msg_<32 lowercase hex>` prompt ID, own bot messages). Assistant messages mirror only completed
+  visible text via `SessionMessage::assistant_text()` (text parts only; reasoning/tools/non-text
+  ignored and no assistant images): if `finish` is absent (streaming/partial) the message is not
+  mirrored and the cursor is not advanced past it; the polling cycle stops and retries so the
+  finalized text is delivered once. If `finish` is present and text is empty/whitespace/tool-only,
+  it is skipped with a static log reason and the cursor advances. Finalized non-empty assistant
+  text is HTML-escaped/chunked ≤4000 UTF-16 with the distinct escaped italic signature
+  `<i>└─ Ответ из <instance_label>.OpenCode.TUI</i>` appended only to the last chunk. Critical
+  dedupe: each assistant message's origin is its nearest preceding user message in the ordered
+  session sequence; if that user is Telegram-originated, the assistant is skipped with a static
+  log reason and the cursor advances (all assistant entries after that Telegram user prompt are
+  skipped until the next user prompt, so the durable outbox final answer is delivered once with
+  no duplicate mirror or signature). TUI-originated assistant entries with a `finish` and
+  non-empty visible text are mirrored once (including tool-call steps with visible text);
+  empty/tool-only steps are skipped/advanced. Origin lookup uses bounded OpenCode
+  `GET /api/session/{id}/message` pagination (`limit` ≤200, first page `order=asc|desc`, optional
+  `type=user|assistant`, opaque `cursor`): at most 4 message pages and 4 older origin-lookup
+  pages per chat polling cycle, never unbounded; cursor requests omit `order` (API rejects
+  cursor combined with order) and keep the same optional `type` filter as the first page, and
+  origin lookup follows the same unfiltered cursor chain as the first message page while
+  retaining only `type=user` nodes; if origin truly cannot be determined after the
+  bound (or no preceding user exists), the assistant is fail-safe skipped with a static log reason
+  and cursor advanced rather than risking a duplicate Telegram answer, while transient lookup
+  errors back off retaining the cursor. Availability/pause semantics are unchanged: exact trusted
+  project `location.directory` comparison before sync; 404/deleted, archived, missing/mismatched
+  location, or invalid session IDs pause that chat/session with `Mirror: paused: session
+  unavailable` and one static content-free notice per pause event (no spam, no auto-switch);
+  transient 5xx/network errors back off without pausing; resume only after an explicit successful
+  `/resume`, `/new`, or `/mode` change; switching between pult and bridge with a bound session
+  keeps mirroring active. Mirror delivery is direct best-effort and not the durable outbox
+  (ambiguous sends/crash may duplicate at-least-once or lose a mirror message); no mirror
+  text/caption/bytes/base64/signature/payload enters SQLite inbox/outbox/pending/queued rows,
+  logs, or `Debug` (only cursor metadata is stored). Logs contain only static
+  kinds/reasons/counts/safe IDs/error kinds/HTTP statuses, never content, captions, filenames,
+  base64, paths, tokens/passwords, or the full signatures; `SessionMessage`/`SessionFile` `Debug`
+  and `send_photo` errors redact text/content/data/names/captions/bytes/token; `[bridge]`
+  fail-fast config errors never echo raw values. **I1–I15 remain preserved; no new invariant is
+  added; no schema migration, config, unit, model, host, voice, or hardening changes.** The
+  earlier P1.5/P1.7 pilot smoke was user-only/no-assistant historical evidence; Issue #136
+  full-session mirror implementation is repository-side and host deployment is pending an owner
+  local-admin window. P1.8 must include an expanded mirror security review.
 - Session aliases and durable switch markers (Issue #125, ADR-0007 §7 / P1.6): chat-scoped aliases
   live in existing schema v10 `session_aliases` metadata (trusted project config key, validated
   safe session ID, alias matching `[a-z0-9][a-z0-9_-]{0,31}`, timestamps; no message content,
@@ -579,9 +598,9 @@ Additional limits:
   errors and logs never include attachment content, prompts, paths, secrets, or raw SQLite error
   payloads. No host deployment or config/unit change is part of this schema step; ingress rate
   limits are implemented separately in Issue #117 under I15 (architecture §5.15), daemon `/mode`/
-  bridge inbound routing in Issue #121 (architecture §5.17), bounded reverse mirror in Issue
-  #123/P1.5 (architecture §5.18), and session aliases/switch markers in Issue #125/P1.6
-  (architecture §5.19), all without schema changes.
+  bridge inbound routing in Issue #121 (architecture §5.17), full-session reverse mirror in
+  Issues #123/#136 (architecture §5.18, ADR-0008), and session aliases/switch markers in
+  Issue #125/P1.6 (architecture §5.19), all without schema changes.
 
 ## 5. Threat scenarios and controls
 
@@ -613,9 +632,9 @@ Additional limits:
 | Unclean crash/restart marker spoofing or duplicate crash notices | Markers are numeric `runtime_state` values (`clean_shutdown`, `last_started_at`) in service-only SQLite; crash notice uses fixed content-free text, allowlisted positive private chats only, outbox dedupe key per previous start + chat; logs carry counts/static statuses only; first start/clean stop silent | A crash after startup marker update but before `READY=1` can produce one notice; repeated crashes of distinct starts notify per incident; ambiguous informational outbox sends may duplicate after timeout as documented for all notices. |
 | Telegram outage or rate limiting | Durable outbox with `retry_after`, bounded backoff/jitter, startup recovery, deterministic final-answer dedupe; action-bearing UI remains direct/fail-closed and never retried; final answers finalized only after delivery | Informational responses may be delayed or duplicated after an ambiguous timeout/crash; never lose or duplicate an approval decision/action. |
 | Stale/non-working Telegram command menu, scoped menu API failure, or slow shutdown cleanup | Scoped `setMyCommands`/`deleteMyCommands` only for positive allowlisted owner private chats; only validated implemented commands (no secrets/paths/user content); bounded 5 s total per sync/clear; failure/timeout static logs only (operation/count/error kind/numeric status, no chat IDs/tokens/descriptions) and never fails startup/READY/shutdown/clean marker/exit 0; idempotent clear; crash edge documented | A crash/SIGKILL can leave the scoped menu visible until the next daemon start or P1.7 fallback clear; Telegram may reject a menu call temporarily, in which case startup/stop continues and the menu refreshes on the next start/change event. |
-| Bridge mode used without a bound session, stale bridge input confirmed after mode switch, or prompt marker/command injection | Per-chat mode defaults to `pult` (missing rows/new chats); `/mode` strict parsing/static replies and allowed in both modes; bridge without bound session returns static `/resume`/`/new` guidance before metadata/download/backend/session/run/queue; stale messages still confirm through one-time TTL actions and post-confirm no-session check returns static guidance; bound bridge input uses the existing pipeline targeting the exact trusted session with no auto-create; marker is a fixed plain-text final line appended transiently at dispatch, never persisted/logged with content, never parsed as a command or form answer; commands/captions remain daemon-only; outbox/permissions/forms/queue semantics identical to pult; live mirror state is disabled/active/paused from shared worker state | A compromised owner account can switch to bridge or bind any trusted session, which is within owner authority; aliases/switch markers were implemented under P1.6/Issue #125 and the P1.7 host cutover/fallback safeguards were executed on 2027-01-02 (release `d1f1e43`/schema v10; see the [P1.7 host cutover/reboot report](isolation/2027-01-02-p17-cutover-reboot.md)), while the final P1.8 security gate remains pending; marker text can appear in model context by design and is not a command/action. |
+| Bridge mode used without a bound session, stale bridge input confirmed after mode switch, missing Telegram-origin marker in pult/bridge, or prompt marker/command injection | Per-chat mode defaults to `pult` (missing rows/new chats); `/mode` strict parsing/static replies and allowed in both modes; bridge without bound session returns static `/resume`/`/new` guidance before metadata/download/backend/session/run/queue; stale messages still confirm through one-time TTL actions and post-confirm no-session check returns static guidance; bound bridge input uses the existing pipeline targeting the exact trusted session with no auto-create while pult keeps auto-create; every Telegram-originated prompt in both modes carries the fixed plain-text final line `└─ Отправлено из Telegram` appended exactly once transiently at dispatch (text/image/album/PDF/voice/queued-stale dispatch), never persisted in SQLite inbox/`prompt_text`/pending/queued/outbox rows or logged with content, never parsed as a command or form answer; commands/captions remain daemon-only; outbox/permissions/forms/queue semantics identical in both modes; live mirror state is disabled only when unbound and active for any bound session or paused: session unavailable from shared worker state | A compromised owner account can switch to bridge or bind any trusted session, which is within owner authority; aliases/switch markers were implemented under P1.6/Issue #125 and the P1.7 host cutover/fallback safeguards were executed on 2027-01-02 (release `d1f1e43`/schema v10; see the [P1.7 host cutover/reboot report](isolation/2027-01-02-p17-cutover-reboot.md)); Issue #136 full-session mirror + unconditional marker implementation is repository-side with host deploy pending owner local-admin window; P1.8 security gate remains pending and must include the expanded mirror review; marker text can appear in model context by design and is not a command/action. |
 | Malicious, duplicate, cross-project, or stale session alias use, or switch marker leakage into model prompts/logs/SQLite content | ADR-0007 §7 / Issue #125: aliases are chat-scoped metadata in existing schema v10 `session_aliases` (no schema change); strict parser regex `[a-z0-9][a-z0-9_-]{0,31}` (1–32 ASCII bytes) plus strict `/aliases` no-args and `/unalias` one-valid-alias rules, static `CommandError` replies never echoing raw input, and all alias commands on the Message rate-limit stream (never Emergency). Alias save/resolve validates before store access: safe session ID, OpenCode `get_session` success (404/error static), non-archived session, and exact `location.directory` equality with the current trusted project configured path (no canonicalization, trusted project key stored—never a path); validation failures, collisions, duplicates, cross-project moves, and store errors are static, save nothing, and never change binding; alias commands allowed during an active run but emit no marker. `/resume <alias\|session-id>` resolves aliases first in current chat/project; an alias found only in another project in this chat is rejected static without trying it as a session ID, while no alias anywhere preserves existing direct-ID checks (active bound run, trusted project, 404/error, exact location, archived rejection, backend active_sessions, local active run); failures emit no marker. Replies/labels contain only safe alias, trusted project key, bounded short ID (first 8 ASCII chars), or `none`—never paths/titles/content/full IDs in alias listings. Switch markers are exact static plain text `─── переключено на <project> / <label> ───` enqueued only through durable outbox `NewOutboxMessage::text` notifications (wake/retry/FIFO/terminal scrub) exactly once before the reply on successful `/project` change, `/resume`, `/new`/automatic pult session creation, and actual `/mode` change; no marker on failures/blocked/no-ops/same-mode/alias CRUD. Markers are never sent to OpenCode/model and never enter prompts, captions, queued prompts, pending actions/forms, or inbox; logs are static only and never contain marker text, project name, alias, or session label; terminal outbox cleanup scrubs payloads. **No new invariant is added: I1–I15 remain preserved**; no config, schema, unit, model, host, or voice changes | A compromised owner account can create/list/delete aliases and resume declared trusted sessions/aliases in the current trusted project, which is within owner authority; alias collisions and cross-project attempts fail closed static; switch markers are informational Telegram-only text through the existing durable outbox and are not actions/state, and ambiguous informational delivery may duplicate after timeout as documented for all outbox notices; deployed on the target host in the 2027-01-02 P1.7 release (`d1f1e43`/schema v10) with alias/marker pilot checks completed. |
-| Reverse mirror leaks content, injects assistant/echo messages, exfiltrates an unavailable/wrong session, or stores/logs payloads | P1.5 follows P1.4; user-only `type=user` text/images; echo markers/prefixes/legacy+daemon prompt IDs and own bot messages skipped; assistant/non-user never mirrored; inline JPEG/PNG/WebP only with MIME+magic check, ≤4 valid images, ≤10 MiB decoded each, base64-length cap before decode, all files validated before any send; HTML-escaped/chunked text ≤4000 UTF-16 with escaped safe configured `instance_label` signature last-chunk only and caption budget ≤1000; exact trusted project `location.directory` check before sync; 404/archived/location mismatch/invalid ID pause with `Mirror: paused: session unavailable` and one static notice, no spam/auto-switch, resume only explicit successful `/resume`/`/new`/`/mode`; transient errors back off bounded without pausing; session-aware `bridge_cursors` metadata only (no content/base64/signature), direct best-effort sends never outboxed; logs static kinds/reasons/counts/IDs/status only; OpenCode `SessionMessage`/`SessionFile` `Debug` and Telegram `send_photo` validation/error scrubbing redact text/content/data/names/captions/bytes/token; `[bridge]` fail-fast config errors never echo raw values; I1–I15 preserved | Owner-authorized bound-session content may be forwarded to the owner's private chat; transient/ambiguous sends can duplicate at-least-once or lose a message on crash; unavailable session pauses until explicit resume; manual mirror smoke completed in the P1.7 pilot; no auto-switch and no additional model/schema/unit changes. |
+| Full-session reverse mirror leaks content, mirrors partial/empty assistant text or Telegram-originated final answers twice, uses unbounded origin lookup, exfiltrates an unavailable/wrong session, or stores/logs payloads | ADR-0008 / Issue #136 extends P1.5: mirroring active for any bound safe session in both pult and bridge (disabled only unbound; paused semantics unchanged); selection only `type=user` + `type=assistant`, fresh bootstrap newest mirrorable without history, existing `bridge_cursors` metadata unchanged (no schema migration/config field); user text/images keep existing bounds/signatures/echo skip; assistant uses `assistant_text()` text-only, `finish` absent partial blocks cursor and stops cycle for retry, finalized empty/tool-only skips/advances, finalized text HTML-escaped/chunked ≤4000 UTF-16 with distinct `<i>└─ Ответ из <label>.OpenCode.TUI</i>` last-chunk signature (no assistant images); nearest preceding user origin dedupe skips all assistant entries after Telegram-origin user prompts (daemon prompt ID/marker/legacy) so outbox final answers are delivered once, while TUI-origin finalized assistant text mirrors once (tool entries with text mirrored, empty/tool-only skipped); bounded message pagination (`limit` ≤200, order on first page only, cursor pages omit order and keep same optional type, opaque cursor) with max 4 message pages + 4 older origin-lookup pages on the same unfiltered cursor chain retaining only user nodes per cycle, unknown/orphan origin fail-safe skipped static reason+cursor advance, transient lookup errors back off retaining cursor; exact trusted project `location.directory` check, 404/archived/mismatch/invalid pause with one static notice no spam/auto-switch, resume only successful `/resume`/`/new`/`/mode`, transient errors backoff without pause; direct best-effort sends never outboxed; logs static kinds/reasons/counts/IDs/status only, no content/caption/base64/signature/path/token; `SessionMessage`/`SessionFile` `Debug` and Telegram `send_photo` validation/error scrubbing redact payloads; `[bridge]` fail-fast config errors never echo raw values; I1–I15 preserved | Owner-authorized bound-session content may be forwarded to the owner's private chat; direct best-effort mirror can duplicate at-least-once or lose a message on crash, and bounded pagination may fail-safe skip an assistant whose origin lies beyond the bound instead of duplicating a Telegram answer; unavailable session pauses until explicit resume; Issue #136 host deploy pending owner local-admin window, P1.8 must include expanded mirror security review; no auto-switch and no schema/config/model/unit/hardening changes. |
 | Leaked workflow token or malicious dependency | Least-privilege `permissions: contents: read`, pinned action SHAs, Dependabot, protected `main`, no `pull_request_target` | Review dependency and workflow changes carefully. |
 | Local database or config read by another user | Service-user-only directory (`0700`), database (`0600`), config and credentials inaccessible to agent user | Backups must preserve restrictive permissions. |
 

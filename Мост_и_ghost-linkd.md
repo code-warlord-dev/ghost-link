@@ -43,7 +43,7 @@ guarded fallback-мост, он, как и раньше, локально обр
 | Что нужно сделать | Кто должен владеть ботом | Как это работает сейчас |
 | --- | --- | --- |
 | Посмотреть `/projects`, переключить проект, получить `/sessions`, сделать `/resume` или `/new`, выбрать модель/вариант, использовать `/status`, `/cancel`, подтверждения и формы | `ghost-linkd` (штатный sole poller, enabled+active) | Работает напрямую в Telegram; owner TUI-сессия мигрирована на system server `4096`, `/resume` привязал чат к той же сессии, режим по умолчанию `pult` |
-| Поговорить с одной выбранной TUI-сессией из Telegram, переслать текст или медиа в неё | `ghost-linkd` в режиме `bridge` (`/mode bridge`) | Сообщение идёт через daemon pipeline в привязанную сессию; обратные user text/images зеркалируются bounded mirror (с signature); assistant/echo не зеркалируются |
+| Поговорить с одной выбранной TUI-сессией из Telegram и видеть её диалог в Telegram | `ghost-linkd` в любом режиме (`pult` по умолчанию или `bridge`) | Сообщение идёт через daemon pipeline в привязанную сессию; полный mirror (ADR-0008) пересылает user text/images и finalized TUI-origin assistant text с подписями; Telegram-origin prompt получает marker в обоих режимах, его assistant не дублируется (ответ через durable outbox) |
 | Аварийный доступ, если основной daemon недоступен | Guarded owner-local fallback (disabled, no autostart) | Запускать только по процедуре ADR-0007 §8 после остановки daemon; сейчас его собственный OpenCode target ещё нужно перенаправить на `4096` или вывести из эксплуатации — до этого держать основной `ghost-linkd` active |
 | Управлять сразу четырьмя вкладками/проектами параллельно из одного Telegram-чата | Сейчас **невозможно** | Один Telegram-чат сопоставлен с одной выбранной парой «проект + сессия»; переключение последовательное, во время активного запуска смена заблокирована |
 | Пользоваться командами, пока активен fallback-мост | Невозможно (только аварийный режим) | Fallback локально обрабатывает только `/start` и `/help`; всё остальное, включая слэш-текст, пересылает в TUI как промпт |
@@ -266,11 +266,14 @@ cutover; сейчас активен `ghost-linkd`, мост disabled fallback):
    как команду бота. Он может ответить текстом, проигнорировать, понять
    буквально, начать выполнять инструменты или запросить permission — как
    повезёт; это не список доверенных проектов и не управление сессиями.
-8. Обратная пересылка моста увидит новое пользовательское сообщение с маркером
-   `└─ Отправлено из Telegram` и пропустит его (эха не будет). Ответ модели,
-   если он появится как ассистентское сообщение, обратной пересылкой
-   пользовательских сообщений не пересылается (мост пересылает только
-   `type=user`).
+8. Исторический fallback-мост увидел бы новое пользовательское сообщение с
+   маркером `└─ Отправлено из Telegram` и пропустил его (эха не будет). Штатный
+   `ghost-linkd` mirror по ADR-0008 пересылает и finalized TUI-origin assistant
+   text с отдельной подписью, но пропускает все assistant entries после
+   Telegram-origin prompt (чтобы финальный ответ из durable outbox не
+   дублировался); marker `└─ Отправлено из Telegram` добавляется в обоих
+   режимах. Устаревшее описание fallback-скрипта выше относится только к
+   аварийному мосту вне репозитория.
 
 **Что ожидается от `/projects` в правильном режиме:** это команда
 `ghost-linkd`. Она должна вернуть список имён доверенных проектов из конфига
@@ -844,17 +847,23 @@ query и fragment; по умолчанию `http://127.0.0.1:4096`), `--expected
 enabled+active sole poller; доступны `/projects`, `/project`, `/sessions`,
 `/resume <alias|session-id>`, `/alias`/`/aliases`/`/unalias`, `/new`, `/mode`,
 `/status`, `/models`, `/model`, `/variant`, `/cancel`,
-permissions/forms/queue/outbox и bounded reverse mirror в режиме `bridge`.
-Переключаться между проектами/сессиями и выбирать модели можно без остановки
-моста и без ручного handoff. Owner TUI wrapper вне репозитория направлен на
-system server `4096`; owner TUI-сессия мигрирована и привязана через `/resume`.
+permissions/forms/queue/outbox и bounded full-session mirror в обоих режимах
+при bound-сессии (ADR-0008 / Issue #136). Telegram-origin marker
+`└─ Отправлено из Telegram` добавляется в обоих режимах. Переключаться между
+проектами/сессиями и выбирать модели можно без остановки моста и без ручного
+handoff. Owner TUI wrapper вне репозитория направлен на system server `4096`;
+owner TUI-сессия мигрирована и привязана через `/resume`.
 
-**(b) Разговорный поток через `bridge` mode демона.** В привязанном чате
-выполнить `/resume <alias|session-id>` или `/new`, затем `/mode bridge`:
-Telegram-текст/медиа идут через daemon pipeline в выбранную сессию с
-transient-маркером, а новые пользовательские текст/изображения из неё
-зеркалируются обратно bounded mirror с signature (assistant/echo не
-зеркалируются). `/status` показывает `Mirror: active`/`paused`.
+**(b) Разговорный поток через `ghost-linkd` (`pult` или `bridge`).** В
+привязанном чате выполнить `/resume <alias|session-id>` или `/new` (в `pult`
+сессия также создаётся автоматически): Telegram-текст/медиа идут через daemon
+pipeline в выбранную сессию с transient-маркером `└─ Отправлено из Telegram`
+в обоих режимах, а новые user text/images и finalized TUI-origin assistant
+text из неё зеркалируются обратно bounded mirror с соответствующими
+подписями (Telegram-origin assistant не дублируется). `/status` показывает
+`Mirror: active` для bound-сессии в любом режиме, `disabled` без сессии,
+`paused: session unavailable` при недоступной сессии. В `bridge` без
+bound-сессии обычный ввод получает static `/resume`/`/new` подсказку.
 
 **(c) Guarded fallback-мост (аварийно).** Локальный скрипт вне репозитория
 оставлен только как emergency fallback (inactive+disabled, no autostart).
@@ -930,7 +939,7 @@ Issue, ADR и security review (и live-проверки), а не ручного
 | Обычный текст | Промпт в привязанную сессию + маркер `└─ Отправлено из Telegram`; проверка busy по OpenCode | Промпт в выбранную сессию (или создание сессии в `pult`); busy Queue/Interrupt; stale Send anyway/Discard; форма может принять free-text |
 | Изображение / альбом / PDF / голос | Поддерживаются мостом (см. §1.3); голос только при наличии файла voice model; маркер в промпте | Поддерживаются демоном (см. §2.5); голос только при opt-in `[voice]` (сейчас disabled); metadata-only SQLite; stale/busy/queued |
 | Permission / форма / busy / stale-кнопки | Нет Telegram-кнопок GhostLink; подтверждения/вопросы агента обрабатываются в TUI/OpenCode | Одноразовые TTL-клавиатуры Once/Always/Deny, формы, Queue/Interrupt, Send anyway/Discard |
-| Обратная пересылка TUI→Telegram | Да: новые пользовательские текст/изображения из bound-сессии с подписью `.OpenCode.TUI`; без эха | Да, bounded reverse mirror в режиме `bridge` для bound-сессии (user text/images, signature, echo/assistant skip); в `pult` mirror disabled |
+| Обратная пересылка TUI→Telegram | Да: новые пользовательские текст/изображения из bound-сессии с подписью `.OpenCode.TUI`; без эха | Да, bounded full-session mirror в обоих режимах (`pult`/`bridge`) для bound-сессии (user text/images + finalized TUI-origin assistant text с отдельными подписями, Telegram-origin dedupe/echo skip, bounded pagination; disabled только без сессии) |
 
 ### 4.8 Примеры с плейсхолдерами
 

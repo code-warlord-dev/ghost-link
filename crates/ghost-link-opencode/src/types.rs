@@ -793,6 +793,69 @@ pub fn assistant_text(messages: &[SessionMessage]) -> Option<String> {
     messages.iter().find_map(SessionMessage::assistant_text)
 }
 
+/// Largest page size accepted by the OpenCode message listing endpoint.
+pub const MAX_SESSION_MESSAGE_LIMIT: u32 = 200;
+/// Maximum accepted opaque pagination cursor length in bytes.
+pub const MAX_SESSION_MESSAGE_CURSOR_BYTES: usize = 4096;
+
+/// Sort order for paginated session message listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMessageOrder {
+    /// Oldest first.
+    Asc,
+    /// Newest first.
+    Desc,
+}
+
+impl SessionMessageOrder {
+    /// Wire query value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Asc => "asc",
+            Self::Desc => "desc",
+        }
+    }
+}
+
+/// Optional message-type filter for paginated session message listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMessageKind {
+    /// Incoming user messages.
+    User,
+    /// Assistant messages and steps.
+    Assistant,
+}
+
+impl SessionMessageKind {
+    /// Wire query value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+        }
+    }
+}
+
+/// Opaque pagination cursors returned with a message page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMessageCursor {
+    /// Cursor for the previous (newer in descending order) page, when present.
+    #[serde(default)]
+    pub previous: Option<String>,
+    /// Cursor for the next (older in descending order) page, when present.
+    #[serde(default)]
+    pub next: Option<String>,
+}
+
+/// One bounded page from `GET /api/session/{id}/message`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionMessagePage {
+    /// Messages in the requested order.
+    pub messages: Vec<SessionMessage>,
+    /// Opaque pagination cursors.
+    pub cursor: SessionMessageCursor,
+}
+
 /// Response body of `POST /api/session/{id}/interrupt`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InterruptResult {

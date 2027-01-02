@@ -14,7 +14,8 @@ dependencies, or the development process. ADRs describe **why**, not how to use 
 | [0004](0004-direct-opencode-api-backend.md) | Direct OpenCode V2 HTTP API backend (D2) | Accepted | 2026-12-29 |
 | [0005](0005-telegram-long-polling-transport.md) | Outbound-only Telegram long polling (D3) | Accepted | 2026-12-29 |
 | [0006](0006-media-attachments-albums-pdf-voice.md) | Media attachments for albums, PDF, and voice | Accepted | 2026-12-31 |
-| [0007](0007-single-poller-and-bridge-absorption.md) | Single-poller architecture and TUI bridge absorption | Accepted | 2027-01-02 |
+| [0007](0007-single-poller-and-bridge-absorption.md) | Single-poller architecture and TUI bridge absorption | Accepted (partially amended by 0008) | 2027-01-02 |
+| [0008](0008-full-session-telegram-mirror.md) | Full session conversation mirror to Telegram | Accepted | 2027-01-02 |
 
 ## Planning decisions
 
@@ -28,7 +29,7 @@ open.
 | D3 | Transport: long polling or a Cloudflare Worker webhook relay? | Outbound-only long polling; no Cloudflare Tunnel/Worker in the message path. | Accepted — [ADR-0005](0005-telegram-long-polling-transport.md) |
 | D4 | Implementation language: Rust, TypeScript, or C#? | Rust, latest stable (1.101.0), edition 2024, freshness policy. | Accepted — [ADR-0002](0002-toolchain-and-dependency-policy.md) |
 
-The next ADR number is **0008**. Do not implement code that contradicts an accepted decision; a
+The next ADR number is **0009**. Do not implement code that contradicts an accepted decision; a
 changed decision requires a new ADR that supersedes the old one.
 
 ## Creating an ADR

@@ -133,35 +133,48 @@ defense-in-depth layer and a usability contract, not the boundary.
 > per-chat `pult` (default) / `bridge` via strict `/mode` in both modes on the Message rate-limit
 > stream; commands parsed by daemon in both modes with static unknown-slash replies; bridge
 > without a bound session gives static `/resume`/`/new` guidance before media/backend/session/run/
-> queue actions; bound bridge input uses the existing daemon pipeline for the exact trusted session
-> with the plain-text final-line marker `└─ Отправлено из Telegram` appended transiently at dispatch
-> (never stored in SQLite/logs with content); durable outbox final answers/notices; `/status`/
-> `/help` live mode/project/session/mirror fields (no paths); menu includes `/mode` in both
-> modes. Bounded reverse TUI→Telegram mirror (P1.5, Issue #123) and aliases/switch markers
-> (P1.6, Issue #125) are implemented separately below; P1.7 host execution completed 2027-01-02
+> queue actions; bound input uses the existing daemon pipeline for the exact trusted session and
+> every Telegram-originated prompt in both `pult` and `bridge` modes appends the plain-text
+> final-line marker `└─ Отправлено из Telegram` transiently at dispatch (never stored in
+> SQLite/logs with content); durable outbox final answers/notices; `/status`/`/help` live
+> mode/project/session/mirror fields (no paths); menu includes `/mode` in both modes. Full-session
+> TUI/GUI↔Telegram mirror (Issues #123/#136, ADR-0008) and aliases/switch markers (P1.6,
+> Issue #125) are implemented separately below; P1.7 host execution completed 2027-01-02
 > (release from main `d1f1e43`/schema v10, cutover/fallback/reboot smoke PASS) with evidence in the
-> [P1.7 report](isolation/2027-01-02-p17-cutover-reboot.md). No OS permissions, ACLs, systemd
-> hardening, paths, schema, model, or unit changes; P1.8 security gate and P2.1–P2.3 remain
-> pending. No full production-readiness claim is made.
+> [P1.7 report](isolation/2027-01-02-p17-cutover-reboot.md); Issue #136 host deploy is pending an
+> owner local-admin window. No OS permissions, ACLs, systemd
+> hardening, paths, schema, model, or unit changes; P1.8 security gate (including expanded
+> full-session mirror review) and P2.1–P2.3 remain pending. No full production-readiness claim is made.
 >
-> **Issue #123 bounded reverse mirror (2027-01-02, repository code/tests; deployed in P1.7 on 2027-01-02):**
-> optional strict `[bridge]` config (`mirror_poll_ms` 750–5000 default 1000,
+> **Issues #123/#136 full-session TUI/GUI↔Telegram mirror (ADR-0008; P1.5 deployed in P1.7 on
+> 2027-01-02, Issue #136 implementation repository-side with host deploy pending owner local-admin
+> window):** optional strict `[bridge]` config (`mirror_poll_ms` 750–5000 default 1000,
 > `max_concurrent_mirrors` 1–32 default 4, `instance_label` 1–32 safe ASCII default `GhostLink`)
 > with fail-fast validation/no raw-value echo/safe summary and redacted allowlist/paths Debug;
 > OpenCode user `files` parsing with redacted `SessionMessage`/`SessionFile` Debug and tolerant
-> archived markers; Telegram multipart `sendPhoto` validation/redaction; daemon shared mirror
-> state/control and bounded worker polling only allowlisted positive private bridge chats with
-> bound safe sessions (idle sessions mirror, pult never polls), session-aware `bridge_cursors`
-> metadata bootstrap/resume/session-switch, user-only text/images (JPEG/PNG/WebP, ≤4 valid,
-> ≤10 MiB decoded, MIME+magic, base64 length bound), echo/assistant skip, HTML-escaped chunks
-> ≤4000 UTF-16 with escaped configured signature, caption budget ≤1000, exact project/session
-> availability check, one static pause notice with explicit `/resume`/`/new`/`/mode` resume,
-> bounded backoff/concurrency/shutdown, direct best-effort sends with no mirror payload in
-> SQLite/outbox/logs/`Debug`. `/status` and `/help` report live `Mirror: disabled|active|paused:
-> session unavailable` without paths. No additional OS permissions, ACLs, systemd hardening,
-> paths, schema, model, unit, or voice changes; deployed on the target host in P1.7 (release from
-> main `d1f1e43`/schema v10) and the bounded manual mirror smoke completed in the P1.7 pilot. No
-> full production-readiness claim is made.
+> archived markers; OpenCode bounded message page query support (`limit` ≤200, `order=asc|desc`,
+> optional `type=user|assistant`, opaque `cursor`) with redacted errors; Telegram multipart
+> `sendPhoto` validation/redaction; daemon shared mirror state/control and bounded worker polling
+> allowlisted positive private chats with a bound safe session in **both `pult` and `bridge`**
+> modes (unbound chats never poll, idle sessions mirror), session-aware `bridge_cursors` metadata
+> bootstrap newest mirrorable user/assistant or empty marker/resume/session-switch with no schema
+> change, user text/images (JPEG/PNG/WebP, ≤4 valid, ≤10 MiB decoded, MIME+magic, base64 bound)
+> with user signature, finalized TUI-origin assistant text via `assistant_text()` only (partial
+> absent `finish` blocks cursor and stops cycle until finalized; empty/tool-only skipped/advanced;
+> escaped/chunked ≤4000 UTF-16 with distinct assistant signature last chunk only; no assistant
+> images), nearest-preceding-user origin dedupe skipping all assistant entries after
+> Telegram-origin user prompts with bounded pagination (≤4 message pages + ≤4 older
+> origin-lookup pages per cycle on the same unfiltered cursor chain, cursor pages omit `order`
+> and keep the same optional type, only user nodes retained; unknown origin fail-safe skip), caption budget ≤1000, exact project/session
+> availability check, one static pause notice with explicit `/resume`/`/new`/`/mode` resume in
+> either mode, bounded backoff/concurrency/shutdown, direct best-effort sends with no mirror
+> payload/marker/signature in SQLite/outbox/logs/`Debug`. `/status` and `/help` report live
+> `Mirror: disabled|active|paused: session unavailable` with disabled only when unbound and active
+> for any bound session in either mode, without paths. No additional OS permissions, ACLs,
+> systemd hardening, paths, schema, model, unit, or voice changes; I1–I15 preserved. P1.5/P1.7
+> manual smoke was historical user-only/no-assistant; Issue #136 host deploy pending owner
+> local-admin window and P1.8 must include expanded mirror security review. No full
+> production-readiness claim is made.
 >
 > **Issue #125 session aliases and switch markers (2027-01-02, repository code/tests; deployed in
 > P1.7 on 2027-01-02):** chat-scoped aliases use existing schema v10 `session_aliases` metadata only

@@ -855,7 +855,7 @@ mod tests {
     const MIRROR_SESSION: &str = "ses_daemon_mirror";
 
     #[tokio::test]
-    async fn daemon_bridge_composition_mirrors_new_text_photo_and_skips_echo_assistant() {
+    async fn daemon_bridge_composition_mirrors_full_conversation_and_skips_telegram_origins() {
         let telegram = Arc::new(MockTelegram::start().await);
         let opencode = Arc::new(MockOpencode::start().await);
         let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
@@ -914,10 +914,11 @@ mod tests {
                     MIRROR_SESSION,
                     json!([
                         {
-                            "id": "msg_assistant",
+                            "id": "msg_tg_assistant",
                             "type": "assistant",
                             "time": { "created": 500 },
-                            "content": [{ "type": "text", "text": "assistant secret text" }]
+                            "finish": "stop",
+                            "content": [{ "type": "text", "text": "telegram assistant secret text" }]
                         },
                         {
                             "id": "msg_tg_1",
@@ -938,6 +939,13 @@ mod tests {
                             }]
                         },
                         {
+                            "id": "msg_tui_assistant",
+                            "type": "assistant",
+                            "time": { "created": 250 },
+                            "finish": "stop",
+                            "content": [{ "type": "text", "text": "assistant secret text" }]
+                        },
+                        {
                             "id": "msg_text",
                             "type": "user",
                             "time": { "created": 200 },
@@ -956,15 +964,16 @@ mod tests {
                         .get_cursor(OWNER_CHAT_A as i64, MIRROR_SESSION)
                         .ok()
                         .flatten()
-                        .is_some_and(|cursor| cursor.last_message_id.as_deref() == Some("msg_tg_1"))
+                        .is_some_and(|cursor| cursor.last_message_id.as_deref() == Some("msg_tg_assistant"))
                         && telegram_for_wait.sent_photos().len() == 1
-                        && telegram_for_wait
-                            .successful_sent_messages()
-                            .iter()
-                            .any(|message| {
-                                message.get("text").and_then(serde_json::Value::as_str)
-                                    == Some("new TUI text &lt;tag&gt;\n<i>└─ Отправлено с GhostLink.OpenCode.TUI</i>")
-                            })
+                        && telegram_for_wait.successful_sent_messages().iter().any(|message| {
+                            message.get("text").and_then(serde_json::Value::as_str)
+                                == Some("new TUI text &lt;tag&gt;\n<i>└─ Отправлено с GhostLink.OpenCode.TUI</i>")
+                        })
+                        && telegram_for_wait.successful_sent_messages().iter().any(|message| {
+                            message.get("text").and_then(serde_json::Value::as_str)
+                                == Some("assistant secret text\n<i>└─ Ответ из GhostLink.OpenCode.TUI</i>")
+                        })
                 })
                 .await;
             },
@@ -994,7 +1003,8 @@ mod tests {
             texts,
             vec![
                 "new TUI text &lt;tag&gt;\n<i>└─ Отправлено с GhostLink.OpenCode.TUI</i>"
-                    .to_owned()
+                    .to_owned(),
+                "assistant secret text\n<i>└─ Ответ из GhostLink.OpenCode.TUI</i>".to_owned(),
             ]
         );
         let photos = telegram.sent_photos();
@@ -1015,8 +1025,8 @@ mod tests {
             .get_cursor(OWNER_CHAT_A as i64, MIRROR_SESSION)
             .expect("cursor")
             .expect("cursor row");
-        assert_eq!(cursor.last_message_id.as_deref(), Some("msg_tg_1"));
-        assert_eq!(cursor.last_created, Some(400));
+        assert_eq!(cursor.last_message_id.as_deref(), Some("msg_tg_assistant"));
+        assert_eq!(cursor.last_created, Some(500));
         assert!(store_guard.list_outbox().expect("outbox").is_empty());
         assert!(store_guard.list_all().expect("inbox").is_empty());
         drop(store_guard);
@@ -1034,6 +1044,7 @@ mod tests {
             "new TUI text",
             "photo caption",
             "assistant secret text",
+            "telegram assistant secret text",
             "secret-photo-name.png",
             "history must not forward",
             png_base64.as_str(),
@@ -1041,6 +1052,7 @@ mod tests {
             TEST_TELEGRAM_TOKEN,
             MIRROR_PROJECT_DIR,
             "└─ Отправлено с GhostLink.OpenCode.TUI",
+            "└─ Ответ из GhostLink.OpenCode.TUI",
         ] {
             assert!(
                 !captured.contains(secret),
@@ -1050,7 +1062,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daemon_pult_composition_does_not_poll_or_mirror_bound_session() {
+    async fn daemon_pult_composition_mirrors_bound_session_full_conversation() {
         let telegram = Arc::new(MockTelegram::start().await);
         let opencode = Arc::new(MockOpencode::start().await);
         let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
@@ -1072,15 +1084,19 @@ mod tests {
         }));
         opencode.set_messages(
             MIRROR_SESSION,
-            json!([{
-                "id": "msg_pult_new",
-                "type": "user",
-                "time": { "created": 200 },
-                "text": "pult session text must not mirror"
-            }]),
+            json!([
+                {
+                    "id": "msg_pult_old",
+                    "type": "user",
+                    "time": { "created": 100 },
+                    "text": "history must not forward"
+                }
+            ]),
         );
         let config = daemon_config_with_bridge(&opencode, vec![OWNER_CHAT_A], 10);
         let telegram_for_wait = Arc::clone(&telegram);
+        let opencode_for_wait = Arc::clone(&opencode);
+        let store_for_wait = Arc::clone(&store);
 
         let result = run_daemon_with_services(
             &config,
@@ -1089,14 +1105,51 @@ mod tests {
             Arc::new(opencode.client()),
             menu::MenuTimeouts::default(),
             async move {
-                wait_for(Duration::from_secs(2), || {
-                    telegram_for_wait
-                        .requests()
-                        .iter()
-                        .any(|request| request.path() == "/bottest-token/getUpdates")
+                wait_for(Duration::from_secs(3), || {
+                    lock_store(&store_for_wait)
+                        .get_cursor(OWNER_CHAT_A as i64, MIRROR_SESSION)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|cursor| {
+                            cursor.last_message_id.as_deref() == Some("msg_pult_old")
+                        })
                 })
                 .await;
-                tokio::time::sleep(Duration::from_millis(60)).await;
+                opencode_for_wait.set_messages(
+                    MIRROR_SESSION,
+                    json!([
+                        {
+                            "id": "msg_pult_assistant",
+                            "type": "assistant",
+                            "time": { "created": 300 },
+                            "finish": "stop",
+                            "content": [{ "type": "text", "text": "pult assistant <reply>" }]
+                        },
+                        {
+                            "id": "msg_pult_user",
+                            "type": "user",
+                            "time": { "created": 200 },
+                            "text": "pult user text"
+                        },
+                        {
+                            "id": "msg_pult_old",
+                            "type": "user",
+                            "time": { "created": 100 },
+                            "text": "history must not forward"
+                        }
+                    ]),
+                );
+                wait_for(Duration::from_secs(3), || {
+                    lock_store(&store_for_wait)
+                        .get_cursor(OWNER_CHAT_A as i64, MIRROR_SESSION)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|cursor| {
+                            cursor.last_message_id.as_deref() == Some("msg_pult_assistant")
+                        })
+                        && telegram_for_wait.successful_sent_messages().len() == 2
+                })
+                .await;
             },
         )
         .await;
@@ -1111,28 +1164,46 @@ mod tests {
             Some(1)
         );
         assert!(
-            opencode
+            !opencode
                 .requests_matching("GET", |path| path
                     == format!("/api/session/{MIRROR_SESSION}"))
                 .is_empty(),
-            "pult mode must not mirror-poll bound session"
+            "pult mode must mirror-poll a bound session"
         );
         assert!(
-            opencode
+            !opencode
                 .requests_matching("GET", |path| {
                     path == format!("/api/session/{MIRROR_SESSION}/message")
                 })
                 .is_empty(),
-            "pult mode must not fetch session messages for mirroring"
+            "pult mode must fetch session messages for mirroring"
         );
-        assert!(telegram.sent_messages().is_empty());
-        assert!(telegram.sent_photos().is_empty());
-        assert!(
-            lock_store(&store)
-                .get_cursor(OWNER_CHAT_A as i64, MIRROR_SESSION)
-                .expect("cursor")
-                .is_none()
+        let texts: Vec<String> = telegram
+            .successful_sent_messages()
+            .into_iter()
+            .filter_map(|body| {
+                body.get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "pult user text\n<i>└─ Отправлено с GhostLink.OpenCode.TUI</i>".to_owned(),
+                "pult assistant &lt;reply&gt;\n<i>└─ Ответ из GhostLink.OpenCode.TUI</i>"
+                    .to_owned(),
+            ]
         );
+        let cursor = lock_store(&store)
+            .get_cursor(OWNER_CHAT_A as i64, MIRROR_SESSION)
+            .expect("cursor")
+            .expect("cursor row");
+        assert_eq!(
+            cursor.last_message_id.as_deref(),
+            Some("msg_pult_assistant")
+        );
+        assert_eq!(cursor.last_created, Some(300));
     }
 
     #[tokio::test]

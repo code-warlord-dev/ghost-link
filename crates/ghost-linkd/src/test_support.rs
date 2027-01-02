@@ -1099,6 +1099,7 @@ struct OpencodeMockState {
     session_messages_error: Option<u16>,
     session_messages_errors: HashMap<String, u16>,
     session_messages_delays: HashMap<String, VecDeque<Duration>>,
+    force_message_next_cursor: bool,
     sessions: Vec<Value>,
     model_list_error: Option<u16>,
     models: Vec<Value>,
@@ -1162,6 +1163,7 @@ impl MockOpencode {
             session_messages_error: None,
             session_messages_errors: HashMap::new(),
             session_messages_delays: HashMap::new(),
+            force_message_next_cursor: false,
             sessions: Vec::new(),
             model_list_error: None,
             models: Vec::new(),
@@ -1311,6 +1313,12 @@ impl MockOpencode {
     /// Clears a per-session message-list failure.
     pub fn allow_session_messages_for(&self, session_id: &str) {
         lock(&self.state).session_messages_errors.remove(session_id);
+    }
+
+    /// Forces paginated message responses to always return a next cursor,
+    /// used to verify bounded pagination/origin-lookup cycles.
+    pub fn set_force_message_next_cursor(&self, force: bool) {
+        lock(&self.state).force_message_next_cursor = force;
     }
 
     /// Delays the next `GET /api/session/{id}/message` response for `session_id`.
@@ -1591,6 +1599,144 @@ impl MockOpencode {
     pub fn event_stream_requests(&self) -> Vec<MockRequest> {
         self.requests_matching("GET", |path| path == "/api/event")
     }
+}
+
+fn mock_query_params(target: &str) -> HashMap<String, String> {
+    let Some((_, query)) = target.split_once('?') else {
+        return HashMap::new();
+    };
+    Url::parse(&format!("http://127.0.0.1/?{query}"))
+        .expect("valid mock request query")
+        .query_pairs()
+        .into_owned()
+        .collect()
+}
+
+fn mock_invalid_request(message: &str) -> Value {
+    json!({ "_tag": "InvalidRequestError", "message": message })
+}
+
+fn mock_invalid_cursor(message: &str) -> Value {
+    json!({ "_tag": "InvalidCursorError", "message": message })
+}
+
+fn encode_mock_cursor(offset: usize, kind: Option<&str>, order: &str) -> String {
+    STANDARD.encode(format!(
+        "offset:{offset}|type:{}|order:{order}",
+        kind.unwrap_or("-")
+    ))
+}
+
+fn decode_mock_cursor(cursor: &str) -> Option<(usize, Option<String>, String)> {
+    let bytes = STANDARD.decode(cursor).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let rest = text.strip_prefix("offset:")?;
+    let (offset_text, rest) = rest.split_once("|type:")?;
+    let (kind_text, order_text) = rest.split_once("|order:")?;
+    let offset = offset_text.parse().ok()?;
+    let kind = match kind_text {
+        "-" => None,
+        "user" | "assistant" => Some(kind_text.to_owned()),
+        _ => return None,
+    };
+    let order = match order_text {
+        "asc" | "desc" => order_text.to_owned(),
+        _ => return None,
+    };
+    Some((offset, kind, order))
+}
+
+fn build_mock_messages_response(
+    target: &str,
+    messages: &Value,
+    force_next_cursor: bool,
+) -> Result<Value, Value> {
+    let all: Vec<Value> = messages.as_array().cloned().unwrap_or_default();
+    if !target.contains('?') {
+        return Ok(json!({ "data": all, "cursor": {} }));
+    }
+    let params = mock_query_params(target);
+    let limit = match params.get("limit") {
+        Some(value) => match value.parse::<usize>() {
+            Ok(0) => return Err(mock_invalid_request("limit must be positive")),
+            Ok(limit) if limit <= 200 => limit,
+            _ => return Err(mock_invalid_request("limit must be at most 200")),
+        },
+        None => 200,
+    };
+    if params.contains_key("cursor") && params.contains_key("order") {
+        return Err(mock_invalid_cursor("Cursor cannot be combined with order"));
+    }
+    let requested_kind = match params.get("type").map(String::as_str) {
+        None => None,
+        Some("user") => Some("user".to_owned()),
+        Some("assistant") => Some("assistant".to_owned()),
+        Some(_) => return Err(mock_invalid_request("invalid type")),
+    };
+    let (offset, kind, order) = match params.get("cursor") {
+        Some(cursor) => {
+            let (offset, cursor_kind, cursor_order) =
+                decode_mock_cursor(cursor).ok_or_else(|| mock_invalid_cursor("invalid cursor"))?;
+            if requested_kind != cursor_kind {
+                return Err(mock_invalid_cursor(
+                    "type must stay the same when following a cursor",
+                ));
+            }
+            (offset, cursor_kind, cursor_order)
+        }
+        None => {
+            let order = match params.get("order").map(String::as_str) {
+                None | Some("desc") => "desc",
+                Some("asc") => "asc",
+                Some(_) => return Err(mock_invalid_request("invalid order")),
+            };
+            (0, requested_kind, order.to_owned())
+        }
+    };
+    if offset > all.len() {
+        return Err(mock_invalid_cursor("cursor out of range"));
+    }
+    let mut ordered = all;
+    if order == "asc" {
+        ordered.reverse();
+    }
+    let slice = &ordered[offset..];
+    let mut page = Vec::new();
+    let mut next_offset = None;
+    for (index, message) in slice.iter().enumerate() {
+        let message_type = message
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if let Some(kind) = kind.as_deref()
+            && message_type != kind
+        {
+            continue;
+        }
+        page.push(message.clone());
+        if page.len() == limit {
+            let end = offset + index + 1;
+            if end < ordered.len() {
+                next_offset = Some(end);
+            }
+            break;
+        }
+    }
+    let cursor = if force_next_cursor {
+        json!({
+            "previous": null,
+            "next": encode_mock_cursor(offset, kind.as_deref(), &order)
+        })
+    } else {
+        match next_offset {
+            Some(next) => json!({
+                "previous": null,
+                "next": encode_mock_cursor(next, kind.as_deref(), &order)
+            }),
+            None => json!({ "previous": null, "next": null }),
+        }
+    };
+    Ok(json!({ "data": page, "cursor": cursor }))
 }
 
 async fn handle_opencode(mut stream: TcpStream, state: Arc<Mutex<OpencodeMockState>>) {
@@ -1984,8 +2130,16 @@ async fn handle_opencode(mut stream: TcpStream, state: Arc<Mutex<OpencodeMockSta
                             .get(session_id)
                             .cloned()
                             .unwrap_or_else(|| json!([]));
-                        let response = json!({ "data": messages, "cursor": {} });
-                        (200, "application/json", response.to_string().into_bytes())
+                        match build_mock_messages_response(
+                            &request.target,
+                            &messages,
+                            state.force_message_next_cursor,
+                        ) {
+                            Ok(response) => {
+                                (200, "application/json", response.to_string().into_bytes())
+                            }
+                            Err(error) => (400, "application/json", error.to_string().into_bytes()),
+                        }
                     }
                 }
                 ("GET", ["api", "session", session_id, "permission"]) => {

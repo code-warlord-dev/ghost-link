@@ -9,6 +9,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Full-session TUI/GUI↔Telegram mirror in both `pult` and `bridge` modes and unconditional
+  Telegram-origin prompt marker (2027-01-02, Issue #136, ADR-0008): mirroring is active whenever
+  an allowlisted private chat has a bound trusted OpenCode session in either mode
+  (`Mirror: disabled` only when unbound; paused/resume semantics unchanged). Selection includes
+  `type=user` and finalized `type=assistant` messages (other types ignored); fresh bootstrap picks
+  the newest mirrorable user/assistant message without forwarding history; existing schema v10
+  `bridge_cursors` metadata and `[bridge]` config stay unchanged with no migration/new field.
+  User text/images keep the existing bounded validation/escaping/chunking and italic
+  `└─ Отправлено с <instance_label>.OpenCode.TUI` signature plus echo suppression. Assistant
+  messages mirror only completed visible text via `SessionMessage::assistant_text()` (text parts
+  only; reasoning/tools/non-text/non-image ignored): absent `finish` (partial/streaming) stops the
+  cycle without mirroring or advancing the cursor so finalization retries once; finalized
+  empty/whitespace/tool-only steps are skipped with static reasons and cursor advance; finalized
+  text is HTML-escaped/chunked ≤4000 UTF-16 with distinct italic
+  `└─ Ответ из <instance_label>.OpenCode.TUI` last-chunk signature. Nearest-preceding-user origin
+  dedupe skips all assistant entries after Telegram-originated prompts (daemon prompt ID,
+  bridge marker, legacy IDs/prefix) with static reasons/cursor advance so durable outbox final
+  answers are delivered once, while TUI-origin finalized assistant text mirrors once even across
+  tool-call steps. Origin lookup uses bounded OpenCode `GET /api/session/{id}/message` pagination
+  (`limit` ≤200, first page `order=asc|desc`, optional `type=user|assistant`, opaque `cursor`;
+  cursor pages omit `order` as required by OpenCode and keep the same optional `type` filter;
+  max 4 message pages + 4 older origin-lookup pages on the same unfiltered cursor chain with
+  only `type=user` nodes retained per cycle), with owner-safe unknown-origin skip instead of
+  duplicate answers. Follow-up contract fix: cursor+order is rejected by the live API, so
+  `session_messages_page` omits `order` when `cursor` is present and origin lookup follows the
+  same unfiltered cursor chain (also updating mock enforcement/tests and docs). Added OpenCode paginated message-page client types/query
+  support and contract tests, mirror unit/loopback mock tests (pult active, unbound disabled,
+  paused/resume, assistant finalized/chunking/signatures, partial wait, empty/tool-only,
+  ordering, Telegram-origin tool-chain dedupe, paginated origin/bound, unknown-origin, leaks),
+  daemon composition tests for both modes, and updated dialogue/poller/outbox marker tests for
+  both modes plus image/album/PDF/voice/queued paths. Every Telegram-originated prompt reaching
+  OpenCode now carries the plain-text final line `└─ Отправлено из Telegram` appended exactly once
+  in both `pult` and `bridge` modes (transient in prompt/model context only — never persisted in
+  SQLite/logs/`Debug`/outbox). Added `docs/adr/0008-full-session-telegram-mirror.md` (Accepted),
+  ADR index next number 0009, and minimal ADR-0007 amendments; updated architecture §5.17/§5.18,
+  configuration, runbook manual mirror checks/limits, security additional limits/threat table
+  (I1–I15 preserved, no new invariant), README, roadmap, backlog, isolation, STATE/NEXT, and
+  help/status expectations. No changes to schema, config fields, single-poller, allowlist/private
+  admission, active-run/no-replay/`--auto`/model/voice/hardening; host deploy pending owner
+  local-admin window and P1.8 must include expanded mirror security review.
+
 - P1.7 host cutover, fallback, and reboot operational report (2027-01-02): added sanitized
   docs-only report `docs/isolation/2027-01-02-p17-cutover-reboot.md` recording the target-host
   deploy of the release built from main `d1f1e43` (binary SHA256
