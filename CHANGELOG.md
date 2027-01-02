@@ -9,6 +9,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Schema v10 state scaffolding and migration safety (2027-01-02, Issue #109): implemented
+  ADR-0007 P1.1 in `ghost-link-store` with schema version 10 and a transactional v9→v10 migration
+  adding metadata-only `chat_settings` (`chat_id` primary key, `mode` default `pult` with
+  `pult`/`bridge` check, `updated_at`), `session_aliases` (`id`, `chat_id`, trusted
+  `project_name` config key, validated `session_id`, lowercase regex alias
+  `^[a-z0-9][a-z0-9_-]{0,31}$`, `created_at`, per-chat unique alias and session constraints), and
+  `bridge_cursors` (composite `(chat_id, session_id)` primary key, optional bounded non-whitespace
+  `last_message_id`, optional non-negative `last_created`, `updated_at`) while preserving all
+  existing tables and rows. Added typed `ChatMode` defaults/parse with upsert mode getters/setters,
+  alias APIs with deterministic idempotent/replace semantics plus collision/cross-project/cross-chat
+  isolation, resolve/list/delete, cursor get/upsert/delete/reset with per-chat/per-session
+  isolation, input validation, corrupt-metadata `InvalidData` rejection, and safe metadata-only
+  Debug/storage. File-backed migrations require a verified pre-migration backup at
+  `<db_path>.pre-v10.bak` (mode `0600`, SQLite backup API, read-only verification of source schema
+  version, `quick_check`, `integrity_check`, and pre-migration row counts; existing valid backups
+  are reused, invalid/corrupt/wrong-schema/count-mismatched backups block migration without
+  touching the live schema 9 database). Migration and version bump run in one transaction with
+  post-migration `quick_check`/`integrity_check`, existing-table row-count preservation, and
+  legacy/v2 `attachment_json` decode validation across `inbox`/`pending_actions`/`queued_prompts`;
+  any failure rolls back to schema 9 and keeps the backup. Fresh databases create v10 directly;
+  already-v10 opens are idempotent and do not touch backups; in-memory test stores skip only the
+  file backup. Updated `scripts/health-check.py` and stdlib tests to default to expected schema 10,
+  keep `--expected-schema 9` for rollback/transition, and verify presence of `chat_settings`,
+  `session_aliases`, and `bridge_cursors` when expected schema is at least 10 (SKIP for schema 9).
+  Added dedicated file-backed v9→v10 backup/verification/reuse/invalid-backup/rollback/fresh/
+  reopen tests plus mode/alias/cursor validation and isolation tests, updated existing migration
+  tests to final schema 10, and updated architecture/configuration/runbook/security/isolation/
+  README/roadmap/Russian guide docs, `STATE.md`, and `NEXT.md`. No daemon `/mode`, alias, reverse
+  mirror, rate-limit, or menu behavior; no TOML/unit/other script changes; no model changes; no
+  host/deploy changes (host remains `f5d64a4`/schema v9 until deploy).
+
 - Single-poller architecture and TUI bridge absorption decision (2027-01-02, Issue #105): added
   accepted `docs/adr/0007-single-poller-and-bridge-absorption.md` defining `ghost-linkd` as the
   sole Telegram poller after cutover with per-chat `pult`/`bridge` modes, bridge inbound through

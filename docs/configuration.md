@@ -27,7 +27,8 @@ cargo run -p ghost-linkd -- --config config/ghost-link.local.toml
 ```
 
 Without `--check-config`, the daemon prepares the state directory (`0700`), acquires the
-single-instance lock, opens and migrates the SQLite store (schema v9), loads the Telegram bot token
+single-instance lock, opens and migrates the SQLite store (repository schema v10; deployed host
+still schema v9 until the P1.1 deploy step), loads the Telegram bot token
 and OpenCode password, calls `deleteWebhook` and `setMyCommands`, records lifecycle markers, starts
 the durable outbox worker and best-effort sleep inhibitor monitor, and runs Telegram long polling
 alongside an OpenCode SSE subscription with reconnect and reconciliation. Commands, text, image,
@@ -88,6 +89,37 @@ stale_message_secs = 300
 # Set a plain provider/model reference (no variant, whitespace, URL, or path syntax) to opt in.
 # transcription_model = "provider/model"
 ```
+
+### Schema v10 state scaffolding and migration safety
+
+Repository code implements SQLite schema v10 (Issue #109 / ADR-0007): `chat_settings` (per-chat
+`pult`/`bridge` mode, default `pult`), `session_aliases` (per-chat trusted project name, validated
+session ID, and lowercase alias with uniqueness per chat for alias and session), and
+`bridge_cursors` (session-aware `(chat_id, session_id)` cursor with optional bounded message ID
+and non-negative timestamp). All three tables store metadata only: no message content, prompt
+text, file bytes, base64, extracted text, transcripts, or filesystem paths. No daemon `/mode`,
+alias command, reverse-mirror, rate-limit, menu, config, unit, or model change is part of this
+schema step.
+
+For file-backed databases older than schema v10, the store first creates (or reuses) a
+deterministic verified pre-migration backup at `<db_path>.pre-v10.bak` with mode `0600`. The
+backup is opened read-only and must match the source schema version, `PRAGMA quick_check = ok`,
+`PRAGMA integrity_check = ok`, and pre-migration table row counts; an existing backup is verified
+and reused, and a corrupt, mismatched, or otherwise invalid existing backup is refused safely,
+leaving the live database at schema v9. The v9→v10 migration then runs inside a transaction and
+performs post-migration `quick_check`, `integrity_check`, row-count preservation, and legacy
+`attachment_json` decode validation (v2 lists and legacy v9 single-image objects). Any failure
+rolls back the transaction so the live database stays at schema v9 and the verified backup
+remains available for restore; fresh databases create schema v10 directly without a backup, and
+already-v10 databases reopen idempotently without touching any backup. In-memory test stores skip
+only the file-backed backup requirement because they have no persistent file.
+
+Rollback from schema v10 requires restoring `<db_path>.pre-v10.bak` over the database with correct
+service ownership and `0600` permissions (after stopping `ghost-linkd`), verifying integrity and
+schema 9, and running `scripts/health-check.py --expected-schema 9` for the transition; data
+written after the backup is lost. Health-check defaults to expected schema 10 and verifies the
+presence of the three v10 tables when expected schema is at least 10. The target host has not
+been deployed with schema v10 yet and remains release `f5d64a4`/schema v9.
 
 Root and section fields are strict: unknown keys are rejected at parse time, so typos fail fast
 instead of being silently ignored.
@@ -251,7 +283,7 @@ and review):
   size is 10 MiB.`, `Could not download the voice message from Telegram. It was not sent to
   OpenCode.`, `The voice message could not be verified as a valid Ogg/Opus audio file. It was not
   sent to OpenCode.`, and `Could not transcribe the voice message. It was not sent to OpenCode.`
-- Only safe attachment metadata lists are persisted in SQLite schema v9 (`attachment_json` v2 list
+- Only safe attachment metadata lists are persisted in SQLite (`attachment_json` columns introduced in schema v9 and preserved unchanged in schema v10; v2 list
   with `version:2` and `attachments` array, kinds `image`, `pdf`, and `voice`, backward-compatible
   with legacy single-image object decoding; no SQL migration): `kind`, `file_id`, MIME, optional
   size, optional sanitized filename (absent for voice), and optional `duration_secs` (required for
@@ -295,7 +327,10 @@ and standard systemd-provided environment variables read only by the daemon runt
   schema v9 adds only nullable `attachment_json` metadata columns on `inbox`, `pending_actions`,
   and `queued_prompts` (stepwise v8→v9 migration preserves all rows; no bytes/base64). Issues #93
   albums, #94 PDF documents, and #95 voice messages reuse the same schema v9 columns with a v2
-  metadata list and legacy object decoding; no SQL migration is required. Issue #95 adds only
+  metadata list and legacy object decoding; no SQL migration was required for them. Schema v10
+  (Issue #109) adds only metadata-only `chat_settings`/`session_aliases`/`bridge_cursors` tables
+  with the verified pre-v10 backup, transactional migration, and post-migration checks described
+  above; no new TOML configuration fields are added. Issue #95 adds only
   the optional `[voice] transcription_model` configuration (disabled by default). PDF support
   requires `poppler-utils` (`pdftotext`) on the runtime host verified under service hardening;
   voice requires an explicit audio-capable model and live verification of the experimental
@@ -320,12 +355,13 @@ owner home, SSH files, and non-trusted files (`ghostlink` has only traversal `x`
 parents/project directories, no read on contents); all other hardening lines are unchanged and no
 bind lines are used.
 
-The repository schema is v9 (attachment metadata columns). The target host now runs release
-`ghost-linkd` built from main `4b5f4a1` (Issue #33 daemon image support; SHA256
-`32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`; root-only backups
+The repository schema is v10 (schema v10 store code, tests, and health-check default 10; Issue
+109). The target host has **not** been deployed with schema v10 yet and remains on release
+`ghost-linkd` `f5d64a4` with SQLite schema v9 until the P1.1 deploy step (earlier on 2026-12-31
+the target host ran release built from main `4b5f4a1` with schema v9, migrated in place from
+schema v8 preserving all rows; root-only backups
 `/var/backups/ghostlink-4/ghost-linkd.pre-4b5f4a1` and
-`/var/backups/ghostlink-4/ghost-link.db.pre-v9`) with SQLite schema v9, migrated in place from
-schema v8 on 2026-12-31 preserving all rows; startup logs were clean and
+`/var/backups/ghostlink-4/ghost-link.db.pre-v9`); startup logs were clean and
 `--check-config` passed as `ghostlink`. Earlier on 2026-12-31 the production configuration was
 applied: `/etc/opencode/opencode.json` uses the built-in OpenCode Go provider model
 `opencode-go/deepseek-v4.1-flash` with the mock provider removed and the 10-rule permission
@@ -362,8 +398,8 @@ manual), local bridge active, schema v9. `ghost-linkd` remains manual by hybrid 
 deployed host supports one image per Telegram message up to 10 MiB, JPEG/PNG/WebP only.
 Issues #93 multi-image albums, #94 single PDF documents (with `poppler-utils` local extraction),
 and #95 opt-in voice messages (explicit `[voice] transcription_model`, disabled by default) are
-implemented in repository code/tests on the same schema v9 and have not been deployed or
-live-verified on the target host yet; `audio` music/other documents, raw PDF pass-through, local
+implemented in repository code/tests on the same schema v9 metadata columns (schema v10
+preserves them) and have not been deployed or live-verified on the target host yet; `audio` music/other documents, raw PDF pass-through, local
 STT, and outbound bot media remain unsupported, and bot reports remain text/emoji only. Optional Phase 5 Cloudflare
 heartbeat remains optional and not implemented. No full production-readiness claim. A newly configured project path can return 0 models from `/api/model`
 until the first session/provider warm-up; see the

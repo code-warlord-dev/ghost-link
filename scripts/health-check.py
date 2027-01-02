@@ -27,7 +27,7 @@ import urllib.request
 from dataclasses import dataclass
 
 DEFAULT_BASE_URL = "http://127.0.0.1:4096"
-DEFAULT_EXPECTED_SCHEMA = 9
+DEFAULT_EXPECTED_SCHEMA = 10
 DEFAULT_TIMEOUT_SECONDS = 5.0
 MAX_HEALTH_BODY_BYTES = 64 * 1024
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -61,6 +61,7 @@ _ENABLED_STATES = frozenset(
     }
 )
 _ATTACHMENT_TABLES = ("inbox", "pending_actions", "queued_prompts")
+_V10_TABLES = ("chat_settings", "session_aliases", "bridge_cursors")
 
 
 class UsageError(ValueError):
@@ -297,6 +298,47 @@ def check_database(
                     "db_schema",
                     "FAIL",
                     "schema version unreadable or database corrupt",
+                )
+            )
+
+        if expected_schema >= 10:
+            try:
+                existing_tables = {
+                    row[0]
+                    for row in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    ).fetchall()
+                }
+                if all(table in existing_tables for table in _V10_TABLES):
+                    checks.append(
+                        CheckResult(
+                            "db_v10_tables",
+                            "PASS",
+                            "required v10 tables present",
+                        )
+                    )
+                else:
+                    checks.append(
+                        CheckResult(
+                            "db_v10_tables",
+                            "FAIL",
+                            "required v10 tables missing",
+                        )
+                    )
+            except (sqlite3.Error, OSError, TypeError):
+                checks.append(
+                    CheckResult(
+                        "db_v10_tables",
+                        "FAIL",
+                        "required v10 tables unavailable",
+                    )
+                )
+        else:
+            checks.append(
+                CheckResult(
+                    "db_v10_tables",
+                    "SKIP",
+                    "v10 tables not required for expected schema < 10",
                 )
             )
 
@@ -691,6 +733,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  opencode_health        GET {base_url}/api/info -> HTTP 401 JSON object\n"
             "  db_readonly            optional --db opened with mode=ro\n"
             "  db_schema              PRAGMA user_version == --expected-schema\n"
+            "  db_v10_tables          v10 tables present (expected schema >= 10; skip for 9)\n"
             "  db_quick_check         PRAGMA quick_check == ok\n"
             "  db_clean_shutdown      runtime_state.clean_shutdown consistent with daemon\n"
             "  db_active_runs         active run count aggregate (warn when >0)\n"
@@ -707,6 +750,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  scripts/health-check.py --json\n"
             "  scripts/health-check.py --skip-bridge --db "
             "/var/lib/ghostlink/ghost-link.db\n"
+            "  scripts/health-check.py --skip-bridge --db "
+            "/var/lib/ghostlink/ghost-link.db --expected-schema 9\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -732,7 +777,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help=(
             "expected PRAGMA user_version for --db "
-            f"(default {DEFAULT_EXPECTED_SCHEMA})"
+            f"(default {DEFAULT_EXPECTED_SCHEMA}; use 9 for rollback/transition)"
         ),
     )
     parser.add_argument(

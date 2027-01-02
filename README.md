@@ -23,10 +23,11 @@
 > [!NOTE]
 > **Pre-alpha.** Repository governance, security baseline, documentation, CI, fail-fast
 > configuration, redacted logging, sandbox templates with bubblewrap dev-sandbox checks, a
-> long-polling Telegram runtime with SQLite schema v9 persistence (inbox, chat state including the
-> selected trusted project, runs, pending actions, pending forms, queued prompts, durable outbox,
-> runtime state, and nullable attachment metadata) and a single-instance lock, a pure run state
-> machine, and a thin OpenCode
+> long-polling Telegram runtime with SQLite schema v10 persistence in repository code (inbox, chat
+> state including the selected trusted project, runs, pending actions, pending forms, queued
+> prompts, durable outbox, runtime state, nullable attachment metadata, and schema v10 metadata-only
+> chat modes, session aliases, and session-aware bridge cursors) and a single-instance lock, a pure
+> run state machine, and a thin OpenCode
 > HTTP/SSE adapter are in
 > place. The daemon connects to OpenCode for `/projects`, `/project <name>`, `/new`, `/sessions`,
 > `/resume <session-id>`, `/models`, `/model <provider/model[#variant]>`, `/variant <name>`,
@@ -222,7 +223,7 @@ Cloudflare Worker + Cron + D1 ──▶ alert if the laptop goes silent
 | **Telegram adapter** | Long polling, allowlist filter, commands, inline confirmations, message rendering. |
 | **OpenCode adapter** | Typed HTTP client, SSE event subscription, permission and question responses. |
 | **Core** | Run state machine and ports; independent of Telegram, OpenCode, and SQLite. |
-| **SQLite store** | `chat_state` (session and selected trusted project), `inbox`, `runs`, `pending_actions`, `pending_forms`, `queued_prompts`, `outbox`, `runtime_state`; nullable attachment metadata columns store only safe media metadata lists (schema v9 v2 JSON with legacy decode), never bytes or base64. |
+| **SQLite store** | `chat_state` (session and selected trusted project), `inbox`, `runs`, `pending_actions`, `pending_forms`, `queued_prompts`, `outbox`, `runtime_state`, and schema v10 metadata-only `chat_settings`, `session_aliases`, `bridge_cursors`; nullable attachment metadata columns store only safe media metadata lists (schema v9 v2 JSON with legacy decode), never bytes or base64. Repository schema is v10; the target host remains schema v9 until P1.1 deploy. |
 | **Optional heartbeat** | Cloudflare Worker, Cron, and D1 for "laptop is offline" alerts without inbound ports. |
 
 More detail: [Architecture](docs/architecture.md) and [Security model](docs/security.md).
@@ -261,8 +262,9 @@ project/session/model/variant context, and stale message confirmation. Commands 
 trusted `[projects]` names (never raw paths), session list/resume operate only on the current
 trusted project, and model listing/selection and variant selection operate only on enabled chat
 models for that project; the selected model and variant live in OpenCode session state (schema v7
-added only the outbox, schema v8 added only the numeric `runtime_state` table, and schema v9 adds
-only nullable attachment metadata columns; no model fields).
+added only the outbox, schema v8 added only the numeric `runtime_state` table, schema v9 adds only
+nullable attachment metadata columns, and schema v10 adds only metadata-only chat mode, alias, and
+cursor tables; no model fields).
 Active runs also emit throttled ephemeral `sendMessageDraft` previews in private chats with a short
 tool status line and native Stop (`can_stop`/`keep_on_stop`): pressing Stop sends
 `stopped_message_generation`, which is accepted only from an allowlisted private chat, interrupts
@@ -277,8 +279,9 @@ metadata) run once through the normal current-state path, and failed confirmatio
 If polling was unavailable for more than 24 hours, the next
 successful poll sends one notice per allowlisted private chat through the durable outbox that
 Telegram may have dropped updates; stale messages that still arrive are confirmed normally. The
-target host now runs the binary from main `4b5f4a1` with schema v9 (image attachments deployment
-2026-12-31; see the
+target host remains on release `f5d64a4` with schema v9 (P0.1 media deployment; the repository
+now contains schema v10 store/health-check code and tests from Issue #109, not yet deployed to
+the host; see the
 [image attachments live report](docs/isolation/2026-12-31-image-attachments-live.md)); the
 earlier 2026-12-31 final production validation with the real OpenCode Go provider passed on
 `53d9304`/schema v8 (see the
@@ -333,8 +336,9 @@ documents, stickers, video, `audio` music files, animations, combined media keys
 metadata, oversized reports/downloads, download failures, and unknown or mismatched magic are
 refused politely without an OpenCode call/run or automatic retry.
 
-Raw bytes, base64 payloads, file IDs, filenames, and captions are never logged. SQLite schema
-remains v9 with no migration: nullable `attachment_json` columns on `inbox`, `pending_actions`,
+Raw bytes, base64 payloads, file IDs, filenames, and captions are never logged. The metadata
+model introduced in SQLite schema v9 remains compatible in schema v10 (media columns needed no
+migration): nullable `attachment_json` columns on `inbox`, `pending_actions`,
 and `queued_prompts` store safe metadata JSON as a v2 list (`version:2`, `attachments` array)
 and decode legacy v9 single-image objects as one-item lists; corrupt/invalid/base64/data-URL or
 over-limit metadata is rejected. Captions remain only in existing prompt text fields; `Debug`
@@ -344,8 +348,8 @@ plus per-item MIME/size metadata, with the full content as a document before but
 and re-download only at confirmed dispatch; busy Queue / Interrupt pending actions and queued
 prompts preserve metadata and download at dispatch time, with safe failure notices and no
 automatic prompt replay. Issues #93 albums, #94 PDF support, and #95 opt-in voice are implemented
-and mock-tested in repository code with schema v9 unchanged; none has been deployed to the
-host yet.
+and mock-tested in repository code on the schema v9 media columns preserved in schema v10; none
+has been deployed to the host yet.
 
 Single PDF documents (Issue #94, implemented in repository code/tests; not yet deployed or
 live-verified) follow the same admission/metadata-only persistence rules. Only non-album
@@ -413,7 +417,7 @@ directions: Telegram photos/image documents up to 10 MiB forward to the TUI/Open
 4 TUI images per message forward to Telegram via `sendPhoto` with escaped caption and italic
 signature; no echo or content logging. At that deployment the bot supported one image per
 Telegram message (10 MiB maximum, JPEG/PNG/WebP only); Issues #93 albums, #94 PDF support,
-and #95 opt-in voice support are implemented in repository code/tests with schema v9 unchanged
+and #95 opt-in voice support are implemented in repository code/tests on the schema v9 media columns preserved in schema v10
 but are not yet deployed/live-verified on the target host; `audio` music/other document support,
 PDF/voice-in-albums, raw PDF pass-through, local STT, and outbound bot media remain unsupported,
 voice stays disabled by default until explicit config/live verification, and GhostLink bot
@@ -426,8 +430,11 @@ the [image attachments live report](docs/isolation/2026-12-31-image-attachments-
 the hybrid laptop deployment. It checks `opencode.service` (active+enabled), `ghost-linkd.service`
 (disabled/manual), the owner's local Telegram TUI bridge, single-poller hybrid state, and the
 unauthenticated loopback `/api/info` endpoint (expects HTTP 401 JSON object); optional `--db`
-checks open SQLite with `mode=ro` for schema v9, `PRAGMA quick_check`, `clean_shutdown`
-consistency, aggregate run/outbox counts, and attachment metadata base64/data URL patterns. Output
+checks open SQLite with `mode=ro` for schema 10 by default (`--expected-schema 9` remains
+supported for rollback/transition against the currently deployed schema 9 host), verify presence
+of the v10 `chat_settings`/`session_aliases`/`bridge_cursors` tables when expected schema is at
+least 10, `PRAGMA quick_check`, `clean_shutdown` consistency, aggregate run/outbox counts, and
+attachment metadata base64/data URL patterns. Output
 is static/aggregate only (`--json` supported), exit codes are `0`/`1`/`2`, and the tool never
 mutates host state or prints secrets, IDs, rows, paths, or raw errors. See the
 [operator runbook](docs/runbook.md#read-only-hybrid-health-check) and the

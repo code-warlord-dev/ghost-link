@@ -99,8 +99,9 @@ Additional limits:
   filesystem paths are rejected before lookup (path-like/unknown `/project` arguments get a safe
   reply pointing to `/projects`), and only a trusted config directory is ever sent to OpenCode as
   `location.directory`. Selected project names are stored in `chat_state` (introduced in schema
-  v6; schema v7 added the outbox, schema v8 added only the numeric `runtime_state` table, and
-  schema v9 adds only nullable `attachment_json` safe image metadata columns) and bounded;
+  v6; schema v7 added the outbox, schema v8 added only the numeric `runtime_state` table,
+  schema v9 adds only nullable `attachment_json` safe image metadata columns, and schema v10
+  adds only metadata-only chat mode, alias, and cursor tables) and bounded;
   stale names no longer in config fall back to the sorted default and repair state. `/sessions`
   and `/resume` operate only on the current trusted project using exact configured path string
   comparison (no canonicalization); `/resume` refuses sessions with a missing or mismatched
@@ -134,7 +135,8 @@ Additional limits:
   whose reply failed) are never re-shown or resubmitted automatically, and locally
   active/submitting/terminal forms with the same ID are never recreated or reset (`submitting`
   cleanup still runs without resubmission). No permission/form content, callback keys, tokens,
-  or error payloads are logged; schema v9 adds only nullable attachment metadata columns.
+  or error payloads are logged; schema v9 adds only nullable attachment metadata columns and
+  schema v10 adds only metadata-only chat mode, alias, and cursor tables.
 - Model selection and status: `/models` and `/model <provider/model>` are scoped to the current
   trusted project directory (`GET /api/model?location[directory]=<trusted path>&types=chat`, encoded
   as a query pair; never server cwd or a user path). `/model` syntax is a bounded validated
@@ -150,8 +152,9 @@ Additional limits:
   provider/model, refers only to safe bounded identifiers, display-sanitizes/truncates names,
   caps output at 30 lines with a count/hint, and marks the current model only if the session lookup
   matches the current trusted project. Model selection is stored in OpenCode session state, not
-  SQLite (schema v7 added only the outbox, schema v8 added only numeric `runtime_state`, and
-  schema v9 adds only nullable attachment metadata columns, no model fields), so no persistent model fields are
+  SQLite (schema v7 added only the outbox, schema v8 added only numeric `runtime_state`,
+  schema v9 adds only nullable attachment metadata columns, and schema v10 adds only metadata-only
+  chat mode, alias, and cursor tables; no model fields), so no persistent model fields are
   written; `/status` reads the session model (with optional validated `#variant`) or reports
   `none`/`unavailable`.
   `ModelInfo` / `ModelRef` parse tolerantly but the client validates non-empty safe bounded IDs and
@@ -229,7 +232,8 @@ Additional limits:
   without usable text receive the static only-text reply and create no action.
 - Offline gap reporting (Phase 4.3a): schema v8 adds only `runtime_state(key, value, updated_at)`
   for small non-content numeric markers (schema v9 later adds only nullable attachment metadata
-  columns); `last_poll_at` (Unix seconds) is updated after every
+  columns, and schema v10 adds only metadata-only chat mode, alias, and cursor tables);
+  `last_poll_at` (Unix seconds) is updated after every
   successful `getUpdates` poll (including empty/long-poll timeout responses) and never on a failed
   poll. Detection runs only after a successful poll (including the first poll after a restart);
   there is no separate startup report before success. First start (no stored value), gaps <=86,400
@@ -279,7 +283,8 @@ Additional limits:
   positive private chat through the durable outbox with a per-incident dedupe key
   `crash-restart:<previous_started_at>:<chat_id>`; first start and clean restart stay silent.
   Markers are numeric `runtime_state` keys (`clean_shutdown`, `last_started_at`; schema v9 adds
-  only nullable attachment metadata columns) with no content, and logs carry only recipient/insertion counts and static statuses, never chat
+  only nullable attachment metadata columns, and schema v10 adds only metadata-only chat mode,
+  alias, and cursor tables) with no content, and logs carry only recipient/insertion counts and static statuses, never chat
   IDs or notice text. Startup marker updates happen only after fallible startup steps succeed and
   before `READY=1`; notice enqueue precedes marker updates so crash retries cannot duplicate the
   same incident. Sleep inhibition while any run is active is best-effort: a monitor spawns
@@ -360,9 +365,12 @@ Additional limits:
   the trimmed transcript (≤20,000 chars) is transient prompt text with no `files`, never persisted
   in SQLite/logs/`Debug`, and never executes commands/forms; static refusals cover disabled,
   unavailable/non-audio models, download/magic/oversize, transcription, and prompt failures with no
-  retry. SQLite schema remains **v9** with no SQL migration: Issue #33 added nullable
-  `attachment_json` TEXT columns on `inbox`, `pending_actions`, and `queued_prompts` via stepwise
-  v8→v9 migration preserving all rows; Issues #93/#94/#95 write a backward-compatible v2 JSON list
+  retry. The attachment metadata persistence model introduced in schema **v9** remains compatible
+  in repository schema **v10** (the attachment columns themselves needed no migration): Issue #33
+  added nullable `attachment_json` TEXT columns on `inbox`, `pending_actions`, and `queued_prompts`
+  via stepwise v8→v9 migration preserving all rows, and schema v10 (Issue #109) adds only
+  metadata-only `chat_settings`, `session_aliases`, and `bridge_cursors` tables with the verified
+  pre-v10 backup and migration checks described below; Issues #93/#94/#95 write a backward-compatible v2 JSON list
   `{"version":2,"attachments":[{"kind":"image"|"pdf"|"voice","file_id":...,"mime":...,
   "file_size":...,"file_name":...,"duration_secs":...}]}` (voice has no filename and requires
   bounded `duration_secs`) and decode legacy v9 single-image objects as one-item lists. Serialized
@@ -381,8 +389,8 @@ Additional limits:
   permission Once flow, no base64/data URLs in journal, metadata-only SQLite, and local TUI bridge
   images both directions (31 loopback tests). Issue #93 multi-image albums, Issue #94 single PDF
   documents, and Issue #95 opt-in voice messages are implemented in repository code and tests with
-  schema v9 unchanged and have not yet been deployed to the target host; voice remains disabled by
-  default and was not live-verified. See the
+  the schema v9 media columns preserved in schema v10 and have not yet been deployed to the target
+  host; voice remains disabled by default and was not live-verified. See the
   [image attachments live report](isolation/2026-12-31-image-attachments-live.md).
 - Durable Telegram outbox (schema v7): only informational replies/notices and final agent
   answers are persisted in `outbox`; action-bearing busy/permission/form keyboards and documents,
@@ -408,6 +416,42 @@ Additional limits:
   Telegram error descriptions. A `sendMessage` timeout or crash after Telegram accepted a send but
   before local `done` may duplicate an informational message on retry; actions/approvals are never
   outboxed or duplicated.
+
+### Schema v10 storage and migration safety (Issue #109; repository code, host not yet deployed)
+
+- Schema v10 adds only three metadata-only tables: `chat_settings` (chat ID, validated
+  `pult`/`bridge` mode defaulting to `pult`, timestamp), `session_aliases` (chat ID, trusted
+  project config key, validated session ID, validated lowercase alias, timestamp, with per-chat
+  uniqueness for alias and session), and `bridge_cursors` (chat ID + session ID composite key,
+  optional bounded non-whitespace message ID, optional non-negative `last_created` timestamp, and
+  `updated_at`). They never store message content, prompt text, file bytes, base64, data URLs,
+  extracted text, transcripts, filesystem paths, or credentials. Store APIs validate all inputs,
+  reject invalid/corrupt values with static errors (no echoed content), enforce alias collision
+  and cross-project isolation, and isolate cursors per chat and session; `Debug` output contains
+  only safe metadata.
+- For file-backed databases older than schema v10, migration requires a verified pre-migration
+  backup at `<db_path>.pre-v10.bak` (service-private mode `0600`). If absent, a consistent copy is
+  created with SQLite's backup API and verified before migration; if present, it is opened
+  read-only and must confirm the source schema version (9 for the v9→v10 path), `quick_check`,
+  `integrity_check`, and table row counts matching the live pre-migration database. A corrupt,
+  wrong-schema, or mismatched backup blocks migration and leaves the live database untouched at
+  schema 9; an existing invalid backup is never overwritten or deleted.
+- The migration and schema version bump run in one transaction. Before commit the store checks
+  `PRAGMA quick_check`, `PRAGMA integrity_check`, preserved row counts for all existing tables,
+  and decodes every existing `attachment_json` value across `inbox`, `pending_actions`, and
+  `queued_prompts` (v2 lists and legacy v9 single-image objects) using the existing strict
+  metadata decoder without echoing content. Any failure rolls back, leaving the live database at
+  schema 9 with the verified backup available for restore. Fresh databases create schema 10
+  directly without a backup; already-v10 databases reopen idempotently and ignore backup files.
+  In-memory test stores skip only the file backup because no persistent file exists.
+- `scripts/health-check.py` defaults to expected schema 10 and verifies the three v10 tables when
+  expected schema is at least 10; `--expected-schema 9` remains supported for rollback/transition
+  and skips the v10-table requirement. Rollback requires stopping the daemon, restoring the
+  verified pre-v10 backup with service owner/`0600` permissions, verifying schema 9 and integrity,
+  and checking with `--expected-schema 9`; data written after the backup is lost. Store/health
+  errors and logs never include attachment content, prompts, paths, secrets, or raw SQLite error
+  payloads. No host deployment, config/unit change, or daemon mode/alias/mirror/rate-limit/menu
+  behavior is part of this step.
 
 ## 5. Threat scenarios and controls
 

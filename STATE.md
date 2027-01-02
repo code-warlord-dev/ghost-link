@@ -1,40 +1,48 @@
 Обновлено: 2027-01-02
-Текущий этап: Issue #107 (`fix/107-flaky-sse-reconnect`, base main `379287c`) — P0.3:
-исправлена flaky-синхронизация теста
-`events::tests::sse_disconnect_and_reconnect_reconciles_and_delivers_pending_answer_once`
-(тест обновлял mock backend до завершения `/api/session/active` запроса первого reconcile;
-теперь ждёт этот запрос, production SSE/reconcile/outbox код не менялся); targeted test
-200x parallel + 100x sequential passed; PR открывается, ожидает 5 зелёных CI и ревью, merge
-не выполнен. Текущий main `379287c` включает ADR-0007 (Issue #105, PR #106, docs-only:
-`docs/adr/0007-single-poller-and-bridge-absorption.md`, Status Accepted, 2027-01-02,
-single-poller план, schema v10, rate limits/I15, фазы P0.3–P2.3; обновлён
-`docs/adr/README.md`, next ADR 0008) и Issue #103 (`docs/103-agents-model-switch-ban`,
-PR #104) — жёсткий запрет смены моделей без явного предварительного разрешения владельца в
-`AGENTS.md`; ранее — русскоязычный гайд Issue #100 (PR #101) и смерженные media-изменения по
-ADR-0006: Issue #93 multi-image albums (PR #96, `1a1650f`), Issue #94 single PDF documents
-(PR #97, `1ef394a`) и Issue #95 opt-in voice messages (PR #98, `f5d64a4`), schema v9 без
-миграции; ранее смержены ADR-0006 (#91), spike #88, health-check #87 и image attachments #33
-(main `4b5f4a1`, schema v9). Локальный TUI bridge parity (albums/PDF/voice) выполнен
-оперативно вне репозитория (Issue #99, без repo code changes). P0.1 deploy/live verification
-media-релиза выполнен на целевом хосте для release `f5d64a4`: albums и PDF live-verified
-(альбом из 2 изображений; PDF 622 байта, извлечено 47 символов; outbox delivered), schema v9;
-voice live gate не завершён и отложен владельцем — конфиг возвращён к pre-media без `[voice]`,
-voice disabled, локальный TUI bridge восстановлен active; `opencode.service` enabled+active,
-`ghost-linkd.service` disabled/inactive (hybrid manual). Детальный отчёт P0.1 ещё предстоит
-оформить отдельным docs PR (Issue #102 остаётся открытым). Следующие шаги — в `NEXT.md`:
-merge/review P0.3 fix (#107), затем P1.1 schema v10 после ADR, отчёт P0.1 (#102); optional
-Phase 5 остаётся optional/not implemented.
+Текущий этап: Issue #109 (`feat/109-schema-v10`, base main `c5010c3`) — P1.1 schema v10:
+реализованы schema v10 state scaffolding (`chat_settings` с режимами `pult`/`bridge` по
+умолчанию `pult`, `session_aliases` с валидацией alias/project/session и уникальностью на чат,
+session-aware `bridge_cursors`), транзакционная миграция v9→v10 с обязательным проверенным
+pre-v10 backup (`<db>.pre-v10.bak`, mode `0600`, read-only проверка schema 9/quick/integrity/
+row counts), post-migration проверками integrity/quick/row counts/legacy `attachment_json`
+decode с rollback на v9 при ошибке, health-check default schema 10 с `--expected-schema 9` для
+rollback/transition, тесты и документация. PR открывается/ожидает 5 зелёных CI и ревью, merge
+не выполнен. Текущий main `c5010c3` включает P0.3 flaky SSE fix (Issue #107, PR #108) и ранее
+ADR-0007 (Issue #105, PR #106), Issue #103 (PR #104), русскоязычный гайд Issue #100 (PR #101)
+и смерженные media-изменения по ADR-0006: Issue #93 multi-image albums (PR #96, `1a1650f`),
+Issue #94 single PDF documents (PR #97, `1ef394a`) и Issue #95 opt-in voice messages (PR #98,
+`f5d64a4`), schema v9 без миграции; ранее смержены ADR-0006 (#91), spike #88, health-check #87
+и image attachments #33 (main `4b5f4a1`, schema v9). Локальный TUI bridge parity
+(albums/PDF/voice) выполнен оперативно вне репозитория (Issue #99, без repo code changes).
+P0.1 deploy/live verification media-релиза выполнен на целевом хосте для release `f5d64a4`:
+albums и PDF live-verified (альбом из 2 изображений; PDF 622 байта, извлечено 47 символов;
+outbox delivered), schema v9; voice live gate не завершён и отложен владельцем — конфиг
+возвращён к pre-media без `[voice]`, voice disabled, локальный TUI bridge восстановлен active;
+`opencode.service` enabled+active, `ghost-linkd.service` disabled/inactive (hybrid manual).
+**Хост ещё не задеплоен на schema v10: он остаётся на release `f5d64a4`/schema v9 до
+отдельного deploy-шага; schema v10 присутствует только в коде/тестах/документации репозитория.**
+Детальный отчёт P0.1 ещё предстоит оформить отдельным docs PR (Issue #102 остаётся открытым).
+Следующие шаги — в `NEXT.md`: merge/review P1.1 schema v10 PR (#109), затем P0.1 report (#102)
+и P1.2+/P2 по ADR-0007; optional Phase 5 остаётся optional/not implemented.
 
 ## Сейчас
 
-- Текущий шаг — Issue #107 (`fix/107-flaky-sse-reconnect`, P0.3, PR открывается/ожидает CI
-  и ревью, не смержен) — устранена flaky-гонка в SSE reconnect тесте: `wait_for` ждёт
-  `GET /api/session/active` первого reconcile до перевода mock backend в завершённое состояние;
-  production SSE/reconcile/outbox не менялись; тест по-прежнему проверяет 1 prompt, 2 event
-  stream connections, 1 messages fetch и одну доставку final answer. Проверки: targeted тест
-  200 параллельных + 100 последовательных прогонов, full workspace tests, fmt/clippy/
-  check-repo/check-config; markdownlint и cargo-deny локально недоступны, проверяются в CI.
-  ADR-0007 уже в main `379287c` (Issue #105, PR #106).
+- Текущий шаг — Issue #109 (`feat/109-schema-v10`, P1.1 schema v10, PR открывается/ожидает 5
+  зелёных CI и ревью, не смержен) — добавлены schema v10 таблицы `chat_settings`,
+  `session_aliases`, `bridge_cursors`, store APIs режимов/алиасов/курсоров с валидацией и
+  защитой от corrupt metadata, обязательный verified pre-v10 backup для файловых миграций,
+  транзакционная v9→v10 миграция с `integrity_check`/`quick_check`/row counts/legacy
+  `attachment_json` decode проверками и rollback, обновлён `scripts/health-check.py` (default
+  expected schema 10, `--expected-schema 9` для rollback/transition, проверка наличия таблиц
+  v10 при expected >= 10), тесты store/health-check и docs/STATE/NEXT/CHANGELOG. daemon
+  команды/режимы/зеркало/rate-limit/menu, config/units/scripts кроме health-check, model
+  настройки и host/deploy не менялись; хост остаётся `f5d64a4`/schema v9 до deploy.
+
+- Ранее — Issue #107 (`fix/107-flaky-sse-reconnect`, P0.3, PR #108 смержен в main `c5010c3`) —
+  устранена flaky-гонка в SSE reconnect тесте: `wait_for` ждёт `GET /api/session/active`
+  первого reconcile до перевода mock backend в завершённое состояние; production
+  SSE/reconcile/outbox не менялись; тест по-прежнему проверяет 1 prompt, 2 event stream
+  connections, 1 messages fetch и одну доставку final answer.
 
 - Ранее — Issue #105 (`docs/105-adr-single-poller`, docs-only, PR #106 смержен в main
   `379287c`) — добавлен `docs/adr/0007-single-poller-and-bridge-absorption.md`
@@ -1054,6 +1062,8 @@ Phase 5 остаётся optional/not implemented.
 ## Блокеры
 
 - Блокеров для разработки нет; обязательной незавершённой работы по изображениям нет.
+- P1.1 schema v10 (Issue #109) реализована в коде/тестах/docs репозитория и ожидает ревью/merge;
+  деплой на хост не выполнялся, хост остаётся `f5d64a4`/schema v9 до отдельного deploy-шага.
 - P0.1 deploy/live verification media-релиза (`f5d64a4`) выполнен: albums/PDF live-verified,
   schema v9; voice live gate не завершён и отложен владельцем (конфиг возвращён к pre-media без
   `[voice]`, production voice disabled). Детальный отчёт P0.1 — отдельным docs PR (Issue #102

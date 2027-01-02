@@ -125,7 +125,21 @@ defense-in-depth layer and a usability contract, not the boundary.
 > (`attachment_json` v2 kind `voice` with `duration_secs`, no filename; legacy decode preserved).
 > Production voice stays disabled until the owner configures an audio-capable model and live-
 > verifies synthetic audio; no voice live verification has occurred. No full production-readiness
-> claim is made. The production
+> claim is made.
+>
+> **Issue #109 schema v10 state scaffolding (2027-01-02, repository code/tests; host not yet
+> deployed):** schema v10 adds metadata-only `chat_settings` (`pult` default / `bridge`),
+> `session_aliases`, and session-aware `bridge_cursors` tables via a transactional v9→v10 migration
+> gated by a mandatory verified pre-migration backup at `<db_path>.pre-v10.bak` (mode `0600`,
+> read-only schema/integrity/quick/row-count verification) with post-migration
+> `quick_check`/`integrity_check`, row-count preservation, and legacy `attachment_json` decode
+> checks that roll back to schema 9 on failure; health-check defaults to expected schema 10 with
+> `--expected-schema 9` supported for rollback/transition. No daemon `/mode`, alias, reverse
+> mirror, rate-limit, menu, config/unit, or model changes are included; no host/deploy operation
+> was performed and the target host remains release `f5d64a4`/schema v9 until the P1.1 deploy
+> step.
+>
+> The production
 > templates and the root-free bubblewrap development sandbox remain in place
 > ([bubblewrap sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md)). See
 > [Gate G1 status](#gate-g1-status).
@@ -495,7 +509,8 @@ sudo systemctl status opencode.service ghost-linkd.service
 ```
 
 `ghost-linkd --config ...` prepares `/var/lib/ghostlink`, acquires the single-instance lock, opens
-and migrates the SQLite store (schema v9), loads its Telegram token and OpenCode password, registers
+and migrates the SQLite store (repository schema v10; deployed host schema v9), loads its Telegram
+token and OpenCode password, registers
 commands, records the lifecycle marker, starts the background outbox worker and best-effort sleep
 inhibitor monitor, signals `READY=1`/watchdog pings under systemd, and runs Telegram long polling
 alongside an OpenCode SSE subscription with reconciliation.

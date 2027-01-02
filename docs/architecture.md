@@ -1,10 +1,11 @@
 # Architecture
 
 > **Status:** target design, pre-alpha. The daemon runtime now has configuration, redacted logging,
-> the Telegram Bot API adapter, SQLite schema v9 persistence (`inbox`, `chat_state` with selected
-> trusted project, `runs`, `pending_actions`, `pending_forms`, `queued_prompts`, `outbox`,
-> `runtime_state`, and nullable attachment metadata columns on `inbox`, `pending_actions`, and
-> `queued_prompts`), a single-instance
+> the Telegram Bot API adapter, SQLite schema v10 persistence in repository code (`inbox`,
+> `chat_state` with selected trusted project, `runs`, `pending_actions`, `pending_forms`,
+> `queued_prompts`, `outbox`, `runtime_state`, nullable attachment metadata columns on `inbox`,
+> `pending_actions`, and `queued_prompts`, and schema v10 metadata-only `chat_settings`,
+> `session_aliases`, and `bridge_cursors`), a single-instance
 > lock, and concurrent Telegram long polling plus OpenCode SSE subscription with
 > reconnect/reconciliation for `/new`, `/projects`, `/project <name>`, `/sessions`,
 > `/resume <session-id>`, `/models`, `/model <provider/model[#variant]>`, `/variant <name>`,
@@ -86,7 +87,14 @@
 > opt-in voice transcription is implemented in repository code/tests with `[voice]
 > transcription_model`, location-scoped audio-capable catalog validation, experimental
 > transcription endpoint bounds, transient transcript, and schema v9 unchanged, disabled by
-> default and not yet deployed/live-verified on the target host. No full
+> default and not yet deployed/live-verified on the target host. Issue #109 adds the schema v10
+> store state scaffolding (`chat_settings`, `session_aliases`, `bridge_cursors`), transactional
+> v9→v10 migration with mandatory verified pre-v10 backup and post-migration integrity/row/legacy
+> attachment checks, and health-check default schema 10 with `--expected-schema 9` rollback
+> support; daemon mode/alias/mirror/rate-limit/menu behavior is not implemented yet and the host
+> has not been deployed with schema v10 (host remains release `f5d64a4`/schema v9 until the
+> P1.1 deploy step). Historical sections below that mention schema v9 describe the deployed host
+> or earlier release; the repository schema is v10. No full
 > production-readiness claim. `ghost-link-core`
 > has the pure run state machine and callback/command ingress rules, and the
 > `ghost-link-opencode` HTTP/SSE adapter with session/model read, pending permission/form read,
@@ -1040,34 +1048,50 @@ Idle ──▶ Running ⇄ AwaitingInput ──▶ Done
              └──▶ Aborted
 ```
 
-SQLite schema v9 is implemented in `ghost-link-store` with stepwise `PRAGMA user_version`
+SQLite schema v10 is implemented in `ghost-link-store` (repository code/tests; the target host
+has not been deployed with schema v10 and remains release `f5d64a4`/schema v9 until the P1.1
+deployment step) with stepwise `PRAGMA user_version`
 migrations: `inbox` landed in Phase 2.1b, `chat_state` and `runs` in Phase 2.3a,
 `pending_actions` plus `queued_prompts` in Phase 2.3c, Phase 3.1 adds Telegram message IDs and
 permission request context to `pending_actions`, Phase 3.2 adds `pending_forms` plus
 `pending_actions.form_id`/indexes, Phase 3.4a adds `chat_state.project_name` (selected trusted
 project name; schema v6), Phase 4.2 adds `outbox` (schema v7), Phase 4.3a adds
-`runtime_state` (schema v8), and Issue #33 adds nullable `attachment_json` metadata columns to
+`runtime_state` (schema v8), Issue #33 adds nullable `attachment_json` metadata columns to
 `inbox`, `pending_actions`, and `queued_prompts` (schema v9; Issues #93/#94/#95 write v2 metadata
 lists in the same columns for images/PDF/voice with legacy single-image object decoding and no
-schema bump); Phase 4.3.1, Phase 3.3 native draft
+schema bump), and Issue #109 adds schema v10 (ADR-0007) metadata-only tables `chat_settings`,
+`session_aliases`, and `bridge_cursors`. Phase 4.3.1, Phase 3.3 native draft
 Stop, and Phase 4.4 add no schema
 change (Phase 4.4 uses new numeric `runtime_state` keys `clean_shutdown`/`last_started_at`;
-v1–v8 databases migrate in place without losing existing rows). The target host migrated its
+v1–v9 databases migrate in place without losing existing rows). The v9→v10 migration is
+stepwise and transactional: file-backed databases create or reuse a verified pre-migration backup
+at `<db_path>.pre-v10.bak` (mode `0600`, opened read-only to confirm schema 9, `quick_check`,
+`integrity_check`, and matching row counts) before migrating; after applying schema changes the
+store checks `quick_check`/`integrity_check`, preserves row counts for all existing tables, and
+decodes all existing `attachment_json` rows (v2 lists and legacy v9 single-image objects) before
+commit. Any failure rolls back to schema 9 and keeps the backup; in-memory test stores skip only
+the file backup because no persistent file exists. Fresh databases create schema v10 directly and
+already-v10 databases reopen idempotently without touching a backup. The target host migrated its
 database from schema v8 to v9 in place on 2026-12-31 preserving rows (root-only backup
 `/var/backups/ghostlink-4/ghost-link.db.pre-v9`), and schema v9 is the current deployed host
 schema; see the
-[image attachments live report](isolation/2026-12-31-image-attachments-live.md).
+[image attachments live report](isolation/2026-12-31-image-attachments-live.md). Schema v10
+store scaffolding adds no daemon `/mode`, alias command, reverse-mirror, rate-limit, or menu
+behavior yet (later P1.2–P1.6 issues).
 
 | Table | Purpose |
 | --- | --- |
-| `chat_state` | Implemented: `chat_id`, active `session_id` (nullable), selected trusted `project_name` (nullable, schema v6), `updated_at`; project selection and `/resume` update one column without clobbering the other, and project switch clears `session_id` atomically. Model selection lives in OpenCode session state and is not persisted in SQLite (no model fields in schema v9). |
+| `chat_state` | Implemented: `chat_id`, active `session_id` (nullable), selected trusted `project_name` (nullable, schema v6), `updated_at`; project selection and `/resume` update one column without clobbering the other, and project switch clears `session_id` atomically. Model selection lives in OpenCode session state and is not persisted in SQLite (no model fields in schema v10). |
 | `inbox` | Implemented: unique `update_id`, payload reference, status (`received`, `dispatching`, `done`), timestamps, and nullable `attachment_json` safe media metadata (schema v9; v2 JSON list with legacy single-image object decode; never bytes/base64). Messages only; callbacks use their one-time pending action as the guard, and `stopped_message_generation` updates are handled directly with the active-run/chat check and per-run native-stop claim. Stale messages are marked `done` after the confirmation prompt/fail-closed path; the pending stale action holds the original text (or caption) and attachment metadata for confirmation. |
 | `runs` | Implemented: `chat_id`, `session_id`, optional client `prompt_message_id`, `status` (`running`, `awaiting_input`, `done`, `failed`, `aborted`), timestamps; a partial unique index enforces one active run per session. Telegram status message ID and failure reason land later. |
 | `pending_actions` | Implemented: short random key, `kind` (`busy_choice`, `permission_choice`, `permission_always_confirm`, `form_choice`, `stale_message`), `chat_id`, bound `from_id`, nullable `session_id`, locally stored `prompt_text` (empty for permission/form actions and captionless image actions; original message text or caption for `stale_message`), Telegram `message_id`, permission `request_id`/`action`/`resources` (JSON)/`save` (JSON), nullable `form_id`, nullable `attachment_json` safe media metadata list for busy/stale actions (schema v9; forbidden for permission/form actions), timestamps, nullable `consumed_at`; `Debug` redacts key, prompt text, permission resources/save, and attachment identifiers. One-time atomic take checks user/chat/TTL/expected kind; partial unique indexes allow one active permission action per request ID and one active form action per form ID; expiry claims and form invalidation consume actions atomically without touching busy-choice, permission, or stale rows unless explicitly targeted. Stale actions are listed/claimed on reconcile for expiry cleanup. |
 | `pending_forms` | Implemented: durable form context keyed by `form_id`, bound to `session_id`/`chat_id`/`from_id`, storing title, fields JSON, current field index, accumulated answers JSON, status (`active`/`submitting`/`settled`/`cancelled`), timestamps, and latest prompt `message_id`; `Debug` redacts title, fields/descriptions/options, and answers. Terminal/submitting transitions clear content; atomic option/text answer methods validate bindings and option indices, consume the current action, insert the next action, and claim a single submission; Cancel/expiry/event/session invalidation methods return consumed actions/forms for keyboard cleanup. |
 | `queued_prompts` | Implemented: local per-session queue with `chat_id`, `session_id`, `prompt_text`, reserved client `prompt_message_id`, integer `priority` (higher first), `created_at`, and nullable `attachment_json` safe media metadata list (schema v9; never bytes/base64); index `(session_id, priority DESC, id ASC)`; atomic dequeue deletes the claimed row. `Debug` redacts prompt text and attachment identifiers. |
 | `outbox` | Implemented schema v7: durable outbound informational Telegram messages (`kind` text/HTML/document, payload/fallback BLOBs, parse mode, optional filename/caption, `purpose` notification/final_answer/run_notice, optional `run_id`, unique optional `dedupe_key`), delivery state (`pending`/`sending`/`done`/`failed`/`superseded`), attempts, `next_attempt_at`/timestamps in Unix ms, optional `sent_message_id`, and static `last_error_kind`. Payload/fallback/filename/caption are cleared on terminal statuses; `Debug` redacts content. Atomic enqueue/dedupe/batch, strict-FIFO claim, retry reschedule, done/failed scrub, startup recovery, HTML plain fallback conversion, document supersede+chunk insertion, and run-state/count queries are implemented. Offline-gap notices use this outbox with per-incident dedupe keys. |
-| `runtime_state` | Implemented schema v8: `key` (validated 1–64 lowercase ASCII letters/digits/underscores), numeric `value`, `updated_at`; stores small non-content runtime markers: `last_poll_at` (Unix seconds), `clean_shutdown` (`0` running/unclean, `1` clean stop), and `last_started_at` (Unix ms). Migration v7→v8 preserves all existing tables/rows; migration v8→v9 adds only nullable `attachment_json` columns on `inbox`/`pending_actions`/`queued_prompts` and preserves all rows. |
+| `runtime_state` | Implemented schema v8: `key` (validated 1–64 lowercase ASCII letters/digits/underscores), numeric `value`, `updated_at`; stores small non-content runtime markers: `last_poll_at` (Unix seconds), `clean_shutdown` (`0` running/unclean, `1` clean stop), and `last_started_at` (Unix ms). Migration v7→v8 preserves all existing tables/rows; migration v8→v9 adds only nullable `attachment_json` columns on `inbox`/`pending_actions`/`queued_prompts`; migration v9→v10 adds the three schema v10 metadata-only tables below and preserves all existing rows/tables. |
+| `chat_settings` | Implemented schema v10 (Issue #109): `chat_id` primary key, `mode` (`pult` default or `bridge`, enforced by `CHECK`), `updated_at`; missing rows/new chats resolve to `Pult`; store `ChatMode` enum parse/set/get with upsert timestamps and corrupt-value rejection. No daemon `/mode` or menu behavior is implemented yet (P1.4/P1.3). |
+| `session_aliases` | Implemented schema v10 (Issue #109): `id`, `chat_id`, trusted `project_name` config key (not a path), validated `session_id`, lowercase `alias` matching `[a-z0-9][a-z0-9_-]{0,31}`, `created_at`, `UNIQUE(chat_id, alias)` and `UNIQUE(chat_id, session_id)`. Store APIs upsert/replace aliases for the same session/project, reject alias collisions and cross-project session moves, resolve by chat/project/alias, list sorted per chat, and delete by alias or session; cross-chat/cross-project lookups are isolated and corrupt rows fail as `InvalidData`. No daemon alias/command behavior is implemented yet (P1.6). |
+| `bridge_cursors` | Implemented schema v10 (Issue #109): composite primary key `(chat_id, session_id)`, optional bounded non-whitespace `last_message_id`, optional non-negative `last_created`, `updated_at`. Store APIs get/upsert/delete/reset with validation, per-chat and per-session isolation, and `InvalidData` rejection of corrupt stored values. No reverse-mirror polling behavior is implemented yet (P1.5). |
 
 Run transitions are defined by the pure state machine in `ghost-link-core::run` and enforced by the
 store on update. The daemon wires commands, prompts, busy callbacks, `/cancel`, SSE
