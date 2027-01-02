@@ -3,6 +3,15 @@
 use ghost_link_core::{CallbackQueryUpdate, MessageUpdate, StoppedGenerationUpdate};
 use serde::Serialize;
 
+use crate::error::TelegramError;
+
+/// Maximum length of a Bot API command name, in characters.
+pub const MAX_BOT_COMMAND_NAME_CHARS: usize = 32;
+/// Maximum length of a Bot API command description, in characters.
+pub const MAX_BOT_COMMAND_DESCRIPTION_CHARS: usize = 256;
+/// Maximum number of commands accepted by `setMyCommands`.
+pub const MAX_BOT_COMMANDS: usize = 100;
+
 /// A Telegram bot command menu entry used by `setMyCommands`.
 ///
 /// Command names are lowercase without a leading slash, as required by the
@@ -24,7 +33,48 @@ impl BotCommand {
         }
     }
 
-    /// Returns the command menu registered at startup.
+    /// Validates Telegram Bot API command and description limits.
+    ///
+    /// Command names must be 1–32 lowercase ASCII letters, digits, or
+    /// underscores. Descriptions must be 1–256 characters without control
+    /// characters. Invalid values are rejected with a static error that never
+    /// echoes the supplied command or description.
+    pub fn validate(&self) -> Result<(), TelegramError> {
+        if self.command.is_empty() || self.command.len() > MAX_BOT_COMMAND_NAME_CHARS {
+            return Err(TelegramError::InvalidRequest(format!(
+                "bot command must be 1-{MAX_BOT_COMMAND_NAME_CHARS} characters"
+            )));
+        }
+        if !self
+            .command
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        {
+            return Err(TelegramError::InvalidRequest(
+                "bot command must contain only lowercase ASCII letters, digits, and underscores"
+                    .to_owned(),
+            ));
+        }
+        let description_chars = self.description.chars().count();
+        if self.description.trim().is_empty()
+            || description_chars > MAX_BOT_COMMAND_DESCRIPTION_CHARS
+        {
+            return Err(TelegramError::InvalidRequest(format!(
+                "bot command description must be 1-{MAX_BOT_COMMAND_DESCRIPTION_CHARS} non-whitespace characters"
+            )));
+        }
+        if self.description.chars().any(char::is_control) {
+            return Err(TelegramError::InvalidRequest(
+                "bot command description must not contain control characters".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns the scoped command menu registered at startup.
+    ///
+    /// Contains only commands implemented by the unified daemon; every entry
+    /// satisfies Telegram's command and description limits.
     pub fn default_commands() -> Vec<Self> {
         vec![
             Self::new("start", "Start using GhostLink"),

@@ -27,6 +27,7 @@ mod inhibit;
 mod lifecycle;
 mod lock;
 mod logging;
+mod menu;
 mod notify;
 mod outbox;
 #[cfg(test)]
@@ -174,6 +175,25 @@ async fn run_daemon(cli: &Cli, config: &Config) -> Result<(), DaemonError> {
         opencode_password,
         Duration::from_secs(config.timeouts.http_request_secs),
     )?);
+    run_daemon_with_services(
+        config,
+        store,
+        telegram,
+        opencode,
+        menu::MenuTimeouts::default(),
+        lifecycle::wait_for_shutdown_signal(),
+    )
+    .await
+}
+
+async fn run_daemon_with_services(
+    config: &Config,
+    store: Arc<Mutex<Store>>,
+    telegram: Arc<TelegramClient>,
+    opencode: Arc<OpencodeClient>,
+    menu_timeouts: menu::MenuTimeouts,
+    shutdown_wait: impl std::future::Future<Output = ()>,
+) -> Result<(), DaemonError> {
     let dialogue = Arc::new(
         Dialogue::new(
             Arc::clone(&telegram),
@@ -189,10 +209,30 @@ async fn run_daemon(cli: &Cli, config: &Config) -> Result<(), DaemonError> {
     telegram.delete_webhook().await?;
     tracing::info!("Telegram webhook disabled for long polling");
 
-    telegram
-        .set_my_commands(&BotCommand::default_commands())
-        .await?;
-    tracing::info!("Telegram bot commands registered");
+    // Menu synchronization is best-effort: only positive allowlisted private
+    // chats receive a scoped menu, failures/timeouts are logged statically, and
+    // startup must continue to READY regardless of Telegram menu errors.
+    let menu_chat_ids = lifecycle::allowed_private_chat_ids(&config.telegram.allowed_user_ids);
+    let commands = BotCommand::default_commands();
+    let menu_report =
+        menu::sync_command_menu(&telegram, &menu_chat_ids, &commands, menu_timeouts.sync).await;
+    tracing::info!(
+        targets = menu_report.targets,
+        registered = menu_report.succeeded,
+        failed = menu_report.failed,
+        timed_out = menu_report.timed_out,
+        commands = commands.len(),
+        "Telegram bot commands registered"
+    );
+    if menu_report.has_failures() {
+        tracing::warn!(
+            operation = "set",
+            targets = menu_report.targets,
+            failed = menu_report.failed,
+            timed_out = menu_report.timed_out,
+            "Telegram command menu sync had failures; startup continues"
+        );
+    }
 
     // Startup is now past every fallible network/credential step: record the
     // lifecycle marker and enqueue a one-time crash notice before READY.
@@ -243,7 +283,7 @@ async fn run_daemon(cli: &Cli, config: &Config) -> Result<(), DaemonError> {
     notifier.notify(NotifyState::Ready);
     tracing::info!("daemon ready");
 
-    lifecycle::wait_for_shutdown_signal().await;
+    shutdown_wait.await;
     tracing::info!("shutdown signal received; stopping tasks");
     shutdown_handle.trigger();
     notifier.notify(NotifyState::Stopping);
@@ -261,6 +301,29 @@ async fn run_daemon(cli: &Cli, config: &Config) -> Result<(), DaemonError> {
     {
         tracing::warn!("outbox worker did not stop within timeout; aborted");
     }
+
+    // Clear the scoped command menu after all background tasks have stopped
+    // and before writing the clean-shutdown marker. The clear has a bounded
+    // total timeout, is best-effort, and never prevents the marker/exit 0.
+    let clear_report =
+        menu::clear_command_menu(&telegram, &menu_chat_ids, menu_timeouts.clear).await;
+    tracing::info!(
+        targets = clear_report.targets,
+        cleared = clear_report.succeeded,
+        failed = clear_report.failed,
+        timed_out = clear_report.timed_out,
+        "Telegram bot command menu cleared"
+    );
+    if clear_report.has_failures() {
+        tracing::warn!(
+            operation = "delete",
+            targets = clear_report.targets,
+            failed = clear_report.failed,
+            timed_out = clear_report.timed_out,
+            "Telegram command menu cleanup had failures; continuing shutdown"
+        );
+    }
+
     match lifecycle::mark_clean_shutdown(&store) {
         Ok(()) => tracing::info!("clean shutdown marker recorded"),
         Err(error) => tracing::warn!(
@@ -327,12 +390,427 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
-    use ghost_link_store::Store;
+    use ghost_link_store::{RUNTIME_STATE_CLEAN_SHUTDOWN, Store};
+    use serde_json::json;
 
     use super::*;
+    use crate::config::{
+        OpencodeConfig, RateLimitsConfig, TelegramConfig, TimeoutsConfig, VoiceConfig,
+    };
     use crate::lifecycle::shutdown_channel;
-    use crate::test_support::{MockOpencode, MockTelegram, wait_for};
+    use crate::test_support::{
+        LogCapture, MockOpencode, MockTelegram, TEST_TELEGRAM_TOKEN, wait_for,
+    };
+
+    const OWNER_CHAT_A: u64 = 383_333_111;
+    const OWNER_CHAT_B: u64 = 383_333_333;
+
+    fn daemon_config(opencode: &MockOpencode, allowed_user_ids: Vec<u64>) -> Config {
+        Config {
+            telegram: TelegramConfig { allowed_user_ids },
+            opencode: OpencodeConfig {
+                url: opencode.url(),
+            },
+            projects: BTreeMap::from([(
+                "ghostlink".to_owned(),
+                PathBuf::from("/tmp/ghostlink-test-project"),
+            )]),
+            timeouts: TimeoutsConfig::default(),
+            rate_limits: RateLimitsConfig::default(),
+            voice: VoiceConfig::default(),
+        }
+    }
+
+    async fn wait_for_poll_then_snapshot(
+        telegram: Arc<MockTelegram>,
+        snapshot: Arc<Mutex<Option<Vec<String>>>>,
+        shutdown_at: Arc<Mutex<Option<Instant>>>,
+    ) {
+        wait_for(Duration::from_secs(2), || {
+            telegram
+                .requests()
+                .iter()
+                .any(|request| request.path() == "/bottest-token/getUpdates")
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        if let Ok(mut guard) = snapshot.lock() {
+            *guard = Some(
+                telegram
+                    .requests()
+                    .into_iter()
+                    .map(|request| request.path().to_owned())
+                    .collect(),
+            );
+        }
+        if let Ok(mut guard) = shutdown_at.lock() {
+            *guard = Some(Instant::now());
+        }
+    }
+
+    async fn wait_for_poll(telegram: Arc<MockTelegram>) {
+        wait_for(Duration::from_secs(2), || {
+            telegram
+                .requests()
+                .iter()
+                .any(|request| request.path() == "/bottest-token/getUpdates")
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    #[tokio::test]
+    async fn startup_syncs_scoped_menu_for_allowlisted_owners_and_shutdown_clears_it() {
+        let telegram = Arc::new(MockTelegram::start().await);
+        let opencode = MockOpencode::start().await;
+        let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
+        let config = daemon_config(&opencode, vec![OWNER_CHAT_B, OWNER_CHAT_A]);
+        let logs = LogCapture::start();
+        let snapshot = Arc::new(Mutex::new(None));
+        let shutdown_at = Arc::new(Mutex::new(None));
+
+        let result = run_daemon_with_services(
+            &config,
+            Arc::clone(&store),
+            Arc::new(telegram.client()),
+            Arc::new(opencode.client()),
+            menu::MenuTimeouts::default(),
+            wait_for_poll_then_snapshot(
+                Arc::clone(&telegram),
+                Arc::clone(&snapshot),
+                Arc::clone(&shutdown_at),
+            ),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "daemon should shut down cleanly: {result:?}"
+        );
+        assert!(
+            store
+                .lock()
+                .expect("store lock")
+                .get_runtime_state(RUNTIME_STATE_CLEAN_SHUTDOWN)
+                .expect("clean marker")
+                == Some(1)
+        );
+
+        let expected_commands = json!(BotCommand::default_commands());
+        let set_requests = telegram.set_my_commands_requests();
+        assert_eq!(set_requests.len(), 2);
+        let mut set_chats: Vec<i64> = set_requests
+            .iter()
+            .map(|body| {
+                assert_eq!(body["commands"], expected_commands);
+                assert_eq!(body["scope"]["type"], "chat");
+                assert!(body.get("language_code").is_none());
+                body["scope"]["chat_id"].as_i64().expect("chat_id")
+            })
+            .collect();
+        set_chats.sort_unstable();
+        assert_eq!(set_chats, vec![OWNER_CHAT_A as i64, OWNER_CHAT_B as i64]);
+
+        let delete_requests = telegram.delete_my_commands_requests();
+        assert_eq!(delete_requests.len(), 2);
+        let mut delete_chats: Vec<i64> = delete_requests
+            .iter()
+            .map(|body| {
+                assert_eq!(
+                    body.as_object().map(|object| object.len()),
+                    Some(1),
+                    "deleteMyCommands body must contain only scope: {body}"
+                );
+                assert_eq!(body["scope"]["type"], "chat");
+                body["scope"]["chat_id"].as_i64().expect("chat_id")
+            })
+            .collect();
+        delete_chats.sort_unstable();
+        assert_eq!(delete_chats, vec![OWNER_CHAT_A as i64, OWNER_CHAT_B as i64]);
+
+        let pre_shutdown = snapshot
+            .lock()
+            .expect("snapshot lock")
+            .clone()
+            .expect("snapshot captured before shutdown");
+        assert!(
+            pre_shutdown
+                .iter()
+                .any(|path| path == "/bottest-token/setMyCommands")
+        );
+        assert!(
+            !pre_shutdown
+                .iter()
+                .any(|path| path == "/bottest-token/deleteMyCommands"),
+            "menu must not be cleared before graceful shutdown"
+        );
+
+        let captured = logs.contents();
+        assert!(
+            captured.contains("Telegram bot commands registered"),
+            "{captured}"
+        );
+        assert!(captured.contains("daemon ready"), "{captured}");
+        assert!(
+            captured.contains("Telegram bot command menu cleared"),
+            "{captured}"
+        );
+        assert!(
+            captured.contains("clean shutdown marker recorded"),
+            "{captured}"
+        );
+        assert!(!captured.contains(TEST_TELEGRAM_TOKEN), "{captured}");
+        assert!(!captured.contains(&OWNER_CHAT_A.to_string()), "{captured}");
+        assert!(!captured.contains(&OWNER_CHAT_B.to_string()), "{captured}");
+    }
+
+    #[tokio::test]
+    async fn startup_menu_failure_is_best_effort_static_and_daemon_stays_ready() {
+        let telegram = Arc::new(MockTelegram::start().await);
+        telegram.fail_next_set_my_commands(
+            400,
+            "Bad Request test-token SECRET_MENU_FAILURE_DESCRIPTION",
+        );
+        let opencode = MockOpencode::start().await;
+        let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
+        let config = daemon_config(&opencode, vec![OWNER_CHAT_A]);
+        let logs = LogCapture::start();
+
+        let result = run_daemon_with_services(
+            &config,
+            Arc::clone(&store),
+            Arc::new(telegram.client()),
+            Arc::new(opencode.client()),
+            menu::MenuTimeouts {
+                sync: Duration::from_millis(200),
+                clear: Duration::from_secs(1),
+            },
+            wait_for_poll(Arc::clone(&telegram)),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "menu failure must not fail startup: {result:?}"
+        );
+        assert!(
+            store
+                .lock()
+                .expect("store lock")
+                .get_runtime_state(RUNTIME_STATE_CLEAN_SHUTDOWN)
+                .expect("clean marker")
+                == Some(1)
+        );
+        assert_eq!(telegram.set_my_commands_requests().len(), 1);
+        assert_eq!(telegram.delete_my_commands_requests().len(), 1);
+
+        let captured = logs.contents();
+        assert!(
+            captured.contains("Telegram bot commands registered"),
+            "{captured}"
+        );
+        assert!(captured.contains("daemon ready"), "{captured}");
+        assert!(captured.contains("error_kind=\"api\""), "{captured}");
+        assert!(captured.contains("status=400"), "{captured}");
+        assert!(
+            captured.contains("clean shutdown marker recorded"),
+            "{captured}"
+        );
+        assert!(!captured.contains(TEST_TELEGRAM_TOKEN), "{captured}");
+        assert!(
+            !captured.contains("SECRET_MENU_FAILURE_DESCRIPTION"),
+            "{captured}"
+        );
+        assert!(!captured.contains(&OWNER_CHAT_A.to_string()), "{captured}");
+    }
+
+    #[tokio::test]
+    async fn startup_menu_timeout_is_best_effort_and_bounded() {
+        let telegram = Arc::new(MockTelegram::start().await);
+        telegram.delay_next_set_my_commands(Duration::from_secs(2));
+        let opencode = MockOpencode::start().await;
+        let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
+        let config = daemon_config(&opencode, vec![OWNER_CHAT_A]);
+        let logs = LogCapture::start();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_daemon_with_services(
+                &config,
+                Arc::clone(&store),
+                Arc::new(telegram.client()),
+                Arc::new(opencode.client()),
+                menu::MenuTimeouts {
+                    sync: Duration::from_millis(50),
+                    clear: Duration::from_secs(1),
+                },
+                wait_for_poll(Arc::clone(&telegram)),
+            ),
+        )
+        .await
+        .expect("startup/shutdown must not wait for the slow menu response");
+        assert!(
+            result.is_ok(),
+            "menu timeout must not fail startup: {result:?}"
+        );
+        assert!(
+            store
+                .lock()
+                .expect("store lock")
+                .get_runtime_state(RUNTIME_STATE_CLEAN_SHUTDOWN)
+                .expect("clean marker")
+                == Some(1)
+        );
+
+        let captured = logs.contents();
+        assert!(
+            captured.contains("Telegram bot commands registered"),
+            "{captured}"
+        );
+        assert!(captured.contains("daemon ready"), "{captured}");
+        assert!(captured.contains("error_kind=\"timeout\""), "{captured}");
+        assert!(
+            captured.contains("clean shutdown marker recorded"),
+            "{captured}"
+        );
+        assert!(!captured.contains(TEST_TELEGRAM_TOKEN), "{captured}");
+    }
+
+    #[tokio::test]
+    async fn shutdown_menu_delete_failure_still_marks_clean_and_does_not_leak() {
+        let telegram = Arc::new(MockTelegram::start().await);
+        telegram.fail_next_delete_my_commands(
+            500,
+            "Internal Server Error test-token SECRET_DELETE_FAILURE_DESCRIPTION",
+        );
+        let opencode = MockOpencode::start().await;
+        let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
+        let config = daemon_config(&opencode, vec![OWNER_CHAT_A]);
+        let logs = LogCapture::start();
+        let snapshot = Arc::new(Mutex::new(None));
+        let shutdown_at = Arc::new(Mutex::new(None));
+
+        let result = run_daemon_with_services(
+            &config,
+            Arc::clone(&store),
+            Arc::new(telegram.client()),
+            Arc::new(opencode.client()),
+            menu::MenuTimeouts {
+                sync: Duration::from_secs(1),
+                clear: Duration::from_millis(200),
+            },
+            wait_for_poll_then_snapshot(
+                Arc::clone(&telegram),
+                Arc::clone(&snapshot),
+                Arc::clone(&shutdown_at),
+            ),
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "delete failure must not fail shutdown: {result:?}"
+        );
+        assert!(
+            store
+                .lock()
+                .expect("store lock")
+                .get_runtime_state(RUNTIME_STATE_CLEAN_SHUTDOWN)
+                .expect("clean marker")
+                == Some(1)
+        );
+        let triggered = shutdown_at
+            .lock()
+            .expect("timing lock")
+            .expect("shutdown trigger recorded");
+        assert!(
+            triggered.elapsed() < Duration::from_secs(1),
+            "shutdown must stay prompt after menu delete failure"
+        );
+
+        let captured = logs.contents();
+        assert!(
+            captured.contains("Telegram bot command menu cleared"),
+            "{captured}"
+        );
+        assert!(captured.contains("error_kind=\"api\""), "{captured}");
+        assert!(captured.contains("status=500"), "{captured}");
+        assert!(
+            captured.contains("clean shutdown marker recorded"),
+            "{captured}"
+        );
+        assert!(!captured.contains(TEST_TELEGRAM_TOKEN), "{captured}");
+        assert!(
+            !captured.contains("SECRET_DELETE_FAILURE_DESCRIPTION"),
+            "{captured}"
+        );
+        assert_eq!(telegram.delete_my_commands_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_menu_delete_timeout_is_bounded_and_still_marks_clean() {
+        let telegram = Arc::new(MockTelegram::start().await);
+        telegram.delay_next_delete_my_commands(Duration::from_secs(2));
+        let opencode = MockOpencode::start().await;
+        let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
+        let config = daemon_config(&opencode, vec![OWNER_CHAT_A]);
+        let logs = LogCapture::start();
+        let snapshot = Arc::new(Mutex::new(None));
+        let shutdown_at = Arc::new(Mutex::new(None));
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_daemon_with_services(
+                &config,
+                Arc::clone(&store),
+                Arc::new(telegram.client()),
+                Arc::new(opencode.client()),
+                menu::MenuTimeouts {
+                    sync: Duration::from_secs(1),
+                    clear: Duration::from_millis(50),
+                },
+                wait_for_poll_then_snapshot(
+                    Arc::clone(&telegram),
+                    Arc::clone(&snapshot),
+                    Arc::clone(&shutdown_at),
+                ),
+            ),
+        )
+        .await
+        .expect("shutdown must not wait for the slow menu delete response");
+        assert!(
+            result.is_ok(),
+            "delete timeout must not fail shutdown: {result:?}"
+        );
+        assert!(
+            store
+                .lock()
+                .expect("store lock")
+                .get_runtime_state(RUNTIME_STATE_CLEAN_SHUTDOWN)
+                .expect("clean marker")
+                == Some(1)
+        );
+        let triggered = shutdown_at
+            .lock()
+            .expect("timing lock")
+            .expect("shutdown trigger recorded");
+        assert!(
+            triggered.elapsed() < Duration::from_secs(1),
+            "shutdown must stay prompt after menu delete timeout"
+        );
+
+        let captured = logs.contents();
+        assert!(
+            captured.contains("Telegram bot command menu cleared"),
+            "{captured}"
+        );
+        assert!(captured.contains("error_kind=\"timeout\""), "{captured}");
+        assert!(
+            captured.contains("clean shutdown marker recorded"),
+            "{captured}"
+        );
+        assert!(!captured.contains(TEST_TELEGRAM_TOKEN), "{captured}");
+        assert_eq!(telegram.delete_my_commands_requests().len(), 1);
+    }
 
     #[tokio::test]
     async fn poll_loop_stops_promptly_during_retry_backoff_on_shutdown() {

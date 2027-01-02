@@ -154,6 +154,16 @@ defense-in-depth layer and a usability contract, not the boundary.
 > changes; the target host remains release `f5d64a4`/schema v9 until the P1.1 deploy step. No
 > full production-readiness claim is made.
 >
+> **Issue #119 scoped command-menu lifecycle (2027-01-02, repository code/tests; not yet
+> deployed):** `ghost-link-tg` adds chat-scoped `setMyCommands`/`deleteMyCommands` with positive
+> chat ID and command/description validation before network; `ghost-linkd::menu` syncs/clears the
+> menu only for positive allowlisted owner private chats with a 5 s total best-effort budget,
+> static error-kind/status logging (no chat IDs/tokens/descriptions), startup never fails on menu
+> errors, and graceful shutdown clears the menu before `clean_shutdown=1`/exit 0. Crash/SIGKILL can
+> leave the scoped menu until next daemon start or P1.7 fallback clear. No host/deploy/config/unit/
+> model changes; the target host remains release `f5d64a4`/schema v9 until the P1.1 deploy step. No
+> full production-readiness claim is made.
+>
 > The production
 > templates and the root-free bubblewrap development sandbox remain in place
 > ([bubblewrap sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md)). See

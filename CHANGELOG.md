@@ -9,6 +9,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Scoped Telegram command-menu lifecycle (2027-01-02, Issue #119): implemented ADR-0007 P1.3 in
+  `ghost-link-tg` and `ghost-linkd`. Added `TelegramClient::set_my_commands_for_chat` sending
+  `setMyCommands` with `{commands:[...], scope:{type:"chat", chat_id:<positive>}}` and
+  `delete_my_commands_for_chat` sending `deleteMyCommands` with `{scope:{type:"chat", chat_id}}`,
+  both validating positive chat IDs and Telegram command limits before any network request (command
+  names 1–32 lowercase ASCII letters/digits/underscores, descriptions 1–256 non-whitespace
+  non-control characters, at most 100 commands, empty arrays allowed) and reusing existing JSON
+  timeouts/token-scrubbed errors; the unscoped `set_my_commands` remains for compatibility without
+  daemon usage. `BotCommand::default_commands()` contains only implemented commands
+  (`start`, `help`, `projects`, `project`, `new`, `sessions`, `resume`, `models`, `model`,
+  `variant`, `status`, `cancel`; `/stop` alias unchanged) and all entries validate. Added
+  `ghost-linkd::menu` helpers (`sync_command_menu`/`clear_command_menu`) that normalize positive
+  unique owner chat IDs (from allowlisted `allowed_user_ids`, skipping non-positive/duplicate/
+  out-of-range IDs), run sequential scoped requests under one bounded 5 s total timeout per
+  operation, and return counts-only reports. Startup syncs the scoped menu after `deleteWebhook`
+  and before lifecycle markers/`READY=1`; failures/timeouts log static operation/error-kind/numeric
+  API status/count fields only (no chat IDs, tokens, command content, or raw error descriptions)
+  and never fail startup or prevent `READY=1`; the existing `Telegram bot commands registered` log
+  now carries static counts. Graceful SIGTERM/SIGINT shutdown stops poll/event loops, background
+  tasks, inhibitor/watchdog, and the outbox worker as before, then clears the same scoped menu
+  under the bounded 5 s total budget, then persists `clean_shutdown=1` and exits 0; delete
+  failures/timeouts are static-logged, never fail shutdown, and repeated clear is idempotent. A
+  crash/SIGKILL can leave the scoped menu until the next daemon start or P1.7 fallback clear
+  (documented best-effort crash edge). Added Telegram client tests (exact scoped request paths/bodies,
+  multiple/empty command arrays, positive chat ID and command/limit validation before network, API
+  and network token-redaction, default command parser parity), menu helper tests (scoped/positive
+  filtering, idempotency, failure/timeout bounded static logs without IDs/tokens/descriptions), and
+  full daemon composition tests with mock Telegram/OpenCode (startup scoped menu only for
+  allowlisted owners, no pre-shutdown delete, startup failure/timeout still reaches ready,
+  graceful delete success/failure/timeout still writes `clean_shutdown=1` and exits promptly
+  without leaks). Updated architecture §5.16/failure semantics, security throttling/logging notes
+  and threat row, configuration/runbook command-menu lifecycle and crash-edge guidance, isolation,
+  README, STATE/NEXT. No bridge/mode/aliases/mirror/cutover, model, host, deploy, config, unit, or
+  schema changes; ADR-0007 untouched. Main includes P1.2 ingress rate limits merged in `7643024`
+  (Issue #117/PR #118) and P1.1 schema v10 merged in `51a4884` (Issue #109/PR #112); target host
+  remains `f5d64a4`/schema v9.
+
 - Ingress rate limits and invariant I15 (2027-01-02, Issue #117): implemented ADR-0007 P1.2 in
   `ghost-linkd` with optional strict `[rate_limits]` configuration (`enabled = true`, message
   capacity 20 / refill 30 per minute, callback 12/12, emergency 5/5; capacities 1–1000 and refills

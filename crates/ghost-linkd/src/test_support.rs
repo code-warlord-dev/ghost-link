@@ -325,6 +325,10 @@ struct TelegramMockState {
     draft_errors: VecDeque<(u16, String)>,
     answer_callback_errors: VecDeque<(u16, String)>,
     edit_errors: VecDeque<(u16, String)>,
+    set_my_commands_errors: VecDeque<(u16, String)>,
+    delete_my_commands_errors: VecDeque<(u16, String)>,
+    set_my_commands_delays: VecDeque<Duration>,
+    delete_my_commands_delays: VecDeque<Duration>,
     get_file_results: HashMap<String, Value>,
     get_file_errors: VecDeque<(u16, String)>,
     downloads: HashMap<String, Vec<u8>>,
@@ -360,6 +364,10 @@ impl MockTelegram {
             draft_errors: VecDeque::new(),
             answer_callback_errors: VecDeque::new(),
             edit_errors: VecDeque::new(),
+            set_my_commands_errors: VecDeque::new(),
+            delete_my_commands_errors: VecDeque::new(),
+            set_my_commands_delays: VecDeque::new(),
+            delete_my_commands_delays: VecDeque::new(),
             get_file_results: HashMap::new(),
             get_file_errors: VecDeque::new(),
             downloads: HashMap::new(),
@@ -455,6 +463,48 @@ impl MockTelegram {
         lock(&self.state)
             .edit_errors
             .push_back((status, description.to_owned()));
+    }
+
+    /// Makes the next `setMyCommands` call return a Telegram API error.
+    pub fn fail_next_set_my_commands(&self, status: u16, description: &str) {
+        lock(&self.state)
+            .set_my_commands_errors
+            .push_back((status, description.to_owned()));
+    }
+
+    /// Makes the next `deleteMyCommands` call return a Telegram API error.
+    pub fn fail_next_delete_my_commands(&self, status: u16, description: &str) {
+        lock(&self.state)
+            .delete_my_commands_errors
+            .push_back((status, description.to_owned()));
+    }
+
+    /// Delays the next `setMyCommands` response by `delay`.
+    pub fn delay_next_set_my_commands(&self, delay: Duration) {
+        lock(&self.state).set_my_commands_delays.push_back(delay);
+    }
+
+    /// Delays the next `deleteMyCommands` response by `delay`.
+    pub fn delay_next_delete_my_commands(&self, delay: Duration) {
+        lock(&self.state).delete_my_commands_delays.push_back(delay);
+    }
+
+    /// Returns the JSON bodies of all `setMyCommands` calls.
+    pub fn set_my_commands_requests(&self) -> Vec<Value> {
+        self.requests()
+            .into_iter()
+            .filter(|request| request.path() == "/bottest-token/setMyCommands")
+            .map(|request| request.json())
+            .collect()
+    }
+
+    /// Returns the JSON bodies of all `deleteMyCommands` calls.
+    pub fn delete_my_commands_requests(&self) -> Vec<Value> {
+        self.requests()
+            .into_iter()
+            .filter(|request| request.path() == "/bottest-token/deleteMyCommands")
+            .map(|request| request.json())
+            .collect()
     }
 
     /// Configures one successful image file: `getFile` result plus download bytes.
@@ -606,6 +656,19 @@ async fn handle_telegram(mut stream: TcpStream, state: Arc<Mutex<TelegramMockSta
             return;
         }
     }
+    let delay = if request.method == "POST" {
+        let mut state = lock(&state);
+        match path.as_str() {
+            "/bottest-token/setMyCommands" => state.set_my_commands_delays.pop_front(),
+            "/bottest-token/deleteMyCommands" => state.delete_my_commands_delays.pop_front(),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(delay) = delay {
+        tokio::time::sleep(delay).await;
+    }
     if request.method == "GET" && path.starts_with("/file/bottest-token/") {
         let relative = path.trim_start_matches("/file/bottest-token/").to_owned();
         let (status, bytes) = {
@@ -734,6 +797,32 @@ async fn handle_telegram(mut stream: TcpStream, state: Arc<Mutex<TelegramMockSta
                         }),
                     ),
                 }
+            }
+        } else if request.method == "POST" && path == "/bottest-token/setMyCommands" {
+            if let Some((status, description)) = state.set_my_commands_errors.pop_front() {
+                (
+                    status,
+                    json!({
+                        "ok": false,
+                        "error_code": status,
+                        "description": description
+                    }),
+                )
+            } else {
+                (200, json!({ "ok": true, "result": true }))
+            }
+        } else if request.method == "POST" && path == "/bottest-token/deleteMyCommands" {
+            if let Some((status, description)) = state.delete_my_commands_errors.pop_front() {
+                (
+                    status,
+                    json!({
+                        "ok": false,
+                        "error_code": status,
+                        "description": description
+                    }),
+                )
+            } else {
+                (200, json!({ "ok": true, "result": true }))
             }
         } else if request.method == "POST" && path == "/bottest-token/editMessageReplyMarkup" {
             if let Some((status, description)) = state.edit_errors.pop_front() {

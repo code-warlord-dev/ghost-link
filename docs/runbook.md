@@ -4,9 +4,10 @@ Operational guide for the laptop/systemd deployment of GhostLink. The verified t
 on release `f5d64a4` with SQLite schema v9 (Issue #33 image support was deployed from `4b5f4a1`;
 SHA256 `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`) and the production
 configuration applied on 2026-12-31. Repository code now includes schema v10 (Issue #109 / P1.1)
-with tests and health-check default schema 10, but the target host has **not** been deployed with
-schema v10 or ingress rate limits (Issue #117/I15) yet and remains release `f5d64a4`/schema v9
-until the P1.1 deploy step: `/etc/opencode/opencode.json` uses the built-in
+with tests and health-check default schema 10, and the scoped command-menu lifecycle (Issue #119)
+plus ingress rate limits (Issue #117/I15) are implemented in repository code/tests, but the target
+host has **not** been deployed with schema v10, rate limits, or the menu lifecycle yet and remains
+release `f5d64a4`/schema v9 until the P1.1 deploy step: `/etc/opencode/opencode.json` uses the built-in
 OpenCode Go provider model `opencode-go/deepseek-v4.1-flash` with the mock provider removed and
 the 10-rule permission baseline unchanged; the OpenCode Go OAuth credential is imported into the
 agent-owned OpenCode data store; the current bot token was kept without rotation; 8 trusted
@@ -354,6 +355,31 @@ after a graceful stop.
   notice after a crash is expected. Repeated notices mean repeated restarts or a crash loop: check
   `NRestarts`, `Result`, and the sanitized journal, and fix the cause instead of repeatedly clearing
   failed state. First start and clean restarts do not emit the notice.
+
+### Telegram command menu missing, stale, or not clearing at stop
+
+ADR-0007 §6 / Issue #119 scopes the Telegram command menu to positive allowlisted owner private
+chats. Normal startup calls `setMyCommands` with `{commands, scope:{type:"chat", chat_id}}` for each
+allowlisted owner chat (never globally and never for strangers), advertising only validated
+implemented commands (`start`, `help`, `projects`, `project`, `new`, `sessions`, `resume`, `models`,
+`model`, `variant`, `status`, `cancel`). The journal logs
+`Telegram bot commands registered` with static `targets`/`registered`/`failed`/`timed_out`/`commands`
+counts. Sync is best-effort under a 5 s total budget: a Telegram error or timeout logs only static
+`operation`, `error_kind`, numeric `status` (for API errors), and counts—never chat IDs, tokens,
+command content, or raw error descriptions—and startup still reaches `daemon ready` / `READY=1`.
+The same menu syncs again on the next startup (or a future mode/command-list change).
+
+On graceful SIGTERM/SIGINT shutdown, after poll/event loops, background tasks, inhibitor/watchdog,
+and the outbox worker stop, the daemon sends scoped `deleteMyCommands` for each allowlisted owner
+chat under a bounded 5 s total budget, then writes `clean_shutdown=1` and exits 0. The journal logs
+`Telegram bot command menu cleared` with static counts; delete failures/timeouts log static fields
+only and never block shutdown or the clean marker. Repeated cleanup is idempotent. Crash edge: a
+crash, `kill -9`, watchdog kill, or power loss can leave the scoped menu visible until the next
+daemon start resynchronizes it or the P1.7 emergency fallback script clears it on start. Normal
+startup and graceful stop never leave non-working command hints. If the menu looks stale after a
+clean stop/start, inspect the sanitized journal for `Telegram command menu` warnings/error kinds
+and Telegram connectivity; do not clear other chats' menus or send commands manually. Fallback
+menu clearing is P1.7 operational work and is not yet implemented in this repository.
 
 ### Stale-message confirmation and >24-hour offline-gap notice
 
@@ -719,15 +745,17 @@ request can be interrupted (use `/cancel` in Telegram first if appropriate). Aft
 
 Expected clean shutdown evidence:
 
-- journal lines `shutdown signal received; stopping tasks`, `outbox worker stopped`, and
-  `clean shutdown marker recorded`;
+- journal lines `Telegram bot commands registered` (static startup counts),
+  `shutdown signal received; stopping tasks`, `outbox worker stopped`,
+  `Telegram bot command menu cleared`, and `clean shutdown marker recorded`;
 - `STOPPING=1` sent to systemd, exit code 0, `Result=success`, `ExecMainStatus=0`;
 - `runtime_state.clean_shutdown=1`; systemd does not restart it (`Restart=on-failure` only restarts
   failures), and the next startup sends no crash notice.
 
 If the process is killed or hangs instead, `clean_shutdown` remains `0`, systemd may restart it
-after `RestartSec=5`, and the next startup emits the crash notice. Do not use `kill -9` for normal
-maintenance.
+after `RestartSec=5`, and the next startup emits the crash notice and resynchronizes the scoped
+command menu. A crash can leave the scoped menu visible until that restart or the P1.7 fallback
+clear; `kill -9` skips graceful menu cleanup. Do not use `kill -9` for normal maintenance.
 
 **`opencode.service` stop behavior (resolved 2026-12-31):** OpenCode 2.7.0 exits 143 on SIGTERM
 (a requested stop). The repository template `deploy/systemd/opencode.service` sets

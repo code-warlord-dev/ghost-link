@@ -91,10 +91,12 @@
 > store state scaffolding (`chat_settings`, `session_aliases`, `bridge_cursors`), transactional
 > v9→v10 migration with mandatory verified pre-v10 backup and post-migration integrity/row/legacy
 > attachment checks, and health-check default schema 10 with `--expected-schema 9` rollback
-> support; ingress rate limits (Issue #117, invariant I15, §5.15) are implemented in repository
-> code/tests with `[rate_limits]` config and in-memory bounded token buckets, while daemon
-> mode/alias/mirror/menu behavior is not implemented yet and the host has not been deployed with
-> schema v10 (host remains release `f5d64a4`/schema v9 until the P1.1 deploy step). Historical
+> support; ingress rate limits (Issue #117, invariant I15, §5.15) and the scoped command-menu
+> lifecycle (Issue #119, §5.16) are implemented in repository code/tests with `[rate_limits]`
+> config, in-memory bounded token buckets, and scoped `setMyCommands`/`deleteMyCommands`, while
+> daemon mode/alias/mirror behavior is not implemented yet and the host has not been deployed with
+> schema v10 or P1.2/P1.3 features (host remains release `f5d64a4`/schema v9 until the P1.1
+> deploy step). Historical
 > sections below that mention schema v9 describe the deployed host or earlier release; the
 > repository schema is v10. No full production-readiness claim. `ghost-link-core`
 > has the pure run state machine and callback/command ingress rules, and the
@@ -1089,6 +1091,48 @@ insertion, parsing, backend calls, or actions, and strictly after allowlist/priv
   SQLite schema is unchanged. The poller exposes injected config/clock builders for deterministic
   tests and reports a `rate_limited` count per poll batch.
 
+### 5.16 Scoped command-menu lifecycle (Issue #119)
+
+ADR-0007 §6 implements a scoped Telegram command menu so the allowlisted owner never sees
+non-working command hints:
+
+- `ghost-link-tg` adds `set_my_commands_for_chat(commands, chat_id)` and
+  `delete_my_commands_for_chat(chat_id)`. The scoped setter sends `setMyCommands` with
+  `{commands:[...], scope:{type:"chat", chat_id:<positive>}}`; the clearer sends
+  `deleteMyCommands` with `{scope:{type:"chat", chat_id:<positive>}}`. Both validate positive
+  `chat_id` before any network request, reuse the existing JSON transport/timeouts/token-scrubbed
+  errors, and preserve the unscoped `set_my_commands` for compatibility (no daemon usage).
+  `BotCommand` entries validate Telegram limits before the request (1–32 lowercase ASCII letters,
+  digits, or underscores for the command name; 1–256 non-whitespace, non-control characters for
+  the description; at most 100 commands; empty command arrays are serialized as `[]`).
+- `BotCommand::default_commands()` contains only commands implemented by the unified daemon
+  (`start`, `help`, `projects`, `project`, `new`, `sessions`, `resume`, `models`, `model`,
+  `variant`, `status`, `cancel`; `/stop` remains an alias) and all entries pass validation. P1.4
+  may update the list when mode or other commands are implemented, using the same helper.
+- `ghost-linkd::menu` exposes `sync_command_menu(telegram, owner_chat_ids, commands, timeout)` and
+  `clear_command_menu(telegram, owner_chat_ids, timeout)`. It converts `allowed_user_ids` through
+  `allowed_private_chat_ids` (positive, sorted, deduplicated `i64` IDs) and ignores non-positive
+  IDs inside the helper as well. Requests run sequentially under one bounded total timeout per
+  operation (5 s in production), consuming the remaining budget for each chat; failures, `false`
+  results, and timeouts are logged with static operation/error-kind/HTTP-status fields only and
+  returned in a counts-only report. Logs never include chat IDs, command content/descriptions,
+  tokens, or raw Telegram error descriptions.
+- Startup calls `sync_command_menu` after `deleteWebhook` and before lifecycle markers/`READY=1`.
+  Menu sync is best-effort: failures/timeouts never fail startup or prevent `READY=1`; the daemon
+  logs `Telegram bot commands registered` with static target/registered/failed/timed-out/command
+  counts and continues. The helper is the hook for future P1.4 mode/command-list resyncs.
+- Graceful shutdown ordering: after SIGTERM/SIGINT triggers shutdown and `STOPPING=1`, poll/event
+  loops, dialogue background tasks, inhibitor/watchdog, and the outbox worker stop as before;
+  then `clear_command_menu` sends scoped `deleteMyCommands` for the same positive owner chats
+  under a bounded total timeout (5 s, well under `TimeoutStopSec=20`), and then the daemon writes
+  `clean_shutdown=1` and exits success. Clear failures/timeouts log static counts only and never
+  fail shutdown or prevent the clean marker/exit 0; repeated clear is idempotent.
+- Crash edge: SIGKILL, crash, or power loss can leave the scoped menu visible until the next
+  daemon start (which resyncs it) or the P1.7 emergency fallback script clears it. Normal startup
+  and graceful-stop operation never advertises non-working commands. The fallback clear remains
+  P1.7 operational work. No config fields, SQLite schema changes, systemd unit changes, or model
+  changes are part of this step.
+
 ## 6. State and persistence
 
 Run state machine:
@@ -1128,9 +1172,9 @@ database from schema v8 to v9 in place on 2026-12-31 preserving rows (root-only 
 `/var/backups/ghostlink-4/ghost-link.db.pre-v9`), and schema v9 is the current deployed host
 schema; see the
 [image attachments live report](isolation/2026-12-31-image-attachments-live.md). Schema v10
-store scaffolding adds no daemon `/mode`, alias command, reverse-mirror, or menu behavior yet
-(later P1.3–P1.6 issues); ingress rate limits (Issue #117/I15) are implemented in memory in
-`ghost-linkd` with no schema change (§5.15).
+store scaffolding adds no daemon `/mode`, alias command, or reverse-mirror behavior yet
+(later P1.4–P1.6 issues); ingress rate limits (Issue #117/I15, §5.15) and the scoped command-menu
+lifecycle (Issue #119, §5.16) are implemented in `ghost-linkd` with no schema change.
 
 | Table | Purpose |
 | --- | --- |
@@ -1142,7 +1186,7 @@ store scaffolding adds no daemon `/mode`, alias command, reverse-mirror, or menu
 | `queued_prompts` | Implemented: local per-session queue with `chat_id`, `session_id`, `prompt_text`, reserved client `prompt_message_id`, integer `priority` (higher first), `created_at`, and nullable `attachment_json` safe media metadata list (schema v9; never bytes/base64); index `(session_id, priority DESC, id ASC)`; atomic dequeue deletes the claimed row. `Debug` redacts prompt text and attachment identifiers. |
 | `outbox` | Implemented schema v7: durable outbound informational Telegram messages (`kind` text/HTML/document, payload/fallback BLOBs, parse mode, optional filename/caption, `purpose` notification/final_answer/run_notice, optional `run_id`, unique optional `dedupe_key`), delivery state (`pending`/`sending`/`done`/`failed`/`superseded`), attempts, `next_attempt_at`/timestamps in Unix ms, optional `sent_message_id`, and static `last_error_kind`. Payload/fallback/filename/caption are cleared on terminal statuses; `Debug` redacts content. Atomic enqueue/dedupe/batch, strict-FIFO claim, retry reschedule, done/failed scrub, startup recovery, HTML plain fallback conversion, document supersede+chunk insertion, and run-state/count queries are implemented. Offline-gap notices use this outbox with per-incident dedupe keys. |
 | `runtime_state` | Implemented schema v8: `key` (validated 1–64 lowercase ASCII letters/digits/underscores), numeric `value`, `updated_at`; stores small non-content runtime markers: `last_poll_at` (Unix seconds), `clean_shutdown` (`0` running/unclean, `1` clean stop), and `last_started_at` (Unix ms). Migration v7→v8 preserves all existing tables/rows; migration v8→v9 adds only nullable `attachment_json` columns on `inbox`/`pending_actions`/`queued_prompts`; migration v9→v10 adds the three schema v10 metadata-only tables below and preserves all existing rows/tables. |
-| `chat_settings` | Implemented schema v10 (Issue #109): `chat_id` primary key, `mode` (`pult` default or `bridge`, enforced by `CHECK`), `updated_at`; missing rows/new chats resolve to `Pult`; store `ChatMode` enum parse/set/get with upsert timestamps and corrupt-value rejection. No daemon `/mode` or menu behavior is implemented yet (P1.4/P1.3). |
+| `chat_settings` | Implemented schema v10 (Issue #109): `chat_id` primary key, `mode` (`pult` default or `bridge`, enforced by `CHECK`), `updated_at`; missing rows/new chats resolve to `Pult`; store `ChatMode` enum parse/set/get with upsert timestamps and corrupt-value rejection. No daemon `/mode` behavior is implemented yet (P1.4); the scoped command-menu lifecycle is implemented in §5.16 (Issue #119). |
 | `session_aliases` | Implemented schema v10 (Issue #109): `id`, `chat_id`, trusted `project_name` config key (not a path), validated `session_id`, lowercase `alias` matching `[a-z0-9][a-z0-9_-]{0,31}`, `created_at`, `UNIQUE(chat_id, alias)` and `UNIQUE(chat_id, session_id)`. Store APIs upsert/replace aliases for the same session/project, reject alias collisions and cross-project session moves, resolve by chat/project/alias, list sorted per chat, and delete by alias or session; cross-chat/cross-project lookups are isolated and corrupt rows fail as `InvalidData`. No daemon alias/command behavior is implemented yet (P1.6). |
 | `bridge_cursors` | Implemented schema v10 (Issue #109): composite primary key `(chat_id, session_id)`, optional bounded non-whitespace `last_message_id`, optional non-negative `last_created`, `updated_at`. Store APIs get/upsert/delete/reset with validation, per-chat and per-session isolation, and `InvalidData` rejection of corrupt stored values. No reverse-mirror polling behavior is implemented yet (P1.5). |
 
@@ -1233,6 +1277,7 @@ auto-resume after a crash; `--service` auto-resume remains unverified. See
 | --- | --- |
 | Duplicate Telegram update | Ignored by unique `update_id`; no duplicate prompt. Duplicate callback delivery is rejected by the atomic pending-action take and never executes the action twice. |
 | Ingress rate limit exceeded | Admitted message/callback update is checked after duplicate detection and before inbox/parse/backend/actions; over-limit updates advance the offset and are dropped with no inbox row or action. At most one static content-free warning per chat per 60 s is sent best-effort for message/emergency drops; callback drops are silent; `/cancel`/`/stop` use the independent Emergency bucket; album groups consume one Message token and denied groups are dropped without partial inbox rows. |
+| Telegram command-menu sync/clear failure or timeout | Scoped to positive allowlisted owner chats only; bounded total timeout (5 s) per sync/clear; startup continues to `READY=1` and graceful shutdown still writes `clean_shutdown=1` and exits 0; logs only static counts/operation/error kind/API status without chat IDs, tokens, command content, or descriptions. A crash/SIGKILL can leave the scoped menu until the next daemon start or P1.7 fallback clear. |
 | Replayed, wrong-user, wrong-kind, or expired callback | Rejected silently or answered with a generic "no longer available" message; no prompt/run/store mutation (expired rows are never taken). |
 | Duplicate or redelivered `permission.asked` | Ignored when the request ID was already seen or an active action exists; no duplicate UI or decision. |
 | Long permission content | Sent as a document before buttons; document upload failure shows no approval buttons, denies fail-closed, and notifies the chat. |

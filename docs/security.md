@@ -83,6 +83,20 @@ Additional limits:
   minute) with capacities 1–1000 and refills 1–10000/min, file+restart only, `enabled=false`
   rollback; maps are capped at 512 entries with GC/eviction and state resets on restart; no
   schema change. See architecture §5.15.
+- Scoped Telegram command-menu lifecycle (Issue #119, ADR-0007 §6): startup and graceful shutdown
+  use `setMyCommands`/`deleteMyCommands` scoped to `BotCommandScopeChat` for positive allowlisted
+  owner private chats only (derived from `allowed_user_ids`; non-positive/duplicate/out-of-range
+  IDs ignored), never a global menu and never for strangers/groups. Only validated implemented
+  commands are advertised (`BotCommand` 1–32 lowercase ASCII letters/digits/underscore names and
+  1–256 non-whitespace, non-control descriptions, at most 100 entries); command names/descriptions
+  contain no secrets, paths, or user content. Sync and clear are sequential per owner chat under
+  bounded total timeouts (5 s each, well below `TimeoutStopSec=20`) and are best-effort: failures,
+  `false` results, and timeouts log static operation/error-kind/numeric HTTP status/count fields
+  only—never chat IDs, tokens, command content/descriptions, or raw Telegram error descriptions—and
+  never fail startup/`READY=1`, shutdown, `clean_shutdown=1`, or exit 0. Repeated clear is
+  idempotent. A crash/SIGKILL/power loss can leave the scoped menu visible until the next daemon
+  start or P1.7 fallback clear; normal startup/graceful stop never leaves non-working commands.
+  No config, schema, unit, or model changes are involved.
 - `callback_data` is limited to 64 bytes; it carries a short random key and action prefix, never a
   command or path.
 - Native draft Stop is an interactive action: `stopped_message_generation` is not persisted in
@@ -494,6 +508,7 @@ Additional limits:
 | Sleep-inhibitor child leaks environment, hangs, or is denied by polkit | Child spawned with cleared environment and minimal `PATH`, piped stdin, `/dev/null` stdout/stderr; monitor is best-effort; failures/early exits logged once with static kind/exit status; bounded release grace, kill+reap on shutdown/drop; no run/final-delivery dependency; accepted honest-denial policy (no broad polkit exception; future narrow change needs security review/live verification) | Without polkit permission or `systemd-inhibit`, no sleep lock is held; laptop sleep is still handled by reconnect/reconciliation, stale confirmation, and >24h gap reporting. |
 | Unclean crash/restart marker spoofing or duplicate crash notices | Markers are numeric `runtime_state` values (`clean_shutdown`, `last_started_at`) in service-only SQLite; crash notice uses fixed content-free text, allowlisted positive private chats only, outbox dedupe key per previous start + chat; logs carry counts/static statuses only; first start/clean stop silent | A crash after startup marker update but before `READY=1` can produce one notice; repeated crashes of distinct starts notify per incident; ambiguous informational outbox sends may duplicate after timeout as documented for all notices. |
 | Telegram outage or rate limiting | Durable outbox with `retry_after`, bounded backoff/jitter, startup recovery, deterministic final-answer dedupe; action-bearing UI remains direct/fail-closed and never retried; final answers finalized only after delivery | Informational responses may be delayed or duplicated after an ambiguous timeout/crash; never lose or duplicate an approval decision/action. |
+| Stale/non-working Telegram command menu, scoped menu API failure, or slow shutdown cleanup | Scoped `setMyCommands`/`deleteMyCommands` only for positive allowlisted owner private chats; only validated implemented commands (no secrets/paths/user content); bounded 5 s total per sync/clear; failure/timeout static logs only (operation/count/error kind/numeric status, no chat IDs/tokens/descriptions) and never fails startup/READY/shutdown/clean marker/exit 0; idempotent clear; crash edge documented | A crash/SIGKILL can leave the scoped menu visible until the next daemon start or P1.7 fallback clear; Telegram may reject a menu call temporarily, in which case startup/stop continues and the menu refreshes on the next start/change event. |
 | Leaked workflow token or malicious dependency | Least-privilege `permissions: contents: read`, pinned action SHAs, Dependabot, protected `main`, no `pull_request_target` | Review dependency and workflow changes carefully. |
 | Local database or config read by another user | Service-user-only directory (`0700`), database (`0600`), config and credentials inaccessible to agent user | Backups must preserve restrictive permissions. |
 

@@ -2,15 +2,17 @@ use std::future::Future;
 use std::time::Duration;
 
 use ghost_link_core::{
-    CallbackQueryUpdate, ChatKind, ImageAttachment, ImageMime, MAX_IMAGE_ATTACHMENT_BYTES,
-    MAX_IMAGE_REPORTED_FILE_SIZE, MAX_PDF_ATTACHMENT_BYTES, MAX_PDF_REPORTED_FILE_SIZE,
-    MAX_VOICE_ATTACHMENT_BYTES, MAX_VOICE_DURATION_SECS, MAX_VOICE_REPORTED_FILE_SIZE,
-    MessageAttachment, MessageUpdate, PDF_MIME, PdfAttachment, Redacted, StoppedGenerationUpdate,
-    VOICE_MIME, VoiceAttachment, has_ogg_opus_magic,
+    CallbackQueryUpdate, ChatKind, CommandParse, ImageAttachment, ImageMime,
+    MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGE_REPORTED_FILE_SIZE, MAX_PDF_ATTACHMENT_BYTES,
+    MAX_PDF_REPORTED_FILE_SIZE, MAX_VOICE_ATTACHMENT_BYTES, MAX_VOICE_DURATION_SECS,
+    MAX_VOICE_REPORTED_FILE_SIZE, MessageAttachment, MessageUpdate, PDF_MIME, PdfAttachment,
+    Redacted, StoppedGenerationUpdate, VOICE_MIME, VoiceAttachment, has_ogg_opus_magic,
+    parse_command_input,
 };
 use ghost_link_tg::{
-    BotCommand, DraftOptions, InlineButton, MAX_RETRY_AFTER_SECS, TelegramClient, TelegramError,
-    Update, Url,
+    BotCommand, DraftOptions, InlineButton, MAX_BOT_COMMAND_DESCRIPTION_CHARS,
+    MAX_BOT_COMMAND_NAME_CHARS, MAX_BOT_COMMANDS, MAX_RETRY_AFTER_SECS, TelegramClient,
+    TelegramError, Update, Url,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -375,6 +377,37 @@ async fn set_my_commands_serializes_commands() {
             .iter()
             .all(|command| !command.description.is_empty())
     );
+    assert!(commands.iter().all(|command| command.validate().is_ok()));
+    assert!(commands.len() <= MAX_BOT_COMMANDS);
+
+    // Every advertised command is recognized by the implemented parser.
+    let parser_samples = [
+        ("start", "/start"),
+        ("help", "/help"),
+        ("projects", "/projects"),
+        ("project", "/project ghostlink"),
+        ("new", "/new"),
+        ("sessions", "/sessions"),
+        ("resume", "/resume ses_test"),
+        ("models", "/models"),
+        ("model", "/model provider/model"),
+        ("variant", "/variant default"),
+        ("status", "/status"),
+        ("cancel", "/cancel"),
+    ];
+    assert_eq!(names, parser_samples.map(|(name, _)| name));
+    for (name, sample) in parser_samples {
+        assert!(
+            matches!(parse_command_input(sample), CommandParse::Command(_)),
+            "/{name} sample should parse as a command"
+        );
+    }
+    for unsupported in ["mode", "alias", "aliases", "unalias", "mirror"] {
+        assert!(
+            !names.contains(&unsupported),
+            "{unsupported} is not implemented yet"
+        );
+    }
 
     let (base_url, server) = start_mock(vec![MockResponse::ok(Value::Bool(true))]).await;
     let client = test_client(base_url);
@@ -388,6 +421,247 @@ async fn set_my_commands_serializes_commands() {
     assert_eq!(requests.len(), 1);
     assert_json_post(&requests[0], "setMyCommands");
     assert_eq!(requests[0].body, json!({ "commands": commands }));
+}
+
+#[tokio::test]
+async fn set_my_commands_for_chat_serializes_scoped_body_for_multiple_and_empty_commands() {
+    let commands = vec![
+        BotCommand::new("start", "Start using GhostLink"),
+        BotCommand::new("status", "Show GhostLink status"),
+    ];
+    let (base_url, server) = start_mock(vec![
+        MockResponse::ok(Value::Bool(true)),
+        MockResponse::ok(Value::Bool(true)),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    let first = await_call(client.set_my_commands_for_chat(&commands, 123_456_789))
+        .await
+        .expect("scoped setMyCommands should succeed");
+    let second = await_call(client.set_my_commands_for_chat(&[], 987_654_321))
+        .await
+        .expect("scoped setMyCommands with empty list should succeed");
+    assert!(first);
+    assert!(second);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 2);
+    assert_json_post(&requests[0], "setMyCommands");
+    assert_eq!(
+        requests[0].body,
+        json!({
+            "commands": commands,
+            "scope": { "type": "chat", "chat_id": 123_456_789 }
+        })
+    );
+    assert_json_post(&requests[1], "setMyCommands");
+    assert_eq!(
+        requests[1].body,
+        json!({
+            "commands": [],
+            "scope": { "type": "chat", "chat_id": 987_654_321 }
+        })
+    );
+}
+
+#[tokio::test]
+async fn delete_my_commands_for_chat_posts_only_chat_scope() {
+    let (base_url, server) = start_mock(vec![MockResponse::ok(Value::Bool(true))]).await;
+    let client = test_client(base_url);
+
+    let result = await_call(client.delete_my_commands_for_chat(123_456_789))
+        .await
+        .expect("scoped deleteMyCommands should succeed");
+    assert!(result);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 1);
+    assert_json_post(&requests[0], "deleteMyCommands");
+    assert_eq!(
+        requests[0].body,
+        json!({ "scope": { "type": "chat", "chat_id": 123_456_789 } })
+    );
+}
+
+#[tokio::test]
+async fn bot_command_validation_enforces_telegram_limits() {
+    assert!(BotCommand::new("a", "Description").validate().is_ok());
+    let max_name = "a".repeat(MAX_BOT_COMMAND_NAME_CHARS);
+    assert!(BotCommand::new(max_name, "Description").validate().is_ok());
+    let max_description = "d".repeat(MAX_BOT_COMMAND_DESCRIPTION_CHARS);
+    assert!(BotCommand::new("max", max_description).validate().is_ok());
+
+    let too_long_name = "a".repeat(MAX_BOT_COMMAND_NAME_CHARS + 1);
+    let too_long_description = "d".repeat(MAX_BOT_COMMAND_DESCRIPTION_CHARS + 1);
+    let invalid = [
+        ("", "Description"),
+        (too_long_name.as_str(), "Description"),
+        ("Upper", "Description"),
+        ("with space", "Description"),
+        ("slash/name", "Description"),
+        ("dash-name", "Description"),
+        ("valid", ""),
+        ("valid", "   "),
+        ("valid", too_long_description.as_str()),
+        ("valid", "line\nbreak"),
+    ];
+    for (command, description) in invalid {
+        let error = BotCommand::new(command, description)
+            .validate()
+            .expect_err("invalid command must be rejected");
+        assert!(matches!(error, TelegramError::InvalidRequest(_)));
+    }
+}
+
+#[tokio::test]
+async fn scoped_menu_methods_validate_before_network() {
+    let (base_url, server) = start_mock(Vec::new()).await;
+    let client = test_client(base_url);
+    let valid = [BotCommand::new("start", "Start using GhostLink")];
+
+    for chat_id in [0, -1, i64::MIN] {
+        let set_error = await_call(client.set_my_commands_for_chat(&valid, chat_id))
+            .await
+            .expect_err("non-positive chat_id must be rejected");
+        assert!(matches!(set_error, TelegramError::InvalidRequest(_)));
+        assert_error_is_sanitized(&set_error, &[]);
+
+        let delete_error = await_call(client.delete_my_commands_for_chat(chat_id))
+            .await
+            .expect_err("non-positive chat_id must be rejected");
+        assert!(matches!(delete_error, TelegramError::InvalidRequest(_)));
+        assert_error_is_sanitized(&delete_error, &[]);
+    }
+
+    let invalid_commands = [
+        vec![BotCommand::new("", "Description")],
+        vec![BotCommand::new("UPPER", "Description")],
+        vec![BotCommand::new("bad-name", "Description")],
+        vec![BotCommand::new("ok", "")],
+        vec![BotCommand::new("ok", "line\nbreak")],
+        vec![BotCommand::new("a", "d"); MAX_BOT_COMMANDS + 1],
+    ];
+    for commands in &invalid_commands {
+        let error = await_call(client.set_my_commands_for_chat(commands, 123))
+            .await
+            .expect_err("invalid command list must be rejected");
+        assert!(matches!(error, TelegramError::InvalidRequest(_)));
+        assert_error_is_sanitized(&error, &[]);
+    }
+    let error = await_call(client.set_my_commands(&invalid_commands[0]))
+        .await
+        .expect_err("unscoped setMyCommands validates commands too");
+    assert!(matches!(error, TelegramError::InvalidRequest(_)));
+
+    assert!(
+        finish_mock(server).await.is_empty(),
+        "validation failures must not reach the network"
+    );
+}
+
+#[tokio::test]
+async fn scoped_menu_api_errors_are_token_redacted() {
+    let (base_url, server) = start_mock(vec![
+        MockResponse::json(
+            400,
+            json!({
+                "ok": false,
+                "error_code": 400,
+                "description": "Bad Request test-token for secret scope"
+            }),
+        ),
+        MockResponse::json(
+            500,
+            json!({
+                "ok": false,
+                "error_code": 500,
+                "description": "Internal Server Error test-token"
+            }),
+        ),
+    ])
+    .await;
+    let client = test_client(base_url);
+    let commands = BotCommand::default_commands();
+
+    let set_error = await_call(client.set_my_commands_for_chat(&commands, 123_456_789))
+        .await
+        .expect_err("API error must be returned");
+    assert!(matches!(
+        set_error,
+        TelegramError::Api {
+            error_code: 400,
+            ..
+        }
+    ));
+    assert_error_is_sanitized(&set_error, &["Bad Request test-token"]);
+    assert!(format!("{set_error}").contains("[REDACTED]"));
+
+    let delete_error = await_call(client.delete_my_commands_for_chat(123_456_789))
+        .await
+        .expect_err("API error must be returned");
+    assert!(matches!(
+        delete_error,
+        TelegramError::Api {
+            error_code: 500,
+            ..
+        }
+    ));
+    assert_error_is_sanitized(&delete_error, &["Internal Server Error test-token"]);
+    assert!(format!("{delete_error}").contains("[REDACTED]"));
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 2);
+    assert_json_post(&requests[0], "setMyCommands");
+    assert_json_post(&requests[1], "deleteMyCommands");
+}
+
+#[tokio::test]
+async fn scoped_menu_network_errors_are_sanitized() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind closing listener");
+    let addr = listener.local_addr().expect("closing listener address");
+    let reader = tokio::spawn(async move {
+        for _ in 0..2 {
+            let accept = tokio::time::timeout(CALL_TIMEOUT, listener.accept())
+                .await
+                .expect("accept timed out");
+            if let Ok((mut stream, _)) = accept {
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer).await;
+                drop(stream);
+            }
+        }
+    });
+    let base_url = Url::parse(&format!("http://{addr}/")).expect("parse loopback URL");
+    let base_url_text = base_url.as_str().to_owned();
+    let addr_text = addr.to_string();
+    let client = test_client(base_url);
+    let commands = [BotCommand::new("start", "Start using GhostLink")];
+
+    let set_error = await_call(client.set_my_commands_for_chat(&commands, 123_456_789))
+        .await
+        .expect_err("connection drop should fail");
+    assert!(matches!(set_error, TelegramError::Request(_)));
+    assert_error_is_sanitized(
+        &set_error,
+        &[&base_url_text, &addr_text, "/bottest-token/setMyCommands"],
+    );
+
+    let delete_error = await_call(client.delete_my_commands_for_chat(123_456_789))
+        .await
+        .expect_err("connection drop should fail");
+    assert!(matches!(delete_error, TelegramError::Request(_)));
+    assert_error_is_sanitized(
+        &delete_error,
+        &[
+            &base_url_text,
+            &addr_text,
+            "/bottest-token/deleteMyCommands",
+        ],
+    );
+    reader.await.expect("reader task panicked");
 }
 
 #[tokio::test]

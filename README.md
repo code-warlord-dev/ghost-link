@@ -70,7 +70,10 @@
 > automatic approvals/answers) — all mock-tested. Ingress rate limits (Issue #117 / invariant I15:
 > optional `[rate_limits]`, per-chat Message/Callback/Emergency token buckets, album one-token
 > reservations, at most one static warning per chat/60 s, bounded memory maps) are implemented in
-> repository code/tests but not yet deployed to the target host. Gate G1
+> repository code/tests but not yet deployed to the target host. The scoped Telegram command-menu
+> lifecycle (Issue #119 / ADR-0007 §6: positive allowlisted owner chat scopes only, validated
+> implemented commands, bounded best-effort startup sync and graceful-shutdown clear, static logs)
+> is also implemented in repository code/tests but not yet deployed to the target host. Gate G1
 > isolation is closed on the target host and Phase 1
 > is complete (a real Telegram dialogue with the test bot and mock OpenCode backend was verified
 > on 2026-12-29). On 2026-12-30 the target host was updated to main `03df7c2` (Phase 4.4):
@@ -311,6 +314,26 @@ interactive live Telegram verification of these paths also completed on 2026-12-
 | Any text | Send a prompt to the agent (busy sessions offer Queue or Interrupt and send) or answer a free-text form question while one awaits text. Stale messages (older than `timeouts.stale_message_secs`) require Send anyway / Discard first. |
 | Any image, album, PDF, or voice | Send one photo or JPEG/PNG/WebP image document (up to 10 MiB) with an optional caption (default `Please analyze the attached image.` if omitted), a Telegram media-group album of up to 10 such images (10 MiB each, 30 MiB total; captions combined in order or default `Please analyze the attached images.`), one non-album `application/pdf` document (up to 10 MiB; caption or default `Please analyze the attached PDF document.` plus transient locally extracted text in a fixed delimiter section; no raw PDF `files`), or one non-album Telegram `voice` message (Ogg/Opus up to 10 MiB and 1–300 s; requires explicit `[voice] transcription_model`; transcript becomes transient plain prompt text with no `files`). Media messages bypass form text routing; busy sessions offer Queue or Interrupt and send with attachment metadata preserved; stale media require Send anyway / Discard first. Voice without opt-in gets `Voice messages are not enabled.`; unavailable/non-audio transcription models get `Voice transcription is not available right now.`; `audio` music files, voice/PDF in albums, albums over 10 items, oversized/invalid media, and failed downloads/magic/extraction/transcription get a polite static refusal with no automatic retry. |
 | Inline buttons | Queue / Interrupt and send for busy sessions; permission Once / Always / Deny with Always-rule preview; form option buttons and Cancel; Send anyway / Discard for stale messages; Telegram's native draft Stop button for active streaming drafts (same interrupt/queue-clear semantics, only from the allowlisted private chat). |
+
+### Telegram command menu
+
+The Telegram command menu is scoped to positive allowlisted owner private chats only (derived from
+`telegram.allowed_user_ids`; never global and never for strangers) and advertises only validated,
+actually implemented commands from `BotCommand::default_commands()` (Telegram limits enforced:
+1–32 lowercase command characters, 1–256-character non-control descriptions, at most 100 entries).
+At startup after `deleteWebhook`, `ghost-linkd` syncs the scoped menu via `setMyCommands` with
+`{commands, scope:{type:"chat", chat_id}}` under a bounded 5 s total budget; failures/timeouts log
+only static operation/counts/error kind/numeric API status (never chat IDs, tokens, command
+content, or descriptions) and never block `READY=1`. On graceful SIGTERM/SIGINT shutdown, after
+background tasks and the outbox worker stop, the daemon clears the same scoped menu via
+`deleteMyCommands` under a bounded 5 s total budget before writing `clean_shutdown=1` and exiting
+0; failures/timeouts never fail shutdown. A crash/SIGKILL can leave the scoped menu visible until
+the next daemon start or the P1.7 fallback clear; normal operation never advertises non-working
+commands. Issue #119 is implemented in repository code/tests, not yet deployed to the target host.
+See [Architecture](docs/architecture.md#516-scoped-command-menu-lifecycle-issue-119),
+[Configuration](docs/configuration.md#command-menu-lifecycle-no-config-fields),
+[Security](docs/security.md), and
+[Runbook](docs/runbook.md#telegram-command-menu-missing-stale-or-not-clearing-at-stop).
 
 ## Ingress rate limits
 
