@@ -122,8 +122,10 @@ text, file bytes, base64, extracted text, transcripts, or filesystem paths. The 
 adds no daemon behavior; later repository issues use these tables without changing the schema:
 ingress rate limits in Issue #117/I15 (`[rate_limits]` below), the scoped command-menu lifecycle
 in Issue #119, pult/bridge `/mode` inbound routing (reading/writing `chat_settings`) in Issue #121,
-and the bounded reverse TUI→Telegram mirror (using `bridge_cursors` metadata only) in Issue #123.
-`session_aliases` remains for P1.6 aliases.
+the bounded reverse TUI→Telegram mirror (using `bridge_cursors` metadata only) in Issue #123, and
+chat-scoped session aliases plus durable switch markers (using `session_aliases` metadata only) in
+Issue #125/P1.6. None of these later issues changed schema v10; the host remains undeployed at
+schema v9. Alias commands add no TOML configuration fields and no migration.
 
 For file-backed databases older than schema v10, the store first creates (or reuses) a
 deterministic verified pre-migration backup at `<db_path>.pre-v10.bak` with mode `0600`. The
@@ -250,8 +252,9 @@ polling/label settings live in the separate optional `[bridge]` section below:
   arguments only, handler runs in both modes on the Message rate-limit stream; invalid/extra
   arguments get static usage/invalid replies). Success replies statically (`Mode: pult.` /
   `Mode: bridge.`), updates the store and `/status`, and does not switch projects/sessions or
-  replay history; switching during an active run is allowed. No switch marker is emitted yet
-  (P1.6).
+  replay history; switching during an active run is allowed. An explicit mode change emits one
+  durable outbox switch marker (§ “Session aliases and switch markers” below); a same-mode
+  `/mode pult|bridge` reply emits no marker while still performing the P1.5 mirror recheck.
 - Commands are parsed by the daemon in both modes (unknown/malformed slash input gets static
   replies, never a prompt). Pult keeps the existing auto-create/marker-free prompt behavior.
   In bridge mode without a bound session, ordinary text/media gets a static instruction to bind
@@ -266,15 +269,60 @@ polling/label settings live in the separate optional `[bridge]` section below:
   dispatch uses the current chat mode at dispatch; pult prompts have no marker. Final answers and
   notices for Telegram-originated runs use the durable outbox exactly like pult mode (an explicit
   improvement over the old local bridge).
-- `/status` and `/help` show `Mode:`, current trusted `Project:`, bound `Session:` (or `none`),
-  and the live mirror state line without paths: `Mirror: disabled` in pult/unbound state,
-  `Mirror: active` for a bound bridge session, and `Mirror: paused: session unavailable` when the
-  bound session is unavailable. Reverse mirroring (P1.5, Issue #123) is implemented in repository
-  code/tests with `[bridge]`; aliases/switch markers (P1.6) and cutover/fallback (P1.7) are not
-  implemented yet. The scoped command menu includes `/mode` and stays identical in both modes;
-  menu lifecycle semantics are unchanged. Apply/deploy of these repository features remains a
-  separate host step (target host stays `f5d64a4`/schema v9; mandatory P1.5 manual mirror smoke
-  remains pending deploy).
+- `/status` and `/help` show `Mode:`, current trusted `Project:`, bound `Session:` (alias plus
+  safe ID when a chat/project alias exists, else ID or `none`), and the live mirror state line
+  without paths: `Mirror: disabled` in pult/unbound state, `Mirror: active` for a bound bridge
+  session, and `Mirror: paused: session unavailable` when the bound session is unavailable.
+  Reverse mirroring (P1.5, Issue #123) is implemented in repository code/tests with `[bridge]`;
+  aliases/switch markers (P1.6, Issue #125) are implemented in repository code/tests with no new
+  configuration fields; cutover/fallback (P1.7) is not implemented yet. The scoped command menu
+  includes `/mode`, `/alias`, `/aliases`, and `/unalias` and stays identical in both modes; menu
+  lifecycle semantics are unchanged. Apply/deploy of these repository features remains a separate
+  host step (target host stays `f5d64a4`/schema v9; mandatory P1.5 manual mirror smoke plus the
+  P1.6 alias/marker pilot checks remain pending deploy).
+
+### Session aliases and switch markers (no new config fields)
+
+ADR-0007 §7 / Issue #125/P1.6 adds chat-scoped session aliases and durable switch markers without
+adding any TOML keys or schema changes (uses existing schema v10 `session_aliases` metadata APIs):
+
+- Commands work in both `pult` and `bridge` modes on the Message rate-limit stream (never
+  Emergency): `/alias <name>` assigns to the currently bound session; `/alias <name> <session-id>`
+  validates and aliases a session in the current trusted project even when unbound; `/aliases`
+  lists aliases for this chat across trusted projects as trusted project key, alias, and bounded
+  short safe session ID (first 8 ASCII chars), capped at 50 with an omitted-count note; `/unalias
+  <name>` removes a chat alias without changing binding. Alias syntax is exactly
+  `[a-z0-9][a-z0-9_-]{0,31}` (1–32 ASCII bytes); invalid/extra/uppercase/leading-separator/
+  malformed slash forms get static usage/invalid replies that never echo raw input. `/resume
+  <alias|session-id>` resolves a current-chat/current-project alias first, rejects an alias that
+  belongs to another project without falling back to a same-string session ID, and otherwise
+  treats the argument as a session ID as before.
+- Validation happens before saving and before resolving: safe session ID, OpenCode
+  `get_session` success (404/error static), non-archived session, and exact
+  `location.directory` equality with the current trusted project's configured directory (no
+  canonicalization, no user-supplied paths). The stored `project_name` is the trusted config key,
+  never a path. Validation failures, collisions, duplicate/other-project conflicts, and store
+  errors return static replies without saving, changing binding, echoing raw arguments, paths, or
+  titles, and without emitting a marker. Alias commands are allowed during an active run because
+  they do not switch the bound session. `/sessions` shows `- <alias> (<short-id>) — <title>` for
+  aliases in the current chat/project (otherwise existing full ID plus title; other-project aliases
+  ignored); `/status` and `/help` show `Session: <alias> (<session-id>)` when the bound session has
+  an alias in the current chat/project and preserve the existing `Session: <session-id>`/`none`
+  and live mirror state otherwise.
+- On successful `/project` (different trusted project only), `/resume` (including explicit
+  same-session resume), `/new` and automatic pult session creation, and explicit `/mode` only when
+  the mode actually differs, the daemon enqueues exactly one plain-text marker
+  `─── переключено на <project> / <label> ───` through the durable outbox
+  (`NewOutboxMessage::text` + wake, FIFO before the command reply). `<project>` is the trusted
+  project key; `<label>` is the bound session's alias for the chat/project, else its short 8-char
+  ID, else `none`. Failed/blocked/invalid/no-op commands and alias CRUD/list emit no marker.
+  `/project` also calls mirror `request_recheck`; `/new`/auto-session emit once inside
+  `ensure_new_session` (no double marker) before reply/prompt; `/mode` same-mode reply emits none
+  while still rechecking the mirror. The marker is informational Telegram text only: never sent
+  to OpenCode/model, never in prompts/captions/queued/pending/inbox, logs carry only static events
+  (never marker text, project, alias, or session label), and terminal outbox cleanup scrubs the
+  payload. No unit, host, model, voice, or schema changes; host remains `f5d64a4`/schema v9 until
+  P1.7/deploy, and P1.7 cutover/fallback is not implemented here.
 
 ### Reverse mirror bridge settings (`[bridge]`)
 

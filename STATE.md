@@ -1,72 +1,85 @@
 Обновлено: 2027-01-02
-Текущий этап: Issue #123 (`feat/123-reverse-mirror`, base main `0a3cf7e`) — P1.5 bounded reverse
-TUI→Telegram mirror по ADR-0007 §3: добавлен optional strict `[bridge]` config (`mirror_poll_ms`
-1000/750..=5000, `max_concurrent_mirrors` 4/1..=32, `instance_label` "GhostLink"/1–32 ASCII
-`[A-Za-z0-9._-]`, fail-fast без эха invalid values, safe summary + Debug); в
-`ghost-link-opencode` `SessionMessage.files`/`SessionFile` tolerant parse, `archived`/`time.archived`
-маркеры и redacted `Debug` (text/content/base64/names); в `ghost-link-tg` multipart
-`send_photo(chat_id, bytes, ImageMime, caption, parse_mode)` с валидацией positive chat_id,
-nonempty ≤10 MiB bytes, caption ≤1024 UTF-16, safe filename/MIME, single attempt и sanitized
-errors; в `ghost-linkd` новый `mirror.rs`: shared `MirrorControl`/bounded `MirrorWorker`,
-session-aware `bridge_cursors` через store metadata APIs (bootstrap newest user/empty без
-истории, resume pult/re-enter/restart, reset при смене bound session даже при старой cursor row,
-oldest→newest сортировка, id→created fallback, safe missing timestamps), poll `mirror_poll_ms`,
-backoff 1/2/4/8/15 s capped 15, global concurrency semaphore `max_concurrent_mirrors`, bounded
-maps/tasks и prompt shutdown join. Только allowlisted positive private chats в `bridge` с bound
-safe session (pult никогда не mirror-poll, idle сессии mirror); только `type=user`; echo skip по
-`└─ Отправлено из Telegram`, legacy prefix `Отправлено из Telegram:`, `msg_tg_<update_id>`,
-daemon `msg_<32 lowercase hex>` и own bot/assistant/non-user; skipped user messages двигают cursor
-со static reason. Text: HTML escape, chunks ≤4000 UTF-16 без разрыва surrogate/entities,
-italic signature `<i>└─ Отправлено с <escaped instance_label>.OpenCode.TUI</i>` только на
-последнем chunk, whitespace-only skip. Images: только inline user JPEG/PNG/WebP с declared MIME
-и magic, base64 length bound до decode, decoded ≤10 MiB, максимум 4 valid images на message,
-валидация всех files до любой отправки, skip unsupported/malformed/oversize/magic-mismatch с
-static reasons и продолжением valid text/images; пустое supported содержимое — permanent skip.
-`sendPhoto` по порядку; caption на первом изображении = escaped text + newline + signature если
-≤1000 UTF-16, иначе signature-only caption + отдельные text chunks (signature на последнем),
-остальные изображения без caption. Direct best-effort (не durable outbox): cursor только metadata
-в SQLite, никаких mirror text/bytes/base64/signature в SQLite/outbox/logs/Debug, логи только
-static kinds/reasons/counts/safe IDs/error kind/HTTP status; transient failure сохраняет cursor и
-backoff; at-least-once duplicate/crash loss документированы. Session availability: `get_session`
-должен успешно вернуть exact trusted project `location.directory` (без canonicalization);
-404/deleted/archived/missing/mismatched location/invalid ID => pause chat/session, одно static
-content-free notice на pause event, `Mirror: paused: session unavailable`, без spam/auto-switch;
-transient 5xx/network backoff без pause; resume только после explicit successful `/resume`,
-`/new` или `/mode` change через shared Dialogue hook (failed commands не resume; `/mode pult`
-останавливает, `/mode bridge` recheck). `/status`/`/help` показывают live shared state `Mirror:
-disabled` (pult/unbound), `Mirror: active` (bound bridge) или `Mirror: paused: session
-unavailable` без путей; удалён старый placeholder `MirrorState::placeholder` (not-started state). Daemon main
-создаёт shared runtime/control, передаёт в Dialogue и worker, запускает с allowlisted
-ID/projects/config, bounded join на shutdown; clean shutdown/menu clear/outbox сохранены. Tests:
-config defaults/overrides/bounds/invalid/unknown/no-echo/summary/Debug/CLI, opencode files/Debug/
-archived, tg sendPhoto payload/validation/errors/redaction, mirror helpers/cursors/bootstrap/
-session switch/restart/echo/assistant/text chunks/surrogates/escaping/signature/images base64/
-caps/4 images/magic/caption/caption overflow/unsupported/permanent skip/transient failure cursor
-+backoff/pause 404/archived/location/transient 5xx/no spam/resume/control/mode pult/leave-reenter/
-restart/concurrency max=1/shutdown/no leaks logs DB outbox Debug, dialogue live status/help and
-resume/new/mode hooks + failed commands, daemon full bridge/pult composition tests. Обновлены
-architecture §5.17–§5.18/§6/flow/table, security P1.5 limits/threat row (I1–I15 preserved, no new
-invariant), configuration `[bridge]`/live mirror, runbook (reverse mirror + mandatory manual smoke
-checklist pending deploy), isolation, roadmap, README, example config, STATE/NEXT/CHANGELOG;
-ADR-0007 не менялся. PR открывается/ожидает 5 зелёных CI и ревью, merge не выполнен. Текущий main
-`0a3cf7e` включает P1.4 pult/bridge modes и Telegram prompt marker (Issue #121, PR #122, merge
-`0a3cf7e`), ранее P1.3 scoped command-menu lifecycle (Issue #119, PR #120, `60c92a1`), P1.2
-ingress rate limits/I15 (Issue #117, PR #118, `7643024`), P1.1 schema v10 (Issue #109, PR #112,
-`51a4884`), P0.3 flaky SSE fix (`c5010c3`), ADR-0007 (`379287c`), запрет смены моделей
-(`56ca024`) и media-изменения ADR-0006 (schema v9 без миграции; release `f5d64a4`). Хост ещё не
-задеплоен на schema v10, rate limits, menu lifecycle, bridge modes или reverse mirror: он
-остаётся на release `f5d64a4`/schema v9 до отдельного deploy-шага; P1.1–P1.5 присутствуют только
-в коде/тестах/документации репозитория, обязательный manual mirror smoke P1.5 ещё предстоит после
-deploy вместе с P1.7. `opencode.service` enabled+active, `ghost-linkd.service` disabled/inactive
-(hybrid manual), локальный TUI bridge active; voice disabled/отложен, детальный отчёт P0.1 ещё
-предстоит отдельным docs PR (Issue #102 открыт). Следующие шаги — в `NEXT.md`: P1.6 aliases/
-switch markers, P0.1 report #102, затем P1.7+/deploy/manual smoke/P1.8/P2 по ADR-0007; optional
-Phase 5 остаётся optional/not implemented.
+Текущий этап: Issue #125 (`feat/125-aliases-markers`, base main `6583ac5`) — P1.6 session aliases,
+durable switch markers и alias-aware UX по ADR-0007 §7: в `ghost-link-core` добавлены строгие
+`Command::Alias(String, Option<String>)`/`Command::Aliases`/`Command::Unalias(String)` и
+`CommandKind` с валидацией alias ровно `[a-z0-9][a-z0-9_-]{0,31}` (1–32 ASCII байт), optional
+session-id target через `is_valid_session_id`, `/aliases` без аргументов, `/unalias` ровно один
+валидный alias, `/resume` продолжает принимать alias-подобные session-ID токены; missing/
+invalid/extra/uppercase/leading-separator/malformed slash формы дают static `CommandError` без
+эха raw args; redacted `Debug`/`argument`/`as_str` обновлены, classifier относит новые команды к
+Message (не Emergency), menu `BotCommand::default_commands()` и `HELP_REPLY`/README обновлены.
+В `ghost-linkd::dialogue`: alias CRUD использует существующие schema v10 metadata APIs
+`upsert_alias`/`resolve_alias`/`list_aliases`/`delete_alias` без изменений схемы; chat-scoped
+aliases с trusted `project_name` (config key, не path); target session валидируется до
+сохранения/резолва — safe session ID, OpenCode `get_session` success (404/error static), reject
+archived, exact `location.directory` равенство текущему trusted project path без canonicalization;
+validation/collision/cross-project/duplicate/store errors статичны, не сохраняют и не меняют
+binding; alias-команды разрешены во время active run; `/alias <name>` (bound) / `/alias <name>
+<session-id>` (unbound или bound) / `/aliases` (across projects, trusted project key + alias +
+bounded short session ID first 8 chars, limit 50 + omitted note, empty/static failure) /
+`/unalias <name>` (removed/not-found, no binding change). `/resume <alias|session-id>` резолвит
+current chat/project alias первым, отклоняет alias другого проекта в этом чате static без
+fallback на session ID, иначе сохраняет все прежние direct-ID проверки (active-run block,
+trusted project, 404/error, exact location, archived reject, active_sessions, local active run);
+успех ставит session, вызывает mirror `request_recheck`, отправляет ровно один switch marker
+через durable outbox до reply, ошибки маркер не отправляют; alias precedence над одноимённым
+session ID задокументирован и протестирован. `/sessions` показывает `- <alias> (<short-id>) —
+<title>` при alias chat/current project (иначе прежний full ID/title), сохраняя current marker,
+order/limit, sanitization и отсутствие путей; `/status`/`/help` показывают
+`Session: <alias> (<id>)` либо прежние `Session: <id>`/`none`, live mirror state не меняется.
+Switch markers: точный plain text `─── переключено на <project> / <label> ───`, project trusted
+config key, label = alias для chat/project иначе short ID (first 8 ASCII) иначе `none`;
+enqueue через durable outbox `NewOutboxMessage::text` + `outbox_wake` ровно один раз, FIFO до
+command reply, plain text informational. События: successful `/project` только при реальной
+смене (session cleared => `none`, mirror `request_recheck`), successful `/resume` (включая
+explicit same-session), successful `/new` и automatic pult session creation в
+`ensure_new_session` (маркер один раз там, до reply/prompt, `/new` не дублирует), explicit
+`/mode pult|bridge` только при реальном изменении mode (same-mode reply без маркера, mirror
+recheck сохранён); failed/blocked/invalid/no-op и alias CRUD/list маркеров не дают. Маркер не
+попадает в prompts/OpenCode/captions/queued/pending/inbox; логи только static events без
+маркера/project/alias/session label; terminal outbox cleanup scrubs payload. Tests: core parser/
+menu/help/classifier, alias validation/CRUD/collisions/cross-project/active-run/other-project/
+resume precedence/all fail-closed/no marker, `/aliases` bounded/empty/no paths, `/unalias`,
+`/sessions` labels, `/status`/`/help` alias labels, exact marker helpers/events/no-op/failure/
+auto-session, durable outbox FIFO/retry/scrub/no prompt/log leaks, updated existing dialogue/
+poller/events/outbox assertions. Docs: architecture §5.19 + §5.17/§5.16/§6/schema table,
+configuration, runbook (aliases/markers + manual pilot checklist), security additional limits/
+threat row (I1–I15 preserved, no new invariant), isolation, roadmap, README, STATE/NEXT/
+CHANGELOG; ADR-0007 не менялся; schema/model/unit/host/voice/deploy не менялись. PR
+открывается/ожидает 5 зелёных CI и ревью, merge не выполнен. Текущий main `6583ac5` включает
+P1.5 bounded reverse TUI→Telegram mirror (Issue #123, PR #124, merge `6583ac5`), ранее P1.4
+pult/bridge modes и Telegram prompt marker (Issue #121, PR #122, `0a3cf7e`), P1.3 scoped
+command-menu lifecycle (Issue #119, PR #120, `60c92a1`), P1.2 ingress rate limits/I15 (Issue
+#117, PR #118, `7643024`), P1.1 schema v10 (Issue #109, PR #112, `51a4884`), P0.3 flaky SSE fix
+(`c5010c3`), ADR-0007 (`379287c`), запрет смены моделей (`56ca024`) и media-изменения
+ADR-0006 (schema v9 без миграции; release `f5d64a4`). Хост ещё не задеплоен на schema v10,
+rate limits, menu lifecycle, bridge modes, reverse mirror или aliases/switch markers: он
+остаётся на release `f5d64a4`/schema v9 до отдельного deploy-шага; P1.1–P1.6 присутствуют
+только в коде/тестах/документации репозитория; обязательный manual mirror smoke P1.5 и P1.6
+pilot checklist ещё предстоят после deploy вместе с P1.7. `opencode.service` enabled+active,
+`ghost-linkd.service` disabled/inactive (hybrid manual), локальный TUI bridge active; voice
+disabled/отложен, детальный отчёт P0.1 ещё предстоит отдельным docs PR (Issue #102 открыт).
+Следующие шаги — в `NEXT.md`: P0.1 report #102, затем P1.7 cutover/deploy/manual smoke,
+P1.8 security gate/P2 по ADR-0007; optional Phase 5 остаётся optional/not implemented.
 
 ## Сейчас
 
-- Текущий шаг — Issue #123 (`feat/123-reverse-mirror`, P1.5 bounded reverse TUI→Telegram mirror,
-  PR открывается/ожидает 5 зелёных CI и ревью, не смержен) — реализованы `[bridge]` config
+- Текущий шаг — Issue #125 (`feat/125-aliases-markers`, P1.6 session aliases and durable switch
+  markers, PR открывается/ожидает 5 зелёных CI и ревью, не смержен) — реализованы строгий
+  `/alias`/`/aliases`/`/unalias` parsing и `/resume <alias|session-id>` разрешение с exact
+  trusted-project валидацией до save/resolve, alias/short labels в `/sessions`/`/status`/`/help`,
+  и один plain-text switch marker через durable outbox на успешные `/project`/`/resume`/`/new`/
+  auto-session/actual `/mode` события; alias CRUD/list маркеров не дают, marker не попадает в
+  prompt/model/queued/pending/inbox/logs content, terminal outbox scrub сохранён. Добавлены
+  тесты parser/menu/help/classifier/dialogue/outbox/poller/log leak и обновлены существующие
+  assertions; обновлены architecture §5.19/§5.17/§5.16/§6/table, configuration, runbook с manual
+  checklist, security additional limits/threat row (I1–I15 preserved, no new invariant),
+  isolation, roadmap, README, STATE/NEXT/CHANGELOG. SQLite schema не менялась (v10; используются
+  существующие `session_aliases` metadata APIs), модель/units/host/deploy/voice не затронуты;
+  ADR-0007 не менялся; хост остаётся `f5d64a4`/schema v9; P1.5 manual smoke pending deploy.
+
+- Ранее — Issue #123 (`feat/123-reverse-mirror`, P1.5 bounded reverse TUI→Telegram mirror,
+  PR #124 смержен в main `6583ac5`) — реализованы `[bridge]` config
   (defaults/bounds/instance_label validation/safe summary/Debug), OpenCode `files`/`archived`
   parse и redacted `Debug`, Telegram `send_photo`, `ghost-linkd::mirror` worker/control,
   session-aware cursors/bootstrap/resume/reset, bounded text/image mirroring with HTML escape/
@@ -76,8 +89,8 @@ Phase 5 остаётся optional/not implemented.
   (architecture/configuration/runbook + manual smoke checklist/security/isolation/roadmap/README/
   example config/STATE/NEXT/CHANGELOG). SQLite schema не менялась (v10; используются существующие
   `chat_settings`/`bridge_cursors` metadata APIs), запись mirror payload в SQLite/outbox
-  отсутствует, модель/units/host/deploy/voice не затронуты; ADR-0007 не менялся; хост остаётся
-  `f5d64a4`/schema v9.
+  отсутствует, модель/units/host/deploy/voice не затронуты; ADR-0007 не менялся; PR #124
+  смержен в main `6583ac5`; хост остаётся `f5d64a4`/schema v9; P1.5 manual smoke pending deploy.
 
 - Ранее — Issue #121 (`feat/121-bridge-mode`, P1.4 pult/bridge modes and Telegram prompt marker,
   PR #122 смержен в main `0a3cf7e`) — реализованы строгий `/mode` и `ModeArg` в core, menu

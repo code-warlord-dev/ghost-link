@@ -368,8 +368,8 @@ async fn set_my_commands_serializes_commands() {
     assert_eq!(
         names,
         [
-            "start", "help", "mode", "projects", "project", "new", "sessions", "resume", "models",
-            "model", "variant", "status", "cancel"
+            "start", "help", "mode", "projects", "project", "new", "sessions", "resume", "alias",
+            "aliases", "unalias", "models", "model", "variant", "status", "cancel"
         ]
     );
     assert!(
@@ -390,6 +390,9 @@ async fn set_my_commands_serializes_commands() {
         ("new", "/new"),
         ("sessions", "/sessions"),
         ("resume", "/resume ses_test"),
+        ("alias", "/alias work"),
+        ("aliases", "/aliases"),
+        ("unalias", "/unalias work"),
         ("models", "/models"),
         ("model", "/model provider/model"),
         ("variant", "/variant default"),
@@ -403,12 +406,11 @@ async fn set_my_commands_serializes_commands() {
             "/{name} sample should parse as a command"
         );
     }
-    for unsupported in ["alias", "aliases", "unalias", "mirror"] {
-        assert!(
-            !names.contains(&unsupported),
-            "{unsupported} is not implemented yet"
-        );
-    }
+    let unsupported = "mirror";
+    assert!(
+        !names.contains(&unsupported),
+        "{unsupported} is not implemented yet"
+    );
 
     let (base_url, server) = start_mock(vec![MockResponse::ok(Value::Bool(true))]).await;
     let client = test_client(base_url);

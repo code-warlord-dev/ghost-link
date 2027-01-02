@@ -9,6 +9,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Session aliases and durable switch markers (2027-01-02, Issue #125): implemented ADR-0007 P1.6
+  in `ghost-link-core` and `ghost-linkd` without schema, model, unit, host, voice, or deploy
+  changes. Core adds strict `Command::Alias(String, Option<String>)`, `Command::Aliases`, and
+  `Command::Unalias(String)` with `CommandKind` variants, `as_str`/`argument`/redacted `Debug`,
+  and `is_valid_alias` enforcing exactly `[a-z0-9][a-z0-9_-]{0,31}` (1–32 ASCII bytes);
+  `/alias` accepts one validated alias and optional validated session-ID target (max two tokens),
+  `/aliases` rejects arguments, `/unalias` requires one validated alias, `/resume` continues
+  accepting alias-shaped session-ID tokens; missing/invalid/extra/uppercase/leading-separator/
+  malformed slash forms return static `CommandError` replies with no raw-echo, and all new
+  commands use the Message rate-limit classifier (never Emergency). Menu
+  `BotCommand::default_commands()`, `HELP_REPLY`, parser/menu/rate-limit/redaction tests, and the
+  README command table include `/alias`, `/aliases`, `/unalias`, and
+  `/resume <alias|session-id>`. Daemon uses existing schema v10 `session_aliases` metadata APIs
+  (`upsert_alias`, `resolve_alias`, `list_aliases`, `delete_alias`) with no migration: aliases are
+  chat-scoped and store the trusted `project_name` config key (never a path); target sessions are
+  validated before saving or resolving with safe session ID, OpenCode `get_session` success
+  (404/error static), archived rejection (`Session::is_archived`), and exact
+  `location.directory` equality to the current trusted project configured path (no
+  canonicalization). Validation failures, collisions, duplicates, cross-project conflicts, and
+  store errors return static safe replies without saving, changing binding, echoing raw arguments/
+  paths/titles, or emitting markers; alias commands are allowed during an active run. `/alias
+  <name>` assigns to the bound session or gives static guidance when unbound; `/alias <name>
+  <session-id>` aliases a valid current-project session even when unbound; duplicate same
+  alias/session is idempotent, replacing the same session's alias updates it, and cross-project/
+  collision attempts fail closed static. `/aliases` lists this chat's aliases across currently
+  trusted projects as trusted project key, alias, and bounded short session ID (first 8 ASCII
+  chars via `short_session_id`), sorted, capped at 50 with an omitted-count note, with static
+  empty/error replies and no paths/titles/content/full IDs. `/unalias <name>` deletes a chat
+  alias and replies statically removed/not-found without changing binding. `/resume
+  <alias|session-id>` resolves current chat/project aliases first (tested precedence over a
+  same-string session ID), rejects aliases found only in another project for this chat without
+  falling back to a session ID, otherwise treats the argument as a session ID and preserves all
+  existing fail-closed checks (active bound run, trusted project, get_session 404/error, exact
+  location, archived rejection, backend active_sessions, local active run); success sets the
+  session, calls mirror `request_recheck`, enqueues one durable outbox marker, and replies with
+  safe alias/ID display; failures emit no marker. `/sessions` maps current chat/project aliases to
+  `- <alias> (<short-id>) — <title>` (else existing full safe ID/title) preserving current marker,
+  order/limit, sanitization, and no paths while ignoring other-project aliases; `/status` and
+  `/help` show `Session: <alias> (<id>)` for chat/project aliases or existing
+  `Session: <id>`/`none` without paths and with unchanged live mirror state. Switch markers are
+  exact plain text `─── переключено на <project> / <label> ───` (trusted project key; label =
+  chat/project alias, else bounded short ID first 8 ASCII chars, else `none`) enqueued exactly
+  once through durable outbox `NewOutboxMessage::text` with wake, FIFO before the command reply:
+  successful `/project` to a different trusted project (session cleared → `none`, plus mirror
+  `request_recheck`), successful `/resume` including explicit same-session resume, successful
+  `/new` and automatic pult session creation in `ensure_new_session` (emitted once there before
+  reply/prompt; `/new` does not double-emit), and explicit `/mode pult|bridge` only when the mode
+  actually differs (same-mode reply emits no marker while preserving mirror recheck); failed,
+  blocked, invalid, already-selected/no-op commands and alias CRUD/list emit none. Markers are
+  informational Telegram text only: never sent to OpenCode/model, never in prompts/captions/
+  queued/pending/inbox, logs carry only static events without marker text/project/alias/session
+  labels, terminal outbox cleanup scrubs payloads, and retry/FIFO/dedupe lifecycle is unchanged.
+  Added parser/menu/help/classifier tests, alias CRUD/validation/collision/cross-project/active-
+  run/store-error mapping tests, `/aliases` multi-project/bounded/empty/pathless tests, `/unalias`
+  and `/resume` precedence/failure/archived/marker tests, `/sessions`/`/status`/`/help` label
+  tests, pure marker helper tests, event/no-op/failure/one-marker tests, automatic session/prompt
+  leakage tests, durable outbox row-before-reply/FIFO/retry/scrub tests, log-redaction tests, and
+  intentionally updated existing dialogue/poller/events/outbox assertions for new switch marker
+  messages. Updated architecture §5.19 (plus §5.16/§5.17/§6/schema table), configuration,
+  runbook (alias/marker behavior and mandatory pilot checklist; host remains `f5d64a4`/schema
+  v9), security additional limits/threat row (I1–I15 preserved, no new invariant), isolation,
+  roadmap, README, STATE/NEXT/CHANGELOG; ADR-0007 untouched; no schema/model/unit/host/voice/
+  cutover P1.7/P1.8 changes.
+
 - Bounded reverse TUI→Telegram mirror (2027-01-02, Issue #123): implemented ADR-0007 P1.5 in
   `ghost-linkd`/`ghost-link-tg`/`ghost-link-opencode` without schema, model, unit, voice, host,
   or deploy changes. Added optional strict `[bridge]` config (`mirror_poll_ms = 1000`, valid

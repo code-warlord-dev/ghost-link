@@ -490,6 +490,16 @@ mod tests {
             "/mode pult",
             "/mode bridge",
             "/mode@ghost_link_bot bridge",
+            "/alias",
+            "/alias work",
+            "/alias work ses_123",
+            "/alias Work",
+            "/alias work ../etc",
+            "/aliases",
+            "/aliases extra",
+            "/unalias",
+            "/unalias work",
+            "/unalias Work",
             "",
         ];
         for text in cases {
@@ -516,6 +526,21 @@ mod tests {
             assert!(
                 !is_emergency_command_text(text),
                 "/mode must use the Message stream in both modes: {text:?}"
+            );
+        }
+        for text in [
+            "/alias work",
+            "/alias work ses_123",
+            "/aliases",
+            "/unalias work",
+        ] {
+            assert!(
+                matches!(parse_command_input(text), CommandParse::Command(_)),
+                "{text:?} should parse as a command"
+            );
+            assert!(
+                !is_emergency_command_text(text),
+                "alias commands must use the Message stream: {text:?}"
             );
         }
 

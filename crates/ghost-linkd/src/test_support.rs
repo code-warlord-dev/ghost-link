@@ -357,6 +357,12 @@ struct TelegramMockState {
     download_errors: VecDeque<u16>,
 }
 
+/// Returns whether a plain-text `sendMessage` body is a switch marker.
+pub fn is_switch_marker_text(text: &str) -> bool {
+    text.starts_with(crate::dialogue::SWITCH_MARKER_PREFIX)
+        && text.ends_with(crate::dialogue::SWITCH_MARKER_SUFFIX)
+}
+
 /// Loopback Telegram Bot API mock with ephemeral port and fake token.
 pub struct MockTelegram {
     url: Url,
@@ -619,6 +625,39 @@ impl MockTelegram {
         self.sent_messages()
             .into_iter()
             .filter_map(|body| body.get("text").and_then(Value::as_str).map(str::to_owned))
+            .collect()
+    }
+
+    /// Returns the JSON bodies of `sendMessage` calls excluding informational
+    /// switch markers (used by pre-P1.6 assertions unrelated to markers).
+    pub fn sent_non_marker_messages(&self) -> Vec<Value> {
+        self.sent_messages()
+            .into_iter()
+            .filter(|body| {
+                body.get("text")
+                    .and_then(Value::as_str)
+                    .is_none_or(|text| !is_switch_marker_text(text))
+            })
+            .collect()
+    }
+
+    /// Returns the text of `sendMessage` calls excluding switch markers.
+    pub fn sent_non_marker_texts(&self) -> Vec<String> {
+        self.sent_non_marker_messages()
+            .into_iter()
+            .filter_map(|body| body.get("text").and_then(Value::as_str).map(str::to_owned))
+            .collect()
+    }
+
+    /// Returns successful `sendMessage` bodies excluding switch markers.
+    pub fn successful_non_marker_messages(&self) -> Vec<Value> {
+        self.successful_sent_messages()
+            .into_iter()
+            .filter(|body| {
+                body.get("text")
+                    .and_then(Value::as_str)
+                    .is_none_or(|text| !is_switch_marker_text(text))
+            })
             .collect()
     }
 
@@ -1435,6 +1474,11 @@ impl MockOpencode {
     /// Makes `GET /api/session/active` fail with an HTTP error.
     pub fn set_active_error(&self, status: u16) {
         lock(&self.state).active_error = Some(status);
+    }
+
+    /// Restores successful `GET /api/session/active`.
+    pub fn allow_active_error(&self) {
+        lock(&self.state).active_error = None;
     }
 
     /// Sets the `data` array returned by `GET /api/session/{id}/permission`.

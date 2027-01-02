@@ -208,7 +208,7 @@ async fn text_reply_is_enqueued_then_delivered_and_scrubbed() {
     rig.handle_message(1, "/start").await;
 
     assert!(
-        rig.telegram.sent_texts().is_empty(),
+        rig.telegram.sent_non_marker_texts().is_empty(),
         "manual outbox must not send synchronously during enqueue"
     );
     let item = rig.last_outbox();
@@ -222,7 +222,10 @@ async fn text_reply_is_enqueued_then_delivered_and_scrubbed() {
     let report = rig.process_at(now).await;
     assert_eq!(report.claimed, 1);
     assert_eq!(report.delivered, 1);
-    assert_eq!(rig.telegram.sent_texts(), vec![START_REPLY.to_owned()]);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts(),
+        vec![START_REPLY.to_owned()]
+    );
     let item = rig.last_outbox();
     assert_eq!(item.status, OutboxStatus::Done);
     assert_eq!(item.attempts, 1);
@@ -259,18 +262,18 @@ async fn network_drop_retries_after_injected_backoff_then_succeeds() {
         item.payload.as_deref(),
         Some(b"network retry content".as_slice())
     );
-    assert!(rig.telegram.successful_sent_messages().is_empty());
+    assert!(rig.telegram.successful_non_marker_messages().is_empty());
 
     let early = rig.process_with(now + 999, backoff, 1.0).await;
     assert_eq!(early.claimed, 0, "must not retry before next_attempt_at");
-    assert!(rig.telegram.successful_sent_messages().is_empty());
+    assert!(rig.telegram.successful_non_marker_messages().is_empty());
 
     let second = rig.process_with(now + 1_000, backoff, 1.0).await;
     assert_eq!(second.delivered, 1);
-    let successful = rig.telegram.successful_sent_messages();
+    let successful = rig.telegram.successful_non_marker_messages();
     assert_eq!(successful.len(), 1);
     assert_eq!(successful[0]["text"], json!("network retry content"));
-    assert_eq!(rig.telegram.sent_messages().len(), 2);
+    assert_eq!(rig.telegram.sent_non_marker_messages().len(), 2);
     let item = rig.last_outbox();
     assert_eq!(item.status, OutboxStatus::Done);
     assert_eq!(item.attempts, 2);
@@ -322,7 +325,7 @@ async fn repeated_5xx_retries_span_a_ten_minute_outage_with_capped_backoff() {
     assert_eq!(item.status, OutboxStatus::Done);
     assert_eq!(item.attempts, 11);
     assert!(item.payload.is_none());
-    assert_eq!(rig.telegram.successful_sent_messages().len(), 1);
+    assert_eq!(rig.telegram.successful_non_marker_messages().len(), 1);
 }
 
 #[tokio::test]
@@ -352,7 +355,7 @@ async fn http_429_honors_retry_after_and_uses_backoff_when_missing_or_zero() {
     );
     let due = rig.process_with(now + 7_000, backoff, 0.5).await;
     assert_eq!(due.delivered, 1);
-    assert_eq!(rig.telegram.successful_sent_messages().len(), 1);
+    assert_eq!(rig.telegram.successful_non_marker_messages().len(), 1);
     assert!(rig.last_outbox().payload.is_none());
 
     rig.dialogue
@@ -395,6 +398,9 @@ async fn http_429_honors_retry_after_and_uses_backoff_when_missing_or_zero() {
 #[tokio::test]
 async fn final_answer_outbox_gates_done_and_queued_next_prompt_and_reconcile_does_not_duplicate() {
     let rig = OutboxRig::new().await;
+    lock_store(&rig.store)
+        .set_session(CHAT_ID, "ses_outbox_gates_done")
+        .expect("bind session");
     rig.handle_message(1, "hello").await;
     let session_id = rig.session();
     let first_prompt_id = rig.run(1).prompt_message_id.expect("prompt id");
@@ -429,7 +435,7 @@ async fn final_answer_outbox_gates_done_and_queued_next_prompt_and_reconcile_doe
     assert_eq!(items[0].run_id, Some(1));
     assert_eq!(items[0].dedupe_key.as_deref(), Some("final:1:chunk:0"));
     assert_eq!(items[0].status, OutboxStatus::Pending);
-    assert!(rig.telegram.sent_texts().is_empty());
+    assert!(rig.telegram.sent_non_marker_texts().is_empty());
     assert_eq!(rig.opencode.prompt_requests().len(), 1);
     assert_eq!(
         lock_store(&rig.store)
@@ -460,7 +466,7 @@ async fn final_answer_outbox_gates_done_and_queued_next_prompt_and_reconcile_doe
             .expect("queue count"),
         1
     );
-    assert!(rig.telegram.sent_texts().is_empty());
+    assert!(rig.telegram.sent_non_marker_texts().is_empty());
     assert_eq!(
         rig.opencode
             .requests_matching("GET", |path| {
@@ -475,7 +481,7 @@ async fn final_answer_outbox_gates_done_and_queued_next_prompt_and_reconcile_doe
     assert_eq!(rig.run(1).status, RunStatus::Done);
     assert_eq!(rig.run(2).status, RunStatus::Running);
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec!["MOCK_TEXT: hello from mock".to_owned()]
     );
     let prompts = rig.opencode.prompt_requests();
@@ -494,7 +500,7 @@ async fn final_answer_outbox_gates_done_and_queued_next_prompt_and_reconcile_doe
 
     rig.opencode.set_active_sessions(&[session_id.as_str()]);
     rig.dialogue.reconcile().await.expect("idle-ish reconcile");
-    assert_eq!(rig.telegram.sent_texts().len(), 1);
+    assert_eq!(rig.telegram.sent_non_marker_texts().len(), 1);
     assert_eq!(
         lock_store(&rig.store).list_outbox().expect("outbox").len(),
         1
@@ -527,7 +533,7 @@ async fn multi_chunk_final_answer_keeps_run_active_until_last_chunk_delivered() 
     let state = lock_store(&rig.store).outbox_run_state(1).expect("state");
     assert_eq!(state.done, 1);
     assert_eq!(state.pending, 1);
-    assert!(rig.telegram.successful_sent_messages().len() == 1);
+    assert!(rig.telegram.successful_non_marker_messages().len() == 1);
 
     let second = rig.process_at(10_000).await;
     assert_eq!(second.delivered, 1);
@@ -540,7 +546,7 @@ async fn multi_chunk_final_answer_keeps_run_active_until_last_chunk_delivered() 
     );
     let texts: Vec<String> = rig
         .telegram
-        .successful_sent_messages()
+        .successful_non_marker_messages()
         .into_iter()
         .filter_map(|message| {
             message
@@ -602,7 +608,7 @@ async fn reconcile_finalizes_run_when_final_answer_was_already_done_before_crash
             .is_empty()
     );
     assert!(
-        rig.telegram.sent_texts().is_empty(),
+        rig.telegram.sent_non_marker_texts().is_empty(),
         "must not resend done answer"
     );
     assert_eq!(
@@ -621,6 +627,9 @@ async fn reconcile_finalizes_run_when_final_answer_was_already_done_before_crash
 #[tokio::test]
 async fn html_parse_rejection_falls_back_to_plain_chunks_through_outbox() {
     let rig = OutboxRig::new().await;
+    lock_store(&rig.store)
+        .set_session(CHAT_ID, "ses_outbox_html_fallback")
+        .expect("bind session");
     rig.handle_message(1, "format me").await;
     let session_id = rig.session();
     let prompt_id = rig.run(1).prompt_message_id.expect("prompt id");
@@ -646,7 +655,7 @@ async fn html_parse_rejection_falls_back_to_plain_chunks_through_outbox() {
     let report = rig.process_at(now + 1).await;
     assert_eq!(report.delivered, rows.len());
     assert_eq!(report.retried, 1);
-    let requests = rig.telegram.sent_messages();
+    let requests = rig.telegram.sent_non_marker_messages();
     assert_eq!(
         requests.len(),
         rows.len() + 1,
@@ -669,7 +678,10 @@ async fn html_parse_rejection_falls_back_to_plain_chunks_through_outbox() {
             .as_str()
             .is_some_and(|text| text.starts_with("**bold** "))
     );
-    assert_eq!(rig.telegram.successful_sent_messages().len(), rows.len());
+    assert_eq!(
+        rig.telegram.successful_non_marker_messages().len(),
+        rows.len()
+    );
     assert_eq!(rig.run(1).status, RunStatus::Done);
     assert!(
         lock_store(&rig.store)
@@ -693,6 +705,9 @@ async fn html_parse_rejection_falls_back_to_plain_chunks_through_outbox() {
 #[tokio::test]
 async fn long_answer_document_success_and_transient_upload_retry() {
     let rig = OutboxRig::new().await;
+    lock_store(&rig.store)
+        .set_session(CHAT_ID, "ses_outbox_long_doc")
+        .expect("bind session");
     rig.handle_message(1, "doc success").await;
     let answer = format!(
         "# Title\n\n{}",
@@ -712,7 +727,7 @@ async fn long_answer_document_success_and_transient_upload_retry() {
         Some(RESPONSE_DOCUMENT_CAPTION)
     );
     assert_eq!(documents[0].bytes, answer.as_bytes());
-    assert!(rig.telegram.sent_messages().is_empty());
+    assert!(rig.telegram.sent_non_marker_messages().is_empty());
     assert_eq!(rig.run(1).status, RunStatus::Done);
     let item = rig.last_outbox();
     assert_eq!(item.status, OutboxStatus::Done);
@@ -722,6 +737,9 @@ async fn long_answer_document_success_and_transient_upload_retry() {
     assert!(item.caption.is_none());
 
     let rig = OutboxRig::new().await;
+    lock_store(&rig.store)
+        .set_session(CHAT_ID, "ses_outbox_doc_retry")
+        .expect("bind session");
     rig.handle_message(1, "doc retry").await;
     let answer = format!(
         "# Retry\n\n{}",
@@ -740,13 +758,13 @@ async fn long_answer_document_success_and_transient_upload_retry() {
     assert_eq!(item.last_error_kind.as_deref(), Some("server_error"));
     assert_eq!(item.next_attempt_at, now + 1_000);
     assert_eq!(rig.telegram.sent_documents().len(), 1);
-    assert!(rig.telegram.sent_messages().is_empty());
+    assert!(rig.telegram.sent_non_marker_messages().is_empty());
     assert_eq!(rig.run(1).status, RunStatus::Running);
     assert_eq!(rig.process_with(now + 999, backoff, 1.0).await.claimed, 0);
     let second = rig.process_with(now + 1_000, backoff, 1.0).await;
     assert_eq!(second.delivered, 1);
     assert_eq!(rig.telegram.sent_documents().len(), 2);
-    assert!(rig.telegram.sent_messages().is_empty());
+    assert!(rig.telegram.sent_non_marker_messages().is_empty());
     assert_eq!(rig.run(1).status, RunStatus::Done);
     assert!(rig.last_outbox().payload.is_none());
 }
@@ -754,6 +772,9 @@ async fn long_answer_document_success_and_transient_upload_retry() {
 #[tokio::test]
 async fn permanent_document_rejection_falls_back_to_chunked_delivery() {
     let rig = OutboxRig::new().await;
+    lock_store(&rig.store)
+        .set_session(CHAT_ID, "ses_outbox_doc_fallback")
+        .expect("bind session");
     rig.handle_message(1, "doc fallback").await;
     let answer = "z".repeat(DOCUMENT_THRESHOLD_UTF16_UNITS + 10);
     rig.telegram
@@ -765,7 +786,7 @@ async fn permanent_document_rejection_falls_back_to_chunked_delivery() {
     assert_eq!(report.superseded, 1);
     assert!(report.delivered >= 4);
     assert_eq!(rig.telegram.sent_documents().len(), 1);
-    let sent = rig.telegram.sent_messages();
+    let sent = rig.telegram.sent_non_marker_messages();
     assert!(sent.len() >= 4);
     let mut joined = String::new();
     for message in &sent {
@@ -807,12 +828,12 @@ async fn non_retryable_notification_failure_scrubs_payload_and_does_not_retry() 
     assert_eq!(item.attempts, 1);
     assert!(item.payload.is_none());
     assert!(!format!("{item:?}").contains("SECRET_PERMANENT_NOTICE"));
-    assert_eq!(rig.telegram.sent_messages().len(), 1);
-    assert_eq!(rig.telegram.successful_sent_messages().len(), 0);
+    assert_eq!(rig.telegram.sent_non_marker_messages().len(), 1);
+    assert_eq!(rig.telegram.successful_non_marker_messages().len(), 0);
 
     let second = rig.process_at(now + 60_000).await;
     assert_eq!(second.claimed, 0);
-    assert_eq!(rig.telegram.sent_messages().len(), 1);
+    assert_eq!(rig.telegram.sent_non_marker_messages().len(), 1);
 }
 
 #[tokio::test]
@@ -850,13 +871,13 @@ async fn interrupted_sending_rows_recover_after_restart_and_deliver_in_order() {
     wait_for(Duration::from_secs(3), || {
         let store = lock_store(&store);
         store.outbox_counts().expect("counts").done == 2
-            && telegram.successful_sent_messages().len() == 2
+            && telegram.successful_non_marker_messages().len() == 2
     })
     .await;
     handle.shutdown().await;
 
     let texts: Vec<String> = telegram
-        .successful_sent_messages()
+        .successful_non_marker_messages()
         .into_iter()
         .filter_map(|message| {
             message
@@ -885,6 +906,9 @@ async fn interrupted_sending_rows_recover_after_restart_and_deliver_in_order() {
 #[tokio::test]
 async fn interactive_keyboards_callbacks_and_drafts_are_not_outboxed_or_retried() {
     let rig = OutboxRig::new().await;
+    lock_store(&rig.store)
+        .set_session(CHAT_ID, "ses_outbox_interactive")
+        .expect("bind session");
     rig.handle_message(1, "first").await;
     rig.handle_message(2, "second while busy").await;
     let session_id = rig.session();
@@ -1083,4 +1107,160 @@ fn outbox_delivery_logs_never_include_content_or_error_description() {
             "secret leaked to logs: {secret}: {logs}"
         );
     }
+}
+
+#[tokio::test]
+async fn switch_marker_outbox_rows_precede_replies_fifo_and_scrub_after_delivery() {
+    let rig = OutboxRig::new().await;
+    rig.handle_message(1, "/new").await;
+    let session_id = rig.session();
+    let marker = crate::dialogue::switch_marker_text("ghostlink", None, Some(&session_id));
+    assert!(rig.telegram.sent_texts().is_empty());
+    let rows = lock_store(&rig.store).list_outbox().expect("outbox");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].kind, OutboxKind::Text);
+    assert_eq!(rows[0].purpose, OutboxPurpose::Notification);
+    assert_eq!(rows[0].run_id, None);
+    assert_eq!(rows[0].dedupe_key, None);
+    assert_eq!(rows[0].payload.as_deref(), Some(marker.as_bytes()));
+    assert_eq!(
+        rows[1].payload.as_deref(),
+        Some(crate::dialogue::NEW_SESSION_REPLY.as_bytes())
+    );
+    assert!(rows[0].id < rows[1].id);
+
+    let now = unix_ms_now() + 1_000;
+    let report = rig
+        .process_with(now, OutboxBackoff::new(1_000, 5_000), 0.5)
+        .await;
+    assert_eq!(report.delivered, 2);
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![
+            marker.clone(),
+            crate::dialogue::NEW_SESSION_REPLY.to_owned()
+        ]
+    );
+    let rows = lock_store(&rig.store).list_outbox().expect("outbox");
+    assert!(rows.iter().all(|row| row.status == OutboxStatus::Done));
+    assert!(rows.iter().all(|row| row.payload.is_none()));
+    assert_eq!(
+        lock_store(&rig.store).outbox_counts().expect("counts").done,
+        2
+    );
+}
+
+#[tokio::test]
+async fn switch_marker_alias_label_is_used_and_fifo_before_mode_reply() {
+    let rig = OutboxRig::new().await;
+    {
+        let store = lock_store(&rig.store);
+        store
+            .set_session(CHAT_ID, "ses_alias_label")
+            .expect("bind session");
+        store
+            .upsert_alias(CHAT_ID, "ghostlink", "ses_alias_label", "work")
+            .expect("alias");
+    }
+    rig.handle_message(1, "/mode bridge").await;
+    let marker =
+        crate::dialogue::switch_marker_text("ghostlink", Some("work"), Some("ses_alias_label"));
+    assert_eq!(marker, "─── переключено на ghostlink / work ───");
+    let rows = lock_store(&rig.store).list_outbox().expect("outbox");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].payload.as_deref(), Some(marker.as_bytes()));
+    assert_eq!(
+        rows[1].payload.as_deref(),
+        Some(b"Mode: bridge.".as_slice())
+    );
+    assert!(rows[0].id < rows[1].id);
+    assert!(rig.telegram.sent_texts().is_empty());
+
+    let report = rig
+        .process_with(unix_ms_now() + 1_000, OutboxBackoff::new(1_000, 5_000), 0.5)
+        .await;
+    assert_eq!(report.delivered, 2);
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![marker, "Mode: bridge.".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn switch_marker_retry_is_durable_and_never_leaks_into_prompt_or_other_rows() {
+    let rig = OutboxRig::new().await;
+    rig.handle_message(1, "hello marker retry").await;
+    let session_id = rig.session();
+    let marker = crate::dialogue::switch_marker_text("ghostlink", None, Some(&session_id));
+    let rows = lock_store(&rig.store).list_outbox().expect("outbox");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, OutboxStatus::Pending);
+    assert_eq!(rows[0].payload.as_deref(), Some(marker.as_bytes()));
+
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].json()["text"], json!("hello marker retry"));
+    let prompt_json = prompts[0].json().to_string();
+    assert!(!prompt_json.contains("переключено"));
+    assert!(!prompt_json.contains(&marker));
+    assert!(!prompt_json.contains("└─"));
+    assert!(!prompt_json.contains(&session_id));
+    {
+        let store = lock_store(&rig.store);
+        assert!(
+            store
+                .list_queued_prompts(&session_id)
+                .expect("queued")
+                .is_empty()
+        );
+        assert!(store.list_active_forms().expect("forms").is_empty());
+        assert!(
+            store
+                .list_unconsumed_permission_actions()
+                .expect("permissions")
+                .is_empty()
+        );
+        assert!(
+            store
+                .list_unconsumed_stale_message_actions()
+                .expect("stale")
+                .is_empty()
+        );
+        assert!(
+            store
+                .list_unconsumed_form_actions()
+                .expect("form actions")
+                .is_empty()
+        );
+    }
+
+    rig.telegram.drop_next_send();
+    let now = unix_ms_now() + 1_000;
+    let backoff = OutboxBackoff::new(1_000, 5_000);
+    let first = rig.process_with(now, backoff, 1.0).await;
+    assert_eq!(first.claimed, 1);
+    assert_eq!(first.retried, 1);
+    assert!(rig.telegram.successful_sent_messages().is_empty());
+    assert_eq!(rig.telegram.sent_texts(), vec![marker.clone()]);
+    let rows = lock_store(&rig.store).list_outbox().expect("outbox");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, OutboxStatus::Pending);
+    assert_eq!(rows[0].attempts, 1);
+    assert_eq!(rows[0].payload.as_deref(), Some(marker.as_bytes()));
+    let retry_at = rows[0].next_attempt_at;
+
+    let second = rig.process_with(retry_at, backoff, 1.0).await;
+    assert_eq!(second.delivered, 1);
+    let successful: Vec<String> = rig
+        .telegram
+        .successful_sent_messages()
+        .into_iter()
+        .filter_map(|body| body["text"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(successful, vec![marker.clone()]);
+    assert_eq!(rig.telegram.sent_texts().len(), 2);
+    let rows = lock_store(&rig.store).list_outbox().expect("outbox");
+    assert_eq!(rows[0].status, OutboxStatus::Done);
+    assert!(rows[0].payload.is_none());
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
 }

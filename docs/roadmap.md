@@ -106,9 +106,13 @@
 > P1.5 bounded reverse TUI→Telegram mirror (Issue #123: `[bridge]` config, session-aware
 > `bridge_cursors`, bounded user text/images with signature/`instance_label`, echo/assistant skip,
 > pause/resume, `sendPhoto`, live disabled/active/paused state, static logs/no payload persistence)
-> are implemented in repository code/tests but not yet deployed to the target host; the mandatory
-> P1.5 manual mirror smoke remains pending deploy. Aliases/switch markers (P1.6), and
-> cutover/fallback (P1.7) remain planned. Schema v9 had
+> and P1.6 session aliases/durable switch markers (Issue #125: strict
+> `/alias`/`/aliases`/`/unalias` parsing, `/resume <alias|session-id>` resolution, exact
+> trusted-project validation, safe alias/short labels in `/sessions`/`/status`/`/help`, one
+> durable outbox switch marker on successful state changes, no prompt/model/log leakage) are
+> implemented in repository code/tests but not yet deployed to the target host; the mandatory P1.5
+> manual mirror smoke and P1.6 pilot checks remain pending deploy. Cutover/fallback (P1.7) remains
+> planned/not implemented. Schema v9 had
 > added the attachment metadata columns; Phase
 > 4.3.1, native draft Stop, and Phase 4.4 added no migration. The Phase 4
 > live redeploy to main `03df7c2` completed on 2026-12-30: SQLite migrated in place from v6 to v8
