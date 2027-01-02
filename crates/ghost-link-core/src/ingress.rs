@@ -920,6 +920,12 @@ pub enum Command {
     Sessions,
     /// `/resume <session-id>` with a syntactically valid session ID.
     Resume(String),
+    /// `/alias <name> [<session-id>]` with a validated alias and optional target session ID.
+    Alias(String, Option<String>),
+    /// `/aliases`
+    Aliases,
+    /// `/unalias <name>` with a validated alias.
+    Unalias(String),
     /// `/models`
     Models,
     /// `/model <provider/model[#variant]>` with a syntactically valid model reference.
@@ -982,9 +988,12 @@ impl Command {
     /// Returns the validated command argument for commands that take one.
     pub fn argument(&self) -> Option<&str> {
         match self {
-            Self::Project(name) | Self::Resume(name) | Self::Model(name) | Self::Variant(name) => {
-                Some(name)
-            }
+            Self::Project(name)
+            | Self::Resume(name)
+            | Self::Alias(name, _)
+            | Self::Unalias(name)
+            | Self::Model(name)
+            | Self::Variant(name) => Some(name),
             Self::Mode(mode) => mode.map(ModeArg::as_str),
             _ => None,
         }
@@ -1001,6 +1010,9 @@ impl Command {
             Self::Status => CommandKind::Status,
             Self::Sessions => CommandKind::Sessions,
             Self::Resume(_) => CommandKind::Resume,
+            Self::Alias(_, _) => CommandKind::Alias,
+            Self::Aliases => CommandKind::Aliases,
+            Self::Unalias(_) => CommandKind::Unalias,
             Self::Models => CommandKind::Models,
             Self::Model(_) => CommandKind::Model,
             Self::Variant(_) => CommandKind::Variant,
@@ -1029,6 +1041,12 @@ pub enum CommandKind {
     Sessions,
     /// `/resume`
     Resume,
+    /// `/alias`
+    Alias,
+    /// `/aliases`
+    Aliases,
+    /// `/unalias`
+    Unalias,
     /// `/models`
     Models,
     /// `/model`
@@ -1053,6 +1071,9 @@ impl CommandKind {
             Self::Status => "/status",
             Self::Sessions => "/sessions",
             Self::Resume => "/resume",
+            Self::Alias => "/alias",
+            Self::Aliases => "/aliases",
+            Self::Unalias => "/unalias",
             Self::Models => "/models",
             Self::Model => "/model",
             Self::Variant => "/variant",
@@ -1091,6 +1112,9 @@ pub enum CommandParse {
 /// Maximum accepted `/resume` session-ID length in characters.
 pub const MAX_SESSION_ID_CHARS: usize = 128;
 
+/// Maximum length of a session alias in ASCII bytes.
+pub const MAX_ALIAS_CHARS: usize = 32;
+
 /// Maximum accepted `/project` project-name argument length in characters.
 pub const MAX_PROJECT_ARG_CHARS: usize = 64;
 
@@ -1121,6 +1145,26 @@ pub fn is_valid_session_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// Returns whether `value` is a syntactically valid session alias.
+///
+/// Aliases are exactly `[a-z0-9][a-z0-9_-]{0,31}`: 1–32 ASCII bytes whose
+/// first byte is a lowercase letter or digit and whose remaining bytes are
+/// lowercase letters, digits, `_`, or `-`. Uppercase letters, leading
+/// separators, whitespace, slashes, and longer values are rejected.
+pub fn is_valid_alias(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if !(1..=MAX_ALIAS_CHARS).contains(&bytes.len()) {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..].iter().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'_' || *byte == b'-'
+    })
 }
 
 /// Returns whether `value` is a syntactically acceptable `/project` argument.
@@ -1254,10 +1298,11 @@ pub fn is_valid_model_arg(value: &str) -> bool {
 /// Parses one of the supported slash commands from message text.
 ///
 /// `/stop` is accepted as an alias for `/cancel` and parses to
-/// [`Command::Cancel`]. `/project`, `/resume`, `/model`, and `/variant` require
-/// exactly one validated argument. `/mode` accepts no argument (show current
-/// mode) or exactly one lowercase `pult`/`bridge` argument; all other supported
-/// commands are no-argument commands.
+/// [`Command::Cancel`]. `/project`, `/resume`, `/model`, `/variant`, and
+/// `/unalias` require exactly one validated argument. `/alias` accepts one
+/// validated alias and an optional validated session ID target. `/mode` accepts
+/// no argument (show current mode) or exactly one lowercase `pult`/`bridge`
+/// argument; all other supported commands are no-argument commands.
 ///
 /// The parser is deliberately strict:
 ///
@@ -1267,9 +1312,10 @@ pub fn is_valid_model_arg(value: &str) -> bool {
 ///   as `/start@ghost_link_bot`; the suffix must be non-empty ASCII
 ///   alphanumeric or underscore characters.
 /// - Trailing arguments make no-argument commands invalid; `/project`,
-///   `/resume`, `/model`, and `/variant` accept exactly one syntactically
-///   validated token; `/mode` accepts at most one exact lowercase `pult` or
-///   `bridge` token.
+///   `/resume`, `/model`, `/variant`, and `/unalias` accept exactly one
+///   syntactically validated token; `/alias` accepts a validated alias and an
+///   optional validated session-ID target; `/mode` accepts at most one exact
+///   lowercase `pult` or `bridge` token.
 /// - Unknown commands, plain text, empty input, and prefixes such as
 ///   `/startle` return `None`.
 ///
@@ -1321,6 +1367,14 @@ pub fn parse_command_input(text: &str) -> CommandParse {
             Command::Resume,
             is_valid_session_id,
         ),
+        "alias" => alias_command(&mut tokens),
+        "aliases" => no_argument_command(&mut tokens, Command::Aliases, CommandKind::Aliases),
+        "unalias" => argument_command(
+            &mut tokens,
+            CommandKind::Unalias,
+            Command::Unalias,
+            is_valid_alias,
+        ),
         "model" => argument_command(
             &mut tokens,
             CommandKind::Model,
@@ -1336,6 +1390,25 @@ pub fn parse_command_input(text: &str) -> CommandParse {
         "mode" => mode_command(&mut tokens),
         _ => CommandParse::Invalid(CommandError::UnknownCommand),
     }
+}
+
+fn alias_command(tokens: &mut std::str::SplitWhitespace<'_>) -> CommandParse {
+    let Some(alias) = tokens.next() else {
+        return CommandParse::Invalid(CommandError::MissingArgument(CommandKind::Alias));
+    };
+    if !is_valid_alias(alias) {
+        return CommandParse::Invalid(CommandError::InvalidArgument(CommandKind::Alias));
+    }
+    let target = tokens.next();
+    if tokens.next().is_some() {
+        return CommandParse::Invalid(CommandError::UnexpectedArguments(CommandKind::Alias));
+    }
+    let target = match target {
+        None => None,
+        Some(target) if is_valid_session_id(target) => Some(target.to_owned()),
+        Some(_) => return CommandParse::Invalid(CommandError::InvalidArgument(CommandKind::Alias)),
+    };
+    CommandParse::Command(Command::Alias(alias.to_owned(), target))
 }
 
 fn mode_command(tokens: &mut std::str::SplitWhitespace<'_>) -> CommandParse {
@@ -1547,6 +1620,7 @@ mod tests {
             ("/cancel", Command::Cancel),
             ("/projects", Command::Projects),
             ("/sessions", Command::Sessions),
+            ("/aliases", Command::Aliases),
             ("/models", Command::Models),
         ] {
             let update = message(Some(ALLOWED_USER), ChatKind::Private, Some(text));
@@ -1650,12 +1724,269 @@ mod tests {
             let parsed = parse_command_input(text);
             assert_eq!(parsed, CommandParse::Invalid(expected_error), "{text:?}");
         }
-        // Meta-commands are never command arguments or aliases.
+    }
+
+    #[test]
+    fn parse_alias_commands_accept_strict_forms_bot_suffix_and_whitespace() {
+        let max_alias = "a".repeat(MAX_ALIAS_CHARS);
+        let max_alias_cmd = format!("/alias {max_alias}");
+        let max_unalias_cmd = format!("/unalias {max_alias}");
+        for (text, expected) in [
+            ("/alias work", Command::Alias("work".to_owned(), None)),
+            (
+                "  /alias@ghost_link_bot  my-project_2 \n",
+                Command::Alias("my-project_2".to_owned(), None),
+            ),
+            ("/alias a", Command::Alias("a".to_owned(), None)),
+            ("/alias 0", Command::Alias("0".to_owned(), None)),
+            (
+                max_alias_cmd.as_str(),
+                Command::Alias(max_alias.clone(), None),
+            ),
+            (
+                "/alias work ses_abc-123",
+                Command::Alias("work".to_owned(), Some("ses_abc-123".to_owned())),
+            ),
+            (
+                "  /alias@ghost_link_bot  work  ses_ABC_123 \n",
+                Command::Alias("work".to_owned(), Some("ses_ABC_123".to_owned())),
+            ),
+        ] {
+            assert_eq!(parse_command(text), Some(expected.clone()), "{text:?}");
+            assert_eq!(
+                parse_command_input(text),
+                CommandParse::Command(expected.clone()),
+                "{text:?}"
+            );
+            let update = message(Some(ALLOWED_USER), ChatKind::Private, Some(text));
+            let accepted = expect_accepted(admit_update(&update, ALLOWED));
+            assert_eq!(accepted.command(), Some(expected.clone()));
+            let command = accepted.command().expect("command");
+            assert_eq!(command.as_str(), "/alias");
+            assert_eq!(command.kind(), CommandKind::Alias);
+            assert_eq!(CommandKind::Alias.as_str(), "/alias");
+            let alias = match &expected {
+                Command::Alias(alias, _) => alias.clone(),
+                _ => unreachable!(),
+            };
+            assert_eq!(command.argument(), Some(alias.as_str()));
+            let debug = format!("{command:?}");
+            assert_eq!(debug, "/alias([REDACTED])");
+            if alias.len() > 1 {
+                assert!(!debug.contains(&alias), "{debug}");
+            }
+            if let Command::Alias(_, Some(target)) = &expected {
+                assert!(!debug.contains(target), "{debug}");
+            }
+        }
+
+        for (text, expected) in [
+            ("/aliases", Command::Aliases),
+            ("  /aliases@ghost_link_bot  ", Command::Aliases),
+        ] {
+            assert_eq!(parse_command(text), Some(expected.clone()), "{text:?}");
+            let command = parse_command_input(text);
+            assert_eq!(command, CommandParse::Command(expected.clone()), "{text:?}");
+            assert_eq!(Command::Aliases.as_str(), "/aliases");
+            assert_eq!(Command::Aliases.kind(), CommandKind::Aliases);
+            assert_eq!(CommandKind::Aliases.as_str(), "/aliases");
+            assert_eq!(Command::Aliases.argument(), None);
+            assert_eq!(format!("{:?}", Command::Aliases), "/aliases");
+        }
+
+        for (text, expected) in [
+            ("/unalias work", Command::Unalias("work".to_owned())),
+            (
+                "  /unalias@ghost_link_bot  my-project_2 \n",
+                Command::Unalias("my-project_2".to_owned()),
+            ),
+            ("/unalias a", Command::Unalias("a".to_owned())),
+            (
+                max_unalias_cmd.as_str(),
+                Command::Unalias(max_alias.clone()),
+            ),
+        ] {
+            assert_eq!(parse_command(text), Some(expected.clone()), "{text:?}");
+            assert_eq!(
+                parse_command_input(text),
+                CommandParse::Command(expected.clone()),
+                "{text:?}"
+            );
+            let command = parse_command(text).expect("command");
+            assert_eq!(command.as_str(), "/unalias");
+            assert_eq!(command.kind(), CommandKind::Unalias);
+            assert_eq!(CommandKind::Unalias.as_str(), "/unalias");
+            let alias = match &expected {
+                Command::Unalias(alias) => alias.clone(),
+                _ => unreachable!(),
+            };
+            assert_eq!(command.argument(), Some(alias.as_str()));
+            let debug = format!("{command:?}");
+            assert_eq!(debug, "/unalias([REDACTED])");
+            if alias.len() > 1 {
+                assert!(!debug.contains(&alias), "{debug}");
+            }
+        }
+
+        // `/resume` keeps accepting alias-shaped arguments directly.
         assert_eq!(
-            parse_command("/alias bridge"),
-            None,
-            "aliases are not implemented yet"
+            parse_command("/resume work"),
+            Some(Command::Resume("work".to_owned()))
         );
+        assert_eq!(
+            parse_command("/resume ses_ABC_123"),
+            Some(Command::Resume("ses_ABC_123".to_owned()))
+        );
+    }
+
+    #[test]
+    fn parse_alias_commands_reject_invalid_missing_extra_and_malformed_forms_without_echo() {
+        let too_long = "a".repeat(MAX_ALIAS_CHARS + 1);
+        let cases: Vec<(String, CommandError)> = vec![
+            (
+                "/alias".to_owned(),
+                CommandError::MissingArgument(CommandKind::Alias),
+            ),
+            (
+                "/alias@ghost_link_bot".to_owned(),
+                CommandError::MissingArgument(CommandKind::Alias),
+            ),
+            (
+                "/alias Work".to_owned(),
+                CommandError::InvalidArgument(CommandKind::Alias),
+            ),
+            (
+                "/alias _work".to_owned(),
+                CommandError::InvalidArgument(CommandKind::Alias),
+            ),
+            (
+                "/alias -work".to_owned(),
+                CommandError::InvalidArgument(CommandKind::Alias),
+            ),
+            (
+                "/alias work!".to_owned(),
+                CommandError::InvalidArgument(CommandKind::Alias),
+            ),
+            (
+                "/alias work/path".to_owned(),
+                CommandError::InvalidArgument(CommandKind::Alias),
+            ),
+            (
+                "/alias work.dot".to_owned(),
+                CommandError::InvalidArgument(CommandKind::Alias),
+            ),
+            (
+                format!("/alias {too_long}"),
+                CommandError::InvalidArgument(CommandKind::Alias),
+            ),
+            (
+                "/alias work ../etc".to_owned(),
+                CommandError::InvalidArgument(CommandKind::Alias),
+            ),
+            (
+                "/alias work ses.bad".to_owned(),
+                CommandError::InvalidArgument(CommandKind::Alias),
+            ),
+            (
+                "/alias work ses/bad".to_owned(),
+                CommandError::InvalidArgument(CommandKind::Alias),
+            ),
+            (
+                "/alias work a b".to_owned(),
+                CommandError::UnexpectedArguments(CommandKind::Alias),
+            ),
+            (
+                "/alias work ses_ok extra".to_owned(),
+                CommandError::UnexpectedArguments(CommandKind::Alias),
+            ),
+            (
+                "/aliases extra".to_owned(),
+                CommandError::UnexpectedArguments(CommandKind::Aliases),
+            ),
+            (
+                "/unalias".to_owned(),
+                CommandError::MissingArgument(CommandKind::Unalias),
+            ),
+            (
+                "/unalias@ghost_link_bot".to_owned(),
+                CommandError::MissingArgument(CommandKind::Unalias),
+            ),
+            (
+                "/unalias Work".to_owned(),
+                CommandError::InvalidArgument(CommandKind::Unalias),
+            ),
+            (
+                "/unalias _work".to_owned(),
+                CommandError::InvalidArgument(CommandKind::Unalias),
+            ),
+            (
+                "/unalias work extra".to_owned(),
+                CommandError::UnexpectedArguments(CommandKind::Unalias),
+            ),
+            (
+                format!("/unalias {too_long}"),
+                CommandError::InvalidArgument(CommandKind::Unalias),
+            ),
+            ("/alias/".to_owned(), CommandError::UnknownCommand),
+            ("//alias work".to_owned(), CommandError::UnknownCommand),
+            ("/ALIAS work".to_owned(), CommandError::UnknownCommand),
+            ("/Aliases".to_owned(), CommandError::UnknownCommand),
+            ("/Unalias work".to_owned(), CommandError::UnknownCommand),
+            (
+                "/alias@bad-name work".to_owned(),
+                CommandError::UnknownCommand,
+            ),
+            ("/aliases@".to_owned(), CommandError::UnknownCommand),
+        ];
+        for (text, expected_error) in cases {
+            assert_eq!(parse_command(&text), None, "{text:?}");
+            let parsed = parse_command_input(&text);
+            assert_eq!(parsed, CommandParse::Invalid(expected_error), "{text:?}");
+            let rendered = format!("{parsed:?}");
+            for raw in [
+                "Work", "_work", "-work", "work!", "../etc", "ses.bad", "too_long",
+            ] {
+                assert!(!rendered.contains(raw), "leaked {raw} in {rendered}");
+            }
+            assert!(!rendered.contains(&too_long), "{rendered}");
+        }
+        assert_eq!(parse_command_input("alias work"), CommandParse::PlainText);
+    }
+
+    #[test]
+    fn alias_validator_enforces_exact_bounded_syntax() {
+        let max_alias = "a".repeat(MAX_ALIAS_CHARS);
+        for valid in [
+            "a",
+            "0",
+            "work",
+            "my-project_2",
+            "a_b-c9",
+            max_alias.as_str(),
+        ] {
+            assert!(is_valid_alias(valid), "{valid:?}");
+        }
+        let too_long = "a".repeat(MAX_ALIAS_CHARS + 1);
+        for invalid in [
+            "",
+            " ",
+            "Work",
+            "WORK",
+            "_work",
+            "-work",
+            "work!",
+            "work.dot",
+            "work/path",
+            "work path",
+            "work\\path",
+            "контакт",
+            too_long.as_str(),
+        ] {
+            assert!(!is_valid_alias(invalid), "{invalid:?}");
+        }
+        // Every valid alias is also a valid session-ID token for `/resume`.
+        assert!(is_valid_alias(max_alias.as_str()));
+        assert!(is_valid_session_id(&max_alias));
     }
 
     #[test]

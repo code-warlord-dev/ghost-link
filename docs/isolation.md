@@ -136,9 +136,10 @@ defense-in-depth layer and a usability contract, not the boundary.
 > checks that roll back to schema 9 on failure; health-check defaults to expected schema 10 with
 > `--expected-schema 9` supported for rollback/transition. That schema step itself added no
 > daemon behavior; later repository issues use the tables without schema changes: rate limits
-> (#117), menu lifecycle (#119), pult/bridge `/mode` (#121), and reverse-mirror cursor metadata
-> (#123/P1.5). No host/deploy/config/unit/model operation was performed and the target host
-> remains release `f5d64a4`/schema v9 until the separate deploy step.
+> (#117), menu lifecycle (#119), pult/bridge `/mode` (#121), reverse-mirror cursor metadata
+> (#123/P1.5), and chat-scoped session aliases/switch markers (#125/P1.6). No host/deploy/config/
+> unit/model operation was performed and the target host remains release `f5d64a4`/schema v9
+> until the separate deploy step.
 >
 > **Issue #117 ingress rate limits (2027-01-02, repository code/tests; not yet deployed):**
 > optional strict `[rate_limits]` configuration with defaults `enabled = true`,
@@ -173,8 +174,9 @@ defense-in-depth layer and a usability contract, not the boundary.
 > with the plain-text final-line marker `└─ Отправлено из Telegram` appended transiently at dispatch
 > (never stored in SQLite/logs with content); durable outbox final answers/notices; `/status`/
 > `/help` live mode/project/session/mirror fields (no paths); menu includes `/mode` in both
-> modes. Bounded reverse TUI→Telegram mirror (P1.5, Issue #123) is implemented separately below;
-> aliases/switch markers (P1.6) and cutover (P1.7) are not implemented. No OS permissions, ACLs,
+> modes. Bounded reverse TUI→Telegram mirror (P1.5, Issue #123) and aliases/switch markers
+> (P1.6, Issue #125) are implemented separately below; cutover (P1.7) is not implemented. No OS
+> permissions, ACLs,
 > systemd hardening, paths, schema, model, unit, or host changes; target host remains
 > `f5d64a4`/schema v9. No full production-readiness claim is made.
 >
@@ -196,6 +198,27 @@ defense-in-depth layer and a usability contract, not the boundary.
 > model, unit, host/deploy, voice, or hardening changes; target host remains `f5d64a4`/schema v9
 > and the mandatory manual mirror smoke remains pending P1.7/deploy. No full production-readiness
 > claim is made.
+>
+> **Issue #125 session aliases and switch markers (2027-01-02, repository code/tests; not yet
+> deployed):** chat-scoped aliases use existing schema v10 `session_aliases` metadata only
+> (trusted project config key, validated safe session ID, alias `[a-z0-9][a-z0-9_-]{0,31}`,
+> timestamps; no content/paths/titles/base64); strict `/alias <name> [session-id]`, `/aliases`,
+> `/unalias <name>` parsing with static errors and `/resume <alias|session-id>` alias-first
+> resolution with other-project rejection and alias-over-session-ID precedence. Save/resolve
+> validates safe session ID, OpenCode `get_session` success, non-archived target, and exact
+> `location.directory` equality with the current trusted project configured path (no
+> canonicalization, no user paths); validation/collision/cross-project/store failures are static,
+> save nothing, and never change binding. `/sessions`/`/status`/`/help` show safe alias plus
+> bounded short ID (first 8 ASCII chars) with no paths/titles leaks; aliases remain chat/project
+> scoped. Successful `/project` changes, `/resume`, `/new`/automatic pult session creation, and
+> actual `/mode` changes enqueue exactly one plain-text switch marker
+> `─── переключено на <project> / <label> ───` (trusted project key; alias or short ID or `none`)
+> through the durable outbox FIFO before the reply; failed/blocked/no-op/same-mode commands and
+> alias CRUD/list emit none. Markers never enter OpenCode prompts/captions/queued/pending/inbox;
+> logs contain only static events without marker text/project/alias/session labels; terminal
+> outbox payloads are scrubbed. No OS permissions, ACLs, systemd hardening, paths, schema, config,
+> model, unit, host/deploy, voice, or hardening changes; target host remains `f5d64a4`/schema v9
+> and P1.5/P1.6 manual smoke remains pending P1.7/deploy. No production-readiness claim is made.
 >
 > The production
 > templates and the root-free bubblewrap development sandbox remain in place

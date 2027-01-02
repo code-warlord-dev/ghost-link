@@ -1161,7 +1161,10 @@ mod tests {
             }
         );
 
-        assert_eq!(rig.telegram.sent_texts(), vec![START_REPLY.to_owned()]);
+        assert_eq!(
+            rig.telegram.sent_non_marker_texts(),
+            vec![START_REPLY.to_owned()]
+        );
         assert!(
             rig.opencode.requests().is_empty(),
             "static command must not call OpenCode"
@@ -1227,7 +1230,7 @@ mod tests {
         let second = rig.poll_once().await.expect("second poll");
         assert_eq!(second.fetched, 0);
 
-        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_non_marker_texts().is_empty());
         assert!(rig.opencode.requests().is_empty());
         assert!(rig.rows().is_empty());
         let updates = rig.get_updates_requests();
@@ -1257,7 +1260,7 @@ mod tests {
         let second = rig.poll_once().await.expect("second poll");
         assert_eq!(second.fetched, 0);
 
-        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_non_marker_texts().is_empty());
         assert!(rig.opencode.requests().is_empty());
         assert!(rig.rows().is_empty());
         let updates = rig.get_updates_requests();
@@ -1300,7 +1303,7 @@ mod tests {
         let third = rig.poll_once().await.expect("third poll");
         assert_eq!(third.fetched, 0);
 
-        assert_eq!(rig.telegram.sent_texts().len(), 1);
+        assert_eq!(rig.telegram.sent_non_marker_texts().len(), 1);
         assert!(rig.opencode.requests().is_empty());
         let updates = rig.get_updates_requests();
         assert_eq!(updates.len(), 3);
@@ -1350,7 +1353,7 @@ mod tests {
         let second = rig.poll_once().await.expect("second poll");
         assert_eq!(second.fetched, 0);
 
-        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_non_marker_texts().is_empty());
         assert!(rig.opencode.requests().is_empty());
         assert_eq!(rig.get_updates_requests()[1].json()["offset"], json!(142));
         assert_eq!(rig.row(141), stored_before);
@@ -1389,7 +1392,7 @@ mod tests {
         );
         let second = rig.poll_once().await.expect("second poll");
         assert_eq!(second.fetched, 0);
-        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_non_marker_texts().is_empty());
         assert!(rig.telegram.answer_callback_requests().is_empty());
         assert!(rig.opencode.requests().is_empty());
         assert!(rig.rows().is_empty());
@@ -1416,7 +1419,7 @@ mod tests {
                 unsupported: 1,
             }
         );
-        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_non_marker_texts().is_empty());
         assert!(rig.telegram.answer_callback_requests().is_empty());
         assert!(rig.opencode.requests().is_empty());
         assert!(rig.rows().is_empty());
@@ -1490,7 +1493,7 @@ mod tests {
         assert_eq!(rig.active_runs()[0].id, 1);
         assert_eq!(rig.active_runs()[0].status, RunStatus::Running);
         assert!(
-            rig.telegram.sent_texts().is_empty(),
+            rig.telegram.sent_non_marker_texts().is_empty(),
             "native stop must not send a chat reply or callback answer"
         );
         assert!(rig.telegram.answer_callback_requests().is_empty());
@@ -1555,7 +1558,7 @@ mod tests {
         );
         assert!(rig.active_runs().is_empty());
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![RUN_ABORTED_NOTICE.to_owned()]
         );
         assert_eq!(rig.telegram.sent_drafts().len(), 1);
@@ -1569,7 +1572,7 @@ mod tests {
         assert_eq!(inactive.rejected, 0);
         assert_eq!(rig.opencode.interrupt_requests().len(), 1);
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![RUN_ABORTED_NOTICE.to_owned()]
         );
     }
@@ -1609,7 +1612,7 @@ mod tests {
             }
         );
         assert!(rig.opencode.interrupt_requests().is_empty());
-        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_non_marker_texts().is_empty());
         assert!(rig.telegram.sent_drafts().is_empty());
         assert!(rig.telegram.answer_callback_requests().is_empty());
         assert_eq!(rig.rows().len(), 1);
@@ -1655,7 +1658,7 @@ mod tests {
             rig.opencode.interrupt_requests().is_empty(),
             "wrong chat or unknown draft must never interrupt"
         );
-        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_non_marker_texts().is_empty());
         assert_eq!(rig.active_runs().len(), 1);
         assert_eq!(rig.active_runs()[0].id, 1);
         assert_eq!(rig.active_runs()[0].status, RunStatus::Running);
@@ -1710,7 +1713,7 @@ mod tests {
         );
         assert_eq!(rig.opencode.interrupt_requests().len(), 1);
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![STOP_FAILED_NOTICE.to_owned()]
         );
         assert_eq!(rig.active_runs().len(), 1);
@@ -1743,7 +1746,7 @@ mod tests {
         assert_eq!(duplicate.rejected, 0);
         assert_eq!(rig.opencode.interrupt_requests().len(), 1);
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![STOP_FAILED_NOTICE.to_owned()]
         );
         let probe = rig.poll_once().await.expect("offset probe");
@@ -1806,7 +1809,7 @@ mod tests {
         );
 
         assert!(
-            rig.telegram.sent_texts().is_empty(),
+            rig.telegram.sent_non_marker_texts().is_empty(),
             "a successful prompt must not send an immediate reply"
         );
         let create_requests = rig.opencode.session_create_requests();
@@ -1861,6 +1864,18 @@ mod tests {
         let row = rig.row(161);
         assert_eq!(row.status, InboxStatus::Done);
         assert_eq!(row.text.as_deref(), Some(PROMPT));
+        assert_eq!(
+            rig.telegram.sent_texts(),
+            vec![crate::dialogue::switch_marker_text(
+                "ghostlink",
+                None,
+                Some(&session_id)
+            )]
+        );
+        let outbox = lock_store(&rig.store).list_outbox().expect("outbox");
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(outbox[0].kind, ghost_link_store::OutboxKind::Text);
+        assert!(outbox[0].payload.is_none());
         assert_no_token_in_requests(&rig.telegram.requests());
     }
 
@@ -1886,7 +1901,7 @@ mod tests {
         assert_eq!(rig.active_runs().len(), 1);
         assert_eq!(rig.rows().len(), 1);
         assert_eq!(rig.row(171).status, InboxStatus::Done);
-        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_non_marker_texts().is_empty());
     }
 
     #[tokio::test]
@@ -1911,7 +1926,10 @@ mod tests {
             }
         );
 
-        assert_eq!(rig.telegram.sent_texts(), vec![START_REPLY.to_owned()]);
+        assert_eq!(
+            rig.telegram.sent_non_marker_texts(),
+            vec![START_REPLY.to_owned()]
+        );
         let prompts = rig.opencode.prompt_requests();
         assert_eq!(prompts.len(), 1);
         assert_eq!(prompts[0].json()["text"], json!("hello"));
@@ -1975,7 +1993,7 @@ mod tests {
             }
         );
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![PROMPT_FAILED_REPLY.to_owned()]
         );
         assert_eq!(rig.opencode.session_create_requests().len(), 1);
@@ -1996,7 +2014,7 @@ mod tests {
             1,
             "prompt must never be retried automatically"
         );
-        assert_eq!(rig.telegram.sent_texts().len(), 1);
+        assert_eq!(rig.telegram.sent_non_marker_texts().len(), 1);
     }
 
     #[tokio::test]
@@ -2024,10 +2042,10 @@ mod tests {
         assert_eq!(prompts.len(), 1);
         assert_eq!(prompts[0].json()["text"], json!("first prompt"));
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![BUSY_SESSION_REPLY.to_owned()]
         );
-        let sent = rig.telegram.sent_messages();
+        let sent = rig.telegram.sent_non_marker_messages();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0]["chat_id"], json!(CHAT_ID));
         let keyboard = sent[0]["reply_markup"]["inline_keyboard"]
@@ -2187,7 +2205,7 @@ mod tests {
         );
         assert_eq!(active[0].status, RunStatus::Running);
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![
                 BUSY_SESSION_REPLY.to_owned(),
                 "MOCK_TEXT: hello from mock".to_owned()
@@ -2365,7 +2383,7 @@ mod tests {
         assert_eq!(active[0].status, RunStatus::Running);
         assert!(
             rig.telegram
-                .sent_texts()
+                .sent_non_marker_texts()
                 .contains(&RUN_ABORTED_NOTICE.to_owned())
         );
 
@@ -2828,7 +2846,7 @@ mod tests {
         );
         assert!(
             rig.telegram
-                .sent_texts()
+                .sent_non_marker_texts()
                 .contains(&CANCEL_REQUESTED_REPLY.to_owned())
         );
         assert_eq!(
@@ -2860,7 +2878,7 @@ mod tests {
         );
         assert!(
             rig.telegram
-                .sent_texts()
+                .sent_non_marker_texts()
                 .contains(&RUN_ABORTED_NOTICE.to_owned())
         );
         assert_eq!(rig.opencode.prompt_requests().len(), 1);
@@ -2880,7 +2898,7 @@ mod tests {
         assert_eq!(report.inserted, 2);
         assert_eq!(report.dispatched, 2);
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![
                 CANCEL_NO_ACTIVE_REPLY.to_owned(),
                 CANCEL_NO_ACTIVE_REPLY.to_owned()
@@ -2913,7 +2931,7 @@ mod tests {
         assert_eq!(rig.opencode.interrupt_requests().len(), 1);
         assert!(
             rig.telegram
-                .sent_texts()
+                .sent_non_marker_texts()
                 .contains(&CANCEL_FAILED_REPLY.to_owned())
         );
         assert_eq!(
@@ -3045,7 +3063,7 @@ mod tests {
                 unsupported: 1,
             }
         );
-        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_non_marker_texts().is_empty());
         assert!(rig.opencode.requests().is_empty());
         let second = rig.poll_once().await.expect("second poll");
         assert_eq!(second.fetched, 0);
@@ -3704,7 +3722,7 @@ mod tests {
                 .len(),
             0
         );
-        let successful = rig.telegram.successful_sent_messages();
+        let successful = rig.telegram.successful_non_marker_messages();
         assert!(
             successful
                 .iter()
@@ -3733,7 +3751,7 @@ mod tests {
                 .expect("state"),
             Some(base)
         );
-        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_non_marker_texts().is_empty());
 
         // Exactly 24 hours is not a gap (strictly greater is required).
         clock.advance(OFFLINE_GAP_REPORT_SECS);
@@ -3744,7 +3762,7 @@ mod tests {
                 .expect("state"),
             Some(base + OFFLINE_GAP_REPORT_SECS)
         );
-        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_non_marker_texts().is_empty());
 
         // A failed getUpdates poll does not update last_poll_at or report.
         clock.advance(10);
@@ -3760,7 +3778,7 @@ mod tests {
             Some(base + OFFLINE_GAP_REPORT_SECS)
         );
         rig.drain_outbox().await;
-        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_non_marker_texts().is_empty());
 
         // The next successful poll records contact.
         rig.poll_once().await.expect("success after failure");
@@ -3770,7 +3788,7 @@ mod tests {
                 .expect("state"),
             Some(base + OFFLINE_GAP_REPORT_SECS + 10)
         );
-        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_non_marker_texts().is_empty());
 
         // A failed poll after a >24h silence neither updates nor reports.
         clock.advance(OFFLINE_GAP_REPORT_SECS + 5);
@@ -3786,7 +3804,7 @@ mod tests {
             Some(base + OFFLINE_GAP_REPORT_SECS + 10)
         );
         rig.drain_outbox().await;
-        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_non_marker_texts().is_empty());
     }
 
     #[tokio::test]
@@ -3795,11 +3813,11 @@ mod tests {
         let clock = TestClock::new(base);
         let mut rig = TestRig::with_clock(vec![OWNER_ID, OTHER_ALLOWED_ID], clock.clone()).await;
         rig.poll_once().await.expect("first poll");
-        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_non_marker_texts().is_empty());
 
         clock.advance(OFFLINE_GAP_REPORT_SECS + 1);
         rig.poll_once().await.expect("gap poll");
-        let texts = rig.telegram.sent_texts();
+        let texts = rig.telegram.sent_non_marker_texts();
         assert_eq!(texts.len(), 2, "{texts:?}");
         assert!(texts.iter().all(|text| text == OFFLINE_GAP_NOTICE));
         assert!(!OFFLINE_GAP_NOTICE.contains(&OWNER_ID.to_string()));
@@ -3809,7 +3827,7 @@ mod tests {
         assert!(OFFLINE_GAP_NOTICE.contains("dropped"));
         let mut chats: Vec<i64> = rig
             .telegram
-            .sent_messages()
+            .sent_non_marker_messages()
             .iter()
             .filter_map(|message| message["chat_id"].as_i64())
             .collect();
@@ -3827,7 +3845,7 @@ mod tests {
         rig.poll_once().await.expect("next poll");
         clock.advance(100);
         rig.poll_once().await.expect("another poll");
-        assert_eq!(rig.telegram.sent_texts().len(), 2);
+        assert_eq!(rig.telegram.sent_non_marker_texts().len(), 2);
         let mut restarted = Poller::new(
             Arc::new(rig.telegram.client()),
             Arc::clone(&rig.dialogue),
@@ -3836,13 +3854,13 @@ mod tests {
         .with_clock(clock.reader());
         restarted.poll_once().await.expect("restarted poll");
         rig.drain_outbox().await;
-        assert_eq!(rig.telegram.sent_texts().len(), 2);
+        assert_eq!(rig.telegram.sent_non_marker_texts().len(), 2);
 
         // A new gap incident reports once again with distinct dedupe keys.
         clock.advance(OFFLINE_GAP_REPORT_SECS + 1);
         restarted.poll_once().await.expect("second gap poll");
         rig.drain_outbox().await;
-        let texts = rig.telegram.sent_texts();
+        let texts = rig.telegram.sent_non_marker_texts();
         assert_eq!(texts.len(), 4, "{texts:?}");
         assert!(texts.iter().all(|text| text == OFFLINE_GAP_NOTICE));
         let outbox = lock_store(&rig.store).list_outbox().expect("outbox");
@@ -3879,7 +3897,7 @@ mod tests {
             1
         );
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![OFFLINE_GAP_NOTICE.to_owned()]
         );
         assert_eq!(
@@ -3890,7 +3908,7 @@ mod tests {
         );
         rig.poll_once().await.expect("next poll");
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![OFFLINE_GAP_NOTICE.to_owned()]
         );
     }
@@ -3905,7 +3923,7 @@ mod tests {
             .set_runtime_state(RUNTIME_STATE_LAST_POLL_AT, future)
             .expect("seed future poll");
         rig.poll_once().await.expect("future clock poll");
-        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_non_marker_texts().is_empty());
         assert_eq!(
             lock_store(&rig.store)
                 .get_runtime_state(RUNTIME_STATE_LAST_POLL_AT)
@@ -3916,7 +3934,7 @@ mod tests {
 
         clock.set(base - 1_000);
         rig.poll_once().await.expect("backwards clock poll");
-        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_non_marker_texts().is_empty());
         assert_eq!(
             lock_store(&rig.store)
                 .get_runtime_state(RUNTIME_STATE_LAST_POLL_AT)
@@ -3930,7 +3948,7 @@ mod tests {
             .expect("seed extreme old poll");
         rig.poll_once().await.expect("extreme gap poll");
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![OFFLINE_GAP_NOTICE.to_owned()]
         );
         assert_eq!(
@@ -3993,7 +4011,7 @@ mod tests {
         assert_eq!(rig.row(700).status, InboxStatus::Done);
         assert!(
             rig.telegram
-                .sent_texts()
+                .sent_non_marker_texts()
                 .iter()
                 .any(|text| text == OFFLINE_GAP_NOTICE)
         );
@@ -4214,7 +4232,7 @@ mod tests {
         assert_eq!(rig.active_runs().len(), 1);
         assert_eq!(rig.opencode.session_create_requests().len(), 1);
         assert!(
-            rig.telegram.sent_texts().is_empty(),
+            rig.telegram.sent_non_marker_texts().is_empty(),
             "slash caption must not run as a command"
         );
         assert_no_token_in_requests(&rig.opencode.requests());
@@ -4339,7 +4357,7 @@ mod tests {
         assert!(rig.rows().is_empty());
         assert!(rig.telegram.get_file_requests().is_empty());
         assert!(rig.telegram.file_download_requests().is_empty());
-        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_non_marker_texts().is_empty());
         assert!(rig.telegram.keyboard_messages().is_empty());
         assert!(rig.opencode.requests().is_empty());
         assert!(rig.active_runs().is_empty());
@@ -4396,7 +4414,7 @@ mod tests {
         assert!(rig.opencode.prompt_requests().is_empty());
         assert!(rig.opencode.session_create_requests().is_empty());
         assert!(rig.active_runs().is_empty());
-        let texts = rig.telegram.sent_texts();
+        let texts = rig.telegram.sent_non_marker_texts();
         assert_eq!(
             texts
                 .iter()
@@ -4602,7 +4620,7 @@ mod tests {
         assert_eq!(report.inserted, 1);
         assert_eq!(report.dispatched, 1);
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![BUSY_SESSION_REPLY.to_owned()]
         );
         assert!(rig.telegram.get_file_requests().is_empty());
@@ -4692,7 +4710,7 @@ mod tests {
         let report = rig.poll_once().await.expect("download failure poll");
         assert_eq!(report.dispatched, 1);
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![IMAGE_DOWNLOAD_FAILED_REPLY.to_owned()]
         );
         assert_eq!(rig.telegram.get_file_requests().len(), 1);
@@ -4719,7 +4737,7 @@ mod tests {
         rig.telegram.push_updates(json!([update]));
         rig.poll_once().await.expect("prompt failure poll");
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![PROMPT_FAILED_REPLY.to_owned()]
         );
         assert_eq!(rig.opencode.prompt_requests().len(), 1);
@@ -5129,7 +5147,7 @@ mod tests {
         assert_eq!(report.inserted, 11);
         assert_eq!(report.dispatched, 11);
         assert_eq!(
-            over.telegram.sent_texts(),
+            over.telegram.sent_non_marker_texts(),
             vec![ALBUM_TOO_MANY_IMAGES_REPLY.to_owned()]
         );
         assert!(over.telegram.get_file_requests().is_empty());
@@ -5180,7 +5198,7 @@ mod tests {
         // The active run makes the later text a busy prompt, but it was queued
         // only after the album was flushed; no second album prompt appears.
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![BUSY_SESSION_REPLY.to_owned()]
         );
         assert_eq!(rig.row(500).status, InboxStatus::Done);
@@ -5224,7 +5242,7 @@ mod tests {
         let report = rig.poll_once().await.expect("unsupported album flush");
         assert_eq!(report.dispatched, 2);
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY.to_owned()]
         );
         assert!(rig.telegram.get_file_requests().is_empty());
@@ -5260,7 +5278,7 @@ mod tests {
         let report = rig.poll_once().await.expect("total oversize flush");
         assert_eq!(report.dispatched, 4);
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![ALBUM_TOO_LARGE_REPLY.to_owned()]
         );
         assert!(rig.telegram.get_file_requests().is_empty());
@@ -5292,7 +5310,7 @@ mod tests {
         let report = rig.poll_once().await.expect("item oversize flush");
         assert_eq!(report.dispatched, 1);
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![ALBUM_TOO_LARGE_REPLY.to_owned()]
         );
         assert!(rig.telegram.get_file_requests().is_empty());
@@ -5331,7 +5349,7 @@ mod tests {
         let report = rig.poll_once().await.expect("magic flush");
         assert_eq!(report.dispatched, 2);
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![IMAGE_INVALID_REPLY.to_owned()]
         );
         assert_eq!(rig.telegram.get_file_requests().len(), 2);
@@ -5359,7 +5377,7 @@ mod tests {
         let report = rig.poll_once().await.expect("download fail flush");
         assert_eq!(report.dispatched, 2);
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![IMAGE_DOWNLOAD_FAILED_REPLY.to_owned()]
         );
         assert_eq!(rig.telegram.file_download_requests().len(), 1);
@@ -5402,7 +5420,7 @@ mod tests {
         assert_eq!(report.inserted, 0);
         assert_eq!(report.rejected, 2);
         assert!(rig.rows().is_empty());
-        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_non_marker_texts().is_empty());
         assert!(rig.telegram.get_file_requests().is_empty());
         assert!(rig.opencode.requests().is_empty());
 
@@ -5543,7 +5561,7 @@ mod tests {
             assert_eq!(rig.row(940 + index).status, InboxStatus::Done);
         }
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![ALBUM_TOO_LARGE_REPLY.to_owned()]
         );
         assert!(rig.telegram.keyboard_messages().is_empty());
@@ -5642,7 +5660,7 @@ mod tests {
             format!("/api/session/{session_id}/prompt")
         );
         assert_eq!(rig.active_runs().len(), 1);
-        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_non_marker_texts().is_empty());
 
         let logs = capture.contents();
         assert!(
@@ -5712,7 +5730,7 @@ mod tests {
         assert!(rig.rows().is_empty());
         assert!(rig.telegram.get_file_requests().is_empty());
         assert!(rig.telegram.file_download_requests().is_empty());
-        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_non_marker_texts().is_empty());
         assert!(rig.opencode.requests().is_empty());
     }
 
@@ -5756,7 +5774,7 @@ mod tests {
         let flushed = rig.poll_once().await.expect("flush album with pdf");
         assert_eq!(flushed.dispatched, 2);
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY.to_owned()]
         );
         assert!(rig.telegram.get_file_requests().is_empty());
@@ -5831,13 +5849,16 @@ mod tests {
                 unsupported: 0,
             }
         );
-        assert_eq!(rig.telegram.sent_texts(), vec![START_REPLY.to_owned()]);
+        assert_eq!(
+            rig.telegram.sent_non_marker_texts(),
+            vec![START_REPLY.to_owned()]
+        );
         assert_eq!(rig.rows().len(), 1);
         assert_eq!(rig.row(4).status, InboxStatus::Done);
         assert!(rig.opencode.requests().is_empty());
         assert!(
             !rig.telegram
-                .sent_texts()
+                .sent_non_marker_texts()
                 .contains(&RATE_LIMIT_WARNING_TEXT.to_owned())
         );
     }
@@ -5887,7 +5908,7 @@ mod tests {
         let prompts = rig.opencode.prompt_requests();
         assert_eq!(prompts.len(), 1);
         assert_eq!(prompts[0].json()["text"], json!("SECRET_NORMAL_PROMPT"));
-        let texts = rig.telegram.sent_texts();
+        let texts = rig.telegram.sent_non_marker_texts();
         assert_eq!(texts.iter().filter(|text| *text == START_REPLY).count(), 2);
         assert_eq!(
             texts
@@ -5919,7 +5940,7 @@ mod tests {
         assert_eq!(first.rate_limited, 2);
         let warning_count = |rig: &TestRig| {
             rig.telegram
-                .sent_texts()
+                .sent_non_marker_texts()
                 .iter()
                 .filter(|text| *text == RATE_LIMIT_WARNING_TEXT)
                 .count()
@@ -5949,7 +5970,7 @@ mod tests {
         assert_eq!(warning_count(&rig), 4);
         assert_eq!(
             rig.telegram
-                .sent_texts()
+                .sent_non_marker_texts()
                 .iter()
                 .filter(|text| *text == START_REPLY)
                 .count(),
@@ -6024,7 +6045,7 @@ mod tests {
                 .consumed_at,
             None
         );
-        let sent_before = rig.telegram.sent_texts().len();
+        let sent_before = rig.telegram.sent_non_marker_texts().len();
 
         rig.telegram.push_updates(json!([
             callback_update(
@@ -6059,7 +6080,7 @@ mod tests {
         assert_eq!(report.rejected, 0);
         assert_eq!(report.rate_limited, 3);
         assert_eq!(rig.telegram.answer_callback_requests().len(), 1);
-        assert_eq!(rig.telegram.sent_texts().len(), sent_before);
+        assert_eq!(rig.telegram.sent_non_marker_texts().len(), sent_before);
         assert_eq!(
             lock_store(&rig.store)
                 .queued_prompt_count(&session_id)
@@ -6133,7 +6154,7 @@ mod tests {
         assert_eq!(rig.rows().len(), 10);
         assert_eq!(
             rig.telegram
-                .sent_texts()
+                .sent_non_marker_texts()
                 .iter()
                 .filter(|text| *text == RATE_LIMIT_WARNING_TEXT)
                 .count(),
@@ -6184,7 +6205,7 @@ mod tests {
         assert!(rig.poller.pending_albums.is_empty());
         assert!(rig.telegram.get_file_requests().is_empty());
         assert!(rig.opencode.prompt_requests().is_empty());
-        let texts = rig.telegram.sent_texts();
+        let texts = rig.telegram.sent_non_marker_texts();
         assert_eq!(texts.iter().filter(|text| *text == START_REPLY).count(), 1);
         assert_eq!(
             texts
@@ -6271,7 +6292,7 @@ mod tests {
         assert_eq!(rig.opencode.interrupt_requests().len(), 1);
         assert!(
             rig.telegram
-                .sent_texts()
+                .sent_non_marker_texts()
                 .contains(&CANCEL_REQUESTED_REPLY.to_owned())
         );
 
@@ -6291,7 +6312,7 @@ mod tests {
         assert_eq!(cancel_report.rate_limited, 0);
         assert!(
             rig.telegram
-                .sent_texts()
+                .sent_non_marker_texts()
                 .contains(&CANCEL_NO_ACTIVE_REPLY.to_owned())
         );
 
@@ -6321,7 +6342,7 @@ mod tests {
         assert_eq!(rig.rows().len(), 3);
         assert_eq!(
             rig.telegram
-                .sent_texts()
+                .sent_non_marker_texts()
                 .iter()
                 .filter(|text| *text == RATE_LIMIT_WARNING_TEXT)
                 .count(),
@@ -6391,7 +6412,7 @@ mod tests {
         ] {
             assert!(!logs.contains(secret), "log leaked {secret}: {logs}");
         }
-        let texts = rig.telegram.sent_texts();
+        let texts = rig.telegram.sent_non_marker_texts();
         assert_eq!(
             texts
                 .iter()
@@ -6418,7 +6439,7 @@ mod tests {
         assert_eq!(report.dispatched, 5);
         assert_eq!(report.rate_limited, 0);
         assert_eq!(rig.rows().len(), 5);
-        let texts = rig.telegram.sent_texts();
+        let texts = rig.telegram.sent_non_marker_texts();
         assert_eq!(texts.iter().filter(|text| *text == START_REPLY).count(), 5);
         assert!(!texts.contains(&RATE_LIMIT_WARNING_TEXT.to_owned()));
     }
@@ -6511,7 +6532,7 @@ mod tests {
         assert!(rig.opencode.session_create_requests().is_empty());
         assert!(
             rig.telegram
-                .sent_texts()
+                .sent_non_marker_texts()
                 .iter()
                 .all(|text| !text.contains(TELEGRAM_ORIGIN_MARKER))
         );
@@ -6563,7 +6584,7 @@ mod tests {
                 .contains(TELEGRAM_ORIGIN_MARKER)
         );
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![BRIDGE_NO_SESSION_REPLY.to_owned()]
         );
         assert!(rig.telegram.get_file_requests().is_empty());
@@ -6602,7 +6623,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![720, 722]
         );
-        let texts = rig.telegram.sent_texts();
+        let texts = rig.telegram.sent_non_marker_texts();
         assert!(texts.contains(&"Mode: bridge.".to_owned()), "{texts:?}");
         assert!(
             texts.contains(&CANCEL_NO_ACTIVE_REPLY.to_owned()),

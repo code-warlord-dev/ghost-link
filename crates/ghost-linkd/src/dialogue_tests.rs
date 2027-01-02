@@ -20,7 +20,7 @@ use ghost_link_store::{
     PENDING_ACTION_KIND_BUSY_CHOICE, PENDING_ACTION_KIND_FORM_CHOICE,
     PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM, PENDING_ACTION_KIND_PERMISSION_CHOICE,
     PENDING_ACTION_KIND_STALE_MESSAGE, PendingAction, PendingForm, PendingFormField,
-    PendingFormOption, PendingPermission, RunRecord, Store,
+    PendingFormOption, PendingPermission, RunRecord, Store, StoreError,
 };
 use ghost_link_tg::Url;
 use serde_json::{Value, json};
@@ -83,6 +83,18 @@ use crate::dialogue::{
     VOICE_DOWNLOAD_FAILED_REPLY, VOICE_INVALID_REPLY, VOICE_NOT_AVAILABLE_REPLY,
     VOICE_NOT_ENABLED_REPLY, VOICE_TOO_LARGE_REPLY, VOICE_TRANSCRIPTION_FAILED_REPLY,
     classify_turn, lock_store, split_message,
+};
+use crate::dialogue::{
+    ALIAS_ALREADY_SET_PREFIX, ALIAS_CONFLICT_REPLY, ALIAS_INVALID_ARGUMENT_REPLY, ALIAS_LIST_LIMIT,
+    ALIAS_NO_SESSION_REPLY, ALIAS_NOT_FOUND_PREFIX, ALIAS_OTHER_PROJECT_REPLY,
+    ALIAS_REMOVED_PREFIX, ALIAS_SESSION_ARCHIVED_REPLY, ALIAS_SESSION_FAILED_REPLY,
+    ALIAS_SESSION_NOT_FOUND_REPLY, ALIAS_SET_PREFIX, ALIAS_STORE_FAILED_REPLY,
+    ALIAS_UPDATED_PREFIX, ALIAS_USAGE_REPLY, ALIAS_WRONG_PROJECT_REPLY, ALIASES_EMPTY_REPLY,
+    ALIASES_ERROR_REPLY, ALIASES_HEADER, RESUME_SESSION_ARCHIVED_REPLY, SHORT_SESSION_ID_CHARS,
+    SWITCH_MARKER_NONE_LABEL, SWITCH_MARKER_PREFIX, SWITCH_MARKER_SUFFIX,
+    UNALIAS_INVALID_ARGUMENT_REPLY, UNALIAS_STORE_FAILED_REPLY, UNALIAS_USAGE_REPLY,
+    alias_save_store_reply, aliases_list_store_reply, short_session_id, switch_marker_text,
+    unalias_store_reply,
 };
 use crate::format::{DOCUMENT_THRESHOLD_UTF16_UNITS, TELEGRAM_SAFE_MESSAGE_UTF16_UNITS, utf16_len};
 use crate::pdf::{FakePdfExtractor, PdfExtractError, PdfExtractor};
@@ -558,7 +570,7 @@ async fn start_and_help_replies_are_static_and_do_not_touch_opencode() {
     rig.handle(2, Some("/help")).await;
 
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![
             START_REPLY.to_owned(),
             help_text("pult", PROJECT_NAME, "none", "disabled")
@@ -573,6 +585,9 @@ async fn start_and_help_replies_are_static_and_do_not_touch_opencode() {
         "/new",
         "/sessions",
         "/resume",
+        "/alias",
+        "/aliases",
+        "/unalias",
         "/models",
         "/model",
         "/variant",
@@ -587,6 +602,11 @@ async fn start_and_help_replies_are_static_and_do_not_touch_opencode() {
     assert!(HELP_REPLY.contains("durable outbox"));
     assert!(HELP_REPLY.contains("/model <provider/model[#variant]>"));
     assert!(HELP_REPLY.contains("/variant <name>"));
+    assert!(HELP_REPLY.contains("/resume <alias|session-id>"));
+    assert!(HELP_REPLY.contains("/alias <name>"));
+    assert!(HELP_REPLY.contains("/alias <name> <session-id>"));
+    assert!(HELP_REPLY.contains("/aliases"));
+    assert!(HELP_REPLY.contains("/unalias <name>"));
     assert!(rig.opencode.requests().is_empty());
     assert!(rig.active_runs().is_empty());
 }
@@ -647,7 +667,7 @@ async fn new_creates_session_with_client_id_project_and_stores_mapping() {
     rig.handle(10, Some("/new")).await;
 
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![NEW_SESSION_REPLY.to_owned()]
     );
     let create_requests = rig.opencode.session_create_requests();
@@ -667,7 +687,7 @@ async fn new_creates_session_with_client_id_project_and_stores_mapping() {
     assert_eq!(rig.session().as_deref(), Some(session_id.as_str()));
     assert!(rig.active_runs().is_empty());
     assert!(rig.opencode.prompt_requests().is_empty());
-    let sent = rig.telegram.sent_texts();
+    let sent = rig.telegram.sent_non_marker_texts();
     assert!(!sent[0].contains(PROJECT_DIR));
     assert!(!sent[0].contains(&session_id));
 }
@@ -682,7 +702,7 @@ async fn new_is_blocked_while_current_session_has_active_run() {
     rig.handle(12, Some("/new")).await;
 
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![
             NEW_SESSION_REPLY.to_owned(),
             NEW_BLOCKED_ACTIVE_RUN_REPLY.to_owned()
@@ -699,7 +719,7 @@ async fn new_failure_replies_honestly_and_does_not_store_mapping() {
     rig.handle(13, Some("/new")).await;
 
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![NEW_SESSION_FAILED_REPLY.to_owned()]
     );
     assert_eq!(rig.opencode.session_create_requests().len(), 1);
@@ -709,7 +729,7 @@ async fn new_failure_replies_honestly_and_does_not_store_mapping() {
     rig.opencode.allow_session_create();
     rig.handle(14, Some("/new")).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![
             NEW_SESSION_FAILED_REPLY.to_owned(),
             NEW_SESSION_REPLY.to_owned()
@@ -723,7 +743,7 @@ async fn plain_text_creates_session_once_and_reuses_it_after_completion() {
     let rig = DialogueRig::new().await;
     rig.handle(20, Some("first prompt")).await;
 
-    assert!(rig.telegram.sent_texts().is_empty());
+    assert!(rig.telegram.sent_non_marker_texts().is_empty());
     assert_eq!(rig.opencode.session_create_requests().len(), 1);
     let session_id = rig.session().expect("auto-created session");
     assert_success_prompt_was_sent(&rig.opencode, &session_id, "first prompt");
@@ -750,7 +770,7 @@ async fn plain_text_creates_session_once_and_reuses_it_after_completion() {
     );
     assert_eq!(prompts[1].json()["text"], json!("second prompt"));
     assert_eq!(rig.session().as_deref(), Some(session_id.as_str()));
-    assert_eq!(rig.telegram.sent_texts().len(), 0);
+    assert_eq!(rig.telegram.sent_non_marker_texts().len(), 0);
 }
 
 #[tokio::test]
@@ -760,7 +780,7 @@ async fn plain_text_creation_failure_replies_honestly_without_run() {
     rig.handle(22, Some("hello")).await;
 
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![PROMPT_SESSION_FAILED_REPLY.to_owned()]
     );
     assert_eq!(rig.opencode.session_create_requests().len(), 1);
@@ -776,7 +796,7 @@ async fn message_without_text_replies_that_only_text_is_supported() {
     rig.handle(24, Some("   ")).await;
 
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![
             ONLY_TEXT_SUPPORTED_REPLY.to_owned(),
             ONLY_TEXT_SUPPORTED_REPLY.to_owned()
@@ -796,7 +816,7 @@ async fn busy_session_sends_choice_buttons_stores_pending_action_and_starts_noth
     rig.handle(31, Some("second prompt")).await;
 
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![BUSY_SESSION_REPLY.to_owned()]
     );
     assert_eq!(rig.opencode.session_create_requests().len(), 1);
@@ -1269,7 +1289,7 @@ async fn cancel_command_without_active_run_does_not_call_backend_and_stop_alias_
     let rig = DialogueRig::new().await;
     rig.handle(37, Some("/cancel")).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![CANCEL_NO_ACTIVE_REPLY.to_owned()]
     );
     assert!(rig.opencode.requests().is_empty());
@@ -1277,7 +1297,7 @@ async fn cancel_command_without_active_run_does_not_call_backend_and_stop_alias_
     rig.handle(38, Some("/new")).await;
     rig.handle(39, Some("/stop")).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![
             CANCEL_NO_ACTIVE_REPLY.to_owned(),
             NEW_SESSION_REPLY.to_owned(),
@@ -1312,7 +1332,7 @@ async fn cancel_with_active_run_interrupts_clears_queue_and_stop_alias_is_same()
         format!("/api/session/{session_id}/interrupt?resume=false")
     );
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![CANCEL_REQUESTED_REPLY.to_owned()]
     );
     assert_eq!(
@@ -1331,8 +1351,8 @@ async fn cancel_with_active_run_interrupts_clears_queue_and_stop_alias_is_same()
         .await
         .expect("interrupted");
     assert_eq!(rig.run(1).status, RunStatus::Aborted);
-    assert_eq!(rig.telegram.sent_texts().len(), 2);
-    assert_eq!(rig.telegram.sent_texts()[1], RUN_ABORTED_NOTICE);
+    assert_eq!(rig.telegram.sent_non_marker_texts().len(), 2);
+    assert_eq!(rig.telegram.sent_non_marker_texts()[1], RUN_ABORTED_NOTICE);
     assert_eq!(rig.opencode.prompt_requests().len(), 1);
 
     // `/stop` alias follows the same active-run path.
@@ -1340,7 +1360,10 @@ async fn cancel_with_active_run_interrupts_clears_queue_and_stop_alias_is_same()
     rig.handle(43, Some("/stop")).await;
     assert_eq!(rig.opencode.interrupt_requests().len(), 2);
     assert_eq!(
-        rig.telegram.sent_texts().last().map(String::as_str),
+        rig.telegram
+            .sent_non_marker_texts()
+            .last()
+            .map(String::as_str),
         Some(CANCEL_REQUESTED_REPLY)
     );
 }
@@ -1366,7 +1389,7 @@ async fn cancel_interrupt_failure_leaves_run_and_queue_unchanged() {
     rig.handle(45, Some("/cancel")).await;
     assert_eq!(rig.opencode.interrupt_requests().len(), 1);
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![crate::dialogue::CANCEL_FAILED_REPLY.to_owned()]
     );
     assert_eq!(rig.run(1).status, RunStatus::Running);
@@ -1409,7 +1432,7 @@ async fn concurrent_success_event_and_reconcile_start_queued_prompt_once_and_del
     reconcile_result.expect("reconcile");
 
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec!["MOCK_TEXT: hello from mock".to_owned()]
     );
     assert_eq!(rig.run(1).status, RunStatus::Done);
@@ -1477,7 +1500,7 @@ async fn queued_prompt_failure_marks_failed_notifies_and_stops_chain() {
         1
     );
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![FINAL_ANSWER.to_owned(), PROMPT_FAILED_REPLY.to_owned()]
     );
 }
@@ -1489,7 +1512,7 @@ async fn prompt_failure_marks_run_failed_and_replies_without_retry() {
     rig.handle(40, Some("please run")).await;
 
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![PROMPT_FAILED_REPLY.to_owned()]
     );
     assert_eq!(rig.opencode.session_create_requests().len(), 1);
@@ -1503,7 +1526,7 @@ async fn status_online_reports_version_and_active_run_states() {
     let rig = DialogueRig::new().await;
     rig.handle(50, Some("/status")).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![status_text(
             "OpenCode: connected (version 2.7.0)",
             PROJECT_NAME,
@@ -1540,7 +1563,7 @@ async fn status_online_reports_version_and_active_run_states() {
 
     let backend = "OpenCode: connected (version 2.7.0)";
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![
             status_text(backend, PROJECT_NAME, "none", "none", "none", 0, 0),
             status_text(backend, PROJECT_NAME, &session_id, "none", "running", 0, 0),
@@ -1568,7 +1591,7 @@ async fn status_reports_unavailable_on_health_error() {
     rig.opencode.set_health_error(503);
     rig.handle(55, Some("/status")).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![status_text(
             "OpenCode: unavailable",
             PROJECT_NAME,
@@ -1618,7 +1641,7 @@ async fn status_works_when_opencode_is_offline_and_shows_active_run() {
         .expect("status offline");
 
     assert_eq!(
-        telegram.sent_texts(),
+        telegram.sent_non_marker_texts(),
         vec![status_text(
             "OpenCode: unavailable",
             PROJECT_NAME,
@@ -1645,8 +1668,11 @@ async fn success_event_fetches_messages_delivers_answer_and_marks_done_once() {
         .await
         .expect("handle success event");
 
-    assert_eq!(rig.telegram.sent_texts(), vec![FINAL_ANSWER.to_owned()]);
-    let sent = rig.telegram.sent_messages();
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts(),
+        vec![FINAL_ANSWER.to_owned()]
+    );
+    let sent = rig.telegram.sent_non_marker_messages();
     assert_eq!(sent[0]["chat_id"], json!(CHAT_ID));
     assert_eq!(rig.messages_requests(&session_id), 1);
     assert!(rig.active_runs().is_empty());
@@ -1660,7 +1686,7 @@ async fn success_event_fetches_messages_delivers_answer_and_marks_done_once() {
     rig.dialogue.reconcile().await.expect("reconcile");
 
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![FINAL_ANSWER.to_owned()],
         "final answer must be delivered exactly once"
     );
@@ -1687,7 +1713,10 @@ async fn success_event_finalizes_awaiting_input_run() {
         .await
         .expect("handle success event");
 
-    assert_eq!(rig.telegram.sent_texts(), vec![FINAL_ANSWER.to_owned()]);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts(),
+        vec![FINAL_ANSWER.to_owned()]
+    );
     assert_eq!(rig.run(1).status, RunStatus::Done);
 }
 
@@ -1705,7 +1734,7 @@ async fn failure_and_interrupted_events_mark_terminal_and_notify_once() {
         .await
         .expect("failed event");
     assert_eq!(
-        failed_rig.telegram.sent_texts(),
+        failed_rig.telegram.sent_non_marker_texts(),
         vec![RUN_FAILED_NOTICE.to_owned()]
     );
     assert!(failed_rig.active_runs().is_empty());
@@ -1719,7 +1748,7 @@ async fn failure_and_interrupted_events_mark_terminal_and_notify_once() {
         ))
         .await
         .expect("duplicate failed event");
-    assert_eq!(failed_rig.telegram.sent_texts().len(), 1);
+    assert_eq!(failed_rig.telegram.sent_non_marker_texts().len(), 1);
 
     let aborted_rig = DialogueRig::new().await;
     aborted_rig.handle(63, Some("cancel")).await;
@@ -1733,7 +1762,7 @@ async fn failure_and_interrupted_events_mark_terminal_and_notify_once() {
         .await
         .expect("interrupted event");
     assert_eq!(
-        aborted_rig.telegram.sent_texts(),
+        aborted_rig.telegram.sent_non_marker_texts(),
         vec![RUN_ABORTED_NOTICE.to_owned()]
     );
     assert!(aborted_rig.active_runs().is_empty());
@@ -1746,7 +1775,7 @@ async fn failure_and_interrupted_events_mark_terminal_and_notify_once() {
         ))
         .await
         .expect("duplicate interrupted event");
-    assert_eq!(aborted_rig.telegram.sent_texts().len(), 1);
+    assert_eq!(aborted_rig.telegram.sent_non_marker_texts().len(), 1);
 }
 
 #[tokio::test]
@@ -1769,7 +1798,7 @@ async fn success_event_without_assistant_text_sends_fallback_and_marks_failed() 
         .expect("success event");
 
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![RUN_NO_ANSWER_NOTICE.to_owned()]
     );
     assert!(rig.active_runs().is_empty());
@@ -1787,13 +1816,19 @@ async fn reconcile_delivers_pending_answer_without_reprompt_and_does_not_resend(
 
     assert!(rig.opencode.prompt_requests().is_empty());
     assert_eq!(rig.opencode.session_create_requests().len(), 0);
-    assert_eq!(rig.telegram.sent_texts(), vec![FINAL_ANSWER.to_owned()]);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts(),
+        vec![FINAL_ANSWER.to_owned()]
+    );
     assert_eq!(rig.messages_requests("ses_existing"), 1);
     assert!(rig.active_runs().is_empty());
     assert_eq!(rig.run(1).status, RunStatus::Done);
 
     rig.dialogue.reconcile().await.expect("second reconcile");
-    assert_eq!(rig.telegram.sent_texts(), vec![FINAL_ANSWER.to_owned()]);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts(),
+        vec![FINAL_ANSWER.to_owned()]
+    );
     assert_eq!(rig.messages_requests("ses_existing"), 1);
     assert!(rig.opencode.prompt_requests().is_empty());
     let active_requests = rig
@@ -1810,7 +1845,7 @@ async fn reconcile_leaves_backend_active_run_untouched() {
 
     rig.dialogue.reconcile().await.expect("reconcile");
 
-    assert!(rig.telegram.sent_texts().is_empty());
+    assert!(rig.telegram.sent_non_marker_texts().is_empty());
     assert_eq!(rig.messages_requests("ses_running"), 0);
     assert!(rig.opencode.prompt_requests().is_empty());
     assert_eq!(rig.active_runs().len(), 1);
@@ -1838,14 +1873,14 @@ async fn reconcile_marks_incomplete_partial_run_failed_without_replay() {
 
     assert!(rig.opencode.prompt_requests().is_empty());
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![RUN_ENDED_WITHOUT_FINAL_ANSWER_NOTICE.to_owned()]
     );
     assert!(rig.active_runs().is_empty());
     assert_eq!(rig.run(1).status, RunStatus::Failed);
 
     rig.dialogue.reconcile().await.expect("second reconcile");
-    assert_eq!(rig.telegram.sent_texts().len(), 1);
+    assert_eq!(rig.telegram.sent_non_marker_texts().len(), 1);
 }
 
 #[tokio::test]
@@ -1897,7 +1932,7 @@ async fn reconcile_finalizes_failed_and_interrupted_sessions_for_multiple_chats(
 
     assert!(rig.opencode.prompt_requests().is_empty());
     assert!(rig.active_runs().is_empty());
-    let sent = rig.telegram.sent_messages();
+    let sent = rig.telegram.sent_non_marker_messages();
     assert_eq!(sent.len(), 2);
     assert!(sent.iter().any(|message| {
         message["chat_id"] == json!(CHAT_ID) && message["text"] == json!(RUN_FAILED_NOTICE)
@@ -1931,7 +1966,7 @@ async fn reconcile_skips_when_active_sessions_query_fails() {
 
     rig.dialogue.reconcile().await.expect("reconcile");
 
-    assert!(rig.telegram.sent_texts().is_empty());
+    assert!(rig.telegram.sent_non_marker_texts().is_empty());
     assert_eq!(rig.messages_requests("ses_unknown"), 0);
     assert!(rig.opencode.prompt_requests().is_empty());
     assert_eq!(rig.active_runs().len(), 1);
@@ -1965,7 +2000,7 @@ async fn events_and_unknown_kinds_for_unrelated_sessions_are_ignored() {
         .await
         .expect("missing session ignored");
 
-    assert!(rig.telegram.sent_texts().is_empty());
+    assert!(rig.telegram.sent_non_marker_texts().is_empty());
     assert!(rig.opencode.requests().is_empty());
     assert!(rig.active_runs().is_empty());
 }
@@ -1996,7 +2031,7 @@ async fn long_final_answer_is_split_into_telegram_safe_chunks() {
         .await
         .expect("success event");
 
-    let texts = rig.telegram.sent_texts();
+    let texts = rig.telegram.sent_non_marker_texts();
     assert!(texts.len() >= 2, "long answer must be chunked");
     for chunk in &texts {
         assert!(
@@ -2005,7 +2040,7 @@ async fn long_final_answer_is_split_into_telegram_safe_chunks() {
             utf16_len(chunk)
         );
     }
-    let sent = rig.telegram.sent_messages();
+    let sent = rig.telegram.sent_non_marker_messages();
     assert!(
         sent.iter()
             .all(|message| message["parse_mode"] == json!(FORMATTED_PARSE_MODE))
@@ -2019,6 +2054,7 @@ async fn long_final_answer_is_split_into_telegram_safe_chunks() {
 #[tokio::test]
 async fn final_delivery_transient_failure_retries_from_outbox_without_prompt_replay() {
     let rig = DialogueRig::new().await;
+    rig.bind_session("ses_final_retry");
     rig.handle(71, Some("hello")).await;
     let session_id = rig.session().expect("session");
     let prompt_id = rig.run(1).prompt_message_id.expect("prompt id");
@@ -2033,7 +2069,7 @@ async fn final_delivery_transient_failure_retries_from_outbox_without_prompt_rep
 
     assert_eq!(rig.active_runs().len(), 1);
     assert_eq!(rig.run(1).status, RunStatus::Running);
-    assert_eq!(rig.telegram.sent_messages().len(), 1);
+    assert_eq!(rig.telegram.sent_non_marker_messages().len(), 1);
     let items = lock_store(&rig.store).list_outbox().expect("outbox");
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].attempts, 1);
@@ -2044,7 +2080,7 @@ async fn final_delivery_transient_failure_retries_from_outbox_without_prompt_rep
     // Must not retry before the scheduled backoff time.
     let early = drain_outbox_at(&rig.dialogue, retry_at - 1).await;
     assert_eq!(early.claimed, 0);
-    assert_eq!(rig.telegram.sent_messages().len(), 1);
+    assert_eq!(rig.telegram.sent_non_marker_messages().len(), 1);
 
     // Reconciliation while the final answer is queued must neither duplicate
     // the row nor query/rewrite the run from OpenCode.
@@ -2059,7 +2095,7 @@ async fn final_delivery_transient_failure_retries_from_outbox_without_prompt_rep
         lock_store(&rig.store).list_outbox().expect("outbox").len(),
         1
     );
-    assert_eq!(rig.telegram.sent_messages().len(), 1);
+    assert_eq!(rig.telegram.sent_non_marker_messages().len(), 1);
     assert_eq!(rig.messages_requests(&session_id), 1);
 
     let due = drain_outbox_at(&rig.dialogue, retry_at).await;
@@ -2069,7 +2105,7 @@ async fn final_delivery_transient_failure_retries_from_outbox_without_prompt_rep
     assert_eq!(rig.opencode.prompt_requests().len(), 1);
     let successful = rig
         .telegram
-        .sent_messages()
+        .sent_non_marker_messages()
         .into_iter()
         .filter(|message| message["text"] == json!(FINAL_ANSWER))
         .count();
@@ -2082,7 +2118,7 @@ async fn final_delivery_transient_failure_retries_from_outbox_without_prompt_rep
     assert_eq!(item.attempts, 2);
 
     rig.dialogue.reconcile().await.expect("idle reconcile");
-    assert_eq!(rig.telegram.sent_messages().len(), 2);
+    assert_eq!(rig.telegram.sent_non_marker_messages().len(), 2);
 }
 
 #[test]
@@ -2296,7 +2332,7 @@ async fn final_answer_is_formatted_as_safe_telegram_html() {
     let answer = "**Bold** and *italic* with `a < b & c`\n\n- one\n- two\n\n[docs](https://example.com/a?x=1&y=2) [bad](javascript:alert(1))";
     rig.complete_with_answer(&session_id, answer).await;
 
-    let sent = rig.telegram.sent_messages();
+    let sent = rig.telegram.sent_non_marker_messages();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0]["chat_id"], json!(CHAT_ID));
     assert_eq!(sent[0]["parse_mode"], json!(FORMATTED_PARSE_MODE));
@@ -2323,7 +2359,7 @@ async fn html_parse_rejection_falls_back_to_plain_once_without_duplicates() {
 
     rig.complete_with_answer(&session_id, "**bold**").await;
 
-    let sent = rig.telegram.sent_messages();
+    let sent = rig.telegram.sent_non_marker_messages();
     assert_eq!(
         sent.len(),
         2,
@@ -2351,7 +2387,7 @@ async fn multi_chunk_html_rejection_falls_back_for_remaining_chunks() {
 
     rig.complete_with_answer(&session_id, &answer).await;
 
-    let sent = rig.telegram.sent_messages();
+    let sent = rig.telegram.sent_non_marker_messages();
     assert!(sent.len() >= 4, "failed HTML + several plain chunks");
     assert_eq!(sent[0]["parse_mode"], json!(FORMATTED_PARSE_MODE));
     assert_eq!(sent[0]["text"], json!("<b>bold start</b>"));
@@ -2369,6 +2405,7 @@ async fn multi_chunk_html_rejection_falls_back_for_remaining_chunks() {
 #[tokio::test]
 async fn non_parse_400_html_error_fails_permanently_without_plain_retry() {
     let rig = DialogueRig::new().await;
+    rig.bind_session("ses_non_parse");
     rig.handle(103, Some("hello")).await;
     let session_id = rig.session().expect("session");
     rig.telegram
@@ -2376,7 +2413,7 @@ async fn non_parse_400_html_error_fails_permanently_without_plain_retry() {
 
     rig.complete_with_answer(&session_id, "**bold**").await;
 
-    let sent = rig.telegram.sent_messages();
+    let sent = rig.telegram.sent_non_marker_messages();
     assert_eq!(
         sent.len(),
         2,
@@ -2415,7 +2452,7 @@ async fn oversized_answer_is_sent_as_markdown_document_with_caption() {
     assert_eq!(document.caption.as_deref(), Some(RESPONSE_DOCUMENT_CAPTION));
     assert_eq!(document.parse_mode, None);
     assert!(
-        rig.telegram.sent_messages().is_empty(),
+        rig.telegram.sent_non_marker_messages().is_empty(),
         "large answer must not also be chunked"
     );
     assert_eq!(rig.run(1).status, RunStatus::Done);
@@ -2440,7 +2477,7 @@ async fn document_upload_failure_falls_back_to_chunked_formatted_text() {
         .filter(|request| request.path() == "/bottest-token/sendDocument")
         .count();
     assert_eq!(document_requests, 1);
-    let sent = rig.telegram.sent_messages();
+    let sent = rig.telegram.sent_non_marker_messages();
     assert!(sent.len() >= 4, "12010 units must become at least 4 chunks");
     let mut joined = String::new();
     for message in &sent {
@@ -2467,7 +2504,7 @@ async fn multi_chunk_answer_crossing_code_fence_has_valid_complete_html() {
 
     rig.complete_with_answer(&session_id, &answer).await;
 
-    let sent = rig.telegram.sent_messages();
+    let sent = rig.telegram.sent_non_marker_messages();
     assert!(sent.len() >= 3);
     let mut code_openings = 0usize;
     let mut code_text = String::new();
@@ -2534,7 +2571,7 @@ async fn queued_prompt_final_answer_is_formatted_html() {
     rig.complete_with_answer(&session_id, "**queued answer**")
         .await;
 
-    let sent = rig.telegram.sent_messages();
+    let sent = rig.telegram.sent_non_marker_messages();
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[0]["parse_mode"], json!(FORMATTED_PARSE_MODE));
     assert_eq!(sent[0]["text"], json!("first answer"));
@@ -3372,11 +3409,11 @@ async fn permission_expiry_auto_denies_once_and_clears_siblings_and_keyboards() 
     rig.drain_outbox().await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == PERMISSION_EXPIRED_NOTICE),
         "expired notice missing: {:?}",
-        rig.telegram.sent_texts()
+        rig.telegram.sent_non_marker_texts()
     );
 
     // Clicking after expiry (or after sibling invalidation) sends no second decision.
@@ -3451,7 +3488,7 @@ async fn always_confirmation_expiry_rejects_the_pending_request_once() {
     rig.drain_outbox().await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == PERMISSION_EXPIRED_NOTICE)
     );
@@ -3591,7 +3628,7 @@ async fn long_permission_request_upload_failure_denies_without_showing_buttons()
     );
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == PERMISSION_REQUEST_DOCUMENT_FAILED_DENIED_NOTICE)
     );
@@ -3776,7 +3813,7 @@ async fn long_always_rule_upload_failure_denies_and_clears_siblings() {
     );
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == PERMISSION_RULE_DOCUMENT_FAILED_DENIED_NOTICE)
     );
@@ -3833,7 +3870,7 @@ async fn reconcile_expires_persisted_permission_actions_and_clears_siblings() {
     rig.drain_outbox().await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == PERMISSION_EXPIRED_NOTICE)
     );
@@ -4067,6 +4104,7 @@ fn assert_no_form_backend_calls(rig: &DialogueRig) {
 #[tokio::test]
 async fn form_created_renders_escaped_full_form_buttons_and_dedups() {
     let rig = DialogueRig::new().await;
+    rig.bind_session("ses_form_escaped");
     rig.handle(1, Some("first")).await;
     let session_id = rig.session().expect("session");
     let fields = json!([
@@ -4358,7 +4396,7 @@ async fn long_form_document_precedes_controls_and_delivery_failures_cancel_fail_
     );
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == FORM_REQUEST_DOCUMENT_FAILED_CANCELLED_NOTICE)
     );
@@ -4399,7 +4437,7 @@ async fn long_form_document_precedes_controls_and_delivery_failures_cancel_fail_
         .expect("failed controls");
     assert!(
         rig.telegram
-            .successful_sent_messages()
+            .successful_non_marker_messages()
             .iter()
             .all(|message| message.get("reply_markup").is_none()),
         "no keyboard message may be delivered on controls failure"
@@ -4411,7 +4449,7 @@ async fn long_form_document_precedes_controls_and_delivery_failures_cancel_fail_
     );
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == FORM_REQUEST_CONTROLS_FAILED_CANCELLED_NOTICE)
     );
@@ -4431,6 +4469,7 @@ async fn long_form_document_precedes_controls_and_delivery_failures_cancel_fail_
 #[tokio::test]
 async fn form_option_callbacks_advance_multi_field_submit_once_and_reject_invalid() {
     let rig = DialogueRig::new().await;
+    rig.bind_session("ses_form_multi");
     rig.handle(1, Some("first")).await;
     let session_id = rig.session().expect("session");
     let fields = json!([
@@ -4618,7 +4657,7 @@ async fn form_option_callbacks_advance_multi_field_submit_once_and_reject_invali
     assert_edit_removed_keyboard(&rig, CHAT_ID, 102).await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == FORM_ANSWER_SUBMITTED_NOTICE)
     );
@@ -4693,7 +4732,7 @@ async fn form_reply_failure_is_reported_once_clears_state_and_never_retries() {
     );
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == FORM_SUBMIT_FAILED_NOTICE)
     );
@@ -4779,7 +4818,7 @@ async fn free_text_form_routes_owner_text_multifield_and_reminds_option_only() {
     assert_eq!(rig.opencode.prompt_requests().len(), 1);
     assert!(
         rig.telegram
-            .successful_sent_messages()
+            .successful_non_marker_messages()
             .iter()
             .all(|message| message.get("reply_markup").is_none()
                 || message["reply_markup"]["inline_keyboard"]
@@ -4818,7 +4857,7 @@ async fn free_text_form_routes_owner_text_multifield_and_reminds_option_only() {
     assert_eq!(rig.opencode.prompt_requests().len(), 1);
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == FORM_OPTION_ONLY_REMINDER)
     );
@@ -4845,7 +4884,7 @@ async fn free_text_form_routes_owner_text_multifield_and_reminds_option_only() {
     );
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == FORM_ANSWER_SUBMITTED_NOTICE)
     );
@@ -4874,7 +4913,7 @@ async fn slash_commands_remain_commands_during_form_and_terminal_run_clears_form
     rig.handle(2, Some("/status")).await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text.contains("GhostLink is running."))
     );
@@ -4902,13 +4941,13 @@ async fn slash_commands_remain_commands_during_form_and_terminal_run_clears_form
     assert_edit_removed_keyboard(&rig, CHAT_ID, message_id).await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == RUN_ABORTED_NOTICE)
     );
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == CANCEL_REQUESTED_REPLY)
     );
@@ -5028,7 +5067,7 @@ async fn form_cancel_button_calls_cancel_form_once_and_handles_failures_graceful
     );
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == FORM_CANCELLED_NOTICE)
     );
@@ -5098,7 +5137,7 @@ async fn form_cancel_button_calls_cancel_form_once_and_handles_failures_graceful
     );
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == FORM_CANCEL_FAILED_NOTICE)
     );
@@ -5150,7 +5189,7 @@ async fn form_cancel_button_calls_cancel_form_once_and_handles_failures_graceful
     );
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == FORM_ALREADY_SETTLED_NOTICE)
     );
@@ -5199,7 +5238,7 @@ async fn form_expiry_cancels_once_clears_state_and_rejects_late_callbacks() {
     rig.drain_outbox().await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == FORM_EXPIRED_NOTICE)
     );
@@ -5300,7 +5339,7 @@ async fn expired_form_option_callback_cancels_once_without_answering() {
     rig.drain_outbox().await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == FORM_EXPIRED_NOTICE)
     );
@@ -5378,7 +5417,7 @@ async fn reconcile_expires_persisted_form_resumes_prompt_and_cleans_submitting_f
     rig.drain_outbox().await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == FORM_EXPIRED_NOTICE)
     );
@@ -5532,7 +5571,7 @@ async fn reconcile_expires_persisted_form_resumes_prompt_and_cleans_submitting_f
     assert_edit_removed_keyboard(&rig, CHAT_ID, 603).await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == FORM_SUBMITTING_RECONCILE_NOTICE)
     );
@@ -5543,7 +5582,7 @@ async fn reconcile_expires_persisted_form_resumes_prompt_and_cleans_submitting_f
         .expect("second submitting reconcile");
     assert_eq!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .filter(|text| *text == FORM_SUBMITTING_RECONCILE_NOTICE)
             .count(),
@@ -5706,7 +5745,7 @@ async fn next_form_field_delivery_failure_cancels_form_fail_safe() {
     );
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == FORM_NEXT_FIELD_FAILED_CANCELLED_NOTICE)
     );
@@ -5721,7 +5760,7 @@ async fn next_form_field_delivery_failure_cancels_form_fail_safe() {
             .is_empty()
     );
     assert!(rig.opencode.form_reply_requests().is_empty());
-    let successful = rig.telegram.successful_sent_messages();
+    let successful = rig.telegram.successful_non_marker_messages();
     assert_eq!(
         successful
             .iter()
@@ -5758,7 +5797,7 @@ async fn projects_lists_sorted_trusted_names_and_project_validates_unknown_and_p
     let rig = DialogueRig::with_projects(two_projects(), 300).await;
     rig.handle(1, Some("/projects")).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![format!(
             "{PROJECTS_HEADER}\n- ghostlink (current)\n- second"
         )]
@@ -5774,7 +5813,7 @@ async fn projects_lists_sorted_trusted_names_and_project_validates_unknown_and_p
     );
     rig.handle(3, Some("/projects")).await;
     assert_eq!(
-        rig.telegram.sent_texts()[2],
+        rig.telegram.sent_non_marker_texts()[2],
         "Trusted projects:\n- ghostlink\n- second (current)"
     );
 
@@ -5787,7 +5826,7 @@ async fn projects_lists_sorted_trusted_names_and_project_validates_unknown_and_p
     rig.handle(10, Some("/PROJECT second")).await;
     rig.handle(11, Some("/projects extra")).await;
 
-    let sent = rig.telegram.sent_texts();
+    let sent = rig.telegram.sent_non_marker_texts();
     assert_eq!(sent[3], PROJECT_UNKNOWN_REPLY);
     assert_eq!(sent[4], PROJECT_INVALID_ARGUMENT_REPLY);
     assert_eq!(sent[5], PROJECT_INVALID_ARGUMENT_REPLY);
@@ -5824,14 +5863,14 @@ async fn project_switch_clears_session_blocks_active_run_and_same_project_is_noo
 
     rig.handle(2, Some("/project ghostlink")).await;
     assert_eq!(
-        rig.telegram.sent_texts()[1],
+        rig.telegram.sent_non_marker_texts()[1],
         format!("{PROJECT_ALREADY_SELECTED_PREFIX}{PROJECT_NAME}.")
     );
     assert_eq!(rig.session().as_deref(), Some(first_session.as_str()));
     assert_eq!(rig.opencode.session_create_requests().len(), 1);
 
     rig.handle(3, Some("/project second")).await;
-    let selected_reply = &rig.telegram.sent_texts()[2];
+    let selected_reply = &rig.telegram.sent_non_marker_texts()[2];
     assert!(
         selected_reply.starts_with(&format!("{PROJECT_SELECTED_PREFIX}{SECOND_PROJECT_NAME}")),
         "{selected_reply}"
@@ -5860,7 +5899,7 @@ async fn project_switch_clears_session_blocks_active_run_and_same_project_is_noo
     rig.prepare_active_run(CHAT_ID, &second_session, "msg_project_active");
     rig.handle(5, Some("/project ghostlink")).await;
     assert_eq!(
-        rig.telegram.sent_texts()[4],
+        rig.telegram.sent_non_marker_texts()[4],
         PROJECT_BLOCKED_ACTIVE_RUN_REPLY
     );
     assert_eq!(
@@ -5928,7 +5967,7 @@ async fn stale_stored_project_falls_back_to_default_and_is_repaired() {
 
     rig.handle(1, Some("/projects")).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec!["Trusted projects:\n- ghostlink (current)".to_owned()]
     );
     {
@@ -5942,9 +5981,9 @@ async fn stale_stored_project_falls_back_to_default_and_is_repaired() {
     assert!(rig.opencode.requests().is_empty());
 
     rig.handle(2, Some("/status")).await;
-    assert!(rig.telegram.sent_texts()[1].contains("Project: ghostlink"));
-    assert!(!rig.telegram.sent_texts()[1].contains("removed-project"));
-    assert!(!rig.telegram.sent_texts()[1].contains(PROJECT_DIR));
+    assert!(rig.telegram.sent_non_marker_texts()[1].contains("Project: ghostlink"));
+    assert!(!rig.telegram.sent_non_marker_texts()[1].contains("removed-project"));
+    assert!(!rig.telegram.sent_non_marker_texts()[1].contains(PROJECT_DIR));
 }
 
 #[tokio::test]
@@ -5967,7 +6006,7 @@ async fn sessions_lists_filtered_sanitized_current_and_handles_empty_error_and_a
     ]);
 
     rig.handle(1, Some("/sessions")).await;
-    let replies = rig.telegram.sent_texts();
+    let replies = rig.telegram.sent_non_marker_texts();
     assert_eq!(replies.len(), 1);
     let reply = &replies[0];
     assert!(
@@ -6005,16 +6044,19 @@ async fn sessions_lists_filtered_sanitized_current_and_handles_empty_error_and_a
     rig.prepare_active_run(CHAT_ID, "ses_current", "msg_active_list");
     rig.handle(2, Some("/sessions")).await;
     assert_eq!(rig.opencode.session_list_requests().len(), 2);
-    assert!(rig.telegram.sent_texts()[1].starts_with(SESSIONS_HEADER_PREFIX));
+    assert!(rig.telegram.sent_non_marker_texts()[1].starts_with(SESSIONS_HEADER_PREFIX));
 
     rig.opencode.fail_session_list(503);
     rig.handle(3, Some("/sessions")).await;
-    assert_eq!(rig.telegram.sent_texts()[2], SESSIONS_ERROR_REPLY);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts()[2],
+        SESSIONS_ERROR_REPLY
+    );
 
     rig.opencode.allow_session_list();
     rig.opencode.set_sessions(&[]);
     rig.handle(4, Some("/sessions")).await;
-    let empty_reply = &rig.telegram.sent_texts()[3];
+    let empty_reply = &rig.telegram.sent_non_marker_texts()[3];
     assert!(
         empty_reply.starts_with(&format!("{NO_SESSIONS_PREFIX}{PROJECT_NAME}")),
         "{empty_reply}"
@@ -6033,7 +6075,7 @@ async fn resume_verifies_project_idle_and_sets_session_with_safe_errors() {
     ]);
 
     rig.handle(1, Some("/resume ses_good")).await;
-    let reply = &rig.telegram.sent_texts()[0];
+    let reply = &rig.telegram.sent_non_marker_texts()[0];
     assert!(
         reply.starts_with(&format!("{RESUMED_SESSION_PREFIX}ses_good")),
         "{reply}"
@@ -6057,29 +6099,44 @@ async fn resume_verifies_project_idle_and_sets_session_with_safe_errors() {
     assert!(rig.opencode.prompt_requests().is_empty());
 
     rig.handle(2, Some("/resume ses_other")).await;
-    assert_eq!(rig.telegram.sent_texts()[1], RESUME_WRONG_PROJECT_REPLY);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts()[1],
+        RESUME_WRONG_PROJECT_REPLY
+    );
     rig.handle(3, Some("/resume ses_noloc")).await;
-    assert_eq!(rig.telegram.sent_texts()[2], RESUME_WRONG_PROJECT_REPLY);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts()[2],
+        RESUME_WRONG_PROJECT_REPLY
+    );
     rig.handle(4, Some("/resume ses_missing")).await;
-    assert_eq!(rig.telegram.sent_texts()[3], RESUME_SESSION_NOT_FOUND_REPLY);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts()[3],
+        RESUME_SESSION_NOT_FOUND_REPLY
+    );
     assert_eq!(rig.session().as_deref(), Some("ses_good"));
 
     rig.opencode.set_active_sessions(&["ses_busy"]);
     rig.handle(5, Some("/resume ses_busy")).await;
-    assert_eq!(rig.telegram.sent_texts()[4], RESUME_SESSION_ACTIVE_REPLY);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts()[4],
+        RESUME_SESSION_ACTIVE_REPLY
+    );
     assert_eq!(rig.session().as_deref(), Some("ses_good"));
     rig.opencode.set_active_sessions(&[]);
 
     rig.opencode.fail_session_get(500);
     rig.handle(6, Some("/resume ses_good")).await;
-    assert_eq!(rig.telegram.sent_texts()[5], RESUME_SESSION_FAILED_REPLY);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts()[5],
+        RESUME_SESSION_FAILED_REPLY
+    );
     rig.opencode.allow_session_get();
 
     rig.handle(7, Some("/resume bad/id")).await;
     rig.handle(8, Some("/resume ../etc")).await;
     rig.handle(9, Some("/resume")).await;
     rig.handle(10, Some("/resume a b")).await;
-    let sent = rig.telegram.sent_texts();
+    let sent = rig.telegram.sent_non_marker_texts();
     assert_eq!(sent[6], RESUME_INVALID_ARGUMENT_REPLY);
     assert_eq!(sent[7], RESUME_INVALID_ARGUMENT_REPLY);
     assert_eq!(sent[8], RESUME_USAGE_REPLY);
@@ -6092,7 +6149,7 @@ async fn resume_verifies_project_idle_and_sets_session_with_safe_errors() {
     rig.opencode.set_active_error(503);
     rig.handle(11, Some("/resume ses_good")).await;
     assert_eq!(
-        rig.telegram.sent_texts()[10],
+        rig.telegram.sent_non_marker_texts()[10],
         RESUME_ACTIVE_CHECK_FAILED_REPLY
     );
     assert_eq!(rig.session().as_deref(), Some("ses_good"));
@@ -6101,7 +6158,7 @@ async fn resume_verifies_project_idle_and_sets_session_with_safe_errors() {
     let get_requests_before = rig.opencode.session_get_requests().len();
     rig.handle(12, Some("/resume ses_good")).await;
     assert_eq!(
-        rig.telegram.sent_texts()[11],
+        rig.telegram.sent_non_marker_texts()[11],
         RESUME_BLOCKED_ACTIVE_RUN_REPLY
     );
     assert_eq!(
@@ -6175,8 +6232,8 @@ async fn status_shows_project_session_pending_counts_without_paths_or_contents()
         1,
         1,
     );
-    assert_eq!(rig.telegram.sent_texts()[2], expected);
-    let reply = &rig.telegram.sent_texts()[2];
+    assert_eq!(rig.telegram.sent_non_marker_texts()[2], expected);
+    let reply = &rig.telegram.sent_non_marker_texts()[2];
     assert!(!reply.contains(SECOND_PROJECT_DIR), "{reply}");
     assert!(!reply.contains(PROJECT_DIR), "{reply}");
     assert!(!reply.contains("sensitive"), "{reply}");
@@ -6227,12 +6284,12 @@ async fn malformed_unknown_and_extra_argument_commands_are_rejected_without_prom
     for (index, (text, expected)) in cases.into_iter().enumerate() {
         rig.handle(index as i64 + 1, Some(text)).await;
         assert_eq!(
-            rig.telegram.sent_texts()[index],
+            rig.telegram.sent_non_marker_texts()[index],
             expected,
             "unexpected reply for {text:?}"
         );
     }
-    for reply in rig.telegram.sent_texts() {
+    for reply in rig.telegram.sent_non_marker_texts() {
         for raw in [
             "../etc",
             "/etc/passwd",
@@ -6266,7 +6323,7 @@ async fn empty_trusted_project_map_replies_safely_without_paths_or_backend_mutat
     {
         rig.handle(index as i64 + 1, Some(command)).await;
         assert_eq!(
-            rig.telegram.sent_texts()[index],
+            rig.telegram.sent_non_marker_texts()[index],
             NO_PROJECTS_REPLY,
             "unexpected reply for {command}"
         );
@@ -6362,7 +6419,7 @@ async fn models_lists_enabled_sorted_sanitized_models_with_current_marker_and_ac
     ]);
 
     rig.handle(2, Some("/models")).await;
-    let reply = &rig.telegram.sent_texts()[1];
+    let reply = &rig.telegram.sent_non_marker_texts()[1];
     let expected = format!(
         "{MODELS_HEADER_PREFIX}{PROJECT_NAME}:\n- alpha/alpha-1 — Duplicate ignored\n- alpha/alpha-2 — Alpha Two\n- mockmock/mock-model — Mock Model (current)\n- zeta/long — Long Name {}…",
         "N".repeat(MODEL_NAME_MAX_CHARS - "Long Name ".len())
@@ -6390,7 +6447,7 @@ async fn models_lists_enabled_sorted_sanitized_models_with_current_marker_and_ac
     // Read-only listing still works during an active run.
     let run = rig.prepare_active_run(CHAT_ID, &session_id, "msg_models_active");
     rig.handle(3, Some("/models")).await;
-    assert_eq!(rig.telegram.sent_texts()[2], expected);
+    assert_eq!(rig.telegram.sent_non_marker_texts()[2], expected);
     assert_eq!(rig.opencode.model_list_requests().len(), 2);
     assert!(rig.opencode.session_model_requests().is_empty());
     assert_eq!(rig.active_run(&session_id).map(|run| run.id), Some(run.id));
@@ -6398,7 +6455,7 @@ async fn models_lists_enabled_sorted_sanitized_models_with_current_marker_and_ac
     // A failed current-model lookup still lists the catalog without a marker.
     rig.opencode.fail_session_get(500);
     rig.handle(4, Some("/models")).await;
-    let reply = &rig.telegram.sent_texts()[3];
+    let reply = &rig.telegram.sent_non_marker_texts()[3];
     assert!(reply.starts_with(&format!("{MODELS_HEADER_PREFIX}{PROJECT_NAME}:\n")));
     assert!(reply.contains("- mockmock/mock-model — Mock Model\n"));
     assert!(!reply.contains("(current)"), "{reply}");
@@ -6410,7 +6467,7 @@ async fn models_lists_enabled_sorted_sanitized_models_with_current_marker_and_ac
         .expect("finish active run");
     rig.handle(5, Some("/project second")).await;
     rig.handle(6, Some("/models")).await;
-    let reply = &rig.telegram.sent_texts()[5];
+    let reply = &rig.telegram.sent_non_marker_texts()[5];
     assert!(reply.starts_with(&format!("{MODELS_HEADER_PREFIX}{SECOND_PROJECT_NAME}:\n")));
     assert!(reply.contains("- mockmock/mock-model — Mock Model\n"));
     assert!(!reply.contains("(current)"), "{reply}");
@@ -6437,7 +6494,7 @@ async fn models_handles_empty_disabled_error_and_caps_large_catalogs() {
     rig.opencode.set_models(&[]);
     rig.handle(2, Some("/models")).await;
     assert_eq!(
-        rig.telegram.sent_texts()[1],
+        rig.telegram.sent_non_marker_texts()[1],
         format!("{NO_MODELS_PREFIX}{PROJECT_NAME}.")
     );
     assert_eq!(
@@ -6452,14 +6509,14 @@ async fn models_handles_empty_disabled_error_and_caps_large_catalogs() {
     ]);
     rig.handle(3, Some("/models")).await;
     assert_eq!(
-        rig.telegram.sent_texts()[2],
+        rig.telegram.sent_non_marker_texts()[2],
         format!("{NO_MODELS_PREFIX}{PROJECT_NAME}.")
     );
     assert_eq!(rig.opencode.session_get_requests().len(), 0);
 
     rig.opencode.fail_model_list(503);
     rig.handle(4, Some("/models")).await;
-    assert_eq!(rig.telegram.sent_texts()[3], MODELS_ERROR_REPLY);
+    assert_eq!(rig.telegram.sent_non_marker_texts()[3], MODELS_ERROR_REPLY);
     rig.opencode.allow_model_list();
     assert_eq!(rig.opencode.model_list_requests().len(), 3);
 
@@ -6477,7 +6534,7 @@ async fn models_handles_empty_disabled_error_and_caps_large_catalogs() {
         .collect();
     rig.opencode.set_models(&models);
     rig.handle(5, Some("/models")).await;
-    let reply = &rig.telegram.sent_texts()[4];
+    let reply = &rig.telegram.sent_non_marker_texts()[4];
     let lines: Vec<&str> = reply.lines().collect();
     assert_eq!(lines.len(), 1 + MODEL_LIST_LIMIT + 1, "{reply}");
     assert_eq!(lines[0], format!("{MODELS_HEADER_PREFIX}{PROJECT_NAME}:"));
@@ -6535,7 +6592,7 @@ async fn model_selects_exact_enabled_catalog_model_for_current_session() {
 
     rig.handle(2, Some("/model mockmock/mock-model")).await;
     assert_eq!(
-        rig.telegram.sent_texts()[1],
+        rig.telegram.sent_non_marker_texts()[1],
         format!("{MODEL_SELECTED_PREFIX}mockmock/mock-model.")
     );
     let model_requests = rig.opencode.session_model_requests();
@@ -6562,7 +6619,7 @@ async fn model_selects_exact_enabled_catalog_model_for_current_session() {
     rig.handle(3, Some("/model openrouter/anthropic/claude-3.5"))
         .await;
     assert_eq!(
-        rig.telegram.sent_texts()[2],
+        rig.telegram.sent_non_marker_texts()[2],
         format!("{MODEL_SELECTED_PREFIX}openrouter/anthropic/claude-3.5.")
     );
     assert_eq!(
@@ -6581,7 +6638,7 @@ async fn model_selects_exact_enabled_catalog_model_for_current_session() {
     ] {
         rig.handle(4, Some(command)).await;
         assert_eq!(
-            rig.telegram.sent_texts().last().expect("reply"),
+            rig.telegram.sent_non_marker_texts().last().expect("reply"),
             MODEL_UNKNOWN_REPLY,
             "unexpected reply for {command}"
         );
@@ -6590,7 +6647,7 @@ async fn model_selects_exact_enabled_catalog_model_for_current_session() {
     assert_eq!(rig.session().as_deref(), Some(session_id.as_str()));
 
     rig.handle(5, Some("/status")).await;
-    let sent = rig.telegram.sent_texts();
+    let sent = rig.telegram.sent_non_marker_texts();
     let status = sent.last().expect("status reply");
     assert!(
         status.contains("Model: openrouter/anthropic/claude-3.5\n"),
@@ -6600,7 +6657,7 @@ async fn model_selects_exact_enabled_catalog_model_for_current_session() {
 
     // /models marks the model selected in OpenCode as current.
     rig.handle(6, Some("/models")).await;
-    let sent = rig.telegram.sent_texts();
+    let sent = rig.telegram.sent_non_marker_texts();
     let listed = sent.last().expect("models reply");
     assert!(
         listed.contains("- openrouter/anthropic/claude-3.5 — Claude (current)"),
@@ -6621,7 +6678,10 @@ async fn model_blocks_and_fails_closed_without_backend_mutation() {
 
     // No current session: no implicit creation and no backend calls.
     rig.handle(1, Some("/model mockmock/mock-model")).await;
-    assert_eq!(rig.telegram.sent_texts()[0], MODEL_NO_SESSION_REPLY);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts()[0],
+        MODEL_NO_SESSION_REPLY
+    );
     assert!(rig.opencode.requests().is_empty());
     assert_eq!(rig.session(), None);
 
@@ -6630,7 +6690,7 @@ async fn model_blocks_and_fails_closed_without_backend_mutation() {
     rig.handle(4, Some("/model a b")).await;
     rig.handle(5, Some("/model http://example.com/model")).await;
     rig.handle(6, Some("/model provider/../secret")).await;
-    let sent = rig.telegram.sent_texts();
+    let sent = rig.telegram.sent_non_marker_texts();
     assert_eq!(sent[1], MODEL_INVALID_ARGUMENT_REPLY);
     assert_eq!(sent[2], MODEL_USAGE_REPLY);
     assert_eq!(sent[3], MODEL_USAGE_REPLY);
@@ -6654,14 +6714,14 @@ async fn model_blocks_and_fails_closed_without_backend_mutation() {
     }));
     rig.handle(8, Some("/model mockmock/mock-model")).await;
     assert_eq!(
-        rig.telegram.sent_texts().last().expect("reply"),
+        rig.telegram.sent_non_marker_texts().last().expect("reply"),
         MODEL_WRONG_PROJECT_REPLY
     );
     // Missing location also fails closed.
     rig.opencode.put_session(json!({ "id": session_id }));
     rig.handle(9, Some("/model mockmock/mock-model")).await;
     assert_eq!(
-        rig.telegram.sent_texts().last().expect("reply"),
+        rig.telegram.sent_non_marker_texts().last().expect("reply"),
         MODEL_WRONG_PROJECT_REPLY
     );
     assert!(rig.opencode.model_list_requests().is_empty());
@@ -6672,7 +6732,7 @@ async fn model_blocks_and_fails_closed_without_backend_mutation() {
     rig.opencode.set_sessions(&[]);
     rig.handle(10, Some("/model mockmock/mock-model")).await;
     assert_eq!(
-        rig.telegram.sent_texts().last().expect("reply"),
+        rig.telegram.sent_non_marker_texts().last().expect("reply"),
         MODEL_SESSION_NOT_FOUND_REPLY
     );
     assert!(rig.opencode.model_list_requests().is_empty());
@@ -6686,7 +6746,7 @@ async fn model_blocks_and_fails_closed_without_backend_mutation() {
     rig.opencode.fail_session_get(500);
     rig.handle(11, Some("/model mockmock/mock-model")).await;
     assert_eq!(
-        rig.telegram.sent_texts().last().expect("reply"),
+        rig.telegram.sent_non_marker_texts().last().expect("reply"),
         MODEL_SESSION_FAILED_REPLY
     );
     rig.opencode.allow_session_get();
@@ -6697,7 +6757,7 @@ async fn model_blocks_and_fails_closed_without_backend_mutation() {
     rig.opencode.fail_model_list(503);
     rig.handle(12, Some("/model mockmock/mock-model")).await;
     assert_eq!(
-        rig.telegram.sent_texts().last().expect("reply"),
+        rig.telegram.sent_non_marker_texts().last().expect("reply"),
         MODELS_ERROR_REPLY
     );
     assert_eq!(rig.opencode.model_list_requests().len(), 1);
@@ -6708,7 +6768,7 @@ async fn model_blocks_and_fails_closed_without_backend_mutation() {
     rig.opencode.fail_session_model(500);
     rig.handle(13, Some("/model mockmock/mock-model")).await;
     assert_eq!(
-        rig.telegram.sent_texts().last().expect("reply"),
+        rig.telegram.sent_non_marker_texts().last().expect("reply"),
         MODEL_SET_FAILED_REPLY
     );
     assert_eq!(rig.opencode.session_model_requests().len(), 1);
@@ -6727,7 +6787,7 @@ async fn model_blocks_and_fails_closed_without_backend_mutation() {
     rig.prepare_active_run(CHAT_ID, &session_id, "msg_model_active");
     rig.handle(14, Some("/model mockmock/mock-model")).await;
     assert_eq!(
-        rig.telegram.sent_texts().last().expect("reply"),
+        rig.telegram.sent_non_marker_texts().last().expect("reply"),
         MODEL_BLOCKED_ACTIVE_RUN_REPLY
     );
     assert_eq!(rig.opencode.session_get_requests().len(), gets_before);
@@ -6758,7 +6818,7 @@ async fn variant_selects_advertised_variant_and_default_resets_current_session_m
 
     rig.handle(2, Some("/variant secret-variant")).await;
     assert_eq!(
-        rig.telegram.sent_texts()[1],
+        rig.telegram.sent_non_marker_texts()[1],
         format!("{VARIANT_SELECTED_PREFIX}mockmock/mock-model#secret-variant.")
     );
     let posts = rig.opencode.session_model_requests();
@@ -6780,7 +6840,7 @@ async fn variant_selects_advertised_variant_and_default_resets_current_session_m
     assert_eq!(rig.session().as_deref(), Some(session_id.as_str()));
 
     rig.handle(3, Some("/status")).await;
-    let status = &rig.telegram.sent_texts()[2];
+    let status = &rig.telegram.sent_non_marker_texts()[2];
     assert!(
         status.contains(&format!(
             "Session: {session_id}\nModel: mockmock/mock-model#secret-variant\n"
@@ -6790,7 +6850,7 @@ async fn variant_selects_advertised_variant_and_default_resets_current_session_m
 
     rig.handle(4, Some("/variant default")).await;
     assert_eq!(
-        rig.telegram.sent_texts()[3],
+        rig.telegram.sent_non_marker_texts()[3],
         format!("{VARIANT_SELECTED_PREFIX}mockmock/mock-model#default.")
     );
     let posts = rig.opencode.session_model_requests();
@@ -6811,7 +6871,7 @@ async fn variant_selects_advertised_variant_and_default_resets_current_session_m
         "model": { "id": "mock-model", "providerID": "mockmock", "variant": "default" }
     }));
     rig.handle(5, Some("/status")).await;
-    let status = &rig.telegram.sent_texts()[4];
+    let status = &rig.telegram.sent_non_marker_texts()[4];
     assert!(
         status.contains("Model: mockmock/mock-model#default\n"),
         "{status}"
@@ -6854,7 +6914,7 @@ async fn model_with_optional_variant_validates_catalog_and_reports_selection() {
 
     rig.handle(2, Some("/model mockmock/mock-model")).await;
     assert_eq!(
-        rig.telegram.sent_texts()[1],
+        rig.telegram.sent_non_marker_texts()[1],
         format!("{MODEL_SELECTED_PREFIX}mockmock/mock-model.")
     );
     assert_eq!(
@@ -6864,7 +6924,7 @@ async fn model_with_optional_variant_validates_catalog_and_reports_selection() {
 
     rig.handle(3, Some("/model mockmock/mock-model#max")).await;
     assert_eq!(
-        rig.telegram.sent_texts()[2],
+        rig.telegram.sent_non_marker_texts()[2],
         format!("{MODEL_SELECTED_PREFIX}mockmock/mock-model#max.")
     );
     let posts = rig.opencode.session_model_requests();
@@ -6876,15 +6936,15 @@ async fn model_with_optional_variant_validates_catalog_and_reports_selection() {
 
     rig.handle(4, Some("/status")).await;
     assert!(
-        rig.telegram.sent_texts()[3].contains("Model: mockmock/mock-model#max\n"),
+        rig.telegram.sent_non_marker_texts()[3].contains("Model: mockmock/mock-model#max\n"),
         "{}",
-        rig.telegram.sent_texts()[3]
+        rig.telegram.sent_non_marker_texts()[3]
     );
 
     rig.handle(5, Some("/model mockmock/mock-model#default"))
         .await;
     assert_eq!(
-        rig.telegram.sent_texts()[4],
+        rig.telegram.sent_non_marker_texts()[4],
         format!("{MODEL_SELECTED_PREFIX}mockmock/mock-model#default.")
     );
     let posts = rig.opencode.session_model_requests();
@@ -6898,18 +6958,21 @@ async fn model_with_optional_variant_validates_catalog_and_reports_selection() {
     rig.handle(6, Some("/model mockmock/mock-model#medium"))
         .await;
     assert_eq!(
-        rig.telegram.sent_texts()[5],
+        rig.telegram.sent_non_marker_texts()[5],
         format!("{VARIANT_UNKNOWN_PREFIX}high, low, max{VARIANT_UNKNOWN_SUFFIX}")
     );
     assert_eq!(rig.opencode.session_model_requests().len(), 3);
 
     rig.handle(7, Some("/model mockmock/plain#high")).await;
-    assert_eq!(rig.telegram.sent_texts()[6], VARIANT_NONE_AVAILABLE_REPLY);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts()[6],
+        VARIANT_NONE_AVAILABLE_REPLY
+    );
     assert_eq!(rig.opencode.session_model_requests().len(), 3);
 
     rig.handle(8, Some("/model mockmock/plain#default")).await;
     assert_eq!(
-        rig.telegram.sent_texts()[7],
+        rig.telegram.sent_non_marker_texts()[7],
         format!("{MODEL_SELECTED_PREFIX}mockmock/plain#default.")
     );
     let posts = rig.opencode.session_model_requests();
@@ -6973,9 +7036,9 @@ async fn variant_rejects_unadvertised_unknown_and_missing_catalog_models_safely(
 
     let expected_available = format!("{VARIANT_UNKNOWN_PREFIX}high, low{VARIANT_UNKNOWN_SUFFIX}");
     rig.handle(2, Some("/variant max")).await;
-    assert_eq!(rig.telegram.sent_texts()[1], expected_available);
+    assert_eq!(rig.telegram.sent_non_marker_texts()[1], expected_available);
     rig.handle(3, Some("/variant HIGH")).await;
-    assert_eq!(rig.telegram.sent_texts()[2], expected_available);
+    assert_eq!(rig.telegram.sent_non_marker_texts()[2], expected_available);
     assert_eq!(rig.opencode.model_list_requests().len(), 2);
     assert!(rig.opencode.session_model_requests().is_empty());
 
@@ -6984,11 +7047,14 @@ async fn variant_rejects_unadvertised_unknown_and_missing_catalog_models_safely(
         "providerID": "mockmock"
     })));
     rig.handle(4, Some("/variant high")).await;
-    assert_eq!(rig.telegram.sent_texts()[3], VARIANT_NONE_AVAILABLE_REPLY);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts()[3],
+        VARIANT_NONE_AVAILABLE_REPLY
+    );
     assert!(rig.opencode.session_model_requests().is_empty());
     rig.handle(5, Some("/variant default")).await;
     assert_eq!(
-        rig.telegram.sent_texts()[4],
+        rig.telegram.sent_non_marker_texts()[4],
         format!("{VARIANT_SELECTED_PREFIX}mockmock/plain#default.")
     );
     assert_eq!(
@@ -7002,7 +7068,7 @@ async fn variant_rejects_unadvertised_unknown_and_missing_catalog_models_safely(
     })));
     rig.handle(6, Some("/variant high")).await;
     assert_eq!(
-        rig.telegram.sent_texts()[5],
+        rig.telegram.sent_non_marker_texts()[5],
         VARIANT_MODEL_UNAVAILABLE_REPLY
     );
     rig.opencode.put_session(selected_session(json!({
@@ -7011,7 +7077,7 @@ async fn variant_rejects_unadvertised_unknown_and_missing_catalog_models_safely(
     })));
     rig.handle(7, Some("/variant high")).await;
     assert_eq!(
-        rig.telegram.sent_texts()[6],
+        rig.telegram.sent_non_marker_texts()[6],
         VARIANT_MODEL_UNAVAILABLE_REPLY
     );
     assert_eq!(rig.opencode.session_model_requests().len(), 1);
@@ -7022,7 +7088,10 @@ async fn variant_rejects_unadvertised_unknown_and_missing_catalog_models_safely(
         "location": { "directory": PROJECT_DIR }
     }));
     rig.handle(8, Some("/variant high")).await;
-    assert_eq!(rig.telegram.sent_texts()[7], VARIANT_NO_MODEL_REPLY);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts()[7],
+        VARIANT_NO_MODEL_REPLY
+    );
     for (offset, model) in [
         json!({ "id": "bad model", "providerID": "mockmock" }),
         json!({ "id": "mock-model", "providerID": "bad provider" }),
@@ -7038,7 +7107,7 @@ async fn variant_rejects_unadvertised_unknown_and_missing_catalog_models_safely(
         rig.opencode.put_session(selected_session(model));
         rig.handle(9 + offset as i64, Some("/variant high")).await;
         assert_eq!(
-            rig.telegram.sent_texts().last().expect("reply"),
+            rig.telegram.sent_non_marker_texts().last().expect("reply"),
             VARIANT_NO_MODEL_REPLY
         );
     }
@@ -7061,7 +7130,12 @@ async fn variant_rejects_unadvertised_unknown_and_missing_catalog_models_safely(
         "providerID": "mockmock"
     })));
     rig.handle(20, Some("/variant nope")).await;
-    let reply = rig.telegram.sent_texts().last().cloned().expect("reply");
+    let reply = rig
+        .telegram
+        .sent_non_marker_texts()
+        .last()
+        .cloned()
+        .expect("reply");
     assert!(reply.starts_with(VARIANT_UNKNOWN_PREFIX), "{reply}");
     assert!(reply.ends_with(VARIANT_UNKNOWN_SUFFIX), "{reply}");
     let listed = reply
@@ -7091,14 +7165,17 @@ async fn variant_blocks_and_fails_closed_without_backend_mutation() {
     )]);
 
     rig.handle(1, Some("/variant high")).await;
-    assert_eq!(rig.telegram.sent_texts()[0], MODEL_NO_SESSION_REPLY);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts()[0],
+        MODEL_NO_SESSION_REPLY
+    );
     assert!(rig.opencode.requests().is_empty());
 
     rig.handle(2, Some("/variant")).await;
     rig.handle(3, Some("/variant a b")).await;
     rig.handle(4, Some("/variant ../etc")).await;
     rig.handle(5, Some("/variant high!")).await;
-    let sent = rig.telegram.sent_texts();
+    let sent = rig.telegram.sent_non_marker_texts();
     assert_eq!(sent[1], VARIANT_USAGE_REPLY);
     assert_eq!(sent[2], VARIANT_USAGE_REPLY);
     assert_eq!(sent[3], VARIANT_INVALID_ARGUMENT_REPLY);
@@ -7122,13 +7199,13 @@ async fn variant_blocks_and_fails_closed_without_backend_mutation() {
         .put_session(session_with(Some("/tmp/other-project")));
     rig.handle(7, Some("/variant high")).await;
     assert_eq!(
-        rig.telegram.sent_texts().last().expect("reply"),
+        rig.telegram.sent_non_marker_texts().last().expect("reply"),
         MODEL_WRONG_PROJECT_REPLY
     );
     rig.opencode.put_session(session_with(None));
     rig.handle(8, Some("/variant high")).await;
     assert_eq!(
-        rig.telegram.sent_texts().last().expect("reply"),
+        rig.telegram.sent_non_marker_texts().last().expect("reply"),
         MODEL_WRONG_PROJECT_REPLY
     );
     assert!(rig.opencode.model_list_requests().is_empty());
@@ -7138,7 +7215,7 @@ async fn variant_blocks_and_fails_closed_without_backend_mutation() {
     rig.opencode.set_sessions(&[]);
     rig.handle(9, Some("/variant high")).await;
     assert_eq!(
-        rig.telegram.sent_texts().last().expect("reply"),
+        rig.telegram.sent_non_marker_texts().last().expect("reply"),
         MODEL_SESSION_NOT_FOUND_REPLY
     );
     assert!(rig.opencode.model_list_requests().is_empty());
@@ -7148,7 +7225,7 @@ async fn variant_blocks_and_fails_closed_without_backend_mutation() {
     rig.opencode.fail_session_get(500);
     rig.handle(10, Some("/variant high")).await;
     assert_eq!(
-        rig.telegram.sent_texts().last().expect("reply"),
+        rig.telegram.sent_non_marker_texts().last().expect("reply"),
         MODEL_SESSION_FAILED_REPLY
     );
     rig.opencode.allow_session_get();
@@ -7158,7 +7235,7 @@ async fn variant_blocks_and_fails_closed_without_backend_mutation() {
     rig.opencode.fail_model_list(503);
     rig.handle(11, Some("/variant high")).await;
     assert_eq!(
-        rig.telegram.sent_texts().last().expect("reply"),
+        rig.telegram.sent_non_marker_texts().last().expect("reply"),
         MODELS_ERROR_REPLY
     );
     assert_eq!(rig.opencode.model_list_requests().len(), 1);
@@ -7168,7 +7245,7 @@ async fn variant_blocks_and_fails_closed_without_backend_mutation() {
     rig.opencode.fail_session_model(500);
     rig.handle(12, Some("/variant high")).await;
     assert_eq!(
-        rig.telegram.sent_texts().last().expect("reply"),
+        rig.telegram.sent_non_marker_texts().last().expect("reply"),
         VARIANT_SET_FAILED_REPLY
     );
     assert_eq!(rig.opencode.session_model_requests().len(), 1);
@@ -7182,7 +7259,7 @@ async fn variant_blocks_and_fails_closed_without_backend_mutation() {
     rig.prepare_active_run(CHAT_ID, &session_id, "msg_variant_active");
     rig.handle(13, Some("/variant high")).await;
     assert_eq!(
-        rig.telegram.sent_texts().last().expect("reply"),
+        rig.telegram.sent_non_marker_texts().last().expect("reply"),
         MODEL_BLOCKED_ACTIVE_RUN_REPLY
     );
     assert_eq!(rig.opencode.session_get_requests().len(), gets_before);
@@ -7202,7 +7279,7 @@ async fn status_includes_model_ref_variant_none_unavailable_and_offline() {
     }));
 
     rig.handle(2, Some("/status")).await;
-    let reply = &rig.telegram.sent_texts()[1];
+    let reply = &rig.telegram.sent_non_marker_texts()[1];
     assert!(
         reply.contains("OpenCode: connected (version 2.7.0)\n"),
         "{reply}"
@@ -7222,9 +7299,9 @@ async fn status_includes_model_ref_variant_none_unavailable_and_offline() {
     }));
     rig.handle(3, Some("/status")).await;
     assert!(
-        rig.telegram.sent_texts()[2].contains("Model: mockmock/mock-model\n"),
+        rig.telegram.sent_non_marker_texts()[2].contains("Model: mockmock/mock-model\n"),
         "{}",
-        rig.telegram.sent_texts()[2]
+        rig.telegram.sent_non_marker_texts()[2]
     );
 
     rig.opencode.put_session(json!({
@@ -7232,7 +7309,7 @@ async fn status_includes_model_ref_variant_none_unavailable_and_offline() {
         "location": { "directory": PROJECT_DIR }
     }));
     rig.handle(4, Some("/status")).await;
-    assert!(rig.telegram.sent_texts()[3].contains("Model: none\n"));
+    assert!(rig.telegram.sent_non_marker_texts()[3].contains("Model: none\n"));
 
     rig.opencode.put_session(json!({
         "id": session_id,
@@ -7240,7 +7317,7 @@ async fn status_includes_model_ref_variant_none_unavailable_and_offline() {
         "model": { "id": "bad model\npath", "providerID": "mockmock" }
     }));
     rig.handle(5, Some("/status")).await;
-    let reply = &rig.telegram.sent_texts()[4];
+    let reply = &rig.telegram.sent_non_marker_texts()[4];
     assert!(reply.contains("Model: unavailable\n"), "{reply}");
     assert!(!reply.contains("bad model"), "{reply}");
     assert!(
@@ -7255,7 +7332,7 @@ async fn status_includes_model_ref_variant_none_unavailable_and_offline() {
     }));
     rig.opencode.fail_session_get(500);
     rig.handle(6, Some("/status")).await;
-    let reply = &rig.telegram.sent_texts()[5];
+    let reply = &rig.telegram.sent_non_marker_texts()[5];
     assert!(
         reply.contains(&format!(
             "Session: {session_id}\nModel: unavailable\nActive run: none"
@@ -7269,7 +7346,7 @@ async fn status_includes_model_ref_variant_none_unavailable_and_offline() {
     let gets_before = rig.opencode.session_get_requests().len();
     rig.opencode.set_health_error(503);
     rig.handle(7, Some("/status")).await;
-    let reply = &rig.telegram.sent_texts()[6];
+    let reply = &rig.telegram.sent_non_marker_texts()[6];
     assert!(
         reply.starts_with("GhostLink is running.\nOpenCode: unavailable\n"),
         "{reply}"
@@ -7293,7 +7370,7 @@ async fn status_includes_model_ref_variant_none_unavailable_and_offline() {
         "model": { "id": "mock-model", "providerID": "mockmock", "variant": "high\nbad" }
     }));
     rig.handle(8, Some("/status")).await;
-    let reply = &rig.telegram.sent_texts()[7];
+    let reply = &rig.telegram.sent_non_marker_texts()[7];
     assert!(reply.contains("Model: mockmock/mock-model\n"), "{reply}");
     assert!(!reply.contains("high"), "{reply}");
 }
@@ -7491,7 +7568,7 @@ async fn streaming_text_and_tool_events_send_drafts_then_normal_final_answer() {
         assert!(!rendered.contains("SECRET_TOOL_ERROR"), "{rendered}");
         assert!(!rendered.contains("input"), "{rendered}");
     }
-    assert!(rig.telegram.sent_messages().is_empty());
+    assert!(rig.telegram.sent_non_marker_messages().is_empty());
     assert_eq!(rig.run(1).status, RunStatus::Running);
     assert_eq!(rig.active_runs().len(), 1);
 
@@ -7504,8 +7581,11 @@ async fn streaming_text_and_tool_events_send_drafts_then_normal_final_answer() {
         .expect("success event");
 
     assert_eq!(rig.run(1).status, RunStatus::Done);
-    assert_eq!(rig.telegram.sent_texts(), vec![FINAL_ANSWER.to_owned()]);
-    let sent_messages = rig.telegram.sent_messages();
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts(),
+        vec![FINAL_ANSWER.to_owned()]
+    );
+    let sent_messages = rig.telegram.sent_non_marker_messages();
     assert_eq!(sent_messages.len(), 1);
     assert_eq!(sent_messages[0]["chat_id"], json!(CHAT_ID));
     assert_eq!(sent_messages[0]["text"], json!(FINAL_ANSWER));
@@ -7538,7 +7618,10 @@ async fn streaming_text_and_tool_events_send_drafts_then_normal_final_answer() {
         .expect("late delta ignored");
     tokio::time::sleep(Duration::from_millis(25)).await;
     assert_eq!(rig.telegram.sent_drafts().len(), drafts_before_final);
-    assert_eq!(rig.telegram.sent_texts(), vec![FINAL_ANSWER.to_owned()]);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts(),
+        vec![FINAL_ANSWER.to_owned()]
+    );
     assert_eq!(rig.opencode.prompt_requests().len(), 1);
 }
 
@@ -7571,7 +7654,7 @@ async fn streaming_draft_failure_is_non_fatal_and_final_answer_is_still_delivere
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert_eq!(rig.telegram.sent_drafts().len(), 1);
     assert_eq!(rig.run(1).status, RunStatus::Running);
-    assert!(rig.telegram.sent_messages().is_empty());
+    assert!(rig.telegram.sent_non_marker_messages().is_empty());
 
     rig.opencode
         .set_messages(&session_id, success_messages_for_prompt(&prompt_id));
@@ -7581,7 +7664,10 @@ async fn streaming_draft_failure_is_non_fatal_and_final_answer_is_still_delivere
         .expect("success event");
 
     assert_eq!(rig.run(1).status, RunStatus::Done);
-    assert_eq!(rig.telegram.sent_texts(), vec![FINAL_ANSWER.to_owned()]);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts(),
+        vec![FINAL_ANSWER.to_owned()]
+    );
     assert_eq!(rig.opencode.prompt_requests().len(), 1);
 }
 
@@ -7688,7 +7774,7 @@ async fn streaming_ignores_malformed_duplicate_other_session_and_non_private_dra
         draft_texts(&rig).iter().all(|text| text == "Dup"),
         "duplicate event must not double-append text"
     );
-    assert!(rig.telegram.sent_messages().is_empty());
+    assert!(rig.telegram.sent_non_marker_messages().is_empty());
     assert_eq!(rig.run(1).status, RunStatus::Running);
 
     rig.opencode
@@ -7698,7 +7784,10 @@ async fn streaming_ignores_malformed_duplicate_other_session_and_non_private_dra
         .await
         .expect("success event");
     assert_eq!(rig.run(1).status, RunStatus::Done);
-    assert_eq!(rig.telegram.sent_texts(), vec![FINAL_ANSWER.to_owned()]);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts(),
+        vec![FINAL_ANSWER.to_owned()]
+    );
 }
 
 #[tokio::test]
@@ -7750,7 +7839,10 @@ async fn pending_streaming_draft_is_aborted_before_final_answer() {
     assert_eq!(rig.run(1).status, RunStatus::Done);
     assert_eq!(rig.telegram.sent_drafts().len(), 1);
     assert_eq!(draft_texts(&rig), vec!["First".to_owned()]);
-    assert_eq!(rig.telegram.sent_texts(), vec![FINAL_ANSWER.to_owned()]);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts(),
+        vec![FINAL_ANSWER.to_owned()]
+    );
     let requests = rig.telegram.requests();
     let last_draft_index = requests
         .iter()
@@ -7812,7 +7904,7 @@ async fn cancel_aborts_pending_draft_and_queued_next_run_uses_distinct_draft_id(
     rig.handle(105, Some("/cancel")).await;
     assert_eq!(rig.opencode.interrupt_requests().len(), 1);
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![CANCEL_REQUESTED_REPLY.to_owned()]
     );
     tokio::time::sleep(Duration::from_millis(25)).await;
@@ -7918,7 +8010,10 @@ async fn queued_next_run_uses_distinct_draft_id_and_discards_previous_pending_dr
         .expect("success event");
 
     assert_eq!(rig.run(1).status, RunStatus::Done);
-    assert_eq!(rig.telegram.sent_texts(), vec![FINAL_ANSWER.to_owned()]);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts(),
+        vec![FINAL_ANSWER.to_owned()]
+    );
     let active = rig.active_runs();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].id, 2);
@@ -8017,7 +8112,10 @@ async fn reconcile_aborts_pending_draft_before_delivering_final_answer() {
 
     assert_eq!(rig.run(1).status, RunStatus::Done);
     assert_eq!(rig.telegram.sent_drafts().len(), 1);
-    assert_eq!(rig.telegram.sent_texts(), vec![FINAL_ANSWER.to_owned()]);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts(),
+        vec![FINAL_ANSWER.to_owned()]
+    );
     assert_eq!(rig.opencode.prompt_requests().len(), 1);
     assert!(rig.active_runs().is_empty());
 }
@@ -8282,7 +8380,7 @@ async fn native_draft_stop_interrupts_once_clears_queue_suppresses_drafts_and_no
     );
     assert_eq!(rig.run(1).status, RunStatus::Running);
     assert_eq!(rig.active_runs().len(), 1);
-    assert!(rig.telegram.sent_texts().is_empty());
+    assert!(rig.telegram.sent_non_marker_texts().is_empty());
     assert!(rig.telegram.answer_callback_requests().is_empty());
     tokio::time::sleep(Duration::from_millis(25)).await;
     assert_eq!(rig.telegram.sent_drafts().len(), 1);
@@ -8307,7 +8405,7 @@ async fn native_draft_stop_interrupts_once_clears_queue_suppresses_drafts_and_no
         .await
         .expect("duplicate native stop");
     assert_eq!(rig.opencode.interrupt_requests().len(), 1);
-    assert!(rig.telegram.sent_texts().is_empty());
+    assert!(rig.telegram.sent_non_marker_texts().is_empty());
 
     rig.dialogue
         .handle_server_event(&execution_event(
@@ -8320,7 +8418,7 @@ async fn native_draft_stop_interrupts_once_clears_queue_suppresses_drafts_and_no
     assert_eq!(rig.run(1).status, RunStatus::Aborted);
     assert!(rig.active_runs().is_empty());
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![RUN_ABORTED_NOTICE.to_owned()]
     );
     assert_eq!(rig.telegram.sent_drafts().len(), 1);
@@ -8349,7 +8447,7 @@ async fn native_draft_stop_ignores_unknown_inactive_wrong_chat_and_invalid_ids()
         .await
         .expect("non-positive chat ignored");
     assert!(rig.opencode.interrupt_requests().is_empty());
-    assert!(rig.telegram.sent_texts().is_empty());
+    assert!(rig.telegram.sent_non_marker_texts().is_empty());
 
     rig.handle(201, Some("protected work")).await;
     let session_id = rig.session().expect("session");
@@ -8366,7 +8464,7 @@ async fn native_draft_stop_ignores_unknown_inactive_wrong_chat_and_invalid_ids()
         .await
         .expect("unknown draft ignored");
     assert!(rig.opencode.interrupt_requests().is_empty());
-    assert!(rig.telegram.sent_texts().is_empty());
+    assert!(rig.telegram.sent_non_marker_texts().is_empty());
     assert_eq!(rig.run(1).status, RunStatus::Running);
 
     rig.dialogue
@@ -8386,7 +8484,7 @@ async fn native_draft_stop_ignores_unknown_inactive_wrong_chat_and_invalid_ids()
     rig.drain_outbox().await;
     assert_eq!(rig.run(1).status, RunStatus::Aborted);
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![RUN_ABORTED_NOTICE.to_owned()]
     );
 
@@ -8397,7 +8495,7 @@ async fn native_draft_stop_ignores_unknown_inactive_wrong_chat_and_invalid_ids()
         .expect("inactive draft ignored");
     assert_eq!(rig.opencode.interrupt_requests().len(), 1);
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![RUN_ABORTED_NOTICE.to_owned()]
     );
 }
@@ -8455,7 +8553,7 @@ async fn native_draft_stop_interrupt_failure_notifies_once_without_retry_and_kee
     rig.drain_outbox().await;
     assert_eq!(rig.opencode.interrupt_requests().len(), 1);
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![STOP_FAILED_NOTICE.to_owned()]
     );
     assert_eq!(rig.run(1).status, RunStatus::Running);
@@ -8486,7 +8584,7 @@ async fn native_draft_stop_interrupt_failure_notifies_once_without_retry_and_kee
     tokio::time::sleep(Duration::from_millis(25)).await;
     assert_eq!(rig.opencode.interrupt_requests().len(), 1);
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![STOP_FAILED_NOTICE.to_owned()]
     );
     assert_eq!(rig.telegram.sent_drafts().len(), 1);
@@ -8569,7 +8667,10 @@ async fn stale_threshold_boundary_fresh_and_stale_commands_require_confirmation_
         .await
         .expect("fresh boundary");
     rig.drain_outbox().await;
-    assert_eq!(rig.telegram.sent_texts(), vec![START_REPLY.to_owned()]);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts(),
+        vec![START_REPLY.to_owned()]
+    );
     assert!(rig.telegram.keyboard_messages().is_empty());
 
     // Future timestamps (clock skew) are fresh.
@@ -8585,7 +8686,7 @@ async fn stale_threshold_boundary_fresh_and_stale_commands_require_confirmation_
         .expect("future timestamp");
     rig.drain_outbox().await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![
             START_REPLY.to_owned(),
             help_text("pult", PROJECT_NAME, "none", "disabled")
@@ -8660,7 +8761,7 @@ async fn stale_threshold_boundary_fresh_and_stale_commands_require_confirmation_
     .await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == NEW_SESSION_REPLY)
     );
@@ -8767,7 +8868,7 @@ async fn confirmed_stale_prompt_failure_marks_run_failed_and_never_retries() {
     assert!(rig.active_runs().is_empty());
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == PROMPT_FAILED_REPLY)
     );
@@ -8807,7 +8908,7 @@ async fn stale_discard_callback_clears_keyboard_and_changes_nothing() {
     let message_id = permission_pending(&rig, &key)
         .message_id
         .expect("message id");
-    let messages_before = rig.telegram.sent_messages().len();
+    let messages_before = rig.telegram.sent_non_marker_messages().len();
 
     let discard = accepted_callback(CallbackAction::StaleMessageDiscard, &key, OWNER_ID, CHAT_ID);
     rig.dialogue
@@ -8818,7 +8919,10 @@ async fn stale_discard_callback_clears_keyboard_and_changes_nothing() {
     assert!(rig.opencode.requests().is_empty());
     assert!(rig.session().is_none());
     assert!(rig.active_runs().is_empty());
-    assert_eq!(rig.telegram.sent_messages().len(), messages_before);
+    assert_eq!(
+        rig.telegram.sent_non_marker_messages().len(),
+        messages_before
+    );
     assert_eq!(
         rig.telegram
             .answer_callback_requests()
@@ -8923,7 +9027,7 @@ async fn stale_long_message_sends_document_before_buttons_and_failures_discard()
     );
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == STALE_MESSAGE_DOCUMENT_FAILED_DISCARDED_NOTICE)
     );
@@ -8953,7 +9057,7 @@ async fn stale_long_message_sends_document_before_buttons_and_failures_discard()
     );
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == STALE_MESSAGE_DELIVERY_FAILED_DISCARDED_NOTICE)
     );
@@ -9062,14 +9166,14 @@ async fn stale_confirmation_rejects_wrong_user_and_ttl_boundary_and_reconciles_e
     assert_edit_removed_keyboard(&rig, CHAT_ID, second_message_id).await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == STALE_MESSAGE_EXPIRED_NOTICE)
     );
     let edits_after_first = rig.telegram.edit_markup_requests().len();
     let notices_after_first = rig
         .telegram
-        .sent_texts()
+        .sent_non_marker_texts()
         .iter()
         .filter(|text| *text == STALE_MESSAGE_EXPIRED_NOTICE)
         .count();
@@ -9078,7 +9182,7 @@ async fn stale_confirmation_rejects_wrong_user_and_ttl_boundary_and_reconciles_e
     assert_eq!(rig.telegram.edit_markup_requests().len(), edits_after_first);
     assert_eq!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .filter(|text| *text == STALE_MESSAGE_EXPIRED_NOTICE)
             .count(),
@@ -9299,7 +9403,7 @@ async fn confirmed_stale_plain_text_uses_normal_busy_session_choice() {
     assert_eq!(busy_pending.kind, PENDING_ACTION_KIND_BUSY_CHOICE);
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == BUSY_SESSION_REPLY)
     );
@@ -9425,7 +9529,7 @@ fn create_active_run_for_session(rig: &DialogueRig, session_id: &str) {
 
 fn button_keyboard_count(rig: &DialogueRig) -> usize {
     rig.telegram
-        .successful_sent_messages()
+        .successful_non_marker_messages()
         .iter()
         .filter(|message| message.get("reply_markup").is_some())
         .count()
@@ -9617,7 +9721,7 @@ async fn reconcile_permission_delivery_failure_rejects_fail_closed() {
     rig.drain_outbox().await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == PERMISSION_REQUEST_DOCUMENT_FAILED_DENIED_NOTICE)
     );
@@ -9661,7 +9765,7 @@ async fn reconcile_permission_delivery_failure_rejects_fail_closed() {
     rig.drain_outbox().await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == PERMISSION_REQUEST_DELIVERY_FAILED_DENIED_NOTICE)
     );
@@ -9707,7 +9811,7 @@ async fn reconcile_invalidates_local_permission_absent_from_server_without_backe
     rig.drain_outbox().await;
     assert!(
         !rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == PERMISSION_EXPIRED_NOTICE)
     );
@@ -10036,7 +10140,7 @@ async fn reconcile_ignores_server_pending_for_session_without_active_run() {
     );
     rig.dialogue.reconcile().await.expect("reconcile");
 
-    assert!(rig.telegram.sent_messages().is_empty());
+    assert!(rig.telegram.sent_non_marker_messages().is_empty());
     assert!(rig.opencode.permission_reply_requests().is_empty());
     assert_no_form_backend_calls(&rig);
     assert!(
@@ -10244,7 +10348,7 @@ async fn reconcile_recovered_long_form_document_and_delivery_failures_cancel_fai
     rig.drain_outbox().await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == FORM_REQUEST_DOCUMENT_FAILED_CANCELLED_NOTICE)
     );
@@ -10293,7 +10397,7 @@ async fn reconcile_recovered_long_form_document_and_delivery_failures_cancel_fai
     rig.drain_outbox().await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == FORM_REQUEST_CONTROLS_FAILED_CANCELLED_NOTICE)
     );
@@ -10341,7 +10445,7 @@ async fn reconcile_invalidates_local_form_absent_from_server_and_never_recreates
     rig.drain_outbox().await;
     assert!(
         !rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == FORM_EXPIRED_NOTICE || text == FORM_CANCELLED_NOTICE)
     );
@@ -10599,7 +10703,7 @@ async fn reconcile_preserves_submitting_form_cleanup_when_server_still_pending()
     assert_edit_removed_keyboard(&rig, CHAT_ID, 901).await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == FORM_SUBMITTING_RECONCILE_NOTICE)
     );
@@ -10607,7 +10711,7 @@ async fn reconcile_preserves_submitting_form_cleanup_when_server_still_pending()
     rig.dialogue.reconcile().await.expect("second reconcile");
     assert_eq!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .filter(|text| *text == FORM_SUBMITTING_RECONCILE_NOTICE)
             .count(),
@@ -10872,13 +10976,13 @@ async fn reconcile_schedules_expiry_for_recovered_permission_and_form() {
     rig.drain_outbox().await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == PERMISSION_EXPIRED_NOTICE)
     );
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == FORM_EXPIRED_NOTICE)
     );
@@ -10999,13 +11103,13 @@ async fn reconcile_expires_persisted_confirmations_that_server_still_lists() {
     rig.drain_outbox().await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == PERMISSION_EXPIRED_NOTICE)
     );
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == FORM_EXPIRED_NOTICE)
     );
@@ -11314,7 +11418,7 @@ async fn photo_with_caption_downloads_validates_and_posts_files_data_url_once() 
     );
     assert_eq!(rig.opencode.session_create_requests().len(), 1);
     assert_eq!(rig.active_runs().len(), 1);
-    assert!(rig.telegram.sent_texts().is_empty());
+    assert!(rig.telegram.sent_non_marker_texts().is_empty());
 }
 
 #[tokio::test]
@@ -11390,7 +11494,7 @@ async fn image_documents_png_webp_use_fallback_and_ignore_slash_captions() {
     );
     assert!(
         !rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == NEW_SESSION_REPLY || text == UNKNOWN_COMMAND_REPLY)
     );
@@ -11407,7 +11511,7 @@ async fn oversized_image_metadata_is_refused_without_download_or_session() {
     dispatch_accepted(&rig, &accepted_image(120, Some("too big"), &attachment)).await;
 
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![IMAGE_TOO_LARGE_REPLY.to_owned()]
     );
     assert!(rig.telegram.get_file_requests().is_empty());
@@ -11430,7 +11534,7 @@ async fn oversized_image_metadata_is_refused_without_download_or_session() {
         .set_file_download("photos/reported_big.png", bytes.clone());
     dispatch_accepted(&rig, &accepted_image(121, Some("too big"), &attachment)).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![IMAGE_TOO_LARGE_REPLY.to_owned()]
     );
     assert_eq!(rig.telegram.get_file_requests().len(), 1);
@@ -11448,7 +11552,7 @@ async fn unsupported_media_marker_is_refused_without_download_backend_or_command
     )
     .await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY.to_owned()]
     );
     assert!(rig.telegram.get_file_requests().is_empty());
@@ -11468,7 +11572,7 @@ async fn unsupported_media_marker_is_refused_without_download_backend_or_command
     )
     .await;
     assert_eq!(
-        stale_rig.telegram.sent_texts(),
+        stale_rig.telegram.sent_non_marker_texts(),
         vec![ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY.to_owned()]
     );
     assert!(stale_rig.telegram.keyboard_messages().is_empty());
@@ -11506,7 +11610,7 @@ async fn mismatched_unknown_or_truncated_magic_is_refused_without_prompt_or_retr
         )
         .await;
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![IMAGE_INVALID_REPLY.to_owned()]
         );
         assert_eq!(rig.telegram.get_file_requests().len(), 1);
@@ -11528,7 +11632,7 @@ async fn download_and_getfile_failures_refuse_safely_without_prompt_or_retry() {
         .fail_next_get_file(500, "internal test-token SECRET_FILE_ID_IMAGE error");
     dispatch_accepted(&rig, &accepted_image(150, Some("caption"), &attachment)).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![IMAGE_DOWNLOAD_FAILED_REPLY.to_owned()]
     );
     assert_eq!(rig.telegram.get_file_requests().len(), 1);
@@ -11545,7 +11649,7 @@ async fn download_and_getfile_failures_refuse_safely_without_prompt_or_retry() {
     rig.telegram.fail_next_download(404);
     dispatch_accepted(&rig, &accepted_image(151, Some("caption"), &attachment)).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![IMAGE_DOWNLOAD_FAILED_REPLY.to_owned()]
     );
     assert_eq!(rig.telegram.get_file_requests().len(), 1);
@@ -11563,7 +11667,7 @@ async fn download_and_getfile_failures_refuse_safely_without_prompt_or_retry() {
         .set_file_download("photos/empty.jpg", Vec::new());
     dispatch_accepted(&rig, &accepted_image(152, Some("caption"), &attachment)).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![IMAGE_DOWNLOAD_FAILED_REPLY.to_owned()]
     );
     assert!(rig.opencode.prompt_requests().is_empty());
@@ -11577,7 +11681,7 @@ async fn download_and_getfile_failures_refuse_safely_without_prompt_or_retry() {
     );
     dispatch_accepted(&rig, &accepted_image(153, Some("caption"), &attachment)).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![IMAGE_DOWNLOAD_FAILED_REPLY.to_owned()]
     );
     assert_eq!(rig.telegram.get_file_requests().len(), 1);
@@ -11601,7 +11705,7 @@ async fn image_prompt_failure_marks_run_failed_without_retry_and_releases_in_fli
     .await;
 
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![PROMPT_FAILED_REPLY.to_owned()]
     );
     assert_eq!(rig.opencode.prompt_requests().len(), 1);
@@ -11914,7 +12018,7 @@ async fn stale_image_expiry_discards_without_download_and_confirm_fails_safely()
     assert_edit_removed_keyboard(&rig, CHAT_ID, message_id).await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == STALE_MESSAGE_EXPIRED_NOTICE)
     );
@@ -11945,7 +12049,7 @@ async fn stale_image_expiry_discards_without_download_and_confirm_fails_safely()
     assert!(rig.active_runs().is_empty());
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == IMAGE_DOWNLOAD_FAILED_REPLY)
     );
@@ -11968,7 +12072,7 @@ async fn busy_image_queue_preserves_metadata_and_dispatches_once_after_run_finis
     )
     .await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![BUSY_SESSION_REPLY.to_owned()]
     );
     assert!(rig.telegram.get_file_requests().is_empty());
@@ -12160,7 +12264,7 @@ async fn queued_image_preparation_failure_fails_run_notifies_and_never_retries()
     assert_eq!(rig.telegram.file_download_requests().len(), 1);
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == IMAGE_INVALID_REPLY)
     );
@@ -12324,7 +12428,7 @@ async fn album_fresh_downloads_all_ordered_and_posts_one_numbered_prompt() {
         &[(ImageMime::Png, png), (ImageMime::Jpeg, jpeg)],
     );
     assert_eq!(rig.active_runs().len(), 1);
-    assert!(rig.telegram.sent_texts().is_empty());
+    assert!(rig.telegram.sent_non_marker_texts().is_empty());
 }
 
 #[tokio::test]
@@ -12612,7 +12716,7 @@ async fn stale_long_album_caption_uses_document_before_buttons_and_confirm_failu
     assert!(rig.active_runs().is_empty());
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == IMAGE_DOWNLOAD_FAILED_REPLY)
     );
@@ -12641,7 +12745,7 @@ async fn busy_album_queue_and_interrupt_store_metadata_and_dispatch_once() {
     )
     .await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![BUSY_SESSION_REPLY.to_owned()]
     );
     assert!(rig.telegram.get_file_requests().is_empty());
@@ -12811,7 +12915,7 @@ async fn queued_album_preparation_failure_fails_run_notifies_and_never_retries()
     assert_eq!(rig.telegram.file_download_requests().len(), 2);
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == IMAGE_INVALID_REPLY)
     );
@@ -12902,7 +13006,7 @@ async fn album_downloaded_total_over_30_mib_is_refused_atomically() {
     }
     dispatch_accepted(&rig, &accepted_album(950, Some("too big total"), &images)).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![ALBUM_TOO_LARGE_REPLY.to_owned()]
     );
     assert!(rig.opencode.requests().is_empty());
@@ -12987,7 +13091,7 @@ async fn stale_album_oversized_or_invalid_metadata_refuses_without_confirmation_
         )
         .await;
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![expected_reply.to_owned()],
             "case {label}"
         );
@@ -13073,11 +13177,11 @@ async fn stale_album_with_unknown_sizes_confirms_then_downloaded_total_cap_refus
     rig.drain_outbox().await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == ALBUM_TOO_LARGE_REPLY),
         "{:?}",
-        rig.telegram.sent_texts()
+        rig.telegram.sent_non_marker_texts()
     );
     assert_eq!(rig.telegram.get_file_requests().len(), 4);
     assert_eq!(rig.telegram.file_download_requests().len(), 4);
@@ -13116,7 +13220,7 @@ async fn fresh_pdf_with_caption_and_without_caption_sends_one_text_only_prompt()
     assert_pdf_prompt_request(&prompts[0], &session_id, caption, extracted);
     assert_eq!(rig.active_runs().len(), 1);
     assert!(
-        rig.telegram.sent_texts().is_empty(),
+        rig.telegram.sent_non_marker_texts().is_empty(),
         "slash caption must not run as a command"
     );
     let logs = capture.contents();
@@ -13155,7 +13259,7 @@ async fn fresh_pdf_with_caption_and_without_caption_sends_one_text_only_prompt()
         PDF_PROMPT_FALLBACK_TEXT,
         "Extracted PDF text.",
     );
-    assert!(rig.telegram.sent_texts().is_empty());
+    assert!(rig.telegram.sent_non_marker_texts().is_empty());
     assert_eq!(rig.active_runs().len(), 1);
 }
 
@@ -13195,7 +13299,7 @@ async fn pdf_oversized_or_invalid_metadata_is_refused_without_download() {
         .set_image_file("oversized-pdf", "documents/secret.pdf", bytes.clone());
     dispatch_accepted(&rig, &accepted_pdf(203, Some("too big"), &oversized)).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![PDF_TOO_LARGE_REPLY.to_owned()]
     );
     assert!(rig.telegram.get_file_requests().is_empty());
@@ -13222,7 +13326,7 @@ async fn pdf_oversized_or_invalid_metadata_is_refused_without_download() {
     )
     .await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![PDF_TOO_LARGE_REPLY.to_owned()]
     );
     assert_eq!(rig.telegram.get_file_requests().len(), 1);
@@ -13235,7 +13339,7 @@ async fn pdf_oversized_or_invalid_metadata_is_refused_without_download() {
     let rig = DialogueRig::new().await;
     dispatch_accepted(&rig, &accepted_pdf(205, Some("invalid metadata"), &invalid)).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY.to_owned()]
     );
     assert!(rig.telegram.get_file_requests().is_empty());
@@ -13255,7 +13359,7 @@ async fn pdf_download_and_magic_failures_refuse_statically_without_prompt_or_ret
         .fail_next_get_file(500, "internal test-token secret-pdf-file-id failure");
     dispatch_accepted(&rig, &accepted_pdf(210, Some("getFile fails"), &attachment)).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![PDF_DOWNLOAD_FAILED_REPLY.to_owned()]
     );
     assert_eq!(rig.telegram.get_file_requests().len(), 1);
@@ -13280,7 +13384,7 @@ async fn pdf_download_and_magic_failures_refuse_statically_without_prompt_or_ret
         )
         .await;
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![PDF_DOWNLOAD_FAILED_REPLY.to_owned()],
             "case {case}"
         );
@@ -13310,7 +13414,7 @@ async fn pdf_download_and_magic_failures_refuse_statically_without_prompt_or_ret
         )
         .await;
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![PDF_INVALID_REPLY.to_owned()],
             "case {index}"
         );
@@ -13345,7 +13449,7 @@ async fn pdf_extraction_failures_refuse_statically_without_prompt_run_or_retry()
         )
         .await;
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![PDF_EXTRACTION_FAILED_REPLY.to_owned()],
             "error {error:?}"
         );
@@ -13377,7 +13481,7 @@ async fn pdf_extraction_failures_refuse_statically_without_prompt_run_or_retry()
         .set_image_file("pdf-empty-text", "documents/empty_text.pdf", bytes);
     dispatch_accepted(&rig, &accepted_pdf(231, Some("empty text"), &attachment)).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![PDF_EXTRACTION_FAILED_REPLY.to_owned()]
     );
     assert!(rig.opencode.prompt_requests().is_empty());
@@ -13405,7 +13509,7 @@ async fn pdf_prompt_failure_marks_run_failed_without_retry_and_redacts_logs() {
     )
     .await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![PROMPT_FAILED_REPLY.to_owned()]
     );
     assert_eq!(rig.opencode.prompt_requests().len(), 1);
@@ -13659,7 +13763,7 @@ async fn stale_captionless_pdf_placeholder_long_document_discard_and_expiry_neve
     assert_edit_removed_keyboard(&rig, CHAT_ID, message_id).await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == STALE_MESSAGE_EXPIRED_NOTICE)
     );
@@ -13684,7 +13788,7 @@ async fn stale_pdf_oversized_invalid_and_confirmed_failure_refuse_safely() {
     )
     .await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![PDF_TOO_LARGE_REPLY.to_owned()]
     );
     assert!(rig.telegram.keyboard_messages().is_empty());
@@ -13706,7 +13810,7 @@ async fn stale_pdf_oversized_invalid_and_confirmed_failure_refuse_safely() {
     )
     .await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY.to_owned()]
     );
     assert!(rig.telegram.keyboard_messages().is_empty());
@@ -13745,7 +13849,7 @@ async fn stale_pdf_oversized_invalid_and_confirmed_failure_refuse_safely() {
     assert!(rig.active_runs().is_empty());
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == PDF_DOWNLOAD_FAILED_REPLY)
     );
@@ -13769,7 +13873,7 @@ async fn busy_pdf_queue_and_interrupt_preserve_metadata_and_dispatch_once() {
     let caption = "busy pdf caption /new";
     dispatch_accepted(&rig, &accepted_pdf(261, Some(caption), &attachment)).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![BUSY_SESSION_REPLY.to_owned()]
     );
     assert!(rig.telegram.get_file_requests().is_empty());
@@ -13977,11 +14081,11 @@ async fn queued_pdf_preparation_failure_fails_run_notifies_and_never_retries() {
         };
         assert!(
             rig.telegram
-                .sent_texts()
+                .sent_non_marker_texts()
                 .iter()
                 .any(|text| text == expected),
             "case {case_index}: {:?}",
-            rig.telegram.sent_texts()
+            rig.telegram.sent_non_marker_texts()
         );
         assert!(
             lock_store(&rig.store)
@@ -14180,7 +14284,7 @@ async fn voice_disabled_refuses_fresh_stale_and_busy_without_any_backend_work() 
         .set_image_file(VOICE_SECRET_FILE_ID, "voice/disabled.ogg", voice_bytes());
     dispatch_accepted(&rig, &accepted_voice(1, Some("disabled caption"), &voice)).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![VOICE_NOT_ENABLED_REPLY.to_owned()]
     );
     assert!(rig.opencode.requests().is_empty());
@@ -14199,7 +14303,7 @@ async fn voice_disabled_refuses_fresh_stale_and_busy_without_any_backend_work() 
     dispatch_accepted(&rig, &accepted_voice(3, Some("busy voice"), &voice)).await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == VOICE_NOT_ENABLED_REPLY)
     );
@@ -14228,7 +14332,7 @@ async fn voice_disabled_refuses_fresh_stale_and_busy_without_any_backend_work() 
     )
     .await;
     assert_eq!(
-        stale_rig.telegram.sent_texts(),
+        stale_rig.telegram.sent_non_marker_texts(),
         vec![VOICE_NOT_ENABLED_REPLY.to_owned()]
     );
     assert!(stale_rig.telegram.keyboard_messages().is_empty());
@@ -14264,7 +14368,7 @@ async fn fresh_voice_transcribes_once_sends_transcript_as_text_only_prompt_and_r
     dispatch_accepted(&rig, &accepted_voice(10, Some(caption), &voice)).await;
 
     assert!(
-        rig.telegram.sent_texts().is_empty(),
+        rig.telegram.sent_non_marker_texts().is_empty(),
         "successful prompt has no immediate reply"
     );
     assert_eq!(rig.opencode.session_create_requests().len(), 1);
@@ -14348,7 +14452,7 @@ async fn assert_voice_model_unavailable(models: &[Value], fail_catalog: bool) {
         .set_transcription_response(json!({ "data": { "text": "must not transcribe" } }));
     dispatch_accepted(&rig, &accepted_voice(20, Some("voice"), &voice)).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![VOICE_NOT_AVAILABLE_REPLY.to_owned()]
     );
     assert_eq!(rig.opencode.model_list_requests().len(), 1);
@@ -14402,7 +14506,7 @@ async fn voice_metadata_magic_download_and_oversize_failures_refuse_without_prom
     );
     dispatch_accepted(&rig, &accepted_voice(30, Some("too big"), &oversized)).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![VOICE_TOO_LARGE_REPLY.to_owned()]
     );
     assert!(rig.opencode.requests().is_empty());
@@ -14422,7 +14526,7 @@ async fn voice_metadata_magic_download_and_oversize_failures_refuse_without_prom
         rig.opencode.set_models(&[voice_model_value()]);
         dispatch_accepted(&rig, &accepted_voice(31, Some("invalid"), &invalid)).await;
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY.to_owned()]
         );
         assert!(rig.opencode.requests().is_empty());
@@ -14445,7 +14549,7 @@ async fn voice_metadata_magic_download_and_oversize_failures_refuse_without_prom
         .set_file_download("voice/reported_big.ogg", voice_bytes());
     dispatch_accepted(&rig, &accepted_voice(32, Some("reported big"), &voice)).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![VOICE_TOO_LARGE_REPLY.to_owned()]
     );
     assert_eq!(rig.opencode.model_list_requests().len(), 1);
@@ -14474,7 +14578,7 @@ async fn voice_metadata_magic_download_and_oversize_failures_refuse_without_prom
             .set_image_file("voice-bad-magic", "voice/bad_magic.ogg", bad);
         dispatch_accepted(&rig, &accepted_voice(40 + index as i64, None, &voice)).await;
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![VOICE_INVALID_REPLY.to_owned()],
             "case {index}"
         );
@@ -14495,7 +14599,7 @@ async fn voice_metadata_magic_download_and_oversize_failures_refuse_without_prom
         .fail_next_get_file(500, "internal test-token voice-getfile-fail failure");
     dispatch_accepted(&rig, &accepted_voice(50, None, &voice)).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![VOICE_DOWNLOAD_FAILED_REPLY.to_owned()]
     );
     assert_eq!(rig.telegram.get_file_requests().len(), 1);
@@ -14516,7 +14620,7 @@ async fn voice_metadata_magic_download_and_oversize_failures_refuse_without_prom
     rig.telegram.fail_next_download(500);
     dispatch_accepted(&rig, &accepted_voice(51, None, &voice)).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![VOICE_DOWNLOAD_FAILED_REPLY.to_owned()]
     );
     assert_eq!(rig.telegram.get_file_requests().len(), 1);
@@ -14564,7 +14668,7 @@ async fn voice_transcription_failures_refuse_without_prompt_run_or_retry() {
         )
         .await;
         assert_eq!(
-            rig.telegram.sent_texts(),
+            rig.telegram.sent_non_marker_texts(),
             vec![VOICE_TRANSCRIPTION_FAILED_REPLY.to_owned()],
             "case {label}"
         );
@@ -14624,7 +14728,7 @@ async fn voice_prompt_failure_marks_run_failed_without_retry_and_redacts_logs() 
     rig.opencode.fail_prompt(500);
     dispatch_accepted(&rig, &accepted_voice(70, Some("secret caption"), &voice)).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![PROMPT_FAILED_REPLY.to_owned()]
     );
     assert_eq!(rig.opencode.prompt_requests().len(), 1);
@@ -14711,7 +14815,10 @@ async fn voice_transcript_slash_is_plain_prompt_and_voice_bypasses_form_routing(
     )
     .await;
     assert_eq!(
-        rig.telegram.sent_texts().last().expect("busy reply"),
+        rig.telegram
+            .sent_non_marker_texts()
+            .last()
+            .expect("busy reply"),
         BUSY_SESSION_REPLY
     );
     assert!(rig.opencode.form_reply_requests().is_empty());
@@ -14942,7 +15049,7 @@ async fn stale_voice_discard_long_document_expiry_and_metadata_refusals_never_do
     assert_edit_removed_keyboard(&rig, CHAT_ID, message_id).await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == STALE_MESSAGE_EXPIRED_NOTICE)
     );
@@ -14970,7 +15077,7 @@ async fn stale_voice_discard_long_document_expiry_and_metadata_refusals_never_do
     )
     .await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![VOICE_TOO_LARGE_REPLY.to_owned()]
     );
     assert!(rig.telegram.keyboard_messages().is_empty());
@@ -14990,7 +15097,10 @@ async fn stale_voice_discard_long_document_expiry_and_metadata_refusals_never_do
     )
     .await;
     assert_eq!(
-        rig.telegram.sent_texts().last().map(String::as_str),
+        rig.telegram
+            .sent_non_marker_texts()
+            .last()
+            .map(String::as_str),
         Some(ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY)
     );
     assert!(rig.telegram.keyboard_messages().is_empty());
@@ -15033,7 +15143,7 @@ async fn stale_voice_confirmed_model_download_and_transcription_failures_refuse_
     assert_eq!(rig.session(), None);
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == VOICE_NOT_AVAILABLE_REPLY)
     );
@@ -15069,7 +15179,7 @@ async fn stale_voice_confirmed_model_download_and_transcription_failures_refuse_
     assert_eq!(rig.session(), None);
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == VOICE_INVALID_REPLY)
     );
@@ -15100,7 +15210,7 @@ async fn stale_voice_confirmed_model_download_and_transcription_failures_refuse_
     assert_eq!(rig.session(), None);
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == VOICE_TRANSCRIPTION_FAILED_REPLY)
     );
@@ -15127,7 +15237,7 @@ async fn busy_voice_queue_stores_metadata_only_and_dispatches_transcription_once
     let caption = "busy voice caption /new";
     dispatch_accepted(&rig, &accepted_voice(111, Some(caption), &voice)).await;
     assert_eq!(
-        rig.telegram.sent_texts(),
+        rig.telegram.sent_non_marker_texts(),
         vec![BUSY_SESSION_REPLY.to_owned()]
     );
     assert!(rig.telegram.get_file_requests().is_empty());
@@ -15348,11 +15458,11 @@ async fn queued_voice_preparation_and_transcription_failures_fail_run_without_re
         };
         assert!(
             rig.telegram
-                .sent_texts()
+                .sent_non_marker_texts()
                 .iter()
                 .any(|text| text == expected),
             "case {case_index}: {:?}",
-            rig.telegram.sent_texts()
+            rig.telegram.sent_non_marker_texts()
         );
         assert!(
             lock_store(&rig.store)
@@ -15495,7 +15605,7 @@ async fn queued_voice_disabled_or_unavailable_model_fails_with_static_notice_wit
     assert_eq!(rig.opencode.prompt_requests().len(), 1);
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == VOICE_NOT_ENABLED_REPLY)
     );
@@ -15543,7 +15653,7 @@ async fn queued_voice_disabled_or_unavailable_model_fails_with_static_notice_wit
     assert_eq!(rig.opencode.prompt_requests().len(), 1);
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == VOICE_NOT_AVAILABLE_REPLY)
     );
@@ -15566,10 +15676,13 @@ async fn mode_command_switches_modes_updates_status_help_and_allows_active_run()
     );
 
     rig.handle(1, Some("/mode")).await;
-    assert_eq!(rig.telegram.sent_texts(), vec!["Mode: pult.".to_owned()]);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts(),
+        vec!["Mode: pult.".to_owned()]
+    );
 
     rig.handle(2, Some("/mode bridge")).await;
-    assert_eq!(rig.telegram.sent_texts()[1], "Mode: bridge.");
+    assert_eq!(rig.telegram.sent_non_marker_texts()[1], "Mode: bridge.");
     assert_eq!(
         lock_store(&rig.store)
             .get_mode(CHAT_ID)
@@ -15584,7 +15697,7 @@ async fn mode_command_switches_modes_updates_status_help_and_allows_active_run()
 
     rig.handle(3, Some("/status")).await;
     assert_eq!(
-        rig.telegram.sent_texts()[2],
+        rig.telegram.sent_non_marker_texts()[2],
         status_text_for_mode(
             "bridge",
             "disabled",
@@ -15599,7 +15712,7 @@ async fn mode_command_switches_modes_updates_status_help_and_allows_active_run()
     );
 
     rig.handle(4, Some("/help")).await;
-    let help = rig.telegram.sent_texts()[3].clone();
+    let help = rig.telegram.sent_non_marker_texts()[3].clone();
     assert_eq!(help, help_text("bridge", PROJECT_NAME, "none", "disabled"));
     assert!(help.contains("/mode [pult|bridge]"), "{help}");
     assert!(help.contains("durable outbox"), "{help}");
@@ -15610,11 +15723,11 @@ async fn mode_command_switches_modes_updates_status_help_and_allows_active_run()
     // Commands still work in bridge mode: /new explicitly binds a session.
     rig.handle(5, Some("/new")).await;
     let session_id = rig.session().expect("session created in bridge mode");
-    assert_eq!(rig.telegram.sent_texts()[4], NEW_SESSION_REPLY);
+    assert_eq!(rig.telegram.sent_non_marker_texts()[4], NEW_SESSION_REPLY);
     assert_eq!(rig.opencode.session_create_requests().len(), 1);
 
     rig.handle(6, Some("/status")).await;
-    let status = rig.telegram.sent_texts()[5].clone();
+    let status = rig.telegram.sent_non_marker_texts()[5].clone();
     assert!(status.contains("Mode: bridge\n"), "{status}");
     assert!(
         status.contains(&format!("Session: {session_id}\n")),
@@ -15625,7 +15738,7 @@ async fn mode_command_switches_modes_updates_status_help_and_allows_active_run()
 
     rig.handle(7, Some("/help")).await;
     assert_eq!(
-        rig.telegram.sent_texts()[6],
+        rig.telegram.sent_non_marker_texts()[6],
         help_text("bridge", PROJECT_NAME, &session_id, "active")
     );
 
@@ -15644,7 +15757,7 @@ async fn mode_command_switches_modes_updates_status_help_and_allows_active_run()
     let create_count = rig.opencode.session_create_requests().len();
 
     rig.handle(9, Some("/mode pult")).await;
-    assert_eq!(rig.telegram.sent_texts()[7], "Mode: pult.");
+    assert_eq!(rig.telegram.sent_non_marker_texts()[7], "Mode: pult.");
     assert_eq!(
         lock_store(&rig.store).get_mode(CHAT_ID).expect("pult mode"),
         ChatMode::Pult
@@ -15656,7 +15769,7 @@ async fn mode_command_switches_modes_updates_status_help_and_allows_active_run()
     assert_eq!(rig.opencode.session_create_requests().len(), create_count);
 
     rig.handle(10, Some("/status")).await;
-    let status = rig.telegram.sent_texts()[8].clone();
+    let status = rig.telegram.sent_non_marker_texts()[8].clone();
     assert!(status.contains("Mode: pult\n"), "{status}");
     assert!(
         status.contains(&format!("Session: {session_id}\n")),
@@ -15669,7 +15782,7 @@ async fn mode_command_switches_modes_updates_status_help_and_allows_active_run()
     rig.complete_with_answer(&session_id, FINAL_ANSWER).await;
     assert_eq!(rig.run(1).status, RunStatus::Done);
     assert_eq!(
-        rig.telegram.sent_texts().last(),
+        rig.telegram.sent_non_marker_texts().last(),
         Some(&FINAL_ANSWER.to_owned())
     );
     assert!(!FINAL_ANSWER.contains(TELEGRAM_ORIGIN_MARKER));
@@ -15690,7 +15803,12 @@ async fn mode_command_switches_modes_updates_status_help_and_allows_active_run()
     .enumerate()
     {
         rig.handle(20 + index as i64, Some(text)).await;
-        let reply = rig.telegram.sent_texts().last().cloned().expect("reply");
+        let reply = rig
+            .telegram
+            .sent_non_marker_texts()
+            .last()
+            .cloned()
+            .expect("reply");
         assert_eq!(reply, expected, "unexpected reply for {text:?}");
         for raw in ["PULT", "Bridge", "/bridge", "telegram", "extra"] {
             assert!(!reply.contains(raw), "raw mode argument leaked: {reply}");
@@ -15721,14 +15839,24 @@ async fn live_mirror_pause_state_resumes_only_after_successful_resume_new_or_mod
 
     assert!(rig.mirror_control.mark_paused(CHAT_ID, &session_id));
     rig.handle(3, Some("/status")).await;
-    let status = rig.telegram.sent_texts().last().cloned().expect("status");
+    let status = rig
+        .telegram
+        .sent_non_marker_texts()
+        .last()
+        .cloned()
+        .expect("status");
     assert!(
         status.ends_with("Mirror: paused: session unavailable"),
         "{status}"
     );
     assert!(!status.contains(PROJECT_DIR), "{status}");
     rig.handle(4, Some("/help")).await;
-    let help = rig.telegram.sent_texts().last().cloned().expect("help");
+    let help = rig
+        .telegram
+        .sent_non_marker_texts()
+        .last()
+        .cloned()
+        .expect("help");
     assert!(
         help.ends_with("Mirror: paused: session unavailable"),
         "{help}"
@@ -15738,26 +15866,38 @@ async fn live_mirror_pause_state_resumes_only_after_successful_resume_new_or_mod
     // Failed commands do not clear the pause.
     rig.handle(5, Some("/resume ses_missing")).await;
     assert_eq!(
-        rig.telegram.sent_texts().last().map(String::as_str),
+        rig.telegram
+            .sent_non_marker_texts()
+            .last()
+            .map(String::as_str),
         Some(RESUME_SESSION_NOT_FOUND_REPLY)
     );
     assert!(rig.mirror_control.is_paused(CHAT_ID, &session_id));
     rig.opencode.fail_session_create(500);
     rig.handle(6, Some("/new")).await;
     assert_eq!(
-        rig.telegram.sent_texts().last().map(String::as_str),
+        rig.telegram
+            .sent_non_marker_texts()
+            .last()
+            .map(String::as_str),
         Some(NEW_SESSION_FAILED_REPLY)
     );
     assert!(rig.mirror_control.is_paused(CHAT_ID, &session_id));
     rig.handle(7, Some("/mode BAD")).await;
     assert_eq!(
-        rig.telegram.sent_texts().last().map(String::as_str),
+        rig.telegram
+            .sent_non_marker_texts()
+            .last()
+            .map(String::as_str),
         Some(MODE_INVALID_ARGUMENT_REPLY)
     );
     assert!(rig.mirror_control.is_paused(CHAT_ID, &session_id));
     rig.handle(8, Some("/mode")).await;
     assert_eq!(
-        rig.telegram.sent_texts().last().map(String::as_str),
+        rig.telegram
+            .sent_non_marker_texts()
+            .last()
+            .map(String::as_str),
         Some("Mode: bridge.")
     );
     assert!(rig.mirror_control.is_paused(CHAT_ID, &session_id));
@@ -15766,21 +15906,21 @@ async fn live_mirror_pause_state_resumes_only_after_successful_resume_new_or_mod
     rig.handle(9, Some(&format!("/resume {session_id}"))).await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .last()
             .is_some_and(|reply| reply.starts_with(RESUMED_SESSION_PREFIX)),
         "{:?}",
-        rig.telegram.sent_texts().last()
+        rig.telegram.sent_non_marker_texts().last()
     );
     assert!(!rig.mirror_control.is_paused(CHAT_ID, &session_id));
     rig.handle(10, Some("/status")).await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .last()
             .is_some_and(|status| status.ends_with("Mirror: active")),
         "{:?}",
-        rig.telegram.sent_texts().last()
+        rig.telegram.sent_non_marker_texts().last()
     );
 
     // Successful /new clears the pause for the newly bound session.
@@ -15801,14 +15941,17 @@ async fn live_mirror_pause_state_resumes_only_after_successful_resume_new_or_mod
     assert!(rig.mirror_control.mark_paused(CHAT_ID, &new_session));
     rig.handle(12, Some("/mode bridge")).await;
     assert_eq!(
-        rig.telegram.sent_texts().last().map(String::as_str),
+        rig.telegram
+            .sent_non_marker_texts()
+            .last()
+            .map(String::as_str),
         Some("Mode: bridge.")
     );
     assert!(!rig.mirror_control.is_paused(CHAT_ID, &new_session));
     rig.handle(13, Some("/status")).await;
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .last()
             .is_some_and(|status| status.ends_with("Mirror: active"))
     );
@@ -15817,12 +15960,22 @@ async fn live_mirror_pause_state_resumes_only_after_successful_resume_new_or_mod
     assert!(rig.mirror_control.mark_paused(CHAT_ID, &new_session));
     rig.handle(14, Some("/mode pult")).await;
     rig.handle(15, Some("/status")).await;
-    let status = rig.telegram.sent_texts().last().cloned().expect("status");
+    let status = rig
+        .telegram
+        .sent_non_marker_texts()
+        .last()
+        .cloned()
+        .expect("status");
     assert!(status.contains("Mode: pult\n"), "{status}");
     assert!(status.ends_with("Mirror: disabled"), "{status}");
     rig.handle(16, Some("/mode bridge")).await;
     rig.handle(17, Some("/status")).await;
-    let status = rig.telegram.sent_texts().last().cloned().expect("status");
+    let status = rig
+        .telegram
+        .sent_non_marker_texts()
+        .last()
+        .cloned()
+        .expect("status");
     assert!(status.ends_with("Mirror: active"), "{status}");
 }
 
@@ -15886,7 +16039,7 @@ async fn bridge_without_session_refuses_text_and_media_without_side_effects() {
     )
     .await;
 
-    let replies = rig.telegram.sent_texts();
+    let replies = rig.telegram.sent_non_marker_texts();
     assert_eq!(replies.len(), 6, "{replies:?}");
     assert!(
         replies.iter().all(|reply| reply == BRIDGE_NO_SESSION_REPLY),
@@ -15969,7 +16122,10 @@ async fn bridge_without_session_stale_confirm_then_shows_guidance_without_downlo
     rig.drain_outbox().await;
 
     assert_eq!(
-        rig.telegram.sent_texts().last().map(String::as_str),
+        rig.telegram
+            .sent_non_marker_texts()
+            .last()
+            .map(String::as_str),
         Some(BRIDGE_NO_SESSION_REPLY)
     );
     assert!(rig.telegram.get_file_requests().is_empty());
@@ -16285,26 +16441,35 @@ async fn bridge_commands_and_unknown_slashes_stay_daemon_static_and_captions_are
 
     rig.handle(1, Some("/projects")).await;
     assert_eq!(
-        rig.telegram.sent_texts()[0],
+        rig.telegram.sent_non_marker_texts()[0],
         format!("{PROJECTS_HEADER}\n- {PROJECT_NAME} (current)")
     );
     rig.handle(2, Some("/status")).await;
-    assert!(rig.telegram.sent_texts()[1].contains("Mode: bridge\n"));
+    assert!(rig.telegram.sent_non_marker_texts()[1].contains("Mode: bridge\n"));
     rig.handle(3, Some("/mode")).await;
-    assert_eq!(rig.telegram.sent_texts()[2], "Mode: bridge.");
+    assert_eq!(rig.telegram.sent_non_marker_texts()[2], "Mode: bridge.");
     rig.handle(4, Some("/unknown")).await;
-    assert_eq!(rig.telegram.sent_texts()[3], UNKNOWN_COMMAND_REPLY);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts()[3],
+        UNKNOWN_COMMAND_REPLY
+    );
     rig.handle(5, Some("/START")).await;
-    assert_eq!(rig.telegram.sent_texts()[4], UNKNOWN_COMMAND_REPLY);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts()[4],
+        UNKNOWN_COMMAND_REPLY
+    );
     rig.handle(6, Some("/mode bridge extra")).await;
-    assert_eq!(rig.telegram.sent_texts()[5], MODE_USAGE_REPLY);
+    assert_eq!(rig.telegram.sent_non_marker_texts()[5], MODE_USAGE_REPLY);
     rig.handle(7, Some("/mode telegram")).await;
-    assert_eq!(rig.telegram.sent_texts()[6], MODE_INVALID_ARGUMENT_REPLY);
+    assert_eq!(
+        rig.telegram.sent_non_marker_texts()[6],
+        MODE_INVALID_ARGUMENT_REPLY
+    );
 
     assert!(rig.opencode.prompt_requests().is_empty());
     assert!(rig.opencode.session_create_requests().is_empty());
     assert_eq!(rig.session().as_deref(), Some("ses_cmd_bridge"));
-    let replies_before = rig.telegram.sent_texts().len();
+    let replies_before = rig.telegram.sent_non_marker_texts().len();
 
     let bytes = jpeg_bytes();
     let attachment = image_attachment_for("bridge-caption-image", ImageMime::Jpeg, &bytes, None);
@@ -16325,7 +16490,7 @@ async fn bridge_commands_and_unknown_slashes_stay_daemon_static_and_captions_are
     assert!(rig.opencode.session_create_requests().is_empty());
     assert_eq!(rig.session().as_deref(), Some("ses_cmd_bridge"));
     assert_eq!(
-        rig.telegram.sent_texts().len(),
+        rig.telegram.sent_non_marker_texts().len(),
         replies_before,
         "caption must not produce another command reply"
     );
@@ -16345,7 +16510,7 @@ async fn bridge_busy_queue_and_interrupt_preserve_bound_session_and_apply_marker
     rig.handle(1, Some("first bridge")).await;
     let first_prompt_id = rig.run(1).prompt_message_id.expect("first prompt id");
     rig.handle(2, Some("second bridge")).await;
-    assert_eq!(rig.telegram.sent_texts()[0], BUSY_SESSION_REPLY);
+    assert_eq!(rig.telegram.sent_non_marker_texts()[0], BUSY_SESSION_REPLY);
     let keyboard = rig.telegram.last_reply_markup().expect("busy keyboard");
     let key = button_data(&keyboard, QUEUE_BUTTON_TEXT)
         .strip_prefix("q:")
@@ -16470,7 +16635,10 @@ async fn queued_prompt_marker_uses_mode_at_dispatch_for_both_directions() {
     );
     rig.handle(3, Some("/mode pult")).await;
     assert_eq!(
-        rig.telegram.sent_texts().last().map(String::as_str),
+        rig.telegram
+            .sent_non_marker_texts()
+            .last()
+            .map(String::as_str),
         Some("Mode: pult.")
     );
     let first_prompt_id = rig.run(1).prompt_message_id.expect("first prompt id");
@@ -16522,7 +16690,10 @@ async fn queued_prompt_marker_uses_mode_at_dispatch_for_both_directions() {
     );
     rig.handle(3, Some("/mode bridge")).await;
     assert_eq!(
-        rig.telegram.sent_texts().last().map(String::as_str),
+        rig.telegram
+            .sent_non_marker_texts()
+            .last()
+            .map(String::as_str),
         Some("Mode: bridge.")
     );
     let first_prompt_id = rig.run(1).prompt_message_id.expect("first prompt id");
@@ -16682,7 +16853,7 @@ async fn bridge_permissions_and_outbox_final_answer_match_pult_semantics() {
     rig.drain_outbox().await;
     assert_eq!(rig.run(1).status, RunStatus::Done);
     assert!(rig.active_runs().is_empty());
-    let sent = rig.telegram.sent_texts();
+    let sent = rig.telegram.sent_non_marker_texts();
     assert!(
         sent.iter().any(|text| text == FINAL_ANSWER),
         "outbox must deliver final answer: {sent:?}"
@@ -16743,7 +16914,7 @@ async fn bridge_forms_receive_text_answers_without_prompt_marker_or_media_routin
     assert_eq!(form_pending(&rig, "frm_bridge").status, FormStatus::Settled);
     assert!(
         rig.telegram
-            .sent_texts()
+            .sent_non_marker_texts()
             .iter()
             .any(|text| text == FORM_ANSWER_SUBMITTED_NOTICE)
     );
@@ -16786,7 +16957,10 @@ async fn bridge_forms_receive_text_answers_without_prompt_marker_or_media_routin
         "media caption is busy/prompt input, not a form answer or command"
     );
     assert_eq!(
-        rig.telegram.sent_texts().last().map(String::as_str),
+        rig.telegram
+            .sent_non_marker_texts()
+            .last()
+            .map(String::as_str),
         Some(BUSY_SESSION_REPLY)
     );
     let keyboard = rig.telegram.last_reply_markup().expect("busy keyboard");
@@ -16804,4 +16978,1452 @@ async fn bridge_forms_receive_text_answers_without_prompt_marker_or_media_routin
     assert!(rig.telegram.get_file_requests().is_empty());
     assert!(rig.telegram.file_download_requests().is_empty());
     assert!(rig.opencode.session_create_requests().is_empty());
+}
+
+#[test]
+fn alias_and_switch_marker_helpers_are_exact_bounded_and_pathless() {
+    assert_eq!(SHORT_SESSION_ID_CHARS, 8);
+    assert_eq!(short_session_id("ses_1234567890abcdef"), "ses_1234");
+    assert_eq!(short_session_id("ses_abc"), "ses_abc");
+    assert_eq!(short_session_id(""), "");
+    assert_eq!(
+        switch_marker_text("ghostlink", Some("work"), Some("ses_1234567890")),
+        "─── переключено на ghostlink / work ───"
+    );
+    assert_eq!(
+        switch_marker_text("ghostlink", None, Some("ses_1234567890")),
+        "─── переключено на ghostlink / ses_1234 ───"
+    );
+    assert_eq!(
+        switch_marker_text("ghostlink", None, None),
+        "─── переключено на ghostlink / none ───"
+    );
+    assert_eq!(
+        switch_marker_text("ghostlink", Some(""), Some("ses_1234567890")),
+        "─── переключено на ghostlink / ses_1234 ───"
+    );
+    assert_eq!(
+        switch_marker_text("ghostlink", Some(""), None),
+        "─── переключено на ghostlink / none ───"
+    );
+    assert_eq!(SWITCH_MARKER_NONE_LABEL, "none");
+    assert_eq!(
+        format!("{SWITCH_MARKER_PREFIX}ghostlink / none{SWITCH_MARKER_SUFFIX}"),
+        "─── переключено на ghostlink / none ───"
+    );
+    let marker = switch_marker_text(PROJECT_NAME, Some("work"), Some("ses_secret_full_id"));
+    assert_eq!(marker, "─── переключено на ghostlink / work ───");
+    assert!(!marker.contains(PROJECT_DIR));
+    assert!(!marker.contains("ses_secret_full_id"));
+    assert!(!marker.contains("Secret Title"));
+}
+
+#[tokio::test]
+async fn malformed_alias_commands_are_static_without_echo_backend_or_markers() {
+    let rig = DialogueRig::new().await;
+    let cases = [
+        ("/alias", ALIAS_USAGE_REPLY),
+        ("/alias work a b", ALIAS_USAGE_REPLY),
+        ("/alias Work", ALIAS_INVALID_ARGUMENT_REPLY),
+        ("/alias _work", ALIAS_INVALID_ARGUMENT_REPLY),
+        ("/alias -work", ALIAS_INVALID_ARGUMENT_REPLY),
+        ("/alias work!", ALIAS_INVALID_ARGUMENT_REPLY),
+        ("/alias work ../etc", ALIAS_INVALID_ARGUMENT_REPLY),
+        ("/alias work ses.bad", ALIAS_INVALID_ARGUMENT_REPLY),
+        ("/alias@bad-name work", UNKNOWN_COMMAND_REPLY),
+        ("/ALIAS work", UNKNOWN_COMMAND_REPLY),
+        ("/aliases extra", UNEXPECTED_ARGUMENTS_REPLY),
+        ("/unalias", UNALIAS_USAGE_REPLY),
+        ("/unalias Work", UNALIAS_INVALID_ARGUMENT_REPLY),
+        ("/unalias work extra", UNALIAS_USAGE_REPLY),
+        ("/unalias _work", UNALIAS_INVALID_ARGUMENT_REPLY),
+    ];
+    for (index, (text, expected)) in cases.into_iter().enumerate() {
+        rig.handle(index as i64 + 1, Some(text)).await;
+        assert_eq!(
+            rig.telegram.sent_texts().last().map(String::as_str),
+            Some(expected),
+            "unexpected reply for {text:?}"
+        );
+    }
+    let sent = rig.telegram.sent_texts();
+    assert_eq!(sent.len(), cases.len());
+    assert!(
+        sent.iter()
+            .all(|text| !text.starts_with(SWITCH_MARKER_PREFIX)),
+        "{sent:?}"
+    );
+    for reply in &sent {
+        for raw in [
+            "Work",
+            "_work",
+            "-work",
+            "work!",
+            "../etc",
+            "ses.bad",
+            "bad-name",
+            PROJECT_DIR,
+        ] {
+            assert!(!reply.contains(raw), "raw argument leaked: {reply}");
+        }
+    }
+    assert!(rig.opencode.requests().is_empty());
+    assert!(rig.active_runs().is_empty());
+    assert_eq!(rig.session(), None);
+    assert!(
+        lock_store(&rig.store)
+            .list_aliases(CHAT_ID)
+            .expect("aliases")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn alias_saves_bound_and_explicit_targets_validates_exactly_and_allows_active_run() {
+    let rig = DialogueRig::with_projects(two_projects(), 300).await;
+    let mut archived = mock_session("ses_archived", "Archived Secret Title", Some(PROJECT_DIR));
+    archived["archived"] = json!(true);
+    let mut archived_time = mock_session(
+        "ses_archived_time",
+        "Archived Time Secret Title",
+        Some(PROJECT_DIR),
+    );
+    archived_time["time"] = json!({ "created": 1, "updated": 2, "archived": 3 });
+    rig.opencode.set_sessions(&[
+        mock_session("ses_bound", "Bound Secret Title", Some(PROJECT_DIR)),
+        mock_session("ses_explicit", "Explicit Secret Title", Some(PROJECT_DIR)),
+        archived,
+        archived_time,
+        mock_session(
+            "ses_wrong",
+            "Wrong Secret Title",
+            Some("/tmp/other-project"),
+        ),
+        mock_session("ses_noloc", "No Location Secret Title", None),
+        mock_session(
+            "ses_mismatch",
+            "Mismatch Secret Title",
+            Some("/tmp/ghostlink-test-project/../ghostlink-test-project"),
+        ),
+    ]);
+
+    let run = rig.prepare_active_run(CHAT_ID, "ses_bound", "msg_alias_active");
+    rig.handle(1, Some("/alias work")).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![format!("{ALIAS_SET_PREFIX}work (ses_boun).")]
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(CHAT_ID, PROJECT_NAME, "work")
+            .expect("resolve alias"),
+        Some("ses_bound".to_owned())
+    );
+    assert_eq!(rig.session().as_deref(), Some("ses_bound"));
+    assert_eq!(rig.run(run.id).status, RunStatus::Running);
+    assert_eq!(rig.opencode.session_create_requests().len(), 0);
+    assert_eq!(rig.opencode.session_get_requests().len(), 1);
+
+    rig.handle(2, Some("/alias work")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some(format!("{ALIAS_ALREADY_SET_PREFIX}work (ses_boun).").as_str())
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .list_aliases(CHAT_ID)
+            .expect("aliases")
+            .len(),
+        1
+    );
+    assert_eq!(rig.session().as_deref(), Some("ses_bound"));
+    assert_eq!(rig.run(run.id).status, RunStatus::Running);
+
+    rig.handle(3, Some("/alias home")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some(format!("{ALIAS_UPDATED_PREFIX}home (ses_boun).").as_str())
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(CHAT_ID, PROJECT_NAME, "work")
+            .expect("old alias"),
+        None
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(CHAT_ID, PROJECT_NAME, "home")
+            .expect("new alias"),
+        Some("ses_bound".to_owned())
+    );
+    assert_eq!(rig.session().as_deref(), Some("ses_bound"));
+
+    rig.handle(4, Some("/alias other ses_explicit")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some(format!("{ALIAS_SET_PREFIX}other (ses_expl).").as_str())
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(CHAT_ID, PROJECT_NAME, "other")
+            .expect("explicit alias"),
+        Some("ses_explicit".to_owned())
+    );
+    assert_eq!(rig.session().as_deref(), Some("ses_bound"));
+    assert_eq!(rig.run(run.id).status, RunStatus::Running);
+    assert_eq!(rig.opencode.session_get_requests().len(), 4);
+
+    rig.opencode.fail_session_get_for("ses_err", 500);
+    for (index, (text, expected)) in [
+        ("/alias miss ses_missing", ALIAS_SESSION_NOT_FOUND_REPLY),
+        ("/alias err ses_err", ALIAS_SESSION_FAILED_REPLY),
+        ("/alias arch ses_archived", ALIAS_SESSION_ARCHIVED_REPLY),
+        (
+            "/alias archtime ses_archived_time",
+            ALIAS_SESSION_ARCHIVED_REPLY,
+        ),
+        ("/alias wrong ses_wrong", ALIAS_WRONG_PROJECT_REPLY),
+        ("/alias noloc ses_noloc", ALIAS_WRONG_PROJECT_REPLY),
+        ("/alias mismatch ses_mismatch", ALIAS_WRONG_PROJECT_REPLY),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rig.handle(10 + index as i64, Some(text)).await;
+        assert_eq!(
+            rig.telegram.sent_texts().last().map(String::as_str),
+            Some(expected),
+            "unexpected reply for {text:?}"
+        );
+    }
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(CHAT_ID, PROJECT_NAME, "miss")
+            .expect("no alias"),
+        None
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(CHAT_ID, PROJECT_NAME, "err")
+            .expect("no alias"),
+        None
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(CHAT_ID, PROJECT_NAME, "arch")
+            .expect("no alias"),
+        None
+    );
+    assert_eq!(rig.session().as_deref(), Some("ses_bound"));
+
+    {
+        lock_store(&rig.store)
+            .set_session(CHAT_ID, "ses_missing")
+            .expect("bind missing");
+    }
+    rig.handle(30, Some("/alias boundmiss")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some(ALIAS_SESSION_NOT_FOUND_REPLY)
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(CHAT_ID, PROJECT_NAME, "boundmiss")
+            .expect("no alias"),
+        None
+    );
+    assert_eq!(rig.session().as_deref(), Some("ses_missing"));
+
+    let replies = rig.telegram.sent_texts();
+    assert_eq!(replies.len(), 12);
+    assert!(
+        replies
+            .iter()
+            .all(|text| !text.starts_with(SWITCH_MARKER_PREFIX))
+    );
+    for reply in &replies {
+        for secret in [
+            PROJECT_DIR,
+            SECOND_PROJECT_DIR,
+            "/tmp/other-project",
+            "Secret Title",
+            "ses_missing",
+            "ses_explicit",
+        ] {
+            assert!(!reply.contains(secret), "leaked {secret}: {reply}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn alias_without_bound_session_and_bound_invalid_targets_are_static() {
+    let rig = DialogueRig::new().await;
+    let mut archived = mock_session("ses_arch", "Archived", Some(PROJECT_DIR));
+    archived["archived"] = json!(true);
+    rig.opencode.set_sessions(&[
+        mock_session("ses_ok", "OK", Some(PROJECT_DIR)),
+        archived,
+        mock_session("ses_wrong", "Wrong", Some("/tmp/other-project")),
+    ]);
+
+    rig.handle(1, Some("/alias work")).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![ALIAS_NO_SESSION_REPLY.to_owned()]
+    );
+    assert!(rig.opencode.requests().is_empty());
+    assert!(
+        lock_store(&rig.store)
+            .list_aliases(CHAT_ID)
+            .expect("aliases")
+            .is_empty()
+    );
+    assert_eq!(rig.session(), None);
+
+    rig.handle(2, Some("/alias target ses_ok")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some(format!("{ALIAS_SET_PREFIX}target (ses_ok).").as_str())
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(CHAT_ID, PROJECT_NAME, "target")
+            .expect("alias"),
+        Some("ses_ok".to_owned())
+    );
+    assert_eq!(rig.session(), None);
+    assert_eq!(rig.opencode.session_get_requests().len(), 1);
+
+    for (index, (session_id, command, expected)) in [
+        ("ses_arch", "/alias arch", ALIAS_SESSION_ARCHIVED_REPLY),
+        ("ses_wrong", "/alias wrong", ALIAS_WRONG_PROJECT_REPLY),
+        (
+            "ses_missing",
+            "/alias missing",
+            ALIAS_SESSION_NOT_FOUND_REPLY,
+        ),
+        ("ses_ok", "/alias ok", "ok"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        {
+            lock_store(&rig.store)
+                .set_session(CHAT_ID, session_id)
+                .expect("bind session");
+        }
+        rig.handle(10 + index as i64, Some(command)).await;
+        let reply = rig.telegram.sent_texts().last().cloned().expect("reply");
+        if expected == "ok" {
+            assert_eq!(reply, format!("{ALIAS_UPDATED_PREFIX}ok (ses_ok)."));
+        } else {
+            assert_eq!(reply, expected);
+        }
+        assert_eq!(rig.session().as_deref(), Some(session_id));
+    }
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(CHAT_ID, PROJECT_NAME, "arch")
+            .expect("alias"),
+        None
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(CHAT_ID, PROJECT_NAME, "wrong")
+            .expect("alias"),
+        None
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(CHAT_ID, PROJECT_NAME, "missing")
+            .expect("alias"),
+        None
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(CHAT_ID, PROJECT_NAME, "ok")
+            .expect("alias"),
+        Some("ses_ok".to_owned())
+    );
+    let replies = rig.telegram.sent_texts();
+    assert_eq!(replies.len(), 6);
+    assert!(
+        replies
+            .iter()
+            .all(|text| !text.starts_with(SWITCH_MARKER_PREFIX))
+    );
+    for reply in &replies {
+        assert!(!reply.contains(PROJECT_DIR), "{reply}");
+        assert!(!reply.contains("/tmp/other-project"), "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn alias_commands_without_trusted_projects_reply_safely() {
+    let rig = DialogueRig::with_projects(BTreeMap::new(), 300).await;
+    rig.handle(1, Some("/alias work")).await;
+    rig.handle(2, Some("/alias work ses_x")).await;
+    rig.handle(3, Some("/aliases")).await;
+    rig.handle(4, Some("/unalias work")).await;
+    let sent = rig.telegram.sent_texts();
+    assert_eq!(sent[0], NO_PROJECTS_REPLY);
+    assert_eq!(sent[1], NO_PROJECTS_REPLY);
+    assert_eq!(sent[2], ALIASES_EMPTY_REPLY);
+    assert_eq!(sent[3], format!("{ALIAS_NOT_FOUND_PREFIX}work."));
+    assert!(
+        sent.iter()
+            .all(|text| !text.starts_with(SWITCH_MARKER_PREFIX))
+    );
+    assert!(rig.opencode.requests().is_empty());
+    assert_eq!(rig.session(), None);
+}
+
+#[tokio::test]
+async fn alias_collisions_cross_project_duplicates_are_static_without_binding_change() {
+    let rig = DialogueRig::with_projects(two_projects(), 300).await;
+    rig.opencode.set_sessions(&[
+        mock_session("ses_a", "Secret A", Some(PROJECT_DIR)),
+        mock_session("ses_b", "Secret B", Some(PROJECT_DIR)),
+        mock_session("ses_cross", "Secret Cross", Some(PROJECT_DIR)),
+    ]);
+    {
+        let store = lock_store(&rig.store);
+        store
+            .upsert_alias(CHAT_ID, SECOND_PROJECT_NAME, "ses_cross", "crossold")
+            .expect("seed other-project alias");
+    }
+
+    rig.handle(1, Some("/alias shared ses_a")).await;
+    rig.handle(2, Some("/alias shared ses_b")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some(ALIAS_CONFLICT_REPLY)
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(CHAT_ID, PROJECT_NAME, "shared")
+            .expect("alias"),
+        Some("ses_a".to_owned())
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(CHAT_ID, PROJECT_NAME, "shared")
+            .expect("alias"),
+        Some("ses_a".to_owned())
+    );
+
+    rig.handle(3, Some("/alias shared ses_a")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some(format!("{ALIAS_ALREADY_SET_PREFIX}shared (ses_a).").as_str())
+    );
+
+    rig.handle(4, Some("/alias renamed ses_a")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some(format!("{ALIAS_UPDATED_PREFIX}renamed (ses_a).").as_str())
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(CHAT_ID, PROJECT_NAME, "shared")
+            .expect("old alias"),
+        None
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(CHAT_ID, PROJECT_NAME, "renamed")
+            .expect("new alias"),
+        Some("ses_a".to_owned())
+    );
+
+    rig.handle(5, Some("/alias crossold ses_b")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some(ALIAS_CONFLICT_REPLY)
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(CHAT_ID, PROJECT_NAME, "crossold")
+            .expect("no alias"),
+        None
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(CHAT_ID, SECOND_PROJECT_NAME, "crossold")
+            .expect("other project alias"),
+        Some("ses_cross".to_owned())
+    );
+
+    rig.handle(6, Some("/alias newcross ses_cross")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some(ALIAS_CONFLICT_REPLY)
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(CHAT_ID, PROJECT_NAME, "newcross")
+            .expect("no alias"),
+        None
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(CHAT_ID, SECOND_PROJECT_NAME, "crossold")
+            .expect("other project alias"),
+        Some("ses_cross".to_owned())
+    );
+    assert_eq!(rig.session(), None);
+    let replies = rig.telegram.sent_texts();
+    assert_eq!(replies.len(), 6);
+    assert!(
+        replies
+            .iter()
+            .all(|text| !text.starts_with(SWITCH_MARKER_PREFIX))
+    );
+    for reply in &replies {
+        for secret in [PROJECT_DIR, SECOND_PROJECT_DIR, "Secret", "ses_cross"] {
+            assert!(!reply.contains(secret), "leaked {secret}: {reply}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn aliases_lists_chat_scoped_across_projects_bounded_and_empty() {
+    let rig = DialogueRig::with_projects(two_projects(), 300).await;
+    rig.handle(1, Some("/aliases")).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![ALIASES_EMPTY_REPLY.to_owned()]
+    );
+
+    {
+        let store = lock_store(&rig.store);
+        store
+            .upsert_alias(CHAT_ID, PROJECT_NAME, "ses_hiddenfull", "alpha")
+            .expect("alias");
+        store
+            .upsert_alias(
+                CHAT_ID,
+                SECOND_PROJECT_NAME,
+                "ses_abcdefghijklmnop",
+                "second",
+            )
+            .expect("alias");
+        store
+            .upsert_alias(CHAT_ID, PROJECT_NAME, "ses_1234567890abcdef", "work")
+            .expect("alias");
+        store
+            .upsert_alias(CHAT_ID, "removed-project", "ses_removed", "removedalias")
+            .expect("alias");
+        store
+            .upsert_alias(OTHER_CHAT_ID, PROJECT_NAME, "ses_otherchat", "otherchat")
+            .expect("alias");
+    }
+    rig.handle(2, Some("/aliases")).await;
+    let reply = rig.telegram.sent_texts().last().cloned().expect("aliases");
+    let lines: Vec<&str> = reply.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            ALIASES_HEADER,
+            "- ghostlink / alpha (ses_hidd)",
+            "- second / second (ses_abcd)",
+            "- ghostlink / work (ses_1234)",
+        ]
+    );
+    for hidden in [
+        "ses_hiddenfull",
+        "ses_abcdefghijklmnop",
+        "ses_1234567890abcdef",
+        "removedalias",
+        "otherchat",
+        PROJECT_DIR,
+        SECOND_PROJECT_DIR,
+    ] {
+        assert!(!reply.contains(hidden), "leaked {hidden}: {reply}");
+    }
+    assert!(!reply.contains(SWITCH_MARKER_PREFIX));
+
+    let bounded = DialogueRig::new().await;
+    {
+        let store = lock_store(&bounded.store);
+        for index in 0..(ALIAS_LIST_LIMIT + 5) {
+            let alias = format!("alias-{index:02}");
+            let session_id = format!("ses_limit_{index:02}_xxxxxxxx");
+            store
+                .upsert_alias(CHAT_ID, PROJECT_NAME, &session_id, &alias)
+                .expect("bounded alias");
+        }
+    }
+    bounded.handle(1, Some("/aliases")).await;
+    let reply = bounded
+        .telegram
+        .sent_texts()
+        .last()
+        .cloned()
+        .expect("bounded aliases");
+    let lines: Vec<&str> = reply.lines().collect();
+    assert_eq!(lines.len(), 1 + ALIAS_LIST_LIMIT + 1);
+    assert_eq!(lines[0], ALIASES_HEADER);
+    assert!(lines[1].contains("alias-00"));
+    assert!(lines[ALIAS_LIST_LIMIT].contains("alias-49"));
+    assert_eq!(lines.last().copied(), Some("… and 5 more aliases."));
+    assert!(!reply.contains("alias-50"));
+    assert!(!reply.contains("alias-54"));
+    assert!(!reply.contains(SWITCH_MARKER_PREFIX));
+    assert!(!reply.contains(PROJECT_DIR));
+}
+
+#[tokio::test]
+async fn unalias_deletes_chat_scoped_alias_without_binding_change() {
+    let rig = DialogueRig::new().await;
+    {
+        let store = lock_store(&rig.store);
+        store
+            .set_session(CHAT_ID, "ses_keep")
+            .expect("bind session");
+        store
+            .upsert_alias(CHAT_ID, PROJECT_NAME, "ses_keep", "work")
+            .expect("alias");
+        store
+            .upsert_alias(OTHER_CHAT_ID, PROJECT_NAME, "ses_other", "work")
+            .expect("other chat alias");
+    }
+
+    rig.handle(1, Some("/unalias work")).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![format!("{ALIAS_REMOVED_PREFIX}work.")]
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(CHAT_ID, PROJECT_NAME, "work")
+            .expect("alias gone"),
+        None
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .resolve_alias(OTHER_CHAT_ID, PROJECT_NAME, "work")
+            .expect("other chat alias intact"),
+        Some("ses_other".to_owned())
+    );
+    assert_eq!(rig.session().as_deref(), Some("ses_keep"));
+
+    rig.handle(2, Some("/unalias work")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some(format!("{ALIAS_NOT_FOUND_PREFIX}work.").as_str())
+    );
+    assert_eq!(rig.session().as_deref(), Some("ses_keep"));
+
+    {
+        let store = lock_store(&rig.store);
+        store
+            .upsert_alias(CHAT_ID, PROJECT_NAME, "ses_keep", "busy")
+            .expect("alias");
+    }
+    let run = rig.prepare_active_run(CHAT_ID, "ses_keep", "msg_unalias_active");
+    rig.handle(3, Some("/unalias busy")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some(format!("{ALIAS_REMOVED_PREFIX}busy.").as_str())
+    );
+    assert_eq!(rig.session().as_deref(), Some("ses_keep"));
+    assert_eq!(rig.run(run.id).status, RunStatus::Running);
+    let replies = rig.telegram.sent_texts();
+    assert_eq!(replies.len(), 3);
+    assert!(
+        replies
+            .iter()
+            .all(|text| !text.starts_with(SWITCH_MARKER_PREFIX))
+    );
+    assert!(rig.opencode.requests().is_empty());
+}
+
+#[test]
+fn alias_store_error_replies_are_static_and_never_echo_store_details() {
+    let errors = [
+        StoreError::InvalidData("corrupt alias row /tmp/SECRET_PATH"),
+        StoreError::InvalidInput("collision /tmp/SECRET_PATH"),
+        StoreError::ActiveRunExists {
+            session_id: "ses_SECRET_ID".to_owned(),
+        },
+        StoreError::SenderIdOutOfRange,
+    ];
+    for error in &errors {
+        let save = alias_save_store_reply(error);
+        let unalias = unalias_store_reply(error);
+        let list = aliases_list_store_reply(error);
+        assert_eq!(list, ALIASES_ERROR_REPLY);
+        assert!(matches!(
+            save,
+            ALIAS_CONFLICT_REPLY | ALIAS_STORE_FAILED_REPLY
+        ));
+        assert!(matches!(
+            unalias,
+            UNALIAS_INVALID_ARGUMENT_REPLY | UNALIAS_STORE_FAILED_REPLY
+        ));
+        for reply in [save, unalias, list] {
+            assert!(!reply.contains("SECRET"), "{reply}");
+            assert!(!reply.contains("/tmp/"), "{reply}");
+            assert!(!reply.contains("ses_"), "{reply}");
+        }
+    }
+    assert_eq!(
+        alias_save_store_reply(&StoreError::InvalidInput("collision")),
+        ALIAS_CONFLICT_REPLY
+    );
+    assert_eq!(
+        alias_save_store_reply(&StoreError::InvalidData("corrupt")),
+        ALIAS_STORE_FAILED_REPLY
+    );
+    assert_eq!(
+        unalias_store_reply(&StoreError::InvalidInput("bad")),
+        UNALIAS_INVALID_ARGUMENT_REPLY
+    );
+    assert_eq!(
+        unalias_store_reply(&StoreError::InvalidData("corrupt")),
+        UNALIAS_STORE_FAILED_REPLY
+    );
+}
+
+#[tokio::test]
+async fn resume_resolves_current_project_alias_precedence_mirror_and_marker() {
+    let rig = DialogueRig::with_projects(two_projects(), 300).await;
+    rig.opencode.set_sessions(&[
+        mock_session("ses_real_1234", "Real Secret Title", Some(PROJECT_DIR)),
+        mock_session("ses_alias_wins", "Alias Wins Title", Some(PROJECT_DIR)),
+        mock_session("samealias", "Decoy Direct Title", Some(PROJECT_DIR)),
+        mock_session("ses_plain", "Plain Title", Some(PROJECT_DIR)),
+    ]);
+    {
+        let store = lock_store(&rig.store);
+        store
+            .upsert_alias(CHAT_ID, PROJECT_NAME, "ses_real_1234", "work")
+            .expect("alias");
+        store
+            .upsert_alias(CHAT_ID, PROJECT_NAME, "ses_alias_wins", "samealias")
+            .expect("alias");
+    }
+    rig.set_mode(ChatMode::Bridge);
+    rig.bind_session("ses_old");
+    assert!(rig.mirror_control.mark_paused(CHAT_ID, "ses_old"));
+
+    rig.handle(1, Some("/resume work")).await;
+    let texts = rig.telegram.sent_texts();
+    assert_eq!(
+        texts,
+        vec![
+            switch_marker_text(PROJECT_NAME, Some("work"), Some("ses_real_1234")),
+            format!("{RESUMED_SESSION_PREFIX}work (ses_real_1234) (Real Secret Title)."),
+        ]
+    );
+    assert_eq!(rig.session().as_deref(), Some("ses_real_1234"));
+    assert!(!rig.mirror_control.is_paused(CHAT_ID, "ses_real_1234"));
+    assert_eq!(
+        rig.mirror_control
+            .state_for(CHAT_ID, ChatMode::Bridge, Some("ses_real_1234"))
+            .status_line(),
+        "Mirror: active"
+    );
+    assert_eq!(
+        rig.opencode
+            .requests_matching("GET", |path| path == "/api/session/ses_real_1234")
+            .len(),
+        1
+    );
+    assert_eq!(
+        rig.opencode
+            .requests_matching("GET", |path| path == "/api/session/active")
+            .len(),
+        1
+    );
+
+    rig.handle(2, Some("/resume work")).await;
+    let texts = rig.telegram.sent_texts();
+    assert_eq!(texts.len(), 4);
+    assert_eq!(
+        texts[2],
+        switch_marker_text(PROJECT_NAME, Some("work"), Some("ses_real_1234"))
+    );
+    assert_eq!(
+        texts[3],
+        format!("{RESUMED_SESSION_PREFIX}work (ses_real_1234) (Real Secret Title).")
+    );
+    assert_eq!(rig.session().as_deref(), Some("ses_real_1234"));
+
+    rig.handle(3, Some("/resume ses_real_1234")).await;
+    let texts = rig.telegram.sent_texts();
+    assert_eq!(texts.len(), 6);
+    assert_eq!(
+        texts[4],
+        switch_marker_text(PROJECT_NAME, Some("work"), Some("ses_real_1234"))
+    );
+    assert_eq!(
+        texts[5],
+        format!("{RESUMED_SESSION_PREFIX}work (ses_real_1234) (Real Secret Title).")
+    );
+
+    rig.handle(4, Some("/resume samealias")).await;
+    let texts = rig.telegram.sent_texts();
+    assert_eq!(texts.len(), 8);
+    assert_eq!(
+        texts[6],
+        switch_marker_text(PROJECT_NAME, Some("samealias"), Some("ses_alias_wins"))
+    );
+    assert_eq!(
+        texts[7],
+        format!("{RESUMED_SESSION_PREFIX}samealias (ses_alias_wins) (Alias Wins Title).")
+    );
+    assert_eq!(rig.session().as_deref(), Some("ses_alias_wins"));
+    assert_eq!(
+        rig.opencode
+            .requests_matching("GET", |path| path == "/api/session/samealias")
+            .len(),
+        0
+    );
+
+    rig.handle(5, Some("/resume ses_plain")).await;
+    let texts = rig.telegram.sent_texts();
+    assert_eq!(texts.len(), 10);
+    assert_eq!(
+        texts[8],
+        switch_marker_text(PROJECT_NAME, None, Some("ses_plain"))
+    );
+    assert_eq!(
+        texts[9],
+        format!("{RESUMED_SESSION_PREFIX}ses_plain (Plain Title).")
+    );
+    assert_eq!(rig.session().as_deref(), Some("ses_plain"));
+
+    rig.handle(6, Some("/resume notanalias")).await;
+    let texts = rig.telegram.sent_texts();
+    assert_eq!(texts.len(), 11);
+    assert_eq!(texts[10], RESUME_SESSION_NOT_FOUND_REPLY);
+    assert_eq!(rig.session().as_deref(), Some("ses_plain"));
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|text| text.starts_with(SWITCH_MARKER_PREFIX))
+            .count(),
+        5
+    );
+    assert!(rig.opencode.prompt_requests().is_empty());
+}
+
+#[tokio::test]
+async fn resume_alias_other_project_and_all_failures_emit_no_marker() {
+    let rig = DialogueRig::with_projects(two_projects(), 300).await;
+    let mut archived = mock_session("ses_archived", "Archived", Some(PROJECT_DIR));
+    archived["archived"] = json!(true);
+    rig.opencode.set_sessions(&[
+        mock_session("ses_current", "Current", Some(PROJECT_DIR)),
+        mock_session("ses_second", "Second", Some(SECOND_PROJECT_DIR)),
+        mock_session("other", "Decoy Other", Some(PROJECT_DIR)),
+        archived,
+        mock_session("ses_wrongloc", "Wrong Loc", Some("/tmp/other-project")),
+        mock_session("ses_busy", "Busy", Some(PROJECT_DIR)),
+        mock_session("ses_activerr", "Active Err", Some(PROJECT_DIR)),
+        mock_session("ses_err", "Err", Some(PROJECT_DIR)),
+        mock_session("stale", "Decoy Stale", Some(PROJECT_DIR)),
+    ]);
+    {
+        let store = lock_store(&rig.store);
+        for (project, session_id, alias) in [
+            (SECOND_PROJECT_NAME, "ses_second", "other"),
+            (PROJECT_NAME, "ses_archived", "arch"),
+            (PROJECT_NAME, "ses_wrongloc", "wrong"),
+            (PROJECT_NAME, "ses_missing", "missing"),
+            (PROJECT_NAME, "ses_missing", "stale"),
+            (PROJECT_NAME, "ses_busy", "busy"),
+            (PROJECT_NAME, "ses_activerr", "activerr"),
+            (PROJECT_NAME, "ses_err", "err"),
+        ] {
+            store
+                .upsert_alias(CHAT_ID, project, session_id, alias)
+                .expect("seed alias");
+        }
+    }
+    rig.set_mode(ChatMode::Bridge);
+    rig.bind_session("ses_current");
+    assert!(rig.mirror_control.mark_paused(CHAT_ID, "ses_current"));
+    rig.opencode.fail_session_get_for("ses_err", 500);
+
+    let mut expected: Vec<String> = Vec::new();
+    let mut get_requests_before = rig.opencode.session_get_requests().len();
+
+    rig.handle(1, Some("/resume other")).await;
+    expected.push(ALIAS_OTHER_PROJECT_REPLY.to_owned());
+    assert_eq!(
+        rig.opencode.session_get_requests().len(),
+        get_requests_before
+    );
+    assert_eq!(
+        rig.opencode
+            .requests_matching("GET", |path| path == "/api/session/other")
+            .len(),
+        0
+    );
+    assert_eq!(rig.session().as_deref(), Some("ses_current"));
+
+    rig.handle(2, Some("/resume arch")).await;
+    expected.push(RESUME_SESSION_ARCHIVED_REPLY.to_owned());
+    rig.handle(3, Some("/resume wrong")).await;
+    expected.push(RESUME_WRONG_PROJECT_REPLY.to_owned());
+    rig.handle(4, Some("/resume missing")).await;
+    expected.push(RESUME_SESSION_NOT_FOUND_REPLY.to_owned());
+
+    get_requests_before = rig.opencode.session_get_requests().len();
+    rig.handle(5, Some("/resume stale")).await;
+    expected.push(RESUME_SESSION_NOT_FOUND_REPLY.to_owned());
+    assert_eq!(
+        rig.opencode
+            .requests_matching("GET", |path| path == "/api/session/stale")
+            .len(),
+        0
+    );
+    assert_eq!(
+        rig.opencode.session_get_requests().len(),
+        get_requests_before + 1
+    );
+
+    rig.handle(6, Some("/resume err")).await;
+    expected.push(RESUME_SESSION_FAILED_REPLY.to_owned());
+
+    rig.opencode.set_active_error(503);
+    rig.handle(7, Some("/resume activerr")).await;
+    expected.push(RESUME_ACTIVE_CHECK_FAILED_REPLY.to_owned());
+    rig.opencode.allow_active_error();
+
+    rig.opencode.set_active_sessions(&["ses_busy"]);
+    rig.handle(8, Some("/resume busy")).await;
+    expected.push(RESUME_SESSION_ACTIVE_REPLY.to_owned());
+    rig.opencode.set_active_sessions(&[]);
+
+    {
+        lock_store(&rig.store)
+            .create_run(CHAT_ID, "ses_busy", Some("msg_alias_busy"), MESSAGE_DATE)
+            .expect("local active run");
+    }
+    rig.handle(9, Some("/resume busy")).await;
+    expected.push(RESUME_SESSION_ACTIVE_REPLY.to_owned());
+
+    rig.handle(10, Some("/resume ses_archived")).await;
+    expected.push(RESUME_SESSION_ARCHIVED_REPLY.to_owned());
+
+    rig.handle(11, Some("/resume ../etc")).await;
+    expected.push(RESUME_INVALID_ARGUMENT_REPLY.to_owned());
+    rig.handle(12, Some("/resume")).await;
+    expected.push(RESUME_USAGE_REPLY.to_owned());
+
+    let current_active = rig.prepare_active_run(CHAT_ID, "ses_current", "msg_current_active");
+    let gets_before_blocked = rig.opencode.session_get_requests().len();
+    rig.handle(13, Some("/resume busy")).await;
+    expected.push(RESUME_BLOCKED_ACTIVE_RUN_REPLY.to_owned());
+    assert_eq!(
+        rig.opencode.session_get_requests().len(),
+        gets_before_blocked
+    );
+    lock_store(&rig.store)
+        .transition_run(current_active.id, RunStatus::Done, MESSAGE_DATE + 1)
+        .expect("finish current run");
+
+    assert_eq!(rig.telegram.sent_texts(), expected);
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .all(|text| !text.starts_with(SWITCH_MARKER_PREFIX))
+    );
+    assert_eq!(rig.session().as_deref(), Some("ses_current"));
+    assert!(rig.mirror_control.is_paused(CHAT_ID, "ses_current"));
+    for reply in &expected {
+        for secret in [
+            PROJECT_DIR,
+            SECOND_PROJECT_DIR,
+            "/tmp/other-project",
+            "Decoy",
+        ] {
+            assert!(!reply.contains(secret), "leaked {secret}: {reply}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn resume_alias_without_trusted_project_is_static_without_marker() {
+    let rig = DialogueRig::with_projects(BTreeMap::new(), 300).await;
+    rig.handle(1, Some("/resume work")).await;
+    rig.handle(2, Some("/resume ses_abc")).await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![NO_PROJECTS_REPLY.to_owned(), NO_PROJECTS_REPLY.to_owned()]
+    );
+    assert!(rig.opencode.requests().is_empty());
+    assert_eq!(rig.session(), None);
+}
+
+#[tokio::test]
+async fn sessions_shows_alias_or_full_id_without_paths_or_other_project_aliases() {
+    let rig = DialogueRig::with_projects(two_projects(), 300).await;
+    {
+        let store = lock_store(&rig.store);
+        store
+            .set_session(CHAT_ID, "ses_curr_alias_id")
+            .expect("bind session");
+        store
+            .upsert_alias(CHAT_ID, PROJECT_NAME, "ses_curr_alias_id", "work")
+            .expect("alias");
+        store
+            .upsert_alias(CHAT_ID, SECOND_PROJECT_NAME, "ses_plain_id", "otherproj")
+            .expect("other project alias");
+    }
+    rig.opencode.set_sessions(&[
+        mock_session("ses_curr_alias_id", "Current\n  Title", Some(PROJECT_DIR)),
+        mock_session("ses_plain_id", "Plain Title", Some(PROJECT_DIR)),
+        mock_session(
+            "ses_other_proj",
+            "Secret Other Title",
+            Some("/tmp/other-project"),
+        ),
+        mock_session("ses_noloc", "No Loc Title", None),
+    ]);
+
+    rig.handle(1, Some("/sessions")).await;
+    let sent = rig.telegram.sent_texts();
+    assert_eq!(sent.len(), 1);
+    let reply = &sent[0];
+    assert_eq!(
+        reply,
+        &format!(
+            "{SESSIONS_HEADER_PREFIX}{PROJECT_NAME}:\n- work (ses_curr) — Current Title (current)\n- ses_plain_id — Plain Title\n- ses_noloc — No Loc Title"
+        )
+    );
+    for hidden in [
+        PROJECT_DIR,
+        "/tmp/other-project",
+        "Secret Other Title",
+        "otherproj",
+        "ses_curr_alias_id",
+    ] {
+        assert!(!reply.contains(hidden), "leaked {hidden}: {reply}");
+    }
+    assert!(!reply.starts_with(SWITCH_MARKER_PREFIX));
+}
+
+#[tokio::test]
+async fn status_and_help_show_project_scoped_alias_alongside_safe_id_and_keep_mirror_state() {
+    let rig = DialogueRig::with_projects(two_projects(), 300).await;
+    rig.opencode.set_sessions(&[mock_session(
+        "ses_status_alias_1234",
+        "Status Secret Title",
+        Some(PROJECT_DIR),
+    )]);
+    {
+        let store = lock_store(&rig.store);
+        store
+            .set_session(CHAT_ID, "ses_status_alias_1234")
+            .expect("bind session");
+        store
+            .upsert_alias(CHAT_ID, PROJECT_NAME, "ses_status_alias_1234", "work")
+            .expect("alias");
+    }
+
+    rig.handle(1, Some("/status")).await;
+    let status = rig.telegram.sent_texts().last().cloned().expect("status");
+    assert_eq!(
+        status,
+        status_text(
+            "OpenCode: connected (version 2.7.0)",
+            PROJECT_NAME,
+            "work (ses_status_alias_1234)",
+            "none",
+            "none",
+            0,
+            0,
+        )
+    );
+    assert!(!status.contains(PROJECT_DIR));
+    assert!(!status.contains("Status Secret Title"));
+
+    rig.handle(2, Some("/help")).await;
+    let help = rig.telegram.sent_texts().last().cloned().expect("help");
+    assert_eq!(
+        help,
+        help_text(
+            "pult",
+            PROJECT_NAME,
+            "work (ses_status_alias_1234)",
+            "disabled"
+        )
+    );
+
+    rig.handle(3, Some("/unalias work")).await;
+    rig.handle(4, Some("/status")).await;
+    let status = rig.telegram.sent_texts().last().cloned().expect("status");
+    assert_eq!(
+        status,
+        status_text(
+            "OpenCode: connected (version 2.7.0)",
+            PROJECT_NAME,
+            "ses_status_alias_1234",
+            "none",
+            "none",
+            0,
+            0,
+        )
+    );
+    rig.handle(5, Some("/help")).await;
+    let help = rig.telegram.sent_texts().last().cloned().expect("help");
+    assert_eq!(
+        help,
+        help_text("pult", PROJECT_NAME, "ses_status_alias_1234", "disabled")
+    );
+
+    {
+        lock_store(&rig.store)
+            .upsert_alias(
+                CHAT_ID,
+                SECOND_PROJECT_NAME,
+                "ses_status_alias_1234",
+                "otherproj",
+            )
+            .expect("other project alias");
+    }
+    rig.handle(6, Some("/status")).await;
+    let status = rig.telegram.sent_texts().last().cloned().expect("status");
+    assert_eq!(
+        status,
+        status_text(
+            "OpenCode: connected (version 2.7.0)",
+            PROJECT_NAME,
+            "ses_status_alias_1234",
+            "none",
+            "none",
+            0,
+            0,
+        )
+    );
+
+    {
+        lock_store(&rig.store)
+            .set_project(CHAT_ID, SECOND_PROJECT_NAME)
+            .expect("select project");
+    }
+    rig.handle(7, Some("/mode bridge")).await;
+    let sent = rig.telegram.sent_texts();
+    assert_eq!(
+        &sent[sent.len() - 2..],
+        &[
+            switch_marker_text(
+                SECOND_PROJECT_NAME,
+                Some("otherproj"),
+                Some("ses_status_alias_1234")
+            ),
+            "Mode: bridge.".to_owned(),
+        ]
+    );
+    rig.handle(8, Some("/status")).await;
+    let status = rig.telegram.sent_texts().last().cloned().expect("status");
+    assert_eq!(
+        status,
+        status_text_for_mode(
+            "bridge",
+            "active",
+            "OpenCode: connected (version 2.7.0)",
+            SECOND_PROJECT_NAME,
+            "otherproj (ses_status_alias_1234)",
+            "none",
+            "none",
+            0,
+            0,
+        )
+    );
+    rig.handle(9, Some("/help")).await;
+    let help = rig.telegram.sent_texts().last().cloned().expect("help");
+    assert_eq!(
+        help,
+        help_text(
+            "bridge",
+            SECOND_PROJECT_NAME,
+            "otherproj (ses_status_alias_1234)",
+            "active"
+        )
+    );
+    assert!(!status.contains(PROJECT_DIR));
+    assert!(!status.contains(SECOND_PROJECT_DIR));
+    assert!(!status.contains("Status Secret Title"));
+}
+
+#[tokio::test]
+async fn switch_markers_follow_successful_mode_new_project_and_same_session_events_once() {
+    let rig = DialogueRig::with_projects(two_projects(), 300).await;
+    let mut expected: Vec<String> = Vec::new();
+
+    rig.handle(1, Some("/mode")).await;
+    expected.push("Mode: pult.".to_owned());
+    assert_eq!(rig.telegram.sent_texts(), expected);
+
+    rig.handle(2, Some("/mode pult")).await;
+    expected.push("Mode: pult.".to_owned());
+    assert_eq!(rig.telegram.sent_texts(), expected);
+
+    rig.handle(3, Some("/mode bridge")).await;
+    expected.push(switch_marker_text(PROJECT_NAME, None, None));
+    expected.push("Mode: bridge.".to_owned());
+    assert_eq!(rig.telegram.sent_texts(), expected);
+
+    rig.handle(4, Some("/mode bridge")).await;
+    expected.push("Mode: bridge.".to_owned());
+    assert_eq!(rig.telegram.sent_texts(), expected);
+
+    rig.handle(5, Some("/new")).await;
+    let session_one = rig.session().expect("first session");
+    expected.push(switch_marker_text(PROJECT_NAME, None, Some(&session_one)));
+    expected.push(NEW_SESSION_REPLY.to_owned());
+    assert_eq!(rig.telegram.sent_texts(), expected);
+
+    rig.handle(6, Some("/alias work")).await;
+    expected.push(format!(
+        "{ALIAS_SET_PREFIX}work ({}).",
+        short_session_id(&session_one)
+    ));
+    assert_eq!(rig.telegram.sent_texts(), expected);
+
+    rig.handle(7, Some("/mode pult")).await;
+    expected.push(switch_marker_text(
+        PROJECT_NAME,
+        Some("work"),
+        Some(&session_one),
+    ));
+    expected.push("Mode: pult.".to_owned());
+    assert_eq!(rig.telegram.sent_texts(), expected);
+
+    rig.handle(8, Some("/mode bridge")).await;
+    expected.push(switch_marker_text(
+        PROJECT_NAME,
+        Some("work"),
+        Some(&session_one),
+    ));
+    expected.push("Mode: bridge.".to_owned());
+    assert_eq!(rig.telegram.sent_texts(), expected);
+
+    assert!(rig.mirror_control.mark_paused(CHAT_ID, &session_one));
+    rig.handle(9, Some("/project second")).await;
+    assert!(!rig.mirror_control.is_paused(CHAT_ID, &session_one));
+    expected.push(switch_marker_text(SECOND_PROJECT_NAME, None, None));
+    expected.push(format!(
+        "{PROJECT_SELECTED_PREFIX}{SECOND_PROJECT_NAME}. The current session was cleared; use /new or send a message to start a session in this project."
+    ));
+    assert_eq!(rig.telegram.sent_texts(), expected);
+    assert_eq!(rig.session(), None);
+
+    rig.handle(10, Some("/project second")).await;
+    expected.push(format!(
+        "{PROJECT_ALREADY_SELECTED_PREFIX}{SECOND_PROJECT_NAME}."
+    ));
+    assert_eq!(rig.telegram.sent_texts(), expected);
+
+    rig.handle(11, Some("/project nope")).await;
+    expected.push(PROJECT_UNKNOWN_REPLY.to_owned());
+    assert_eq!(rig.telegram.sent_texts(), expected);
+
+    rig.handle(12, Some("/new")).await;
+    let session_two = rig.session().expect("second session");
+    expected.push(switch_marker_text(
+        SECOND_PROJECT_NAME,
+        None,
+        Some(&session_two),
+    ));
+    expected.push(NEW_SESSION_REPLY.to_owned());
+    assert_eq!(rig.telegram.sent_texts(), expected);
+
+    rig.handle(13, Some("/new")).await;
+    let session_three = rig.session().expect("third session");
+    assert_ne!(session_three, session_two);
+    expected.push(switch_marker_text(
+        SECOND_PROJECT_NAME,
+        None,
+        Some(&session_three),
+    ));
+    expected.push(NEW_SESSION_REPLY.to_owned());
+    assert_eq!(rig.telegram.sent_texts(), expected);
+
+    rig.handle(14, Some("/mode pult")).await;
+    expected.push(switch_marker_text(
+        SECOND_PROJECT_NAME,
+        None,
+        Some(&session_three),
+    ));
+    expected.push("Mode: pult.".to_owned());
+    assert_eq!(rig.telegram.sent_texts(), expected);
+
+    let markers = rig
+        .telegram
+        .sent_texts()
+        .into_iter()
+        .filter(|text| text.starts_with(SWITCH_MARKER_PREFIX))
+        .count();
+    assert_eq!(markers, 8);
+}
+
+#[tokio::test]
+async fn switch_markers_absent_on_failed_blocked_invalid_and_same_mode_events() {
+    let rig = DialogueRig::with_projects(two_projects(), 300).await;
+    rig.opencode.set_sessions(&[
+        mock_session("ses_active", "Active", Some(PROJECT_DIR)),
+        mock_session("ses_other", "Other", Some(PROJECT_DIR)),
+    ]);
+    let run = rig.prepare_active_run(CHAT_ID, "ses_active", "msg_marker_active");
+    let mut expected: Vec<String> = Vec::new();
+
+    rig.handle(1, Some("/project second")).await;
+    expected.push(PROJECT_BLOCKED_ACTIVE_RUN_REPLY.to_owned());
+    rig.handle(2, Some("/new")).await;
+    expected.push(NEW_BLOCKED_ACTIVE_RUN_REPLY.to_owned());
+    rig.handle(3, Some("/resume ses_other")).await;
+    expected.push(RESUME_BLOCKED_ACTIVE_RUN_REPLY.to_owned());
+
+    lock_store(&rig.store)
+        .transition_run(run.id, RunStatus::Done, MESSAGE_DATE + 1)
+        .expect("finish active run");
+
+    rig.handle(4, Some("/resume missing")).await;
+    expected.push(RESUME_SESSION_NOT_FOUND_REPLY.to_owned());
+    rig.handle(5, Some("/resume")).await;
+    expected.push(RESUME_USAGE_REPLY.to_owned());
+    rig.handle(6, Some("/resume ../etc")).await;
+    expected.push(RESUME_INVALID_ARGUMENT_REPLY.to_owned());
+    rig.handle(7, Some("/project nope")).await;
+    expected.push(PROJECT_UNKNOWN_REPLY.to_owned());
+    rig.handle(8, Some("/project ghostlink")).await;
+    expected.push(format!("{PROJECT_ALREADY_SELECTED_PREFIX}{PROJECT_NAME}."));
+
+    rig.opencode.fail_session_create(500);
+    rig.handle(9, Some("/new")).await;
+    expected.push(NEW_SESSION_FAILED_REPLY.to_owned());
+    rig.opencode.allow_session_create();
+
+    rig.handle(10, Some("/mode BAD")).await;
+    expected.push(MODE_INVALID_ARGUMENT_REPLY.to_owned());
+    rig.handle(11, Some("/mode")).await;
+    expected.push("Mode: pult.".to_owned());
+    rig.handle(12, Some("/mode pult")).await;
+    expected.push("Mode: pult.".to_owned());
+
+    assert_eq!(rig.telegram.sent_texts(), expected);
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .all(|text| !text.starts_with(SWITCH_MARKER_PREFIX))
+    );
+    assert_eq!(rig.session().as_deref(), Some("ses_active"));
+    assert_eq!(
+        lock_store(&rig.store).get_mode(CHAT_ID).expect("mode"),
+        ChatMode::Pult
+    );
+    assert!(
+        lock_store(&rig.store)
+            .list_aliases(CHAT_ID)
+            .expect("aliases")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn auto_created_pult_session_emits_one_marker_before_prompt_without_db_or_prompt_leak() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("hello automatic")).await;
+    let session = rig.session().expect("session");
+    let expected_marker = switch_marker_text(PROJECT_NAME, None, Some(&session));
+    assert_eq!(rig.telegram.sent_texts(), vec![expected_marker.clone()]);
+    assert_eq!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .filter(|text| text.starts_with(SWITCH_MARKER_PREFIX))
+            .count(),
+        1
+    );
+
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].json()["text"], json!("hello automatic"));
+    assert!(!prompts[0].json().to_string().contains("переключено"));
+    assert!(!prompts[0].json().to_string().contains(SWITCH_MARKER_PREFIX));
+    assert!(!prompts[0].json().to_string().contains(&session));
+
+    let store = lock_store(&rig.store);
+    let inbox = store.list_all().expect("inbox");
+    assert!(inbox.is_empty());
+    assert!(!format!("{inbox:?}").contains(expected_marker.as_str()));
+    let outbox = store.list_outbox().expect("outbox");
+    assert_eq!(outbox.len(), 1);
+    assert!(outbox[0].payload.is_none());
+    assert!(outbox[0].kind == ghost_link_store::OutboxKind::Text);
+    assert!(outbox[0].purpose == ghost_link_store::OutboxPurpose::Notification);
+    assert!(
+        store
+            .list_queued_prompts(&session)
+            .expect("queued")
+            .is_empty()
+    );
+    assert!(store.list_active_forms().expect("forms").is_empty());
+    assert!(
+        store
+            .list_unconsumed_permission_actions()
+            .expect("permissions")
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_unconsumed_stale_message_actions()
+            .expect("stale")
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_unconsumed_form_actions()
+            .expect("form actions")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn switch_marker_logs_are_static_and_never_include_marker_project_alias_or_session() {
+    let capture = LogCapture::start();
+    let projects = BTreeMap::from([("secretproject".to_owned(), PathBuf::from(PROJECT_DIR))]);
+    let rig = DialogueRig::with_projects(projects, 300).await;
+    rig.opencode.put_session(mock_session(
+        "ses_secretlabel1234",
+        "Secret Title",
+        Some(PROJECT_DIR),
+    ));
+    rig.bind_session("ses_secretlabel1234");
+
+    rig.handle(1, Some("/alias secretalias")).await;
+    rig.handle(2, Some("/mode bridge")).await;
+    rig.handle(3, Some("/resume ses_secretlabel1234")).await;
+    rig.handle(4, Some("/unalias secretalias")).await;
+    rig.handle(5, Some("/mode pult")).await;
+
+    let sent = rig.telegram.sent_texts();
+    assert!(
+        sent.iter()
+            .any(|text| text == "─── переключено на secretproject / secretalias ───"),
+        "{sent:?}"
+    );
+    let logs = capture.contents();
+    for secret in [
+        "───",
+        "переключено",
+        "secretproject",
+        "secretalias",
+        "ses_secretlabel1234",
+        "ses_secre",
+        PROJECT_DIR,
+        "Secret Title",
+    ] {
+        assert!(!logs.contains(secret), "log leaked {secret}: {logs}");
+    }
+    assert!(logs.contains("switch marker enqueued"), "{logs}");
 }

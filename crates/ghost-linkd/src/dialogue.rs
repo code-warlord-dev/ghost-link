@@ -27,9 +27,9 @@ use ghost_link_core::{
     ImageMime, MAX_ALBUM_BYTES, MAX_ALBUM_IMAGES, MAX_IMAGE_ATTACHMENT_BYTES,
     MAX_PDF_ATTACHMENT_BYTES, MAX_TRANSCRIPT_CHARS, MAX_VOICE_ATTACHMENT_BYTES, MediaAttachment,
     MessageAttachment, MessageUpdate, ModeArg, PDF_MIME, PdfAttachment, PermissionDecisionChoice,
-    RunStatus, VOICE_MIME, VoiceAttachment, admit_update, is_message_stale, is_valid_model_id,
-    is_valid_model_provider_id, is_valid_model_variant, is_valid_session_id, split_model_arg,
-    split_model_reference, validate_album_images,
+    RunStatus, VOICE_MIME, VoiceAttachment, admit_update, is_message_stale, is_valid_alias,
+    is_valid_model_id, is_valid_model_provider_id, is_valid_model_variant, is_valid_session_id,
+    split_model_arg, split_model_reference, validate_album_images,
 };
 use ghost_link_opencode::{
     CreateSessionRequest, Delivery, FormInfo, ModelInfo, ModelRef, OpencodeClient, OpencodeError,
@@ -239,6 +239,16 @@ pub const FORM_SUBMITTING_RECONCILE_NOTICE: &str =
 pub const SESSION_LIST_LIMIT: u32 = 10;
 /// Maximum characters of an OpenCode session title shown in Telegram replies.
 pub const SESSION_TITLE_MAX_CHARS: usize = 80;
+/// Maximum number of session aliases rendered by `/aliases`.
+pub const ALIAS_LIST_LIMIT: usize = 50;
+/// Maximum characters in a bounded short session-ID label.
+pub const SHORT_SESSION_ID_CHARS: usize = 8;
+/// Label used in switch markers when no session is bound.
+pub const SWITCH_MARKER_NONE_LABEL: &str = "none";
+/// Prefix of the exact plain-text switch marker.
+pub const SWITCH_MARKER_PREFIX: &str = "─── переключено на ";
+/// Suffix of the exact plain-text switch marker.
+pub const SWITCH_MARKER_SUFFIX: &str = " ───";
 /// Maximum number of enabled chat models rendered by `/models`.
 pub const MODEL_LIST_LIMIT: usize = 30;
 /// Maximum characters of an OpenCode model display name shown in Telegram replies.
@@ -329,8 +339,62 @@ pub const SESSIONS_ERROR_REPLY: &str =
 pub const NO_SESSIONS_PREFIX: &str = "No sessions found for project ";
 /// Reply prefix when a session list is rendered.
 pub const SESSIONS_HEADER_PREFIX: &str = "Sessions in project ";
+/// Usage reply for `/alias` with missing or extra arguments.
+pub const ALIAS_USAGE_REPLY: &str =
+    "Usage: /alias <name> [session-id]. Use /aliases to list aliases.";
+/// Reply when `/alias` receives an invalid alias or session ID.
+pub const ALIAS_INVALID_ARGUMENT_REPLY: &str = "Invalid alias or session ID. Alias must be 1-32 lowercase letters, digits, '_' or '-', starting with a letter or digit.";
+/// Reply when `/alias <name>` has no currently bound session.
+pub const ALIAS_NO_SESSION_REPLY: &str = "No current session. Use /resume <alias|session-id> or /new first, or /alias <name> <session-id>.";
+/// Reply when an alias target session does not exist in OpenCode.
+pub const ALIAS_SESSION_NOT_FOUND_REPLY: &str =
+    "That session was not found in OpenCode. Use /sessions to list sessions.";
+/// Reply when an alias target session cannot be loaded from OpenCode.
+pub const ALIAS_SESSION_FAILED_REPLY: &str =
+    "Could not load that session from OpenCode. Please try again later.";
+/// Reply when an alias target session belongs to another project or has no location.
+pub const ALIAS_WRONG_PROJECT_REPLY: &str = "That session does not belong to the current project. Use /sessions to list sessions for this project.";
+/// Reply when an alias target session is archived.
+pub const ALIAS_SESSION_ARCHIVED_REPLY: &str =
+    "That session is archived and unavailable. Choose another session.";
+/// Static refusal for alias collisions or cross-project alias conflicts.
+pub const ALIAS_CONFLICT_REPLY: &str = "That alias is already used in this chat or that session is already aliased in another project. Choose another alias.";
+/// Static reply when saving an alias fails.
+pub const ALIAS_STORE_FAILED_REPLY: &str = "Could not save the alias. Please try again later.";
+/// Reply prefix when a new alias is saved.
+pub const ALIAS_SET_PREFIX: &str = "Alias set: ";
+/// Reply prefix when the requested alias is already assigned to that session.
+pub const ALIAS_ALREADY_SET_PREFIX: &str = "Alias already set: ";
+/// Reply prefix when a session's existing alias is replaced.
+pub const ALIAS_UPDATED_PREFIX: &str = "Alias updated: ";
+/// Failure reply for `/aliases`.
+pub const ALIASES_ERROR_REPLY: &str = "Could not load session aliases. Please try again later.";
+/// Empty reply for `/aliases`.
+pub const ALIASES_EMPTY_REPLY: &str =
+    "No session aliases in this chat. Use /alias <name> to create one.";
+/// Heading for `/aliases`.
+pub const ALIASES_HEADER: &str = "Session aliases:";
+/// Usage reply for `/unalias` with missing or extra arguments.
+pub const UNALIAS_USAGE_REPLY: &str = "Usage: /unalias <name>.";
+/// Reply when `/unalias` receives an invalid alias.
+pub const UNALIAS_INVALID_ARGUMENT_REPLY: &str = "Invalid alias. Use 1-32 lowercase letters, digits, '_' or '-', starting with a letter or digit.";
+/// Reply prefix when an alias is removed.
+pub const ALIAS_REMOVED_PREFIX: &str = "Alias removed: ";
+/// Reply prefix when `/unalias` finds no matching alias.
+pub const ALIAS_NOT_FOUND_PREFIX: &str = "Alias not found: ";
+/// Failure reply when deleting an alias fails.
+pub const UNALIAS_STORE_FAILED_REPLY: &str = "Could not remove the alias. Please try again later.";
+/// Reply when `/resume` names an alias that belongs to another project.
+pub const ALIAS_OTHER_PROJECT_REPLY: &str = "That alias belongs to another project. Use /aliases to list aliases or /project to switch projects.";
+/// Failure reply when resolving an alias during `/resume` fails.
+pub const RESUME_ALIAS_STORE_FAILED_REPLY: &str =
+    "Could not resolve session aliases. Please try again later.";
+/// Reply when `/resume` target session is archived.
+pub const RESUME_SESSION_ARCHIVED_REPLY: &str =
+    "That session is archived and unavailable. Choose another session.";
 /// Usage reply for `/resume` without a valid single argument.
-pub const RESUME_USAGE_REPLY: &str = "Usage: /resume <session-id>. Use /sessions to list sessions.";
+pub const RESUME_USAGE_REPLY: &str =
+    "Usage: /resume <alias|session-id>. Use /sessions to list sessions.";
 /// Reply when `/resume` receives an invalid session ID.
 pub const RESUME_INVALID_ARGUMENT_REPLY: &str =
     "Invalid session ID. Use /sessions to list sessions.";
@@ -363,8 +427,7 @@ pub const MODE_USAGE_REPLY: &str =
 /// Reply when `/mode` receives an unsupported argument.
 pub const MODE_INVALID_ARGUMENT_REPLY: &str = "Invalid mode. Use /mode pult or /mode bridge.";
 /// Static guidance when bridge-mode input arrives without a bound session.
-pub const BRIDGE_NO_SESSION_REPLY: &str =
-    "No session is bound in bridge mode. Use /resume <session-id> or /new to bind a session first.";
+pub const BRIDGE_NO_SESSION_REPLY: &str = "No session is bound in bridge mode. Use /resume <alias|session-id> or /new to bind a session first.";
 /// Separate final line appended transiently to Telegram-originated bridge prompts.
 ///
 /// The marker is plain text (no Markdown or ANSI) and is never persisted in
@@ -397,7 +460,7 @@ impl MirrorState {
 /// Static greeting for `/start`.
 pub const START_REPLY: &str = "GhostLink is running. Use /help to see available commands.";
 /// Static help text for `/help` (mode/bound context is appended per chat).
-pub const HELP_REPLY: &str = "/start — show greeting\n/help — show this help\n/mode [pult|bridge] — show or switch the chat mode (default pult)\n/projects — list trusted projects\n/project <name> — select a trusted project\n/new — start a new OpenCode session in the current project\n/sessions — list sessions in the current project\n/resume <session-id> — resume a session from the current project\n/models — list available chat models for the current project\n/model <provider/model[#variant]> — set the model and optional variant for the current session\n/variant <name> — select a variant for the current model (default resets)\n/status — show GhostLink status\n/cancel — interrupt the active run (/stop alias)\nSend any text, a JPEG/PNG/WebP image or bounded image album (up to 10 MiB per image, 30 MiB total), a single PDF document (up to 10 MiB; caption becomes the prompt), or a voice message (Ogg/Opus, up to 10 MiB, 1-300 seconds; requires opt-in transcription) to prompt the current session. Media messages do not answer forms; send text for free-text form answers or use option buttons or Cancel on form questions. In pult mode a missing session is created automatically; in bridge mode bind a session with /resume or /new before sending messages. In bridge mode, new user text/images from the bound session are mirrored to Telegram with a signature; assistant messages and Telegram-originated messages are not mirrored. Final answers and notices for Telegram-originated runs are delivered through the durable outbox.";
+pub const HELP_REPLY: &str = "/start — show greeting\n/help — show this help\n/mode [pult|bridge] — show or switch the chat mode (default pult)\n/projects — list trusted projects\n/project <name> — select a trusted project\n/new — start a new OpenCode session in the current project\n/sessions — list sessions in the current project\n/resume <alias|session-id> — resume a session from the current project\n/alias <name> — assign an alias to the current session\n/alias <name> <session-id> — assign an alias to a session in the current project\n/aliases — list session aliases for this chat\n/unalias <name> — remove a session alias\n/models — list available chat models for the current project\n/model <provider/model[#variant]> — set the model and optional variant for the current session\n/variant <name> — select a variant for the current model (default resets)\n/status — show GhostLink status\n/cancel — interrupt the active run (/stop alias)\nSend any text, a JPEG/PNG/WebP image or bounded image album (up to 10 MiB per image, 30 MiB total), a single PDF document (up to 10 MiB; caption becomes the prompt), or a voice message (Ogg/Opus, up to 10 MiB, 1-300 seconds; requires opt-in transcription) to prompt the current session. Media messages do not answer forms; send text for free-text form answers or use option buttons or Cancel on form questions. In pult mode a missing session is created automatically; in bridge mode bind a session with /resume or /new before sending messages. In bridge mode, new user text/images from the bound session are mirrored to Telegram with a signature; assistant messages and Telegram-originated messages are not mirrored. Final answers and notices for Telegram-originated runs are delivered through the durable outbox.";
 /// Confirmation after `/new` creates and stores a session.
 pub const NEW_SESSION_REPLY: &str = "New OpenCode session created.";
 /// Reply when `/new` is requested while the current session has an active run.
@@ -520,6 +583,29 @@ pub const RUN_ENDED_WITHOUT_FINAL_ANSWER_NOTICE: &str =
 /// Notice sent when a final answer outbox delivery fails permanently.
 pub const FINAL_ANSWER_DELIVERY_FAILED_NOTICE: &str = "The final answer could not be delivered permanently. The prompt was not retried automatically.";
 
+/// Static failure classification for alias target validation.
+enum AliasTargetError {
+    /// OpenCode returned 404 for the target session.
+    NotFound,
+    /// OpenCode lookup failed with another error.
+    Failed,
+    /// Target session is archived.
+    Archived,
+    /// Target session has no location or a mismatched exact project location.
+    WrongProject,
+}
+
+impl AliasTargetError {
+    fn static_reply(self) -> &'static str {
+        match self {
+            Self::NotFound => ALIAS_SESSION_NOT_FOUND_REPLY,
+            Self::Failed => ALIAS_SESSION_FAILED_REPLY,
+            Self::Archived => ALIAS_SESSION_ARCHIVED_REPLY,
+            Self::WrongProject => ALIAS_WRONG_PROJECT_REPLY,
+        }
+    }
+}
+
 /// Error from dialogue handling that must propagate to the polling loop.
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -641,7 +727,14 @@ enum StaleMedia {
 }
 
 /// Snapshot read atomically from the store for `/status`.
-type StatusSnapshot = (ChatMode, Option<String>, Option<RunStatus>, usize, usize);
+type StatusSnapshot = (
+    ChatMode,
+    Option<String>,
+    Option<String>,
+    Option<RunStatus>,
+    usize,
+    usize,
+);
 
 /// Shared dialogue state used by the Telegram poller and event loop.
 pub struct Dialogue {
@@ -848,6 +941,13 @@ impl Dialogue {
             CommandParse::Command(Command::Sessions) => self.handle_sessions(chat_id).await,
             CommandParse::Command(Command::Resume(session_id)) => {
                 self.handle_resume(chat_id, &session_id).await
+            }
+            CommandParse::Command(Command::Alias(name, target)) => {
+                self.handle_alias(chat_id, &name, target.as_deref()).await
+            }
+            CommandParse::Command(Command::Aliases) => self.handle_aliases(chat_id).await,
+            CommandParse::Command(Command::Unalias(name)) => {
+                self.handle_unalias(chat_id, &name).await
             }
             CommandParse::Command(Command::Models) => self.handle_models(chat_id).await,
             CommandParse::Command(Command::Model(reference)) => {
@@ -1196,6 +1296,114 @@ impl Dialogue {
         Ok(())
     }
 
+    /// Finds the chat/project-scoped alias for a bound session.
+    fn alias_for_session(
+        &self,
+        chat_id: i64,
+        project_name: &str,
+        session_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let aliases = lock_store(&self.store).list_aliases(chat_id)?;
+        Ok(aliases
+            .into_iter()
+            .find(|entry| {
+                entry.project_name == project_name
+                    && entry.session_id == session_id
+                    && is_valid_alias(&entry.alias)
+            })
+            .map(|entry| entry.alias))
+    }
+
+    /// Alias lookup used only for safe display labels; failures fall back to
+    /// the short session ID instead of exposing store errors or paths.
+    fn alias_for_session_best_effort(
+        &self,
+        chat_id: i64,
+        project_name: &str,
+        session_id: &str,
+    ) -> Option<String> {
+        match self.alias_for_session(chat_id, project_name, session_id) {
+            Ok(alias) => alias,
+            Err(_) => {
+                tracing::warn!(chat_id, "session alias label lookup failed");
+                None
+            }
+        }
+    }
+
+    /// Enqueues one plain-text switch marker through the durable outbox.
+    ///
+    /// Logs only a static event and chat identifier; marker text, project
+    /// name, alias, and session label are never logged.
+    fn emit_switch_marker(
+        &self,
+        chat_id: i64,
+        project_name: &str,
+        alias: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let marker = switch_marker_text(project_name, alias, session_id);
+        let message = NewOutboxMessage::text(chat_id, marker, unix_ms_now());
+        self.enqueue_outbox_messages(&[message])?;
+        tracing::info!(chat_id, "switch marker enqueued");
+        Ok(())
+    }
+
+    /// Emits a switch marker for the currently bound session label.
+    fn emit_switch_marker_for_binding(
+        &self,
+        chat_id: i64,
+        project_name: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let alias = match (project_name, session_id) {
+            (Some(project), Some(session)) => {
+                self.alias_for_session_best_effort(chat_id, project, session)
+            }
+            _ => None,
+        };
+        self.emit_switch_marker(
+            chat_id,
+            project_name.unwrap_or(SWITCH_MARKER_NONE_LABEL),
+            alias.as_deref(),
+            session_id,
+        )
+    }
+
+    async fn validate_alias_target(
+        &self,
+        chat_id: i64,
+        project_path: &Path,
+        session_id: &str,
+    ) -> Result<Session, AliasTargetError> {
+        if !is_valid_session_id(session_id) {
+            return Err(AliasTargetError::Failed);
+        }
+        let session = match self.opencode.get_session(session_id).await {
+            Ok(session) => session,
+            Err(OpencodeError::Api { status: 404, .. }) => {
+                tracing::info!(chat_id, "alias target session not found");
+                return Err(AliasTargetError::NotFound);
+            }
+            Err(_) => {
+                tracing::warn!(
+                    chat_id,
+                    "OpenCode session lookup failed during alias validation"
+                );
+                return Err(AliasTargetError::Failed);
+            }
+        };
+        if session.is_archived() {
+            tracing::info!(chat_id, "alias target rejected: archived");
+            return Err(AliasTargetError::Archived);
+        }
+        if !session_matches_project(&session, project_path) {
+            tracing::info!(chat_id, "alias target rejected: project mismatch");
+            return Err(AliasTargetError::WrongProject);
+        }
+        Ok(session)
+    }
+
     fn chat_mode(&self, chat_id: i64) -> Result<ChatMode, StoreError> {
         lock_store(&self.store).get_mode(chat_id)
     }
@@ -1206,31 +1414,42 @@ impl Dialogue {
     }
 
     async fn handle_help(&self, chat_id: i64) -> Result<(), RuntimeError> {
-        let project_line = match self.current_project(chat_id) {
-            Ok(Some((name, _))) => format!("Project: {name}"),
-            Ok(None) => "Project: none".to_owned(),
+        let (project_line, project_name) = match self.current_project(chat_id) {
+            Ok(Some((name, _))) => (format!("Project: {name}"), Some(name)),
+            Ok(None) => ("Project: none".to_owned(), None),
             Err(_) => {
                 tracing::warn!(chat_id, "help project lookup failed");
-                "Project: unavailable".to_owned()
+                ("Project: unavailable".to_owned(), None)
             }
         };
         let snapshot = {
             let store = lock_store(&self.store);
-            (|| -> Result<(ChatMode, Option<String>), StoreError> {
-                Ok((store.get_mode(chat_id)?, store.get_session(chat_id)?))
+            (|| -> Result<(ChatMode, Option<String>, Option<String>), StoreError> {
+                let mode = store.get_mode(chat_id)?;
+                let session = store.get_session(chat_id)?;
+                let alias = match (project_name.as_deref(), session.as_deref()) {
+                    (Some(project), Some(session_id)) => store
+                        .list_aliases(chat_id)?
+                        .into_iter()
+                        .find(|entry| {
+                            entry.project_name == project
+                                && entry.session_id == session_id
+                                && is_valid_alias(&entry.alias)
+                        })
+                        .map(|entry| entry.alias),
+                    _ => None,
+                };
+                Ok((mode, session, alias))
             })()
         };
         let (mode_line, session_line, mirror_line) = match snapshot {
-            Ok((mode, session)) => {
+            Ok((mode, session, alias)) => {
                 let mirror = self
                     .mirror_control
                     .state_for(chat_id, mode, session.as_deref());
                 (
                     format!("Mode: {}", mode.as_str()),
-                    match session {
-                        Some(session_id) => format!("Session: {session_id}"),
-                        None => "Session: none".to_owned(),
-                    },
+                    session_display_line(session.as_deref(), alias.as_deref()),
                     mirror.status_line().to_owned(),
                 )
             }
@@ -1259,10 +1478,20 @@ impl Dialogue {
                     ModeArg::Pult => ChatMode::Pult,
                     ModeArg::Bridge => ChatMode::Bridge,
                 };
+                let previous = self.chat_mode(chat_id)?;
                 {
                     lock_store(&self.store).set_mode(chat_id, mode)?;
                 }
                 self.mirror_control.request_recheck(chat_id);
+                if mode != previous {
+                    let project_name = self.trusted_project_name(chat_id)?;
+                    let session_id = { lock_store(&self.store).get_session(chat_id)? };
+                    self.emit_switch_marker_for_binding(
+                        chat_id,
+                        project_name.as_deref(),
+                        session_id.as_deref(),
+                    )?;
+                }
                 tracing::info!(
                     chat_id,
                     mode = mode.as_str(),
@@ -1332,6 +1561,19 @@ impl Dialogue {
         Ok(self.projects.get(&name).cloned().map(|path| (name, path)))
     }
 
+    /// Resolves the effective trusted project name without mutating stored
+    /// project or session mappings (used for mode-switch markers).
+    fn trusted_project_name(&self, chat_id: i64) -> Result<Option<String>, StoreError> {
+        let Some(default_name) = self.projects.keys().next().cloned() else {
+            return Ok(None);
+        };
+        let name = match lock_store(&self.store).get_project(chat_id)? {
+            Some(stored) if self.projects.contains_key(&stored) => stored,
+            _ => default_name,
+        };
+        Ok(self.projects.contains_key(&name).then_some(name))
+    }
+
     async fn handle_projects(&self, chat_id: i64) -> Result<(), RuntimeError> {
         let Some((current, _)) = self.current_project(chat_id)? else {
             return self.reply(chat_id, NO_PROJECTS_REPLY).await;
@@ -1376,6 +1618,8 @@ impl Dialogue {
             let store = lock_store(&self.store);
             store.set_project_and_clear_session(chat_id, name)?;
         }
+        self.mirror_control.request_recheck(chat_id);
+        self.emit_switch_marker(chat_id, name, None, None)?;
         tracing::info!(chat_id, "selected trusted project changed");
         let reply = format!(
             "{PROJECT_SELECTED_PREFIX}{name}. The current session was cleared; use /new or send a message to start a session in this project."
@@ -1398,6 +1642,23 @@ impl Dialogue {
                 return self.reply(chat_id, SESSIONS_ERROR_REPLY).await;
             }
         };
+        let aliases_result = { lock_store(&self.store).list_aliases(chat_id) };
+        let aliases = match aliases_result {
+            Ok(aliases) => aliases,
+            Err(_) => {
+                tracing::warn!(chat_id, "alias listing failed during sessions");
+                return self.reply(chat_id, SESSIONS_ERROR_REPLY).await;
+            }
+        };
+        let aliases: BTreeMap<String, String> = aliases
+            .into_iter()
+            .filter(|entry| {
+                entry.project_name == project_name
+                    && is_valid_alias(&entry.alias)
+                    && is_valid_session_id(&entry.session_id)
+            })
+            .map(|entry| (entry.session_id, entry.alias))
+            .collect();
         let current_session = { lock_store(&self.store).get_session(chat_id)? };
         let mut lines = Vec::new();
         for session in sessions.into_iter().take(SESSION_LIST_LIMIT as usize) {
@@ -1407,7 +1668,15 @@ impl Dialogue {
                 continue;
             }
             let title = sanitize_session_title(session.title.as_deref());
-            let mut line = format!("- {} — {}", session.id, title);
+            let mut line = match aliases.get(&session.id) {
+                Some(alias) => format!(
+                    "- {} ({}) — {}",
+                    alias,
+                    short_session_id(&session.id),
+                    title
+                ),
+                None => format!("- {} — {}", session.id, title),
+            };
             if current_session.as_deref() == Some(session.id.as_str()) {
                 line.push_str(" (current)");
             }
@@ -1424,8 +1693,8 @@ impl Dialogue {
         self.reply(chat_id, &text).await
     }
 
-    async fn handle_resume(&self, chat_id: i64, session_id: &str) -> Result<(), RuntimeError> {
-        if !is_valid_session_id(session_id) {
+    async fn handle_resume(&self, chat_id: i64, argument: &str) -> Result<(), RuntimeError> {
+        if !is_valid_session_id(argument) {
             return self.reply(chat_id, RESUME_INVALID_ARGUMENT_REPLY).await;
         }
         let active = {
@@ -1438,10 +1707,45 @@ impl Dialogue {
         if active {
             return self.reply(chat_id, RESUME_BLOCKED_ACTIVE_RUN_REPLY).await;
         }
-        let Some((_project_name, project_path)) = self.current_project(chat_id)? else {
+        let Some((project_name, project_path)) = self.current_project(chat_id)? else {
             return self.reply(chat_id, NO_PROJECTS_REPLY).await;
         };
-        let session = match self.opencode.get_session(session_id).await {
+        let mut resolved_alias: Option<String> = None;
+        let mut target_session_id = argument.to_owned();
+        if is_valid_alias(argument) {
+            let lookup = (|| -> Result<(Option<String>, bool), StoreError> {
+                let store = lock_store(&self.store);
+                let resolved = store.resolve_alias(chat_id, &project_name, argument)?;
+                if resolved.is_some() {
+                    return Ok((resolved, false));
+                }
+                let other_project = store
+                    .list_aliases(chat_id)?
+                    .into_iter()
+                    .any(|entry| entry.alias == argument && entry.project_name != project_name);
+                Ok((None, other_project))
+            })();
+            match lookup {
+                Ok((Some(session_id), _)) => {
+                    resolved_alias = Some(argument.to_owned());
+                    target_session_id = session_id;
+                }
+                Ok((None, true)) => {
+                    tracing::info!(chat_id, "resume rejected: alias belongs to another project");
+                    return self.reply(chat_id, ALIAS_OTHER_PROJECT_REPLY).await;
+                }
+                Ok((None, false)) => {}
+                Err(_) => {
+                    tracing::warn!(chat_id, "alias lookup failed during resume; failing closed");
+                    return self.reply(chat_id, RESUME_ALIAS_STORE_FAILED_REPLY).await;
+                }
+            }
+        }
+        if !is_valid_session_id(&target_session_id) {
+            tracing::warn!(chat_id, "resolved resume target is not a safe session id");
+            return self.reply(chat_id, RESUME_SESSION_FAILED_REPLY).await;
+        }
+        let session = match self.opencode.get_session(&target_session_id).await {
             Ok(session) => session,
             Err(OpencodeError::Api { status: 404, .. }) => {
                 tracing::info!(chat_id, "resume target session not found");
@@ -1452,6 +1756,10 @@ impl Dialogue {
                 return self.reply(chat_id, RESUME_SESSION_FAILED_REPLY).await;
             }
         };
+        if session.is_archived() {
+            tracing::info!(chat_id, "resume target rejected: archived");
+            return self.reply(chat_id, RESUME_SESSION_ARCHIVED_REPLY).await;
+        }
         if !session_matches_project(&session, &project_path) {
             tracing::info!(chat_id, "resume target rejected: project mismatch");
             return self.reply(chat_id, RESUME_WRONG_PROJECT_REPLY).await;
@@ -1466,29 +1774,194 @@ impl Dialogue {
                 return self.reply(chat_id, RESUME_ACTIVE_CHECK_FAILED_REPLY).await;
             }
         };
-        if active_sessions.iter().any(|id| id == session_id) {
+        if active_sessions.iter().any(|id| id == &target_session_id) {
             return self.reply(chat_id, RESUME_SESSION_ACTIVE_REPLY).await;
         }
         let local_active = {
             let store = lock_store(&self.store);
-            if store.active_run(session_id)?.is_some() {
+            if store.active_run(&target_session_id)?.is_some() {
                 true
             } else {
-                store.set_session(chat_id, session_id)?;
+                store.set_session(chat_id, &target_session_id)?;
                 false
             }
         };
         if local_active {
             return self.reply(chat_id, RESUME_SESSION_ACTIVE_REPLY).await;
         }
+        let alias_label = match resolved_alias {
+            Some(alias) => Some(alias),
+            None => self.alias_for_session_best_effort(chat_id, &project_name, &target_session_id),
+        };
         self.mirror_control.request_recheck(chat_id);
+        self.emit_switch_marker(
+            chat_id,
+            &project_name,
+            alias_label.as_deref(),
+            Some(&target_session_id),
+        )?;
         let title = sanitize_session_title(session.title.as_deref());
+        let display = match &alias_label {
+            Some(alias) => format!("{alias} ({target_session_id})"),
+            None => target_session_id.clone(),
+        };
         let reply = if title == UNTITLED_SESSION_TITLE {
-            format!("{RESUMED_SESSION_PREFIX}{session_id}.")
+            format!("{RESUMED_SESSION_PREFIX}{display}.")
         } else {
-            format!("{RESUMED_SESSION_PREFIX}{session_id} ({title}).")
+            format!("{RESUMED_SESSION_PREFIX}{display} ({title}).")
         };
         tracing::info!(chat_id, "session resumed from current trusted project");
+        self.reply(chat_id, &reply).await
+    }
+
+    async fn handle_alias(
+        &self,
+        chat_id: i64,
+        alias: &str,
+        target: Option<&str>,
+    ) -> Result<(), RuntimeError> {
+        if !is_valid_alias(alias) {
+            return self.reply(chat_id, ALIAS_INVALID_ARGUMENT_REPLY).await;
+        }
+        let Some((project_name, project_path)) = self.current_project(chat_id)? else {
+            return self.reply(chat_id, NO_PROJECTS_REPLY).await;
+        };
+        let target_session = match target {
+            Some(session_id) => {
+                if !is_valid_session_id(session_id) {
+                    return self.reply(chat_id, ALIAS_INVALID_ARGUMENT_REPLY).await;
+                }
+                session_id.to_owned()
+            }
+            None => {
+                let bound = { lock_store(&self.store).get_session(chat_id)? };
+                let Some(session_id) = bound else {
+                    return self.reply(chat_id, ALIAS_NO_SESSION_REPLY).await;
+                };
+                if !is_valid_session_id(&session_id) {
+                    tracing::warn!(chat_id, "stored session id is not safe for alias save");
+                    return self.reply(chat_id, ALIAS_SESSION_FAILED_REPLY).await;
+                }
+                session_id
+            }
+        };
+        if let Err(error) = self
+            .validate_alias_target(chat_id, &project_path, &target_session)
+            .await
+        {
+            return self.reply(chat_id, error.static_reply()).await;
+        }
+        enum AliasSaveOutcome {
+            Set,
+            AlreadySet,
+            Updated,
+        }
+        let save_result: Result<AliasSaveOutcome, &'static str> = (|| {
+            let store = lock_store(&self.store);
+            let aliases = store
+                .list_aliases(chat_id)
+                .map_err(|_| ALIAS_STORE_FAILED_REPLY)?;
+            if let Some(existing) = aliases.iter().find(|entry| entry.alias == alias) {
+                if existing.project_name == project_name && existing.session_id == target_session {
+                    return Ok(AliasSaveOutcome::AlreadySet);
+                }
+                return Err(ALIAS_CONFLICT_REPLY);
+            }
+            let updated = aliases
+                .iter()
+                .any(|entry| entry.session_id == target_session);
+            if let Some(existing) = aliases
+                .iter()
+                .find(|entry| entry.session_id == target_session)
+                && existing.project_name != project_name
+            {
+                return Err(ALIAS_CONFLICT_REPLY);
+            }
+            match store.upsert_alias(chat_id, &project_name, &target_session, alias) {
+                Ok(_) if updated => Ok(AliasSaveOutcome::Updated),
+                Ok(_) => Ok(AliasSaveOutcome::Set),
+                Err(error) => Err(alias_save_store_reply(&error)),
+            }
+        })();
+        let outcome = match save_result {
+            Ok(outcome) => outcome,
+            Err(reply) => {
+                tracing::info!(chat_id, "alias save refused or failed");
+                return self.reply(chat_id, reply).await;
+            }
+        };
+        let short = short_session_id(&target_session);
+        let reply = match outcome {
+            AliasSaveOutcome::Set => format!("{ALIAS_SET_PREFIX}{alias} ({short})."),
+            AliasSaveOutcome::AlreadySet => {
+                format!("{ALIAS_ALREADY_SET_PREFIX}{alias} ({short}).")
+            }
+            AliasSaveOutcome::Updated => format!("{ALIAS_UPDATED_PREFIX}{alias} ({short})."),
+        };
+        tracing::info!(chat_id, "alias saved for current trusted project session");
+        self.reply(chat_id, &reply).await
+    }
+
+    async fn handle_aliases(&self, chat_id: i64) -> Result<(), RuntimeError> {
+        let aliases_result = { lock_store(&self.store).list_aliases(chat_id) };
+        let aliases = match aliases_result {
+            Ok(aliases) => aliases,
+            Err(error) => {
+                tracing::warn!(chat_id, "alias listing failed");
+                return self.reply(chat_id, aliases_list_store_reply(&error)).await;
+            }
+        };
+        let visible: Vec<_> = aliases
+            .into_iter()
+            .filter(|entry| {
+                self.projects.contains_key(&entry.project_name)
+                    && is_valid_alias(&entry.alias)
+                    && is_valid_session_id(&entry.session_id)
+            })
+            .collect();
+        if visible.is_empty() {
+            return self.reply(chat_id, ALIASES_EMPTY_REPLY).await;
+        }
+        let total = visible.len();
+        let mut lines = vec![ALIASES_HEADER.to_owned()];
+        for entry in visible.iter().take(ALIAS_LIST_LIMIT) {
+            lines.push(format!(
+                "- {} / {} ({})",
+                entry.project_name,
+                entry.alias,
+                short_session_id(&entry.session_id)
+            ));
+        }
+        if total > ALIAS_LIST_LIMIT {
+            lines.push(format!("… and {} more aliases.", total - ALIAS_LIST_LIMIT));
+        }
+        tracing::debug!(
+            chat_id,
+            total,
+            shown = total.min(ALIAS_LIST_LIMIT),
+            "listed session aliases"
+        );
+        self.reply(chat_id, &lines.join("\n")).await
+    }
+
+    async fn handle_unalias(&self, chat_id: i64, alias: &str) -> Result<(), RuntimeError> {
+        if !is_valid_alias(alias) {
+            return self.reply(chat_id, UNALIAS_INVALID_ARGUMENT_REPLY).await;
+        }
+        let delete_result = { lock_store(&self.store).delete_alias(chat_id, alias) };
+        let removed = match delete_result {
+            Ok(removed) => removed,
+            Err(error) => {
+                tracing::warn!(chat_id, "alias delete failed");
+                return self.reply(chat_id, unalias_store_reply(&error)).await;
+            }
+        };
+        let reply = if removed {
+            format!("{ALIAS_REMOVED_PREFIX}{alias}.")
+        } else {
+            format!("{ALIAS_NOT_FOUND_PREFIX}{alias}.")
+        };
+        tracing::info!(chat_id, removed, "alias delete processed");
         self.reply(chat_id, &reply).await
     }
 
@@ -1801,6 +2274,8 @@ impl Dialogue {
             return Ok(None);
         }
         lock_store(&self.store).set_session(chat_id, &created.id)?;
+        let alias = self.alias_for_session_best_effort(chat_id, &project_name, &created.id);
+        self.emit_switch_marker(chat_id, &project_name, alias.as_deref(), Some(&created.id))?;
         Ok(Some(created.id))
     }
 
@@ -1814,12 +2289,12 @@ impl Dialogue {
                 "OpenCode: unavailable".to_owned()
             }
         };
-        let project_line = match self.current_project(chat_id) {
-            Ok(Some((name, _))) => format!("Project: {name}"),
-            Ok(None) => "Project: none".to_owned(),
+        let (project_line, project_name) = match self.current_project(chat_id) {
+            Ok(Some((name, _))) => (format!("Project: {name}"), Some(name)),
+            Ok(None) => ("Project: none".to_owned(), None),
             Err(_) => {
                 tracing::warn!(chat_id, "status project lookup failed");
-                "Project: unavailable".to_owned()
+                ("Project: unavailable".to_owned(), None)
             }
         };
         let snapshot = {
@@ -1827,6 +2302,18 @@ impl Dialogue {
             (|| -> Result<StatusSnapshot, StoreError> {
                 let mode = store.get_mode(chat_id)?;
                 let session = store.get_session(chat_id)?;
+                let alias = match (project_name.as_deref(), session.as_deref()) {
+                    (Some(project), Some(session_id)) => store
+                        .list_aliases(chat_id)?
+                        .into_iter()
+                        .find(|entry| {
+                            entry.project_name == project
+                                && entry.session_id == session_id
+                                && is_valid_alias(&entry.alias)
+                        })
+                        .map(|entry| entry.alias),
+                    _ => None,
+                };
                 let active = match session.as_deref() {
                     Some(session_id) => store.active_run(session_id)?.map(|run| run.status),
                     None => None,
@@ -1841,7 +2328,7 @@ impl Dialogue {
                     .into_iter()
                     .filter(|form| form.chat_id == chat_id)
                     .count();
-                Ok((mode, session, active, permissions, forms))
+                Ok((mode, session, alias, active, permissions, forms))
             })()
         };
         let (
@@ -1854,12 +2341,9 @@ impl Dialogue {
             current_session_id,
             snapshot_ok,
         ) = match snapshot {
-            Ok((mode, session, active, permissions, forms)) => {
+            Ok((mode, session, alias, active, permissions, forms)) => {
                 let mode_line = format!("Mode: {}", mode.as_str());
-                let session_line = match &session {
-                    Some(session_id) => format!("Session: {session_id}"),
-                    None => "Session: none".to_owned(),
-                };
+                let session_line = session_display_line(session.as_deref(), alias.as_deref());
                 let run_line = match active {
                     Some(status) => format!("Active run: {}", status_label(status)),
                     None => "Active run: none".to_owned(),
@@ -7795,9 +8279,37 @@ pub fn split_message(text: &str, max_chars: usize) -> Vec<String> {
 /// Placeholder title for a session without a usable title.
 const UNTITLED_SESSION_TITLE: &str = "(untitled)";
 
+/// Maps an alias save/list store error to a static reply without raw paths or
+/// error details.
+pub(crate) fn alias_save_store_reply(error: &StoreError) -> &'static str {
+    match error {
+        StoreError::InvalidInput(_) => ALIAS_CONFLICT_REPLY,
+        _ => ALIAS_STORE_FAILED_REPLY,
+    }
+}
+
+/// Maps an alias delete store error to a static reply.
+pub(crate) fn unalias_store_reply(error: &StoreError) -> &'static str {
+    match error {
+        StoreError::InvalidInput(_) => UNALIAS_INVALID_ARGUMENT_REPLY,
+        _ => UNALIAS_STORE_FAILED_REPLY,
+    }
+}
+
+/// Maps an alias list store error to a static reply.
+pub(crate) const fn aliases_list_store_reply(_error: &StoreError) -> &'static str {
+    ALIASES_ERROR_REPLY
+}
+
 fn command_error_reply(error: CommandError) -> &'static str {
     match error {
         CommandError::UnknownCommand => UNKNOWN_COMMAND_REPLY,
+        CommandError::UnexpectedArguments(CommandKind::Alias)
+        | CommandError::MissingArgument(CommandKind::Alias) => ALIAS_USAGE_REPLY,
+        CommandError::InvalidArgument(CommandKind::Alias) => ALIAS_INVALID_ARGUMENT_REPLY,
+        CommandError::UnexpectedArguments(CommandKind::Unalias)
+        | CommandError::MissingArgument(CommandKind::Unalias) => UNALIAS_USAGE_REPLY,
+        CommandError::InvalidArgument(CommandKind::Unalias) => UNALIAS_INVALID_ARGUMENT_REPLY,
         CommandError::UnexpectedArguments(CommandKind::Project)
         | CommandError::MissingArgument(CommandKind::Project) => PROJECT_USAGE_REPLY,
         CommandError::InvalidArgument(CommandKind::Project) => PROJECT_INVALID_ARGUMENT_REPLY,
@@ -7907,6 +8419,47 @@ fn sanitize_model_name(name: Option<&str>) -> Option<String> {
     truncated = truncated.trim_end().to_owned();
     truncated.push('…');
     Some(truncated)
+}
+
+/// Returns the bounded short session-ID label (first 8 characters).
+///
+/// Valid session IDs are ASCII, so this is deterministic; it is used only for
+/// safe display in lists, replies, and switch markers, never as an identifier.
+pub fn short_session_id(session_id: &str) -> String {
+    session_id
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+        .take(SHORT_SESSION_ID_CHARS)
+        .collect()
+}
+
+/// Builds the exact plain-text switch marker:
+/// `─── переключено на <project> / <label> ───`.
+///
+/// The label prefers a validated alias, otherwise the bounded short session
+/// ID, otherwise `none`. Only the trusted project name and safe labels are
+/// included; paths, titles, and session content are never present.
+pub fn switch_marker_text(
+    project_name: &str,
+    alias: Option<&str>,
+    session_id: Option<&str>,
+) -> String {
+    let label = if let Some(alias) = alias.filter(|alias| !alias.is_empty()) {
+        alias.to_owned()
+    } else if let Some(session_id) = session_id.filter(|session_id| !session_id.is_empty()) {
+        short_session_id(session_id)
+    } else {
+        SWITCH_MARKER_NONE_LABEL.to_owned()
+    };
+    format!("{SWITCH_MARKER_PREFIX}{project_name} / {label}{SWITCH_MARKER_SUFFIX}")
+}
+
+fn session_display_line(session_id: Option<&str>, alias: Option<&str>) -> String {
+    match (session_id, alias) {
+        (Some(session_id), Some(alias)) => format!("Session: {alias} ({session_id})"),
+        (Some(session_id), None) => format!("Session: {session_id}"),
+        (None, _) => "Session: none".to_owned(),
+    }
 }
 
 fn session_matches_project(session: &Session, project_path: &Path) -> bool {

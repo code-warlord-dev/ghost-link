@@ -400,7 +400,7 @@ mod tests {
 
         let task = rig.start_runtime(Duration::from_millis(10), Duration::from_millis(40));
         wait_for(Duration::from_secs(2), || {
-            rig.telegram.sent_texts() == vec![FINAL_ANSWER.to_owned()]
+            rig.telegram.sent_non_marker_texts() == vec![FINAL_ANSWER.to_owned()]
                 && rig.run_status(1) == RunStatus::Done
         })
         .await;
@@ -415,7 +415,10 @@ mod tests {
         })
         .await;
         tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(rig.telegram.sent_texts(), vec![FINAL_ANSWER.to_owned()]);
+        assert_eq!(
+            rig.telegram.sent_non_marker_texts(),
+            vec![FINAL_ANSWER.to_owned()]
+        );
         assert_eq!(rig.messages_requests(&session_id), 1);
         assert_eq!(rig.opencode.prompt_requests().len(), 1);
 
@@ -474,7 +477,7 @@ mod tests {
             .set_messages(&session_id, success_messages_for_prompt(&prompt_id));
 
         wait_for(Duration::from_secs(3), || {
-            rig.telegram.sent_texts() == vec![FINAL_ANSWER.to_owned()]
+            rig.telegram.sent_non_marker_texts() == vec![FINAL_ANSWER.to_owned()]
                 && rig.run_status(1) == RunStatus::Done
         })
         .await;
@@ -519,7 +522,7 @@ mod tests {
 
         let task = rig.start_runtime(Duration::from_millis(10), Duration::from_millis(40));
         wait_for(Duration::from_secs(2), || {
-            rig.telegram.sent_texts() == vec![FINAL_ANSWER.to_owned()]
+            rig.telegram.sent_non_marker_texts() == vec![FINAL_ANSWER.to_owned()]
                 && rig.run_status(1) == RunStatus::Done
         })
         .await;
@@ -600,7 +603,8 @@ mod tests {
 
         let task = rig.start_runtime(Duration::from_millis(10), Duration::from_millis(40));
         wait_for(Duration::from_secs(2), || {
-            rig.telegram.sent_texts() == vec![crate::dialogue::RUN_FAILED_NOTICE.to_owned()]
+            rig.telegram.sent_non_marker_texts()
+                == vec![crate::dialogue::RUN_FAILED_NOTICE.to_owned()]
         })
         .await;
         assert_eq!(rig.run_status(1), RunStatus::Failed);
@@ -627,7 +631,7 @@ mod tests {
             .await
             .expect("native stop");
         assert_eq!(rig.opencode.interrupt_requests().len(), 1);
-        assert!(rig.telegram.sent_texts().is_empty());
+        assert!(rig.telegram.sent_non_marker_texts().is_empty());
 
         rig.opencode.set_active_sessions(&[session_id.as_str()]);
         rig.opencode.push_sse_events(&[event(
@@ -637,7 +641,8 @@ mod tests {
         let task = rig.start_runtime(Duration::from_millis(10), Duration::from_millis(40));
         wait_for(Duration::from_secs(2), || {
             rig.run_status(1) == RunStatus::Aborted
-                && rig.telegram.sent_texts() == vec![crate::dialogue::RUN_ABORTED_NOTICE.to_owned()]
+                && rig.telegram.sent_non_marker_texts()
+                    == vec![crate::dialogue::RUN_ABORTED_NOTICE.to_owned()]
         })
         .await;
         assert_eq!(rig.active_runs_len(), 0);

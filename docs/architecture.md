@@ -8,7 +8,8 @@
 > `session_aliases`, and `bridge_cursors`), a single-instance
 > lock, and concurrent Telegram long polling plus OpenCode SSE subscription with
 > reconnect/reconciliation for `/new`, `/projects`, `/project <name>`, `/sessions`,
-> `/resume <session-id>`, `/models`, `/model <provider/model[#variant]>`, `/variant <name>`,
+> `/resume <alias|session-id>`, `/alias <name> [session-id]`, `/aliases`, `/unalias <name>`,
+> `/models`, `/model <provider/model[#variant]>`, `/variant <name>`,
 > text, single-image, multi-image album, single PDF document, and opt-in voice message prompts
 > (photos and JPEG/PNG/WebP image documents up to 10 MiB each; albums up to 10 items / 30 MiB
 > total via `media_group_id` collection; single `application/pdf` documents up to 10 MiB with
@@ -99,10 +100,15 @@
 > live `/status`/`/help` mode/binding/mirror fields, and `/mode` in the scoped menu, while bounded
 > reverse TUI→Telegram mirror (Issue #123, P1.5, §5.18) adds `[bridge]` config, session-aware
 > `bridge_cursors`, `sendPhoto`, OpenCode message files, text/image mirroring with signature, and
-> pause/resume handling. Aliases/switch markers (P1.6) and cutover (P1.7) are not implemented yet;
-> the mandatory P1.5 manual mirror smoke remains pending deploy. The host has not been deployed with
-> schema v10 or P1.2–P1.5 features (host remains release `f5d64a4`/schema v9 until the P1.1 deploy
-> step). Historical
+> pause/resume handling. Session aliases and durable switch markers (Issue #125, P1.6, §5.19) add
+> strict `/alias`/`/aliases`/`/unalias` parsing, `/resume <alias|session-id>` resolution, alias/short
+> safe labels in `/sessions`/`/status`/`/help`, exact trusted-project session validation before
+> alias save/resume, and one informational switch marker through the durable outbox for successful
+> `/project`, `/resume`, `/new`/auto-session, and actual `/mode` changes; no schema/model/unit/host/
+> voice changes. Cutover/fallback (P1.7) is not implemented yet; the mandatory P1.5 manual mirror
+> smoke and the updated P1.6/P1.7 pilot checklist remain pending deploy. The host has not been
+> deployed with schema v10 or P1.2–P1.6 features (host remains release `f5d64a4`/schema v9 until the
+> deploy step). Historical
 > sections below that mention schema v9 describe the deployed host or earlier release; the
 > repository schema is v10. No full production-readiness claim. `ghost-link-core`
 > has the pure run state machine and callback/command ingress rules, and the
@@ -1113,10 +1119,11 @@ non-working command hints:
   digits, or underscores for the command name; 1–256 non-whitespace, non-control characters for
   the description; at most 100 commands; empty command arrays are serialized as `[]`).
 - `BotCommand::default_commands()` contains only commands implemented by the unified daemon
-  (`start`, `help`, `mode`, `projects`, `project`, `new`, `sessions`, `resume`, `models`, `model`,
-  `variant`, `status`, `cancel`; `/stop` remains an alias) and all entries pass validation.
-  Issue #121 P1.4 added `/mode`; both modes use the same command list because commands work in
-  both modes.
+  (`start`, `help`, `mode`, `projects`, `project`, `new`, `sessions`, `resume`, `alias`,
+  `aliases`, `unalias`, `models`, `model`, `variant`, `status`, `cancel`; `/stop` remains an
+  alias) and all entries pass validation. Issue #121 P1.4 added `/mode`; Issue #125/P1.6 added
+  `/alias`, `/aliases`, and `/unalias`; both modes use the same command list because commands
+  work in both modes.
 - `ghost-linkd::menu` exposes `sync_command_menu(telegram, owner_chat_ids, commands, timeout)` and
   `clear_command_menu(telegram, owner_chat_ids, timeout)`. It converts `allowed_user_ids` through
   `allowed_private_chat_ids` (positive, sorted, deduplicated `i64` IDs) and ignores non-positive
@@ -1144,8 +1151,8 @@ non-working command hints:
 ### 5.17 Pult and bridge modes (Issue #121)
 
 ADR-0007 §1–§2 / P1.4 implements per-chat modes and bridge inbound routing inside `ghost-linkd`
-with the bounded reverse mirror in §5.18, without aliases/switch markers (P1.6), cutover/fallback
-(P1.7), schema changes, or model changes:
+with the bounded reverse mirror in §5.18 and aliases/switch markers in §5.19, without cutover/
+fallback (P1.7), schema changes, or model changes:
 
 - **Mode state and `/mode`.** Every chat has `pult` (default for missing `chat_settings` rows and
   new chats) or `bridge`, read/written through existing store `get_mode`/`set_mode` APIs. Core
@@ -1154,17 +1161,19 @@ with the bounded reverse mirror in §5.18, without aliases/switch markers (P1.6)
   malformed slash forms become static invalid/usage replies without echoing raw input. `/mode`
   is a normal Message-stream update in both modes (not Emergency). A successful set stores the
   mode and replies with a static confirmation such as `Mode: bridge.`; it does not auto-switch
-  projects/sessions or replay history, is allowed during an active run, and emits no switch marker
-  yet (P1.6).
+  projects/sessions or replay history, is allowed during an active run, and emits a durable switch
+  marker only when the explicit mode actually changes (§5.19); a same-mode `/mode pult|bridge`
+  reply emits no marker while still performing the P1.5 mirror recheck.
 - **Commands are unified in both modes.** All commands (`/start`, `/help`, `/mode`, `/projects`,
-  `/project`, `/new`, `/sessions`, `/resume`, `/models`, `/model`, `/variant`, `/status`,
-  `/cancel`/`/stop`) are parsed and handled by the daemon in both modes; unknown slash commands
-  and malformed commands receive static replies and are never forwarded as prompts. Messages
-  carrying attachments/captions still bypass slash-command and free-text-form parsing.
+  `/project`, `/new`, `/sessions`, `/resume`, `/alias`, `/aliases`, `/unalias`, `/models`, `/model`,
+  `/variant`, `/status`, `/cancel`/`/stop`) are parsed and handled by the daemon in both modes;
+  unknown slash commands and malformed commands receive static replies and are never forwarded as
+  prompts. Messages carrying attachments/captions still bypass slash-command and free-text-form
+  parsing.
 - **Pult mode** preserves existing behavior: ordinary text, media, PDF, and voice auto-create a session
   when none is bound, and prompts carry no Telegram marker.
 - **Bridge mode without a bound session.** Ordinary non-command text/media receives the static
-  instruction `No session is bound in bridge mode. Use /resume <session-id> or /new to bind a
+  instruction `No session is bound in bridge mode. Use /resume <alias|session-id> or /new to bind a
   session first.` before media metadata refusal, download/preparation, OpenCode calls, session
   creation, run creation, or queueing. Stale messages still require the normal Send anyway /
   Discard confirmation before dispatch; confirming with no bound session yields the same static
@@ -1189,8 +1198,9 @@ with the bounded reverse mirror in §5.18, without aliases/switch markers (P1.6)
   429 handling, FIFO/dedupe, and terminal payload scrubbing (an explicit improvement over the old
   local bridge's direct prompt/reply path).
 - **`/status` and `/help`.** Both show `Mode: pult|bridge`, the current trusted project
-  (`Project: <name>` or `none`), bound session (`Session: <id>` or `none`), and a live mirror
-  state line shared with the reverse-mirror worker (§5.18); never filesystem paths.
+  (`Project: <name>` or `none`), bound session (`Session: <alias> (<id>)` when a chat/project
+  alias exists, else `Session: <id>` or `none`; §5.19), and a live mirror state line shared with
+  the reverse-mirror worker (§5.18); never filesystem paths.
   `Mirror: disabled` appears in pult/unbound state, `Mirror: active` for a bound bridge session,
   and `Mirror: paused: session unavailable` after an unavailable bound session. `/status` keeps
   backend, model, active-run, pending-confirmation, and pending-form lines unchanged otherwise;
@@ -1199,8 +1209,9 @@ with the bounded reverse mirror in §5.18, without aliases/switch markers (P1.6)
   reverse-mirror note.
 - **Menu and scope.** `BotCommand::default_commands()` includes `/mode`
   (`mode` — "Show or switch pult or bridge mode"); the scoped menu helper and lifecycle are
-  unchanged and both modes advertise the same working command list. No aliases/switch
-  markers/cutover, no new tables/columns, no unit/host changes, and no model changes.
+  unchanged and both modes advertise the same working command list. P1.6 adds `/alias`,
+  `/aliases`, and `/unalias` menu entries in §5.19 (Issue #125); cutover/fallback remains P1.7.
+  No new tables/columns, no unit/host changes, and no model changes in this step.
 
 ### 5.18 Reverse TUI→Telegram mirror (Issue #123)
 
@@ -1262,6 +1273,83 @@ runtime/control (`MirrorControl`) with a bounded poll worker (`MirrorWorker`):
   host changes; mandatory manual mirror smoke remains pending P1.7/deploy (host stays
   `f5d64a4`/schema v9).
 
+### 5.19 Session aliases and durable switch markers (Issue #125)
+
+ADR-0007 §7 / P1.6 implements chat-scoped aliases, alias-aware navigation/status, and one
+informational durable switch marker per successful state-changing event without schema, model,
+unit, host, or voice changes (host remains `f5d64a4`/schema v9; repository schema v10):
+
+- **Strict command parsing.** `ghost-link-core` adds `Command::Alias(String, Option<String>)`,
+  `Command::Aliases`, and `Command::Unalias(String)` plus `CommandKind::Alias`/`Aliases`/`Unalias`,
+  `as_str`, `argument`, and redacted `Debug`. Alias syntax is exactly
+  `[a-z0-9][a-z0-9_-]{0,31}` (1–32 ASCII bytes, `is_valid_alias`); `/alias` requires a validated
+  alias and optional validated session-ID target (max two tokens), `/aliases` accepts no
+  arguments, `/unalias` requires one validated alias, and `/resume` continues accepting
+  alias-shaped tokens (all aliases are valid session-ID tokens). Missing/invalid/extra/uppercase/
+  leading-separator or malformed slash forms become static `CommandError` replies that never echo
+  raw input; all three commands use the Message rate-limit stream (never Emergency). Help text,
+  the scoped `BotCommand::default_commands()` menu, and parser/menu parity tests include
+  `/alias`, `/aliases`, `/unalias`, and `/resume <alias|session-id>`.
+- **Storage and validation.** Uses existing schema v10 `session_aliases` metadata APIs
+  (`upsert_alias`, `resolve_alias`, `list_aliases`, `delete_alias`) with no schema changes.
+  Aliases are chat-scoped, store the current trusted project config key (never a filesystem path),
+  and are validated before saving or resolving: safe session ID, OpenCode `get_session` success
+  (404/error static), non-archived session (`Session::is_archived`), and exact
+  `location.directory` equality with the current trusted project's configured path (no
+  canonicalization, no user-supplied paths, no missing location). Validation failures return static
+  replies with no save and no binding change; alias commands are allowed during an active run
+  because they never change the bound session. Store collisions, duplicates, and cross-project
+  conflicts map to static refusals without raw store messages, paths, or titles; duplicate same
+  alias/session is idempotent (`Alias already set`), replacing the alias of the same session
+  updates it (`Alias updated`), and a new alias replies `Alias set: <alias> (<short-id>)`.
+
+- **Commands.** `/alias <name>` assigns to the currently bound session after validation; with no
+  bound session it replies with static `/resume`/`/new` or `/alias <name> <session-id>` guidance and
+  saves nothing. `/alias <name> <session-id>` validates an unbound or bound valid session in the
+  current trusted project and saves the alias without changing the binding. `/aliases` lists all
+  aliases for the current chat across currently trusted projects with trusted project key, alias,
+  and bounded short session ID (first 8 ASCII characters via `short_session_id`), sorted,
+  capped at 50 with an omitted-count note, never exposing paths/titles/content/full IDs; empty and
+  store-failure replies are static. `/unalias <name>` deletes one alias for the current chat and
+  replies statically removed/not-found without changing the bound session; alias
+  create/list/delete never emits a switch marker or outgrows the outbox.
+- **`/resume <alias|session-id>`.** Resolves an alias first within the current chat and trusted
+  project. If the argument is not an alias in the current project but is an alias in another
+  project for this chat, it is rejected with a static alias-other-project reply and is never tried
+  as a session ID; if no alias exists anywhere it is treated as a session ID as before. Alias
+  precedence over a same-string session ID is documented and tested. All existing checks are
+  preserved (active-run block on the bound session, current trusted project, `get_session`
+  404/failure, exact `location.directory`, backend `active_sessions`, local active run,
+  fail-closed errors); archived targets get a static unavailable reply. On success the daemon sets
+  the session, calls mirror `request_recheck`, enqueues exactly one switch marker through the
+  durable outbox, and then replies (including safe alias/ID display when present). Failures emit
+  no marker and do not change binding.
+- **Safe labels.** `/sessions` maps aliases for the current chat/project and renders
+  `- <alias> (<short-id>) — <title>` when present, otherwise the existing full safe session ID
+  plus title, preserving current marker, order/limit, title sanitization, and no paths; aliases
+  from other projects are ignored. `/status` and `/help` show `Session: <alias> (<id>)` when the
+  bound session has an alias for the chat's current trusted project, otherwise the existing
+  `Session: <id>`/`none`, keeping live mirror state (`Mirror: disabled|active|paused: session
+  unavailable`) unchanged and never showing paths.
+- **Switch markers.** Exact plain text `─── переключено на <project> / <label> ───`, where
+  `<project>` is the trusted config key and `<label>` is the bound session's alias for the chat and
+  project, else the bounded short ID (first 8 ASCII characters), else `none`. Markers are enqueued
+  as plain-text `NewOutboxMessage::text` notifications through the existing durable outbox path
+  (wake, retry, FIFO, terminal payload scrubbing) exactly once and before the command reply:
+  successful `/project` to a different trusted project (session cleared, label `none`, plus mirror
+  `request_recheck`; already-selected no-op emits none); successful `/resume` including explicit
+  resume of the same session; successful `/new` and automatic pult session creation in
+  `ensure_new_session` (emitted once inside `ensure_new_session`, before reply/prompt, so `/new`
+  does not double-emit); and explicit `/mode pult|bridge` only when the mode actually differs
+  (same-mode reply emits no marker; mode change does not change project/session). Failed, blocked,
+  invalid, no-op, and alias CRUD/list commands emit no marker. The marker is informational
+  Telegram text only: never sent to OpenCode/model, never included in prompts, captions, queued
+  prompt rows, pending actions/forms, or inbox text; logs contain only static events and never
+  marker text, project name, alias, or session label; terminal outbox rows retain no marker
+  payload. Tests cover exact helper formatting (alias vs short ID vs `none`, no paths), every
+  event/failure/no-op path, outbox rows appended before replies, FIFO/retry/dedupe/scrub behavior,
+  alias/session precedence, and log/prompt/DB leak checks.
+
 ## 6. State and persistence
 
 Run state machine:
@@ -1303,8 +1391,9 @@ schema; see the
 [image attachments live report](isolation/2026-12-31-image-attachments-live.md). The schema step
 itself added no daemon behavior; later repository issues use it without schema changes: ingress
 rate limits (Issue #117/I15, §5.15), scoped command-menu lifecycle (Issue #119, §5.16),
-pult/bridge `/mode` using `chat_settings` (Issue #121, §5.17), and the bounded reverse mirror
-using `bridge_cursors` metadata only (Issue #123, §5.18). `session_aliases` remains for P1.6.
+pult/bridge `/mode` using `chat_settings` (Issue #121, §5.17), the bounded reverse mirror
+using `bridge_cursors` metadata only (Issue #123, §5.18), and session aliases/switch markers using
+`session_aliases` metadata only (Issue #125, §5.19).
 
 | Table | Purpose |
 | --- | --- |
@@ -1314,10 +1403,10 @@ using `bridge_cursors` metadata only (Issue #123, §5.18). `session_aliases` rem
 | `pending_actions` | Implemented: short random key, `kind` (`busy_choice`, `permission_choice`, `permission_always_confirm`, `form_choice`, `stale_message`), `chat_id`, bound `from_id`, nullable `session_id`, locally stored `prompt_text` (empty for permission/form actions and captionless image actions; original message text or caption for `stale_message`), Telegram `message_id`, permission `request_id`/`action`/`resources` (JSON)/`save` (JSON), nullable `form_id`, nullable `attachment_json` safe media metadata list for busy/stale actions (schema v9; forbidden for permission/form actions), timestamps, nullable `consumed_at`; `Debug` redacts key, prompt text, permission resources/save, and attachment identifiers. One-time atomic take checks user/chat/TTL/expected kind; partial unique indexes allow one active permission action per request ID and one active form action per form ID; expiry claims and form invalidation consume actions atomically without touching busy-choice, permission, or stale rows unless explicitly targeted. Stale actions are listed/claimed on reconcile for expiry cleanup. |
 | `pending_forms` | Implemented: durable form context keyed by `form_id`, bound to `session_id`/`chat_id`/`from_id`, storing title, fields JSON, current field index, accumulated answers JSON, status (`active`/`submitting`/`settled`/`cancelled`), timestamps, and latest prompt `message_id`; `Debug` redacts title, fields/descriptions/options, and answers. Terminal/submitting transitions clear content; atomic option/text answer methods validate bindings and option indices, consume the current action, insert the next action, and claim a single submission; Cancel/expiry/event/session invalidation methods return consumed actions/forms for keyboard cleanup. |
 | `queued_prompts` | Implemented: local per-session queue with `chat_id`, `session_id`, `prompt_text`, reserved client `prompt_message_id`, integer `priority` (higher first), `created_at`, and nullable `attachment_json` safe media metadata list (schema v9; never bytes/base64); index `(session_id, priority DESC, id ASC)`; atomic dequeue deletes the claimed row. `Debug` redacts prompt text and attachment identifiers. |
-| `outbox` | Implemented schema v7: durable outbound informational Telegram messages (`kind` text/HTML/document, payload/fallback BLOBs, parse mode, optional filename/caption, `purpose` notification/final_answer/run_notice, optional `run_id`, unique optional `dedupe_key`), delivery state (`pending`/`sending`/`done`/`failed`/`superseded`), attempts, `next_attempt_at`/timestamps in Unix ms, optional `sent_message_id`, and static `last_error_kind`. Payload/fallback/filename/caption are cleared on terminal statuses; `Debug` redacts content. Atomic enqueue/dedupe/batch, strict-FIFO claim, retry reschedule, done/failed scrub, startup recovery, HTML plain fallback conversion, document supersede+chunk insertion, and run-state/count queries are implemented. Offline-gap notices use this outbox with per-incident dedupe keys. |
+| `outbox` | Implemented schema v7: durable outbound informational Telegram messages (`kind` text/HTML/document, payload/fallback BLOBs, parse mode, optional filename/caption, `purpose` notification/final_answer/run_notice, optional `run_id`, unique optional `dedupe_key`), delivery state (`pending`/`sending`/`done`/`failed`/`superseded`), attempts, `next_attempt_at`/timestamps in Unix ms, optional `sent_message_id`, and static `last_error_kind`. Payload/fallback/filename/caption are cleared on terminal statuses; `Debug` redacts content. Atomic enqueue/dedupe/batch, strict-FIFO claim, retry reschedule, done/failed scrub, startup recovery, HTML plain fallback conversion, document supersede+chunk insertion, and run-state/count queries are implemented. Offline-gap notices and P1.6 plain-text switch markers (§5.19) use this outbox; switch markers are enqueued before their command reply and use no dedupe key. |
 | `runtime_state` | Implemented schema v8: `key` (validated 1–64 lowercase ASCII letters/digits/underscores), numeric `value`, `updated_at`; stores small non-content runtime markers: `last_poll_at` (Unix seconds), `clean_shutdown` (`0` running/unclean, `1` clean stop), and `last_started_at` (Unix ms). Migration v7→v8 preserves all existing tables/rows; migration v8→v9 adds only nullable `attachment_json` columns on `inbox`/`pending_actions`/`queued_prompts`; migration v9→v10 adds the three schema v10 metadata-only tables below and preserves all existing rows/tables. |
 | `chat_settings` | Implemented schema v10 (Issue #109): `chat_id` primary key, `mode` (`pult` default or `bridge`, enforced by `CHECK`), `updated_at`; missing rows/new chats resolve to `Pult`; store `ChatMode` enum parse/set/get with upsert timestamps and corrupt-value rejection. Daemon `/mode` uses these APIs §5.17 (Issue #121); the scoped command-menu lifecycle is implemented in §5.16 (Issue #119). |
-| `session_aliases` | Implemented schema v10 (Issue #109): `id`, `chat_id`, trusted `project_name` config key (not a path), validated `session_id`, lowercase `alias` matching `[a-z0-9][a-z0-9_-]{0,31}`, `created_at`, `UNIQUE(chat_id, alias)` and `UNIQUE(chat_id, session_id)`. Store APIs upsert/replace aliases for the same session/project, reject alias collisions and cross-project session moves, resolve by chat/project/alias, list sorted per chat, and delete by alias or session; cross-chat/cross-project lookups are isolated and corrupt rows fail as `InvalidData`. No daemon alias/command behavior is implemented yet (P1.6). |
+| `session_aliases` | Implemented schema v10 (Issue #109): `id`, `chat_id`, trusted `project_name` config key (not a path), validated `session_id`, lowercase `alias` matching `[a-z0-9][a-z0-9_-]{0,31}`, `created_at`, `UNIQUE(chat_id, alias)` and `UNIQUE(chat_id, session_id)`. Store APIs upsert/replace aliases for the same session/project, reject alias collisions and cross-project session moves, resolve by chat/project/alias, list sorted per chat, and delete by alias or session; cross-chat/cross-project lookups are isolated and corrupt rows fail as `InvalidData`. Daemon `/alias`, `/aliases`, `/unalias`, `/resume` alias resolution, `/sessions` labels, and `/status`/`/help`/switch-marker labels use these APIs in §5.19 (Issue #125). |
 | `bridge_cursors` | Implemented schema v10 (Issue #109): composite primary key `(chat_id, session_id)`, optional bounded non-whitespace `last_message_id`, optional non-negative `last_created`, `updated_at`. Store APIs get/upsert/delete/reset with validation, per-chat and per-session isolation, and `InvalidData` rejection of corrupt stored values. The reverse mirror §5.18 (Issue #123/P1.5) uses these APIs for session-aware bootstrap/resume/reset metadata only. |
 
 Run transitions are defined by the pure state machine in `ghost-link-core::run` and enforced by the
