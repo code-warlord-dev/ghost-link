@@ -99,12 +99,13 @@ defense-in-depth layer and a usability contract, not the boundary.
 > `voice_enabled=false`); voice remains disabled by default/not live-verified and requires explicit
 > opt-in plus a separate live gate before enabling. Final state: `opencode.service` enabled+active
 > (unauth loopback health 401), `ghost-linkd.service` disabled+inactive (hybrid manual), owner local
-> bridge active. The host remains `f5d64a4`/schema v9 while repository main `c957b0c` includes
-> ADR-0007 P1.1–P1.6 code/tests (schema v10 store/health-check, rate limits/I15, menu lifecycle,
-> pult/bridge modes, reverse mirror, aliases/switch markers) pending deploy; P1.5 manual mirror
-> smoke/P1.6 pilot checklist, P1.7 cutover/deploy, P1.8 security gate, and P2.1–P2.3 remain pending;
-> optional Phase 5 is optional/not implemented. Bounded synthetic verification only, not full
-> production readiness. See the
+> bridge active. The host remains `f5d64a4`/schema v9 while repository main `4eec820` includes the
+> P0.1 report and ADR-0007 P1.1–P1.6 code/tests plus P1.7 repository-side readiness (Issue #128:
+> `--mode cutover` health-check and cutover/reboot/fallback/rollback runbook), pending deploy;
+> P1.5 manual mirror smoke/P1.6 pilot checklist, actual P1.7 host deploy/cutover/fallback script
+> update/reboot/rollback smoke, P1.8 security gate, and P2.1–P2.3 remain pending the owner's
+> local-admin window; optional Phase 5 is optional/not implemented. Bounded synthetic verification
+> only, not full production readiness. See the
 > [P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md).
 >
 > **Issue #93 multi-image albums (2026-12-31, repository code/tests; deployed and live-verified in P0.1 on 2027-01-02):**
@@ -191,9 +192,10 @@ defense-in-depth layer and a usability contract, not the boundary.
 > menu only for positive allowlisted owner private chats with a 5 s total best-effort budget,
 > static error-kind/status logging (no chat IDs/tokens/descriptions), startup never fails on menu
 > errors, and graceful shutdown clears the menu before `clean_shutdown=1`/exit 0. Crash/SIGKILL can
-> leave the scoped menu until next daemon start or P1.7 fallback clear. No host/deploy/config/unit/
-> model changes; the target host remains release `f5d64a4`/schema v9 until the P1.1 deploy step. No
-> full production-readiness claim is made.
+> leave the scoped menu until next daemon start or the P1.7 fallback clear (fallback script update
+> and smoke pending the owner's local-admin window). No host/deploy/config/unit/model changes; the
+> target host remains release `f5d64a4`/schema v9 until the P1.1 deploy step. No full
+> production-readiness claim is made.
 >
 > **Issue #121 pult/bridge modes (2027-01-02, repository code/tests; not yet deployed):**
 > per-chat `pult` (default) / `bridge` via strict `/mode` in both modes on the Message rate-limit
@@ -204,10 +206,12 @@ defense-in-depth layer and a usability contract, not the boundary.
 > (never stored in SQLite/logs with content); durable outbox final answers/notices; `/status`/
 > `/help` live mode/project/session/mirror fields (no paths); menu includes `/mode` in both
 > modes. Bounded reverse TUI→Telegram mirror (P1.5, Issue #123) and aliases/switch markers
-> (P1.6, Issue #125) are implemented separately below; cutover (P1.7) is not implemented. No OS
-> permissions, ACLs,
-> systemd hardening, paths, schema, model, unit, or host changes; target host remains
-> `f5d64a4`/schema v9. No full production-readiness claim is made.
+> (P1.6, Issue #125) are implemented separately below; P1.7 repository-side readiness (Issue #128:
+> `--mode cutover` health-check and cutover/reboot/fallback/rollback runbook) is implemented, while
+> actual host cutover/fallback script update/reboot/rollback smoke remain pending the owner's
+> local-admin window. No OS permissions, ACLs, systemd hardening, paths, schema, model, unit, or
+> host changes; target host remains `f5d64a4`/schema v9. No full production-readiness claim is
+> made.
 >
 > **Issue #123 bounded reverse mirror (2027-01-02, repository code/tests; not yet deployed):**
 > optional strict `[bridge]` config (`mirror_poll_ms` 750–5000 default 1000,
@@ -466,20 +470,27 @@ Templates live under [`deploy/systemd/`](../deploy/systemd/):
 
 ## Read-only hybrid health check
 
-[`scripts/health-check.py`](../scripts/health-check.py) provides repeatable read-only checks for the
-hybrid deployment: `opencode.service` active+enabled, `ghost-linkd.service` disabled/manual,
-single-poller state with the owner's local Telegram TUI bridge (both active fails; manual window
-and no-poller states warn), unauthenticated loopback `/api/info` requiring HTTP 401 with a JSON
-object, and optional SQLite checks opened with `mode=ro` (schema, `quick_check`, `clean_shutdown`
-consistency, aggregate run/outbox counts, and attachment metadata base64/data URL pattern scan).
-It never starts/stops services, writes the database, uses `sudo` internally, or prints secrets,
-IDs, rows, content, paths, or raw exception text. On 2026-12-31 the owner-level read-only checks
-passed on the target host, and an authorized local-admin privileged read-only DB check
-(`--skip-bridge --db`, SQLite `mode=ro`) also passed: schema 9, `PRAGMA quick_check` ok,
-`clean_shutdown` consistent with the inactive/disabled daemon, active runs 0, outbox
-pending/sending 0, and attachment metadata rows 1 with 0 base64/data URL patterns (exit 0; no DB
-writes, service/config/unit changes, or secrets). Optional DB failure/leak cases remain covered by
-unit tests with temporary SQLite databases. See the
+[`scripts/health-check.py`](../scripts/health-check.py) provides repeatable read-only checks for
+both deployment modes: `--mode hybrid` (default; current host) verifies `opencode.service`
+active+enabled, `ghost-linkd.service` disabled/manual, and single-poller state with the owner's
+local Telegram TUI bridge (both active fails; manual window and no-poller states warn). `--mode
+cutover` (post-cutover/reboot) verifies `opencode.service` and `ghost-linkd.service` both
+active+enabled, the owner bridge inactive+disabled (unavailable user bus SKIPs safely), and
+`ghost-linkd.service` as sole poller (both active fails as token polling conflict; fallback bridge
+or no poller warns). Both modes check unauthenticated loopback `/api/info` requiring HTTP 401
+with a JSON object, and optional SQLite checks opened with `mode=ro` (schema default 10 with
+`--expected-schema 9` rollback/transition, `quick_check`, `clean_shutdown` consistency, aggregate
+run/outbox counts, and attachment metadata base64/data URL pattern scan). `--skip-systemd` and
+`--skip-bridge` SKIP their respective topology checks. It never starts/stops services, writes the
+database, uses `sudo` internally, or prints secrets, IDs, rows, content, paths, or raw exception
+text. On 2026-12-31 the owner-level read-only checks passed on the target host, and an authorized
+local-admin privileged read-only DB check (`--skip-bridge --db`, SQLite `mode=ro`) also passed:
+schema 9, `PRAGMA quick_check` ok, `clean_shutdown` consistent with the inactive/disabled daemon,
+active runs 0, outbox pending/sending 0, and attachment metadata rows 1 with 0 base64/data URL
+patterns (exit 0; no DB writes, service/config/unit changes, or secrets). Cutover-mode support and
+the P1.7 runbook section are repository-side readiness only (Issue #128); actual host
+cutover/reboot/fallback smoke remains pending the owner's local-admin window. Optional DB
+failure/leak cases remain covered by unit tests with temporary SQLite databases. See the
 [hybrid health check report](isolation/2026-12-31-hybrid-health-check.md) and the
 [operator runbook](runbook.md#read-only-hybrid-health-check).
 
@@ -1034,9 +1045,12 @@ verification was not completed: the temporary probe failed, the owner postponed 
 was reverted to pre-media without `[voice]` (`640 root:ghostlink`, `voice_enabled=false`); voice
 remains disabled/not live-verified. Final state: `opencode.service` enabled+active (unauth loopback
 health 401), `ghost-linkd.service` disabled+inactive (hybrid manual), owner local bridge active.
-The host remains `f5d64a4`/schema v9 while repository main `c957b0c` includes ADR-0007 P1.1–P1.6
-code/tests pending deploy; P1.5 manual mirror smoke/P1.6 pilot checklist, P1.7 cutover/deploy,
-P1.8 security gate, and P2.1–P2.3 remain pending; optional Phase 5 is not implemented. See the
+The host remains `f5d64a4`/schema v9 while repository main `4eec820` includes the P0.1 report,
+ADR-0007 P1.1–P1.6 code/tests, and P1.7 repository-side readiness (Issue #128: `--mode cutover`
+health-check and cutover/reboot/fallback/rollback runbook) pending deploy; P1.5 manual mirror
+smoke/P1.6 pilot checklist, actual P1.7 host deploy/cutover/fallback script update/reboot/rollback
+smoke, P1.8 security gate, and P2.1–P2.3 remain pending the owner's local-admin window; optional
+Phase 5 is not implemented. See the
 [P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md).
 
 Remaining production-readiness items (caveats, not open Phase 1 gates):

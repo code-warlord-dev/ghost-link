@@ -11,9 +11,13 @@ schema v10 (Issue #109 / P1.1) with tests and health-check default schema 10, in
 (Issue #117/I15), the scoped command-menu lifecycle (Issue #119/P1.3), pult/bridge chat modes
 (Issue #121/P1.4), bounded reverse TUI→Telegram mirror (Issue #123/P1.5) with optional `[bridge]`
 config, and chat-scoped session aliases with durable switch markers (Issue #125/P1.6) implemented
-in repository code/tests, but the target host has **not** been deployed with schema v10, rate
-limits, menu lifecycle, bridge modes, reverse mirror, or aliases/switch markers yet and remains
-release `f5d64a4`/schema v9 until the P1.7/deploy step. The production configuration applied on
+in repository code/tests. Repository-side P1.7 readiness (Issue #128) adds
+`scripts/health-check.py --mode cutover` and the cutover/reboot/fallback/rollback section below;
+the target host has **not** been deployed with schema v10, rate limits, menu lifecycle, bridge
+modes, reverse mirror, aliases/switch markers, or P1.7 operations yet and remains release
+`f5d64a4`/schema v9; actual deploy/cutover/fallback script update/reboot/rollback smoke remain
+pending the owner's local-admin window. Current main `4eec820` includes the merged P0.1 media
+report (Issue #102/PR #127). The production configuration applied on
 2026-12-31 remains: `/etc/opencode/opencode.json` uses the built-in OpenCode Go provider model
 `opencode-go/deepseek-v4.1-flash` with the mock provider removed and the 10-rule permission
 baseline unchanged; the OpenCode Go OAuth credential is imported into the agent-owned OpenCode
@@ -159,16 +163,19 @@ it contains private conversation state.
 ### Read-only hybrid health check
 
 [`scripts/health-check.py`](../scripts/health-check.py) is a Python 3 stdlib-only read-only helper
-for repeatable hybrid deployment checks. It reports static labels and aggregate counts only; it
-never starts/stops services, writes SQLite, runs `sudo` itself, or prints tokens, credentials,
-user/chat/session/run IDs, message content, rows, response bodies, paths, or raw exception text.
-See the sanitized [2026-12-31 host verification report](isolation/2026-12-31-hybrid-health-check.md).
+for repeatable deployment checks in either `--mode hybrid` (default; current host) or `--mode
+cutover` (post-cutover sole `ghost-linkd` poller). It reports static labels and aggregate counts
+only; it never starts/stops services, writes SQLite, runs `sudo` itself, or prints tokens,
+credentials, user/chat/session/run IDs, message content, rows, response bodies, paths, or raw
+exception text. See the sanitized
+[2026-12-31 host verification report](isolation/2026-12-31-hybrid-health-check.md).
 
 Owner read-only checks (systemd states, local bridge, OpenCode loopback health; no database):
 
 ```bash
 python3 scripts/health-check.py
-python3 scripts/health-check.py --json
+python3 scripts/health-check.py --mode hybrid --json
+python3 scripts/health-check.py --mode cutover --skip-db
 python3 scripts/health-check.py --help
 ```
 
@@ -188,15 +195,18 @@ with 0 base64/data URL patterns (exit 0; see the
 [host verification report](isolation/2026-12-31-hybrid-health-check.md)). SQLite was opened with
 `mode=ro` only; no database writes, service changes, or host configuration changes were made.
 For the current deployed host schema 9 transition window, pass `--expected-schema 9` explicitly
-(see below); after schema v10 deployment use the default expected schema 10.
+(see below); after schema v10 deployment use the default expected schema 10. After cutover and
+reboot smoke use `--mode cutover`; before cutover and for rollback/transition verification keep
+the default `--mode hybrid`.
 
-Options: `--base-url` (default `http://127.0.0.1:4096`; loopback `http/https` only, URLs with
-credentials/query/fragment are rejected), `--db PATH` (optional), `--expected-schema` (default
-`10`; `--expected-schema 9` remains supported for rollback/transition verification),
-`--skip-systemd`, `--skip-bridge`, `--skip-db` (explicit no-op when `--db` is omitted),
-`--json`, and `--timeout SECONDS` (default `5`).
+Options: `--mode {hybrid,cutover}` (default `hybrid`; invalid values exit 2), `--base-url` (default
+`http://127.0.0.1:4096`; loopback `http/https` only, URLs with credentials/query/fragment are
+rejected), `--db PATH` (optional), `--expected-schema` (default `10`; `--expected-schema 9`
+remains supported for rollback/transition verification), `--skip-systemd` (SKIPs all service and
+topology checks), `--skip-bridge` (SKIPs bridge/poller checks), `--skip-db` (explicit no-op when
+`--db` is omitted), `--json`, and `--timeout SECONDS` (default `5`).
 
-Expected checks under the current hybrid configuration:
+Expected checks under the current hybrid configuration (`--mode hybrid`, default):
 
 - `opencode_service` PASS when `opencode.service` is active and enabled; otherwise FAIL.
 - `ghost_linkd_enabled` PASS when `ghost-linkd.service` is disabled; enabled or another unexpected
@@ -206,6 +216,23 @@ Expected checks under the current hybrid configuration:
 - `hybrid_pollers` PASS for bridge active plus `ghost-linkd.service` inactive; FAIL when both
   pollers are active (token polling conflict); WARN for a manual `ghost-linkd.service` window
   (daemon active, bridge inactive) or when neither poller is active (bot silent).
+
+Expected checks in cutover mode (`--mode cutover`, after cutover and reboot smoke):
+
+- `opencode_service` PASS when `opencode.service` is active and enabled; otherwise FAIL.
+- `ghost_linkd_service` PASS only when `ghost-linkd.service` is active and enabled; otherwise FAIL
+  with a static detail (never raw command output).
+- `bridge_service` PASS only when the owner user service `ghostlink-telegram-bridge.service` is
+  inactive and disabled; active or enabled is FAIL with a static detail; an unavailable user systemd
+  bus is SKIP (never a crash).
+- `single_poller` PASS only when `ghost-linkd.service` is active and the bridge is inactive
+  (`ghost-linkd.service active; bridge inactive (sole poller)`); FAIL when both are active (token
+  polling conflict); WARN when the bridge is active while the daemon is not (fallback not sole
+  poller) or when neither is active (bot silent); SKIP when the bridge state is unavailable or
+  skipped.
+
+Both modes share `opencode_health` and optional database semantics:
+
 - `opencode_health` PASS only for unauthenticated loopback `GET /api/info` returning HTTP 401 with
   `Content-Type: application/json` and a valid JSON object body. HTML 200, JSON 200, 401 non-JSON
   or malformed/non-object JSON, other statuses, and connection errors/timeouts are FAIL with static
@@ -255,9 +282,417 @@ Rollback from schema v10: stop `ghost-linkd` gracefully (never leave two pollers
 verified `<db_path>.pre-v10.bak` over the schema v10 database with service owner and `0600`
 permissions, verify `PRAGMA integrity_check`/`quick_check` = `ok` and schema version 9, restore
 the previous binary/unit/config as needed, and verify with
-`scripts/health-check.py --skip-bridge --db <path> --expected-schema 9`. Health-check defaults to
-expected schema 10 and requires the three v10 tables when expected schema is at least 10. Data
-written after the backup is lost on rollback; no host deployment was performed in Issue #109.
+`scripts/health-check.py --mode hybrid --skip-bridge --db <path> --expected-schema 9`
+(or `--mode hybrid --db <path> --expected-schema 9` where the user bus is visible).
+Health-check defaults to expected schema 10 and requires the three v10 tables when expected schema
+is at least 10; `--mode cutover` is for post-cutover verification and `--mode hybrid` is default
+for rollback/transition. Data written after the backup is lost on rollback; no host deployment was
+performed in Issue #109; actual P1.7 host cutover/rollback execution remains pending the owner's
+local-admin window (see the P1.7 section above).
+
+## P1.7 cutover, reboot smoke, fallback safeguards, and rollback (local admin console only; pending owner window)
+
+**Status: repository readiness only; not executed on the target host.** Issue #128 adds
+`scripts/health-check.py --mode cutover` and this operational section. The actual host deploy of
+the repository P1.1–P1.6/P1.7 changes, schema v10 migration, cutover, fallback script update and
+smoke, reboot smoke, and rollback smoke have **not** been executed yet. The target host remains on
+release `f5d64a4`/schema v9/hybrid: `opencode.service` enabled+active, `ghost-linkd.service`
+disabled+inactive, the local TUI bridge active, and voice disabled/postponed and not
+live-verified. All steps below are **local admin console only**, never through Telegram. Do not
+change models (`opencode-go/deepseek-v4.1-flash` stays fixed), do not add `--auto`, do not enable
+voice without its separate opt-in/live gate, do not weaken hardening, and never paste secrets,
+real IDs, paths, raw logs, or message content into chat, issues, or PRs. Keep one bot-token poller
+at all times. The repository-side readiness does not replace the mandatory P1.5 manual mirror
+smoke, the P1.6 alias/marker pilot checklist, or the P1.8 security gate.
+
+### 1. Preflight and backups
+
+Confirm the current hybrid baseline read-only and make root-only backups before any deployment:
+
+```bash
+# Owner/login local session: systemd states, bridge, OpenCode health (no database).
+python3 scripts/health-check.py --mode hybrid --skip-db
+
+# Local admin console: service states and read-only schema-9 database checks.
+sudo python3 scripts/health-check.py --mode hybrid --skip-bridge \
+  --db /var/lib/ghostlink/ghost-link.db --expected-schema 9
+
+systemctl is-active ghost-linkd.service opencode.service
+systemctl is-enabled ghost-linkd.service opencode.service
+systemctl --user is-active ghostlink-telegram-bridge.service
+systemctl --user is-enabled ghostlink-telegram-bridge.service
+
+# Confirm no active run before the quiet window (aggregate count only; never dump rows).
+sudo -u ghostlink sqlite3 -readonly /var/lib/ghostlink/ghost-link.db \
+  "SELECT COUNT(*) FROM runs WHERE status IN ('running','awaiting_input');"
+
+# Root-only backups (keep root-owned backup files 0600, directory 0700).
+sudo install -d -o root -g root -m 0700 /var/backups/ghostlink-4
+sudo cp -a /usr/local/bin/ghost-linkd \
+  /var/backups/ghostlink-4/ghost-linkd.pre-p17-<DATE>
+sudo cp -a /etc/systemd/system/ghost-linkd.service \
+  /var/backups/ghostlink-4/ghost-linkd.service.pre-p17-<DATE>
+sudo cp -a /etc/ghostlink/ghost-link.toml \
+  /var/backups/ghostlink-4/ghost-link.toml.pre-p17-<DATE>
+sudo chmod 0600 /var/backups/ghostlink-4/ghost-linkd.pre-p17-<DATE> \
+  /var/backups/ghostlink-4/ghost-linkd.service.pre-p17-<DATE> \
+  /var/backups/ghostlink-4/ghost-link.toml.pre-p17-<DATE>
+sudo sha256sum /usr/local/bin/ghost-linkd \
+  /var/backups/ghostlink-4/ghost-linkd.pre-p17-<DATE>
+
+# Consistent service-database snapshot (run while ghost-linkd is inactive; no content output).
+sudo sqlite3 /var/lib/ghostlink/ghost-link.db \
+  ".backup '/var/backups/ghostlink-4/ghost-link.db.pre-p17-<DATE>'"
+sudo chown root:root /var/backups/ghostlink-4/ghost-link.db.pre-p17-<DATE>
+sudo chmod 0600 /var/backups/ghostlink-4/ghost-link.db.pre-p17-<DATE>
+sudo sqlite3 -readonly /var/backups/ghostlink-4/ghost-link.db.pre-p17-<DATE> \
+  "PRAGMA user_version; PRAGMA quick_check; PRAGMA integrity_check;"
+```
+
+Expected: current health checks exit 0 (hybrid warnings for manual/inactive are expected), no
+active runs, backups exist root-only, and the snapshot reports schema 9 with `quick_check` and
+`integrity_check` = `ok`.
+
+Verify the deterministic **pre-v10 migration backup** at
+`/var/lib/ghostlink/ghost-link.db.pre-v10.bak` (mode `0600`, owner `ghostlink:ghostlink`). If it
+already exists, verify it read-only; if absent, the new daemon creates and verifies it on the
+first schema-v10 open in step 6 (do not create or replace it with an unverified copy):
+
+```bash
+sudo stat -c '%U:%G %a' /var/lib/ghostlink/ghost-link.db.pre-v10.bak
+sudo -u ghostlink sqlite3 -readonly /var/lib/ghostlink/ghost-link.db.pre-v10.bak \
+  "PRAGMA user_version; PRAGMA quick_check; PRAGMA integrity_check;"
+```
+
+It must report schema 9 and `ok`/`ok`, with table row counts matching the live pre-migration
+database. A corrupt, wrong-schema, or mismatched-count backup blocks migration and leaves the live
+database at schema 9.
+
+### 2. Validate staged release and config with `--check-config` as `ghostlink`
+
+Stage the new release and config with placeholders, and validate them before touching services:
+
+```bash
+sudo install -o root -g root -m 0755 <release-dir>/ghost-linkd \
+  /usr/local/bin/ghost-linkd.staged
+sudo install -o root -g ghostlink -m 0640 <config-file> \
+  /etc/ghostlink/ghost-link.toml.staged
+sudo -u ghostlink /usr/local/bin/ghost-linkd.staged \
+  --config /etc/ghostlink/ghost-link.toml.staged --check-config
+```
+
+Expected: exit 0 and the safe summary only; `[rate_limits]`/`[bridge]` defaults/overrides are
+valid, `[voice]` remains absent/disabled unless separately approved and live-verified, and no
+model values changed. `--check-config` is side-effect free. Do not print raw secrets or project
+paths.
+
+### 3. Quiet window: stop the local bridge
+
+As the owner login user (not root):
+
+```bash
+systemctl --user stop ghostlink-telegram-bridge.service
+systemctl --user is-active ghostlink-telegram-bridge.service
+systemctl --user is-enabled ghostlink-telegram-bridge.service
+```
+
+Expected: `inactive` while the unit may still be enabled during the pilot window. Keep the local
+bridge stopped for the rest of the pilot and do not reboot until it is disabled in step 7.
+
+### 4. Verify daemon inactive, lock free, OpenCode active, no active run
+
+```bash
+systemctl is-active ghost-linkd.service
+systemctl is-enabled ghost-linkd.service
+systemctl is-active opencode.service
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:4096/api/info
+sudo -u ghostlink flock -n /var/lib/ghostlink/ghost-link.lock true && echo lock-free
+sudo -u ghostlink sqlite3 -readonly /var/lib/ghostlink/ghost-link.db \
+  "SELECT COUNT(*) FROM runs WHERE status IN ('running','awaiting_input');"
+```
+
+Expected: `ghost-linkd.service` `inactive` and `disabled` (manual pilot), `opencode.service`
+`active`, OpenCode health HTTP `401`, `lock-free`, and active runs `0`. If any run is active, stop
+the window and let it finish or cancel it from the owner Telegram chat first.
+
+### 5. Deploy release, unit, and config; reload and verify
+
+```bash
+sudo install -o root -g root -m 0755 /usr/local/bin/ghost-linkd.staged \
+  /usr/local/bin/ghost-linkd
+sudo install -o root -g ghostlink -m 0640 /etc/ghostlink/ghost-link.toml.staged \
+  /etc/ghostlink/ghost-link.toml
+sudo install -o root -g root -m 0644 deploy/systemd/ghost-linkd.service \
+  /etc/systemd/system/ghost-linkd.service
+sudo systemctl daemon-reload
+sudo systemd-analyze verify /etc/systemd/system/ghost-linkd.service \
+  /etc/systemd/system/opencode.service
+sudo -u ghostlink /usr/local/bin/ghost-linkd \
+  --config /etc/ghostlink/ghost-link.toml --check-config
+```
+
+Expected: `systemd-analyze verify` clean and installed-config `--check-config` exit 0 with the
+safe summary. Hardening stays unchanged (`ProtectHome=read-only`, no `--auto`, permission
+baseline unchanged); keep the root-only backups and remove `.staged` copies only after success.
+If the installed unit or config fails verification, restore from backups before starting.
+
+### 6. Pilot start with the bridge stopped (manual/disabled daemon)
+
+```bash
+sudo systemctl start ghost-linkd.service
+systemctl is-active ghost-linkd.service
+systemctl is-enabled ghost-linkd.service
+systemctl show -p ActiveState -p SubState -p Result -p ExecMainStatus \
+  ghost-linkd.service
+journalctl -u ghost-linkd.service --since "2 min ago" --no-pager \
+  | grep -E 'configuration is valid|state directory ready|Telegram bot commands registered|daemon lifecycle state recorded|daemon ready|WARN|ERROR'
+```
+
+Expected: `ghost-linkd.service` `active`, still `disabled` (manual pilot), startup logs show
+`configuration is valid`, `state directory ready, instance lock acquired, store opened`,
+`Telegram bot commands registered`, `daemon lifecycle state recorded`, and `daemon ready`, with
+**no** `WARN`/`ERROR` at a clean startup. `READY=1` is sent after credentials, Telegram setup,
+markers, outbox worker, and background tasks are ready. If startup fails, stop here and follow
+rollback in step 11; do not retry blindly.
+
+Verify schema 10, migration, pre-v10 backup, and legacy attachment checks without dumping rows:
+
+```bash
+sudo -u ghostlink sqlite3 -readonly /var/lib/ghostlink/ghost-link.db.pre-v10.bak \
+  "PRAGMA user_version; PRAGMA quick_check; PRAGMA integrity_check;"
+sudo -u ghostlink sqlite3 -readonly /var/lib/ghostlink/ghost-link.db \
+  "PRAGMA user_version; PRAGMA quick_check; PRAGMA integrity_check;"
+sudo python3 scripts/health-check.py --mode hybrid --skip-bridge \
+  --db /var/lib/ghostlink/ghost-link.db
+```
+
+Expected: pre-v10 backup schema 9 with `ok`/`ok`; live database schema 10 with `ok`/`ok`; the
+migration's transaction already verified row counts and legacy `attachment_json` decode/validation
+(any mismatch would have aborted startup and rolled back to schema 9). In the pilot health-check,
+`ghost_linkd_enabled` PASS (disabled), `db_schema` PASS schema 10, `db_v10_tables` PASS,
+`db_quick_check` PASS, `db_clean_shutdown` PASS (`0` consistent with active daemon),
+`db_attachment_metadata` PASS with zero base64/data URL patterns, and exit 0; `outbox`/`active runs`
+WARN are reviewed but not failures. Run the owner-side check without the database to see the
+manual-window topology:
+
+```bash
+python3 scripts/health-check.py --mode hybrid --skip-db
+```
+
+Expected: `bridge_service` WARN (stopped) and `hybrid_pollers` WARN
+`manual ghost-linkd.service window; bridge inactive`, with no FAIL (exit 0). If a root/admin
+context can query the owner user bus, the non-skipped database run may also be used; otherwise
+combine owner and local-admin evidence.
+
+Scan logs for warnings/errors and payload/secret leaks:
+
+```bash
+journalctl -u ghost-linkd.service --since "10 min ago" --no-pager \
+  | grep -E 'WARN|ERROR' || true
+journalctl -u ghost-linkd.service --since "10 min ago" --no-pager \
+  | grep -Ei 'base64|data:image|data:text|authorization:|bearer |password[=:]|BEGIN .*PRIVATE KEY|api\.telegram\.org/bot' || true
+```
+
+Expected: no unexpected `WARN`/`ERROR` and no secret/content/base64/data-URL/credential matches.
+A startup failure or migration error means rollback, not retry. Journal excerpts can still
+contain local identifiers; sanitize before sharing and never paste raw logs.
+
+Now execute the mandatory P1.5 manual mirror smoke and P1.6 alias/marker pilot checklist in the
+sections above ("Reverse TUI→Telegram mirror (`[bridge]`) and mandatory manual smoke checklist"
+and "Session aliases and switch markers (`/alias`, `/aliases`, `/unalias`, `/resume`)") against
+this pilot daemon with the local bridge stopped. Confirm the scoped menu contains only working
+commands, `/status` shows default `Mode: pult`, bridge-mode inbound plus durable outbox final
+answer, reverse mirror text/images/signature/no echo/assistant skip/pause-resume, aliases and
+exactly-one switch marker behavior, rate limits/warning, graceful-stop menu clear, and fallback
+refusal while the daemon is active. Return the owner chat to `/mode pult` before cutover, record
+sanitized evidence for the P1.7/P1.8 report, and fix or roll back any failure before continuing.
+
+### 7. Cut over ownership: disable+stop bridge, enable+start `ghost-linkd`
+
+```bash
+# Owner login user: disable and stop the local bridge.
+systemctl --user disable --now ghostlink-telegram-bridge.service
+systemctl --user is-active ghostlink-telegram-bridge.service
+systemctl --user is-enabled ghostlink-telegram-bridge.service
+
+# Local admin console: enable and start the daemon.
+sudo systemctl enable --now ghost-linkd.service
+systemctl is-active ghost-linkd.service
+systemctl is-enabled ghost-linkd.service
+```
+
+Expected: bridge `inactive` and `disabled`; `ghost-linkd.service` `active` and `enabled`; if the
+pilot daemon is already active, `enable --now` marks it enabled for boot without starting a second
+process. Never run the bridge and daemon together.
+
+### 8. Verify post-cutover health and exactly one poller
+
+```bash
+# Owner login user: user-bus bridge state and single-poller topology.
+python3 scripts/health-check.py --mode cutover --skip-db
+systemctl --user is-active ghostlink-telegram-bridge.service
+systemctl --user is-enabled ghostlink-telegram-bridge.service
+systemctl is-active opencode.service ghost-linkd.service
+systemctl is-enabled opencode.service ghost-linkd.service
+
+# Local admin console: read-only DB schema 10 checks (bridge/single_poller SKIP here).
+sudo python3 scripts/health-check.py --mode cutover --skip-bridge \
+  --db /var/lib/ghostlink/ghost-link.db
+```
+
+The full post-cutover command in a context that can query the owner user bus is:
+
+```bash
+sudo python3 scripts/health-check.py --mode cutover \
+  --db /var/lib/ghostlink/ghost-link.db
+```
+
+If the user bus is unavailable from root, `bridge_service` and `single_poller` are explicitly
+`SKIP` (never a crash/failure); the owner run above supplies those PASS results. Expected: every
+non-skipped check PASS and exit 0, `ghost_linkd_service` PASS active+enabled, `bridge_service` PASS
+inactive+disabled, `single_poller` PASS `ghost-linkd.service active; bridge inactive (sole poller)`,
+`db_schema` PASS schema 10, `db_v10_tables` PASS, `db_clean_shutdown` PASS (`0` while active), and
+exactly one enabled+active poller (`ghost-linkd`), bridge inactive+disabled, OpenCode
+active+enabled. No token polling conflict/HTTP 409 logs.
+
+### 9. Reboot smoke
+
+In the owner-approved local-admin window, reboot (`sudo systemctl reboot`) and wait for the host
+to return. Then verify:
+
+```bash
+systemctl is-active opencode.service ghost-linkd.service
+systemctl is-enabled opencode.service ghost-linkd.service
+systemctl --user is-active ghostlink-telegram-bridge.service
+systemctl --user is-enabled ghostlink-telegram-bridge.service
+python3 scripts/health-check.py --mode cutover --skip-db
+sudo python3 scripts/health-check.py --mode cutover --skip-bridge \
+  --db /var/lib/ghostlink/ghost-link.db
+```
+
+Also run the full `--mode cutover --db /var/lib/ghostlink/ghost-link.db` from a local context that
+can reach both the owner user bus and the service database; expected all non-skipped checks PASS
+(exit 0), with owner + admin evidence covering every check if root cannot query the user bus.
+
+Checks to record after reboot:
+
+- `opencode.service` and `ghost-linkd.service` are both enabled+active; local bridge is
+  inactive+disabled and did not autostart.
+- Post-cutover health check PASS; exactly one poller (`ghost-linkd`), schema 10, v10 tables
+  present, `clean_shutdown=0` consistent with the active daemon, no base64/data URL metadata.
+- Telegram `/status` responds, shows default `Mode: pult` (owner chat left on `pult`; new chats
+  default `pult`), project/session/model intact, no active run; no crash-restart notice appears.
+- Clean shutdown marker behavior: active daemon has `clean_shutdown=0`; after a planned graceful
+  stop (for example during the fallback smoke below) the journal logs `clean shutdown marker
+  recorded` and the database reports `clean_shutdown=1`, and the next start sends no crash notice
+  and returns to `clean_shutdown=0`.
+- Journal since boot has no unexpected `WARN`/`ERROR` and no secrets, credentials, tokens,
+  message content, captions, base64, or data URLs; no polling conflict.
+
+### 10. Fallback script safeguards and manual smoke
+
+The emergency fallback script remains **outside this repository**, is emergency-only, must be
+`disabled` with no autostart, and its host update/smoke is pending this owner window. Before using
+it, verify it implements ADR-0007 §8:
+
+- On start, if `ghost-linkd.service` is active or the daemon single-instance lock is held: log a
+  static reason, send a static Telegram warning, and exit non-zero. It must **never** stop or
+  signal the daemon and must never start polling.
+- If the daemon is inactive and the lock is free: acquire its own single-instance lock, clear the
+  scoped Telegram command menu, send an explicit static warning that fallback is active, the daemon
+  is stopped, the menu was cleared, and the owner should stop the fallback and enable/check the
+  daemon afterwards, and only then begin polling.
+- Single poller at all times; no autostart/unit enablement; static logs only (no secrets, content,
+  or raw IDs beyond operationally required display); the script stays outside the repository.
+
+Manual smoke cases (local console only; record sanitized evidence):
+
+1. **Refuse while daemon active:** with `ghost-linkd.service` active+enabled after step 8/9,
+   launch the host-adapted fallback script as the owner. Expect static refusal reason in logs, a
+   static Telegram warning, non-zero exit, no polling, and the daemon still active with the same
+   PID/state (never stopped or signaled).
+2. **Refuse while lock held:** in a planned maintenance sub-window, gracefully stop the daemon
+   (`sudo systemctl stop ghost-linkd.service`, verify inactive; bridge is already
+   inactive+disabled) and hold the daemon advisory lock safely from local admin without polling
+   (`sudo -u ghostlink flock /var/lib/ghostlink/ghost-link.lock -c 'sleep 60' &`). Launch the
+   fallback as the owner; expect static refusal/warning and non-zero exit with no polling and the
+   lock holder untouched. Release the holder and confirm the lock is free.
+3. **Inactive daemon + lock free path:** with `ghost-linkd.service` still inactive and the lock
+   free, start the updated fallback as the owner. Verify it acquires its own lock, clears the
+   scoped menu, sends the static fallback-active warning (daemon stopped, menu cleared, stop
+   fallback and enable/check daemon afterwards), and only then polls; verify exactly one poller
+   (daemon inactive, fallback active) and static logs. Stop the fallback cleanly, confirm no lock
+   is held, and confirm the bridge unit remains disabled/no autostart.
+4. **Restore normal daemon:** with fallback stopped and bridge still inactive+disabled, run
+   `sudo systemctl start ghost-linkd.service` (unit remains enabled), verify the startup resyncs
+   the scoped menu and sends no crash notice, and run the owner + admin `--mode cutover` checks
+   above to confirm all PASS and one poller again.
+
+If the host fallback script has not yet been updated with these safeguards, do not use it; keep
+`ghost-linkd.service` enabled+active and the bridge inactive+disabled.
+
+### 11. Rollback
+
+Trigger rollback on any failed startup/migration/health gate, failed P1.5/P1.6 smoke, reboot
+failure, or failed P1.8 security gate. The old binary is not required or expected to understand
+schema 10, so restore the schema-9 backup before running the old release.
+
+```bash
+# 1. Stop the daemon gracefully and disable autostart; stop any fallback first; never leave two pollers.
+sudo systemctl stop ghost-linkd.service
+systemctl is-active ghost-linkd.service
+sudo systemctl disable ghost-linkd.service
+
+# 2. Restore the verified pre-v10 backup over the live database (daemon stopped; remove stale WAL/SHM if present).
+sudo rm -f /var/lib/ghostlink/ghost-link.db-wal /var/lib/ghostlink/ghost-link.db-shm
+sudo install -o ghostlink -g ghostlink -m 0600 \
+  /var/lib/ghostlink/ghost-link.db.pre-v10.bak /var/lib/ghostlink/ghost-link.db
+sudo -u ghostlink sqlite3 -readonly /var/lib/ghostlink/ghost-link.db \
+  "PRAGMA user_version; PRAGMA quick_check; PRAGMA integrity_check;"
+
+# 3. Restore previous binary/unit/config as needed (root-only backups from step 1).
+sudo install -o root -g root -m 0755 \
+  /var/backups/ghostlink-4/ghost-linkd.pre-p17-<DATE> /usr/local/bin/ghost-linkd
+sudo install -o root -g root -m 0644 \
+  /var/backups/ghostlink-4/ghost-linkd.service.pre-p17-<DATE> /etc/systemd/system/ghost-linkd.service
+sudo install -o root -g ghostlink -m 0640 \
+  /var/backups/ghostlink-4/ghost-link.toml.pre-p17-<DATE> /etc/ghostlink/ghost-link.toml
+sudo systemctl daemon-reload
+sudo systemd-analyze verify /etc/systemd/system/ghost-linkd.service \
+  /etc/systemd/system/opencode.service
+sudo -u ghostlink /usr/local/bin/ghost-linkd \
+  --config /etc/ghostlink/ghost-link.toml --check-config
+
+# 4. Verify schema 9 transition state with hybrid mode.
+sudo python3 scripts/health-check.py --mode hybrid --skip-bridge \
+  --db /var/lib/ghostlink/ghost-link.db --expected-schema 9
+```
+
+Expected: restored database schema 9 with `quick_check`/`integrity_check` = `ok`, database owned
+`ghostlink:ghostlink` mode `0600`; `health-check.py --mode hybrid --expected-schema 9` reports
+`ghost_linkd_enabled` PASS (disabled), `db_schema` PASS schema 9, `db_v10_tables` SKIP,
+`db_quick_check` PASS, `db_clean_shutdown` PASS (`1` with inactive daemon), active runs 0, outbox
+0, attachment metadata base64/data URL patterns 0, and exit 0 (manual/no-poller warnings are
+expected while the bridge is not yet re-enabled). If a local context sees the owner bus, the
+non-skipped `--mode hybrid --db ... --expected-schema 9` must also have no FAIL.
+
+Re-enable the local bridge only via the guarded fallback single-poller procedure (ground rules in
+ADR-0007 §8 and step 10): daemon stopped and disabled, lock free, bridge/fallback started through
+the guarded path with static menu clear/warning, then verify exactly one poller is active and
+owner health-check shows `bridge_service` PASS plus `hybrid_pollers` PASS local bridge active.
+Never enable/start the bridge while `ghost-linkd` is active. **Data-loss caveat:** every database
+write after the verified pre-v10 backup is lost when restoring it; this is the accepted local-admin
+recovery trade-off. Rollback execution and smoke on the target host remain pending this owner
+window; no rollback has been performed in Issue #128.
+
+### 12. Completion gate
+
+Do not declare cutover complete until steps 1–11 pass, sanitized evidence is recorded for the
+P1.7/P1.8 reports, and the P1.8 security gate (I1–I15) is complete. Until then the target host
+state remains the hybrid `f5d64a4`/schema v9 baseline described at the top of this section, with
+voice disabled/postponed and local bridge active. Issue #128 itself changes only repository
+tooling/tests/docs: no host commands, sudo/pkexec, systemd/config/DB/unit changes, local bridge
+edits, model changes, cutover, or service enablement were performed.
 
 ## 2. "Bot is silent" triage flow
 
@@ -399,7 +834,10 @@ daemon start resynchronizes it or the P1.7 emergency fallback script clears it o
 startup and graceful stop never leave non-working command hints. If the menu looks stale after a
 clean stop/start, inspect the sanitized journal for `Telegram command menu` warnings/error kinds
 and Telegram connectivity; do not clear other chats' menus or send commands manually. Fallback
-menu clearing is P1.7 operational work and is not yet implemented in this repository.
+menu clearing and refusal/clear/warning safeguards are specified in ADR-0007 §8 and the P1.7
+section above; the fallback script remains outside this repository and its host update/manual
+smoke are pending the owner's local-admin window (Issue #128 adds repository-side cutover
+health-check support and runbook only).
 
 ### Pult and bridge modes (`/mode`)
 
@@ -431,7 +869,9 @@ pult/unbound, `Mirror: active` in bound bridge, or `Mirror: paused: session unav
 paths, with alias labels shown when present. The scoped menu includes `/mode`, `/alias`,
 `/aliases`, and `/unalias` and stays identical in both modes. Bounded reverse mirror (P1.5,
 Issue #123) and aliases/switch markers (P1.6, Issue #125) are implemented in repository
-code/tests; cutover/fallback (P1.7) is not implemented yet. No unit, schema, model, or host
+code/tests; repo-side P1.7 readiness (`--mode cutover` health-check and cutover/reboot/fallback/
+rollback runbook section, Issue #128) is implemented, while host deploy/cutover and the fallback
+script update/smoke remain pending the owner's local-admin window. No unit, schema, model, or host
 changes are part of this repository work; the mandatory P1.5 manual mirror smoke and P1.6 pilot
 checks remain pending deploy.
 
@@ -513,7 +953,7 @@ Configuration is the optional strict `[bridge]` section (config file + restart, 
 
 **Mandatory manual mirror and P1.6 alias/marker smoke checklist (pending P1.7/deploy on the
 target host; local admin console only, after the separate deploy/migration step, not part of
-Issue #123/#125):**
+Issue #123/#125; ordered operational flow is in the P1.7 section above):**
 
 1. Confirm the host is on the new release/schema as recorded by that deploy step, `--check-config`
    passes with `[bridge]` defaults/overrides as configured, and `ghost-linkd.service` is the sole
@@ -940,7 +1380,8 @@ Expected clean shutdown evidence:
 If the process is killed or hangs instead, `clean_shutdown` remains `0`, systemd may restart it
 after `RestartSec=5`, and the next startup emits the crash notice and resynchronizes the scoped
 command menu. A crash can leave the scoped menu visible until that restart or the P1.7 fallback
-clear; `kill -9` skips graceful menu cleanup. Do not use `kill -9` for normal maintenance.
+clear (host fallback update/smoke pending the owner window); `kill -9` skips graceful menu cleanup.
+Do not use `kill -9` for normal maintenance.
 
 **`opencode.service` stop behavior (resolved 2026-12-31):** OpenCode 2.7.0 exits 143 on SIGTERM
 (a requested stop). The repository template `deploy/systemd/opencode.service` sets
@@ -1190,17 +1631,23 @@ live-verified while voice stays disabled/postponed/not live-verified):
   polkit exception; an optional future narrow polkit exception would need security review and live
   verification;
 - keep `ghost-linkd.service` disabled/manual under the hybrid decision until the planned P1.7
-  cutover/deploy, and maintain periodic hybrid health/post-change verification;
+  cutover/deploy, and maintain periodic hybrid health/post-change verification; repository-side
+  P1.7 readiness (`scripts/health-check.py --mode cutover` plus the ordered cutover/reboot/
+  fallback/rollback runbook section) is implemented in Issue #128, but actual host deploy/schema
+  v10 migration/cutover/fallback script update/reboot/rollback smoke are still pending the owner's
+  local-admin window;
 - P0.1 media deploy/live verification is complete on `f5d64a4`/schema v9: albums and PDF are
   live-verified (`pdftotext` 26.12.0 verified under `ghostlink` hardening), and voice remains
   disabled/postponed/not live-verified with config reverted to pre-media without `[voice]` and
   requires explicit opt-in plus a separate live gate before enabling. The host remains
-  `f5d64a4`/schema v9 while repository main `c957b0c` contains ADR-0007 P1.1–P1.6 code/tests
-  (schema v10 store/health-check, rate limits/I15, menu lifecycle, pult/bridge modes, reverse
-  mirror, aliases/switch markers) pending deploy; mandatory P1.5 manual mirror smoke and P1.6
-  pilot checklist are pending deploy, followed by P1.7 cutover/deploy, P1.8 security gate, and
-  P2.1–P2.3. Any future feature needs a new Issue/ADR and security review without scope creep;
-  optional Phase 5 Cloudflare heartbeat remains optional and not implemented.
+  `f5d64a4`/schema v9 while repository main `4eec820` includes the P0.1 report and ADR-0007
+  P1.1–P1.6 code/tests plus P1.7 repository-side readiness (schema v10 store/health-check, rate
+  limits/I15, menu lifecycle, pult/bridge modes, reverse mirror, aliases/switch markers, cutover
+  health-check mode/runbook) pending deploy; mandatory P1.5 manual mirror smoke and P1.6 pilot
+  checklist are pending deploy, followed by local-admin P1.7 cutover/fallback/reboot smoke, P1.8
+  security gate, and P2.1–P2.3. Any future feature needs a new Issue/ADR and security review
+  without scope creep; optional Phase 5 Cloudflare heartbeat remains optional and not
+  implemented.
 
 No full production-readiness claim is made; the remaining follow-ups above stay open. See [Isolation](isolation.md), [Secrets](secrets.md), the
 [P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md), the

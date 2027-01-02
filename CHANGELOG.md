@@ -9,6 +9,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Cutover health-check mode and P1.7 runbook readiness (2027-01-02, Issue #128): added explicit
+  `--mode {hybrid,cutover}` to `scripts/health-check.py` with `hybrid` as the unchanged default
+  (existing check names/statuses/details/JSON and all existing tests preserved). Cutover mode adds
+  `ghost_linkd_service` required active+enabled, `bridge_service` requiring the user
+  `ghostlink-telegram-bridge.service` inactive+disabled (active/enabled FAIL with static details;
+  unavailable user bus SKIPs without crashing), and `single_poller` PASS only for active
+  `ghost-linkd` with inactive bridge (`ghost-linkd.service active; bridge inactive (sole poller)`),
+  FAIL for both active (token polling conflict), WARN for fallback bridge active/daemon inactive or
+  neither active, and SKIP when bridge state is unavailable/skipped; `--skip-systemd` SKIPs all
+  service/topology checks and `--skip-bridge` SKIPs bridge/single-poller checks while
+  `opencode_health` and optional read-only DB checks remain unchanged (default expected schema 10,
+  `--expected-schema 9` still supported, `clean_shutdown` compares daemon active state). Help,
+  epilog, and examples updated; argparse rejects invalid modes with exit 2; output remains
+  static/sanitized stdlib-only with stable JSON shape (`{ok, failures, warnings, checks}`). Added
+  13 cutover tests in `tests/test_health_check.py` covering all-green JSON/DB, daemon inactive/
+  disabled/enabled-inactive failures, bridge active/enabled/inactive combinations, both-active
+  conflict, fallback/no-poller warnings, user-bus unavailable SKIP, skip flags, schema 9, help/
+  invalid mode, and static/sanitized output (50 health-check tests total, all passing). Added a
+  dedicated runbook section "P1.7 cutover, reboot smoke, fallback safeguards, and rollback (local
+  admin console only; pending owner window)" with ordered local-admin commands/checks for
+  preflight/root-only backups plus verified pre-v10 backup, staged `--check-config` as
+  `ghostlink`, quiet-window bridge stop and lock/state/active-run checks, deploy/reload/verify,
+  manual pilot with bridge stopped, schema 10/migration/legacy attachment/log leak checks,
+  mandatory P1.5 manual mirror smoke and P1.6 alias/marker pilot checklist, cutover disable/stop
+  bridge then enable/start `ghost-linkd`, post-cutover `--mode cutover` PASS with exactly one
+  poller, reboot smoke/default pult/clean-marker/log checks, fallback script safeguards and
+  refusal/lock-held/inactive-path/no-autostart manual smoke cases, and rollback (graceful daemon
+  stop, pre-v10 backup restore owner/mode, schema 9 hybrid verification, previous binary/unit/
+  config restore, guarded bridge re-enable, data-loss caveat). Updated health-check documentation
+  and status notes in `docs/runbook.md`, `README.md`, `docs/configuration.md`, `docs/isolation.md`,
+  `docs/roadmap.md`, and minimally `docs/adr/0007-single-poller-and-bridge-absorption.md` (P1.7
+  row/status distinguishes repository readiness from pending host execution), plus `STATE.md`,
+  `NEXT.md`, and this changelog. Repository readiness only: actual host deploy/schema v10
+  migration/cutover/fallback script update/reboot/rollback smoke are NOT executed yet; host remains
+  `f5d64a4`/schema v9/hybrid (opencode enabled+active, ghost-linkd disabled+inactive, local bridge
+  active, voice disabled/postponed). No daemon/config/unit/schema/model changes, no host/systemd/
+  config/DB/sudo/local-bridge mutations, no cutover, and no service enablement changes.
+
 - P0.1 media deploy/live verification report (2027-01-02, Issue #102): added sanitized docs-only
   report `docs/isolation/2027-01-02-media-albums-pdf-live.md` for the target-host deploy of
   `ghost-linkd` built from main `f5d64a4` (media release albums/PDF/opt-in voice; later docs-only

@@ -144,12 +144,14 @@ only the file-backed backup requirement because they have no persistent file.
 
 Rollback from schema v10 requires restoring `<db_path>.pre-v10.bak` over the database with correct
 service ownership and `0600` permissions (after stopping `ghost-linkd`), verifying integrity and
-schema 9, and running `scripts/health-check.py --expected-schema 9` for the transition; data
-written after the backup is lost. Health-check defaults to expected schema 10 and verifies the
-presence of the three v10 tables when expected schema is at least 10. The target host has not
-been deployed with schema v10 yet and remains release `f5d64a4`/schema v9, with P1.1–P1.6
-repository-only pending deploy (see the
-[P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md)).
+schema 9, and running `scripts/health-check.py --mode hybrid --expected-schema 9` for the
+transition; data written after the backup is lost. Health-check defaults to expected schema 10 and
+verifies the presence of the three v10 tables when expected schema is at least 10; `--mode
+hybrid` is the default/rollback mode and `--mode cutover` validates post-cutover sole-poller
+state. The target host has not been deployed with schema v10 yet and remains release
+`f5d64a4`/schema v9, with P1.1–P1.6 and P1.7 repository-side readiness pending deploy/execution
+(see the [P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md) and
+the [operator runbook](runbook.md#p17-cutover-reboot-smoke-fallback-safeguards-and-rollback-local-admin-console-only-pending-owner-window)).
 
 Root and section fields are strict: unknown keys are rejected at parse time, so typos fail fast
 instead of being silently ignored.
@@ -279,9 +281,11 @@ polling/label settings live in the separate optional `[bridge]` section below:
   session, and `Mirror: paused: session unavailable` when the bound session is unavailable.
   Reverse mirroring (P1.5, Issue #123) is implemented in repository code/tests with `[bridge]`;
   aliases/switch markers (P1.6, Issue #125) are implemented in repository code/tests with no new
-  configuration fields; cutover/fallback (P1.7) is not implemented yet. The scoped command menu
-  includes `/mode`, `/alias`, `/aliases`, and `/unalias` and stays identical in both modes; menu
-  lifecycle semantics are unchanged. Apply/deploy of these repository features remains a separate
+  configuration fields; P1.7 repository-side readiness (Issue #128: `--mode cutover` health-check
+  and the cutover/reboot/fallback/rollback runbook) is implemented, while host cutover/deploy and
+  fallback script update/smoke remain pending the owner's local-admin window. The scoped command
+  menu includes `/mode`, `/alias`, `/aliases`, and `/unalias` and stays identical in both modes;
+  menu lifecycle semantics are unchanged. Apply/deploy of these repository features remains a separate
   host step (target host stays `f5d64a4`/schema v9; mandatory P1.5 manual mirror smoke plus the
   P1.6 alias/marker pilot checks remain pending deploy).
 
@@ -326,7 +330,8 @@ adding any TOML keys or schema changes (uses existing schema v10 `session_aliase
   to OpenCode/model, never in prompts/captions/queued/pending/inbox, logs carry only static events
   (never marker text, project, alias, or session label), and terminal outbox cleanup scrubs the
   payload. No unit, host, model, voice, or schema changes; host remains `f5d64a4`/schema v9 until
-  P1.7/deploy, and P1.7 cutover/fallback is not implemented here.
+  P1.7/deploy, and actual P1.7 host cutover/fallback script/reboot/rollback smoke remain pending
+  the owner's local-admin window (repository-side readiness is in Issue #128).
 
 ### Reverse mirror bridge settings (`[bridge]`)
 
@@ -614,9 +619,12 @@ pass-through, local STT, and outbound bot media beyond bounded P1.5 reverse-mirr
 (repository code/tests, not deployed) remain unsupported; bot reports remain text/emoji only.
 The host remains `f5d64a4`/schema v9 while repository schema v10 and P1.1–P1.6 (schema v10
 store/health-check, rate limits/I15, menu lifecycle, pult/bridge modes, reverse mirror, aliases
-and switch markers) wait for deployment; the P1.5 mandatory manual mirror smoke and P1.6 pilot
-checklist remain pending deploy, and P1.7 cutover/deploy, P1.8 security gate, and P2.1–P2.3 are
-pending. Optional Phase 5 Cloudflare heartbeat remains optional and not implemented. No full
+and switch markers) wait for deployment, and P1.7 repository-side readiness (`--mode cutover`
+health-check and cutover/reboot/fallback/rollback runbook, Issue #128) is implemented but not
+executed on the host; the P1.5 mandatory manual mirror smoke and P1.6 pilot checklist remain
+pending deploy, and actual P1.7 host cutover/fallback script update/reboot/rollback smoke, P1.8
+security gate, and P2.1–P2.3 remain pending the owner's local-admin window. Optional Phase 5
+Cloudflare heartbeat remains optional and not implemented. No full
 production-readiness claim. A newly configured project path can return 0 models from `/api/model`
 until the first session/provider warm-up; see the
 [production configuration report](isolation/2026-12-31-production-configuration.md), the
@@ -630,13 +638,18 @@ until the first session/provider warm-up; see the
 ### Read-only health check
 
 `scripts/health-check.py` is an optional stdlib-only operational helper and adds no TOML fields or
-runtime behavior. It verifies the hybrid systemd states, local bridge single-poller rules,
-unauthenticated OpenCode loopback `/api/info` (HTTP 401 JSON object), and optional `--db` read-only
-SQLite checks (`mode=ro`, schema version, `PRAGMA quick_check`, `clean_shutdown` consistency,
-aggregate counts, and metadata pattern scan). Exit codes are `0` for no failures (warnings
-allowed), `1` for failures, and `2` for usage/invalid arguments including non-loopback
-`--base-url`; output is static/aggregate and never includes secrets, IDs, row content, paths, or
-raw exception text. See the [operator runbook](runbook.md#read-only-hybrid-health-check) and the
+runtime behavior. It supports `--mode hybrid` (default; current host: opencode active+enabled,
+`ghost-linkd` disabled/manual, user bridge active, hybrid single-poller rules) and `--mode cutover`
+(post-cutover/reboot: opencode and `ghost-linkd` active+enabled, user bridge inactive+disabled,
+`ghost-linkd` sole poller; unavailable user bus SKIPs safely). Both modes check unauthenticated
+OpenCode loopback `/api/info` (HTTP 401 JSON object) and optional `--db` read-only SQLite checks
+(`mode=ro`, schema version default 10 with `--expected-schema 9` rollback/transition, `PRAGMA
+quick_check`, `clean_shutdown` consistency, aggregate counts, and metadata pattern scan). Exit
+codes are `0` for no failures (warnings allowed), `1` for failures, and `2` for usage/invalid
+arguments including non-loopback `--base-url` and invalid `--mode`; output is static/aggregate and
+never includes secrets, IDs, row content, paths, or raw exception text. Repository-side mode
+support is ready; actual host cutover/reboot checks remain pending the owner's local-admin
+window. See the [operator runbook](runbook.md#read-only-hybrid-health-check) and the
 [2026-12-31 host verification report](isolation/2026-12-31-hybrid-health-check.md).
 
 ## Logging policy

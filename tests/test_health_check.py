@@ -591,6 +591,413 @@ class SystemdHybridTests(HealthCheckTestBase):
             self.assertEqual(parsed[name][0], "SKIP")
 
 
+class SystemdCutoverTests(HealthCheckTestBase):
+    def patch_cutover_systemd(
+        self,
+        *,
+        opencode_active="active",
+        opencode_enabled="enabled",
+        daemon_active="active",
+        daemon_enabled="enabled",
+        bridge_active="inactive",
+        bridge_enabled="disabled",
+    ):
+        states = {
+            ("opencode.service", "is-active", False): opencode_active,
+            ("opencode.service", "is-enabled", False): opencode_enabled,
+            ("ghost-linkd.service", "is-active", False): daemon_active,
+            ("ghost-linkd.service", "is-enabled", False): daemon_enabled,
+            (
+                "ghostlink-telegram-bridge.service",
+                "is-active",
+                True,
+            ): bridge_active,
+            (
+                "ghostlink-telegram-bridge.service",
+                "is-enabled",
+                True,
+            ): bridge_enabled,
+        }
+        calls = []
+
+        def fake(unit, verb, *, user=False, timeout=None):
+            calls.append((unit, verb, user))
+            return states.get((unit, verb, user))
+
+        patcher = mock.patch.object(
+            health_check, "query_systemd_state", side_effect=fake
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return calls
+
+    def run_cutover(self, extra_args=None, **states):
+        server = self.start_server()
+        self.patch_cutover_systemd(**states)
+        args = [
+            "--mode",
+            "cutover",
+            "--skip-db",
+            "--base-url",
+            server.base_url,
+        ]
+        if extra_args:
+            args.extend(extra_args)
+        return self.run_main(args)
+
+    def test_cutover_all_green_with_schema_10_passes_json(self):
+        server = self.start_server(
+            body=json.dumps({"marker": FAKE_SECRET}).encode()
+        )
+        self.patch_cutover_systemd()
+        db_path = Path(self.tempdir.name) / "state.db"
+        self.create_db(
+            db_path,
+            schema=10,
+            clean_shutdown=0,
+            metadata={"inbox": ['{"kind":"photo","mime":"image/jpeg"}']},
+        )
+        code, stdout, stderr = self.run_main(
+            [
+                "--mode",
+                "cutover",
+                "--json",
+                "--db",
+                str(db_path),
+                "--base-url",
+                server.base_url,
+            ]
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(stderr, "")
+        payload = json.loads(stdout)
+        self.assertEqual(
+            set(payload), {"ok", "failures", "warnings", "checks"}
+        )
+        self.assertIs(payload["ok"], True)
+        self.assertEqual(payload["failures"], 0)
+        self.assertEqual(payload["warnings"], 0)
+        checks = {check["name"]: check for check in payload["checks"]}
+        self.assertEqual(
+            set(checks),
+            {
+                "opencode_service",
+                "ghost_linkd_service",
+                "bridge_service",
+                "single_poller",
+                "opencode_health",
+                "db_readonly",
+                "db_schema",
+                "db_v10_tables",
+                "db_quick_check",
+                "db_clean_shutdown",
+                "db_active_runs",
+                "db_outbox",
+                "db_attachment_metadata",
+            },
+        )
+        for name, check in checks.items():
+            self.assertEqual(check["status"], "PASS", name)
+            self.assertEqual(set(check), {"name", "status", "detail"})
+        self.assertEqual(
+            checks["ghost_linkd_service"]["detail"],
+            "ghost-linkd.service active and enabled",
+        )
+        self.assertEqual(
+            checks["bridge_service"]["detail"],
+            "ghostlink-telegram-bridge.service inactive and disabled",
+        )
+        self.assertEqual(
+            checks["single_poller"]["detail"],
+            "ghost-linkd.service active; bridge inactive (sole poller)",
+        )
+        self.assertEqual(
+            checks["db_clean_shutdown"]["detail"],
+            "clean_shutdown consistent with ghost-linkd.service state",
+        )
+        self.assertIn(
+            "schema version 10 matches expected",
+            checks["db_schema"]["detail"],
+        )
+        self.assert_no_unexpected_leak(
+            stdout + stderr,
+            FAKE_SECRET,
+            str(db_path),
+            server.base_url,
+            str(server.port),
+            "127.0.0.1",
+            "systemctl",
+            "Traceback",
+        )
+
+    def test_daemon_must_be_active_and_enabled(self):
+        cases = [
+            ("inactive", "disabled"),
+            ("inactive", "enabled"),
+            ("active", "disabled"),
+        ]
+        for daemon_active, daemon_enabled in cases:
+            with self.subTest(
+                daemon_active=daemon_active,
+                daemon_enabled=daemon_enabled,
+            ):
+                code, stdout, stderr = self.run_cutover(
+                    daemon_active=daemon_active,
+                    daemon_enabled=daemon_enabled,
+                )
+                self.assertEqual(code, 1)
+                parsed = self.statuses(stdout)
+                self.assertEqual(
+                    parsed["ghost_linkd_service"],
+                    (
+                        "FAIL",
+                        "expected ghost-linkd.service active and enabled",
+                    ),
+                )
+                self.assertEqual(parsed["opencode_service"][0], "PASS")
+                self.assertNotIn("Traceback", stdout + stderr)
+
+    def test_bridge_active_fails_and_conflicts_with_active_daemon(self):
+        code, stdout, stderr = self.run_cutover(
+            bridge_active="active", bridge_enabled="disabled"
+        )
+        self.assertEqual(code, 1)
+        parsed = self.statuses(stdout)
+        self.assertEqual(parsed["ghost_linkd_service"][0], "PASS")
+        self.assertEqual(parsed["bridge_service"][0], "FAIL")
+        self.assertIn("observed active", parsed["bridge_service"][1])
+        self.assertEqual(parsed["single_poller"][0], "FAIL")
+        self.assertIn(
+            "token polling conflict", parsed["single_poller"][1]
+        )
+        self.assertNotIn("Traceback", stdout + stderr)
+
+    def test_bridge_enabled_while_inactive_fails(self):
+        code, stdout, stderr = self.run_cutover(
+            bridge_active="inactive", bridge_enabled="enabled"
+        )
+        self.assertEqual(code, 1)
+        parsed = self.statuses(stdout)
+        self.assertEqual(parsed["ghost_linkd_service"][0], "PASS")
+        self.assertEqual(parsed["bridge_service"][0], "FAIL")
+        self.assertIn("observed enabled", parsed["bridge_service"][1])
+        self.assertEqual(parsed["single_poller"][0], "PASS")
+        self.assertEqual(
+            parsed["single_poller"][1],
+            "ghost-linkd.service active; bridge inactive (sole poller)",
+        )
+
+    def test_bridge_active_and_enabled_fails_with_both_static_reasons(self):
+        code, stdout, stderr = self.run_cutover(
+            bridge_active="active", bridge_enabled="enabled"
+        )
+        self.assertEqual(code, 1)
+        parsed = self.statuses(stdout)
+        self.assertEqual(parsed["bridge_service"][0], "FAIL")
+        self.assertIn(
+            "observed active and enabled", parsed["bridge_service"][1]
+        )
+        self.assertEqual(parsed["single_poller"][0], "FAIL")
+        self.assertIn(
+            "token polling conflict", parsed["single_poller"][1]
+        )
+
+    def test_daemon_inactive_with_active_bridge_warns_fallback(self):
+        code, stdout, stderr = self.run_cutover(
+            daemon_active="inactive",
+            daemon_enabled="disabled",
+            bridge_active="active",
+            bridge_enabled="disabled",
+        )
+        self.assertEqual(code, 1)
+        parsed = self.statuses(stdout)
+        self.assertEqual(parsed["ghost_linkd_service"][0], "FAIL")
+        self.assertEqual(parsed["bridge_service"][0], "FAIL")
+        self.assertEqual(parsed["single_poller"][0], "WARN")
+        self.assertIn("fallback bridge active", parsed["single_poller"][1])
+        self.assertIn("not sole poller", parsed["single_poller"][1])
+        self.assertNotEqual(parsed["single_poller"][0], "FAIL")
+
+    def test_neither_poller_active_fails_daemon_and_warns_no_poller(self):
+        code, stdout, stderr = self.run_cutover(
+            daemon_active="inactive",
+            daemon_enabled="disabled",
+            bridge_active="inactive",
+            bridge_enabled="disabled",
+        )
+        self.assertEqual(code, 1)
+        parsed = self.statuses(stdout)
+        self.assertEqual(parsed["ghost_linkd_service"][0], "FAIL")
+        self.assertEqual(parsed["bridge_service"][0], "PASS")
+        self.assertEqual(parsed["single_poller"][0], "WARN")
+        self.assertIn("no bot poller active", parsed["single_poller"][1])
+        self.assertNotIn("Traceback", stdout + stderr)
+
+    def test_unavailable_bridge_user_bus_skips_without_failing(self):
+        cases = [
+            {"bridge_active": None, "bridge_enabled": None},
+            {"bridge_active": "inactive", "bridge_enabled": None},
+            {"bridge_active": None, "bridge_enabled": "disabled"},
+        ]
+        for states in cases:
+            with self.subTest(states=states):
+                code, stdout, stderr = self.run_cutover(**states)
+                self.assertEqual(code, 0, stderr)
+                parsed = self.statuses(stdout)
+                self.assertEqual(
+                    parsed["bridge_service"],
+                    (
+                        "SKIP",
+                        "user systemd bus unavailable for bridge state",
+                    ),
+                )
+                self.assertEqual(
+                    parsed["single_poller"],
+                    ("SKIP", "bridge state unavailable"),
+                )
+                self.assertNotIn("Traceback", stdout + stderr)
+
+    def test_skip_bridge_skips_bridge_and_single_poller(self):
+        code, stdout, stderr = self.run_cutover(
+            extra_args=["--skip-bridge"],
+            bridge_active="active",
+            bridge_enabled="enabled",
+        )
+        self.assertEqual(code, 0, stderr)
+        parsed = self.statuses(stdout)
+        self.assertEqual(
+            parsed["bridge_service"], ("SKIP", "bridge check skipped")
+        )
+        self.assertEqual(
+            parsed["single_poller"], ("SKIP", "bridge check skipped")
+        )
+        self.assertEqual(parsed["ghost_linkd_service"][0], "PASS")
+        self.assertNotIn("[FAIL]", stdout)
+
+    def test_skip_systemd_skips_all_cutover_systemd_checks(self):
+        server = self.start_server()
+        with mock.patch.object(
+            health_check,
+            "query_systemd_state",
+            side_effect=AssertionError("systemd must not be queried"),
+        ):
+            code, stdout, stderr = self.run_main(
+                [
+                    "--mode",
+                    "cutover",
+                    "--skip-systemd",
+                    "--skip-db",
+                    "--base-url",
+                    server.base_url,
+                ]
+            )
+        self.assertEqual(code, 0, stderr)
+        parsed = self.statuses(stdout)
+        for name in (
+            "opencode_service",
+            "ghost_linkd_service",
+            "bridge_service",
+            "single_poller",
+        ):
+            self.assertEqual(
+                parsed[name], ("SKIP", "systemd checks skipped"), name
+            )
+        self.assertNotIn("ghost_linkd_enabled", stdout)
+        self.assertNotIn("hybrid_pollers", stdout)
+
+    def test_expected_schema_9_still_supported_in_cutover(self):
+        server = self.start_server()
+        self.patch_cutover_systemd()
+        db_path = Path(self.tempdir.name) / "state.db"
+        self.create_db(
+            db_path,
+            schema=9,
+            clean_shutdown=0,
+            with_v10_tables=False,
+        )
+        code, stdout, stderr = self.run_main(
+            [
+                "--mode",
+                "cutover",
+                "--expected-schema",
+                "9",
+                "--db",
+                str(db_path),
+                "--base-url",
+                server.base_url,
+            ]
+        )
+        self.assertEqual(code, 0, stderr)
+        parsed = self.statuses(stdout)
+        self.assertEqual(
+            parsed["db_schema"], ("PASS", "schema version 9 matches expected")
+        )
+        self.assertEqual(parsed["db_v10_tables"][0], "SKIP")
+        self.assertEqual(parsed["db_clean_shutdown"][0], "PASS")
+        self.assertEqual(parsed["single_poller"][0], "PASS")
+
+    def test_cutover_help_and_invalid_mode(self):
+        parser = health_check.build_parser()
+        help_text = parser.format_help()
+        self.assertIn("--mode", help_text)
+        self.assertIn("{hybrid,cutover}", help_text)
+        self.assertIn("--mode cutover", help_text)
+        self.assertEqual(parser.parse_args([]).mode, "hybrid")
+        self.assertEqual(
+            parser.parse_args(["--mode", "cutover"]).mode, "cutover"
+        )
+        code, stdout, stderr = self.run_main(
+            ["--mode", "bogus", "--skip-systemd", "--skip-db"]
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout, "")
+        self.assertNotEqual(stderr, "")
+        self.assertIn("invalid choice", stderr)
+
+    def test_cutover_output_is_static_and_sanitized(self):
+        raw_state_marker = "RAW_SYSTEMD_STATE_MARKER"
+        server = self.start_server(
+            body=json.dumps({"marker": FAKE_SECRET}).encode()
+        )
+        db_path = Path(self.tempdir.name) / f"{FAKE_SECRET}.db"
+        self.patch_cutover_systemd(
+            opencode_active="inactive",
+            opencode_enabled="disabled",
+            daemon_active=f"failed {raw_state_marker}",
+            daemon_enabled=f"enabled {raw_state_marker}",
+            bridge_active=f"active {raw_state_marker}",
+            bridge_enabled="enabled",
+        )
+        code, stdout, stderr = self.run_main(
+            [
+                "--mode",
+                "cutover",
+                "--db",
+                str(db_path),
+                "--base-url",
+                server.base_url,
+            ]
+        )
+        self.assertEqual(code, 1)
+        for line in stdout.strip().splitlines():
+            self.assertRegex(
+                line,
+                r"^\[(PASS|WARN|FAIL|SKIP)\] [a-z0-9_]+: .+$",
+            )
+        self.assert_no_unexpected_leak(
+            stdout + stderr,
+            FAKE_SECRET,
+            raw_state_marker,
+            str(db_path),
+            server.base_url,
+            str(server.port),
+            "127.0.0.1",
+            "http://",
+            "systemctl",
+            "Traceback",
+        )
+
+
 class DatabaseTests(HealthCheckTestBase):
     def setUp(self):
         super().setUp()

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Read-only health check for the hybrid GhostLink deployment.
+"""Read-only health check for hybrid and post-cutover GhostLink deployments.
 
-The tool inspects systemd unit state, the owner's local Telegram TUI bridge,
-the unauthenticated OpenCode loopback health endpoint, and optionally the
-SQLite state database opened with a read-only URI. It never starts or stops
-services, writes the database, runs sudo, reads credentials, or prints tokens,
-user/chat/session/run identifiers, rows, message content, response bodies, or
-raw exception text.
+The tool inspects systemd unit state and single-poller topology in either
+hybrid mode (default) or cutover mode, the unauthenticated OpenCode loopback
+health endpoint, and optionally the SQLite state database opened with a
+read-only URI. It never starts or stops services, writes the database, runs
+sudo, reads credentials, or prints tokens, user/chat/session/run identifiers,
+rows, message content, response bodies, or raw exception text.
 
 Exit codes: 0 when no check fails (warnings are allowed), 1 when any check
 fails, 2 for usage or invalid arguments.
@@ -530,29 +530,219 @@ def check_database(
     return checks
 
 
+def _append_cutover_systemd_checks(
+    args: argparse.Namespace, checks: list[CheckResult]
+) -> bool | None:
+    opencode_active = query_systemd_state(
+        "opencode.service", "is-active", timeout=args.timeout
+    )
+    opencode_enabled = query_systemd_state(
+        "opencode.service", "is-enabled", timeout=args.timeout
+    )
+    if opencode_active == "active" and opencode_enabled == "enabled":
+        checks.append(
+            CheckResult(
+                "opencode_service",
+                "PASS",
+                "opencode.service active and enabled",
+            )
+        )
+    else:
+        checks.append(
+            CheckResult(
+                "opencode_service",
+                "FAIL",
+                "expected opencode.service active and enabled",
+            )
+        )
+
+    daemon_state = query_systemd_state(
+        "ghost-linkd.service", "is-active", timeout=args.timeout
+    )
+    daemon_enabled = query_systemd_state(
+        "ghost-linkd.service", "is-enabled", timeout=args.timeout
+    )
+    daemon_active = (
+        daemon_state == "active" if daemon_state is not None else None
+    )
+    if daemon_state == "active" and daemon_enabled == "enabled":
+        checks.append(
+            CheckResult(
+                "ghost_linkd_service",
+                "PASS",
+                "ghost-linkd.service active and enabled",
+            )
+        )
+    else:
+        checks.append(
+            CheckResult(
+                "ghost_linkd_service",
+                "FAIL",
+                "expected ghost-linkd.service active and enabled",
+            )
+        )
+
+    if bool(args.skip_bridge):
+        checks.append(
+            CheckResult("bridge_service", "SKIP", "bridge check skipped")
+        )
+        checks.append(
+            CheckResult("single_poller", "SKIP", "bridge check skipped")
+        )
+        return daemon_active
+
+    bridge_active = query_systemd_state(
+        "ghostlink-telegram-bridge.service",
+        "is-active",
+        user=True,
+        timeout=args.timeout,
+    )
+    bridge_enabled = query_systemd_state(
+        "ghostlink-telegram-bridge.service",
+        "is-enabled",
+        user=True,
+        timeout=args.timeout,
+    )
+    if bridge_active is None or bridge_enabled is None:
+        checks.append(
+            CheckResult(
+                "bridge_service",
+                "SKIP",
+                "user systemd bus unavailable for bridge state",
+            )
+        )
+        checks.append(
+            CheckResult(
+                "single_poller",
+                "SKIP",
+                "bridge state unavailable",
+            )
+        )
+        return daemon_active
+
+    if bridge_active == "inactive" and bridge_enabled == "disabled":
+        checks.append(
+            CheckResult(
+                "bridge_service",
+                "PASS",
+                "ghostlink-telegram-bridge.service inactive and disabled",
+            )
+        )
+    else:
+        observed = []
+        if bridge_active == "active":
+            observed.append("active")
+        if bridge_enabled == "enabled":
+            observed.append("enabled")
+        if observed:
+            detail = (
+                "expected ghostlink-telegram-bridge.service inactive and "
+                "disabled; observed " + " and ".join(observed)
+            )
+        else:
+            detail = (
+                "expected ghostlink-telegram-bridge.service inactive and "
+                "disabled"
+            )
+        checks.append(CheckResult("bridge_service", "FAIL", detail))
+
+    if daemon_active is None:
+        checks.append(
+            CheckResult(
+                "single_poller",
+                "SKIP",
+                "ghost-linkd.service state unavailable",
+            )
+        )
+    elif daemon_active and bridge_active == "inactive":
+        checks.append(
+            CheckResult(
+                "single_poller",
+                "PASS",
+                "ghost-linkd.service active; bridge inactive (sole poller)",
+            )
+        )
+    elif daemon_active and bridge_active == "active":
+        checks.append(
+            CheckResult(
+                "single_poller",
+                "FAIL",
+                "both ghost-linkd.service and bridge active "
+                "(token polling conflict)",
+            )
+        )
+    elif daemon_active:
+        checks.append(
+            CheckResult(
+                "single_poller",
+                "WARN",
+                "ghost-linkd.service active; bridge not inactive",
+            )
+        )
+    elif bridge_active == "active":
+        checks.append(
+            CheckResult(
+                "single_poller",
+                "WARN",
+                "fallback bridge active; ghost-linkd.service not active "
+                "(daemon not sole poller)",
+            )
+        )
+    else:
+        checks.append(
+            CheckResult(
+                "single_poller",
+                "WARN",
+                "no bot poller active (bot silent)",
+            )
+        )
+    return daemon_active
+
+
 def run_checks(args: argparse.Namespace) -> list[CheckResult]:
     checks: list[CheckResult] = []
     skip_systemd = bool(args.skip_systemd)
     skip_bridge = bool(args.skip_bridge)
+    mode = getattr(args, "mode", "hybrid")
     daemon_active: bool | None = None
 
     if skip_systemd:
-        checks.extend(
-            [
-                CheckResult(
-                    "opencode_service", "SKIP", "systemd checks skipped"
-                ),
-                CheckResult(
-                    "ghost_linkd_enabled", "SKIP", "systemd checks skipped"
-                ),
-                CheckResult(
-                    "bridge_service", "SKIP", "systemd checks skipped"
-                ),
-                CheckResult(
-                    "hybrid_pollers", "SKIP", "systemd checks skipped"
-                ),
-            ]
-        )
+        if mode == "cutover":
+            checks.extend(
+                [
+                    CheckResult(
+                        "opencode_service", "SKIP", "systemd checks skipped"
+                    ),
+                    CheckResult(
+                        "ghost_linkd_service", "SKIP", "systemd checks skipped"
+                    ),
+                    CheckResult(
+                        "bridge_service", "SKIP", "systemd checks skipped"
+                    ),
+                    CheckResult(
+                        "single_poller", "SKIP", "systemd checks skipped"
+                    ),
+                ]
+            )
+        else:
+            checks.extend(
+                [
+                    CheckResult(
+                        "opencode_service", "SKIP", "systemd checks skipped"
+                    ),
+                    CheckResult(
+                        "ghost_linkd_enabled", "SKIP", "systemd checks skipped"
+                    ),
+                    CheckResult(
+                        "bridge_service", "SKIP", "systemd checks skipped"
+                    ),
+                    CheckResult(
+                        "hybrid_pollers", "SKIP", "systemd checks skipped"
+                    ),
+                ]
+            )
+    elif mode == "cutover":
+        daemon_active = _append_cutover_systemd_checks(args, checks)
     else:
         opencode_active = query_systemd_state(
             "opencode.service", "is-active", timeout=args.timeout
@@ -715,21 +905,31 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="scripts/health-check.py",
         description=(
-            "Read-only health check for the hybrid GhostLink deployment. "
-            "Inspects systemd state (opencode active+enabled, ghost-linkd "
-            "disabled/manual, local user bridge), hybrid single-poller rules, "
+            "Read-only health check for hybrid and post-cutover GhostLink "
+            "deployments. --mode hybrid (default) verifies opencode "
+            "active+enabled, ghost-linkd disabled/manual, the local user "
+            "bridge, and hybrid single-poller rules. --mode cutover verifies "
+            "opencode and ghost-linkd active+enabled, the local user bridge "
+            "inactive+disabled, and ghost-linkd as sole poller. Also checks "
             "unauthenticated OpenCode loopback /api/info (expects HTTP 401 "
-            "JSON object), and optional SQLite checks via a read-only URI. "
+            "JSON object) and optional SQLite checks via a read-only URI. "
             "Never mutates host state, runs sudo, or prints secrets, IDs, "
             "rows, paths, response bodies, or raw exception text."
         ),
         epilog=(
             "checks:\n"
-            "  opencode_service       opencode.service active+enabled\n"
-            "  ghost_linkd_enabled    ghost-linkd.service disabled\n"
-            "  bridge_service         user ghostlink-telegram-bridge.service active\n"
-            "  hybrid_pollers         single poller; manual window/no poller warn, "
+            "  opencode_service       opencode.service active+enabled (both modes)\n"
+            "  --mode hybrid (default):\n"
+            "    ghost_linkd_enabled  ghost-linkd.service disabled\n"
+            "    bridge_service       user ghostlink-telegram-bridge.service active\n"
+            "    hybrid_pollers       single poller; manual window/no poller warn, "
             "both active fail\n"
+            "  --mode cutover:\n"
+            "    ghost_linkd_service  ghost-linkd.service active+enabled\n"
+            "    bridge_service       user ghostlink-telegram-bridge.service "
+            "inactive+disabled\n"
+            "    single_poller        ghost-linkd sole poller; both active fail, "
+            "fallback/no poller warn\n"
             "  opencode_health        GET {base_url}/api/info -> HTTP 401 JSON object\n"
             "  db_readonly            optional --db opened with mode=ro\n"
             "  db_schema              PRAGMA user_version == --expected-schema\n"
@@ -747,13 +947,27 @@ def build_parser() -> argparse.ArgumentParser:
             "\n"
             "examples:\n"
             "  scripts/health-check.py\n"
-            "  scripts/health-check.py --json\n"
+            "  scripts/health-check.py --mode hybrid --json\n"
             "  scripts/health-check.py --skip-bridge --db "
             "/var/lib/ghostlink/ghost-link.db\n"
+            "  scripts/health-check.py --mode cutover --skip-db\n"
+            "  sudo python3 scripts/health-check.py --mode cutover --skip-bridge "
+            "--db /var/lib/ghostlink/ghost-link.db\n"
             "  scripts/health-check.py --skip-bridge --db "
             "/var/lib/ghostlink/ghost-link.db --expected-schema 9\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("hybrid", "cutover"),
+        default="hybrid",
+        help=(
+            "deployment mode to validate: hybrid (default; ghost-linkd "
+            "disabled/manual and user bridge active) or cutover "
+            "(ghost-linkd active+enabled sole poller, user bridge "
+            "inactive+disabled)"
+        ),
     )
     parser.add_argument(
         "--base-url",
@@ -783,12 +997,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--skip-systemd",
         action="store_true",
-        help="skip systemd service and bridge checks",
+        help="skip all systemd service and topology checks",
     )
     parser.add_argument(
         "--skip-bridge",
         action="store_true",
-        help="skip the user bridge check and hybrid poller cross-check",
+        help="skip the user bridge check and poller cross-check",
     )
     parser.add_argument(
         "--skip-db",
