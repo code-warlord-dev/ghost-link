@@ -1,9 +1,9 @@
 Обновлено: 2027-01-02
-Текущий этап: P1.7 host execution завершён на целевом хосте (release из main `d1f1e43`,
-SQLite schema v10, cutover/fallback/reboot smoke); санитизированный отчёт
-`docs/isolation/2027-01-02-p17-cutover-reboot.md` и синхронизация статус-документов — docs-only
-PR в работе, ожидает push/merge владельцем. Следующий этап — P1.8 security gate (I1–I15),
-затем P2.1–P2.3. Статус проекта: pre-alpha.
+Текущий этап: Issue #134 — docs-only PR с санитизированным отчётом
+`docs/isolation/2027-01-02-p17-cutover-reboot.md` и синхронизацией статус-документов после
+P1.7 host execution на целевом хосте (release из main `d1f1e43`, SQLite schema v10,
+cutover/fallback/reboot smoke). PR закрывает Issue #134 и operational Issue #132/#133.
+Следующий этап — P1.8 security gate (I1–I15), затем P2.1–P2.3. Статус проекта: pre-alpha.
 Текущий main `d1f1e43` (docs(backlog) #131, merge `d1f1e43`) включает P1.7 repository-side
 readiness (Issue #128, PR #130, merge `f38e79f`), P0.1 media deploy/live report (Issue #102,
 PR #127), P1.1–P1.6 code/tests (P1.6 Issue #125 PR #126 `c957b0c`, P1.5 mirror `6583ac5`, P1.4
@@ -22,15 +22,16 @@ Multi-backend — backlog only, без реализации и без приня
 
 ## Сейчас
 
-- Текущий шаг — docs-only PR для P1.7 operational report
-  `docs/isolation/2027-01-02-p17-cutover-reboot.md` и синхронизации текущего состояния
-  README/docs/ADR-0007/STATE/NEXT/CHANGELOG. Отчёт фиксирует sanitized evidence: release из main
+- Текущий шаг — Issue #134: docs-only PR с P1.7 operational report
+  `docs/isolation/2027-01-02-p17-cutover-reboot.md` и синхронизацией текущего состояния
+  README/docs/ADR-0007/STATE/NEXT/CHANGELOG; PR закрывает Issue #134 и operational Issue
+  #132/#133. Отчёт фиксирует sanitized evidence: release из main
   `d1f1e43` (SHA256 `a71f5246eaba2f9755a88e7e38e7bf041484ae2dd0ffa125cf30d60972b9e273`),
   миграцию schema v9→v10, проверенный pre-v10 backup
   `/var/lib/ghostlink/ghost-link.db.pre-v10.bak`, root-only backups
   `/var/backups/ghostlink-4/` (`pre-p17-20270102-1600`), успешный `--check-config` как
   `ghostlink`, pilot/cutover/fallback/reboot smoke и rollback readiness (destructive rollback
-  rehearsal в production не выполнялся). PR ожидает push/merge владельцем; merge не выполнен.
+  rehearsal в production не выполнялся).
 - Хост сейчас: `ghost-linkd.service` enabled+active sole poller; `opencode.service` enabled+active
   на loopback `127.0.0.1:4096`; owner local `ghostlink-telegram-bridge.service` inactive+disabled;
   legacy user-local OpenCode на `49374` остановлен/decommissioned; owner local wrapper (вне
@@ -993,7 +994,8 @@ Multi-backend — backlog only, без реализации и без приня
 - 2027-01-02 — P1.7 host execution завершён (release из main `d1f1e43`, schema v10, cutover,
   fallback safeguards и reboot smoke); sanitized отчёт
   `docs/isolation/2027-01-02-p17-cutover-reboot.md` и синхронизация статус-документов в docs-only
-  PR (ожидает push/merge владельцем); P1.8 security gate остаётся следующим этапом.
+  PR по Issue #134 (закрывает Issue #134 и operational Issue #132/#133); P1.8 security gate
+  остаётся следующим этапом.
 
 - 2026-12-31 — Issue #91 (`docs/91-adr-media-attachments`, docs-only): добавлен принятый
   ADR-0006 `docs/adr/0006-media-attachments-albums-pdf-voice.md` (Status Accepted, Date
@@ -1001,7 +1003,7 @@ Multi-backend — backlog only, без реализации и без приня
   local `pdftotext`, opt-in экспериментальная voice transcription, schema v9 `attachment_json`
   v2 list с обратной совместимостью, I13/I14, out-of-scope и отдельные implementation PR;
   обновлены `docs/adr/README.md` (следующий номер 0007) и STATE/NEXT/CHANGELOG. Код/config/
-  units/scripts/host state не менялись; PR ожидает CI/ревью, merge не выполнен.
+  units/scripts/host state не менялись; PR впоследствии смержен.
 
 - 2026-12-31 — Issue #88 (`docs/88-media-spike`, PR #90 смержен в main `a0bdad6`):
   опубликован отчёт `docs/spikes/2026-12-31-opencode-media-attachments/README.md` и 15

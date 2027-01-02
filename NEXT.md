@@ -1,11 +1,11 @@
 # NEXT — GhostLink
 
 Обновлено: 2027-01-02
-Текущий этап: P1.7 host execution завершён на целевом хосте (release из main `d1f1e43`,
-SQLite schema v10, cutover/fallback/reboot smoke); отчёт
-`docs/isolation/2027-01-02-p17-cutover-reboot.md` и синхронизация статус-документов — docs-only
-PR в работе, ожидает push/merge владельцем. Следующий этап — P1.8 security gate (I1–I15),
-затем P2.1–P2.3. Хост сейчас: `ghost-linkd.service` enabled+active sole poller,
+Текущий этап: Issue #134 — docs-only PR с отчётом
+`docs/isolation/2027-01-02-p17-cutover-reboot.md` и синхронизацией статус-документов после P1.7
+host execution на целевом хосте (release из main `d1f1e43`, SQLite schema v10,
+cutover/fallback/reboot smoke); PR закрывает Issue #134 и operational Issue #132/#133. Следующий
+этап — P1.8 security gate (I1–I15), затем P2.1–P2.3. Хост сейчас: `ghost-linkd.service` enabled+active sole poller,
 `opencode.service` enabled+active на loopback `127.0.0.1:4096`, owner local
 `ghostlink-telegram-bridge.service` inactive+disabled, legacy user-local OpenCode на `49374`
 остановлен/decommissioned, owner TUI wrapper вне репозитория направлен на `4096`. P1.5/P1.6
@@ -18,13 +18,13 @@ implemented.
 
 Ближайшие шаги (1–3):
 
-1. **[P1.7 report PR] Провести ревью и merge docs-only PR с отчётом P1.7 и синхронизацией
-   статус-документов; закрыть operational Issue #132 (fallback safeguards) и #133 (owner TUI
-   wrapper routing на 4096) после merge.** Отчёт
-   `docs/isolation/2027-01-02-p17-cutover-reboot.md` уже фиксирует deploy `d1f1e43`/schema v10,
+1. **[Issue #134 / P1.7 report PR] Провести ревью и merge docs-only PR с отчётом P1.7 и
+   синхронизацией статус-документов; PR закрывает Issue #134, а также operational Issue #132
+   (fallback safeguards) и #133 (owner TUI wrapper routing на 4096).** Отчёт
+   `docs/isolation/2027-01-02-p17-cutover-reboot.md` фиксирует deploy `d1f1e43`/schema v10,
    pilot/cutover/fallback/reboot evidence и caveats; код/config/units/scripts/host в PR не
    меняются.
-   Готово, когда: PR проверен и смержен в `main`, Issue #132 и #133 закрыты со ссылкой на
+   Готово, когда: PR проверен и смержен в `main`, Issue #134 и #132/#133 закрыты со ссылкой на
    merge/отчёт, рабочее дерево чистое, обязательные проверки зелёные.
 
 2. **[P1.8 security gate] Пройти финальный security gate I1–I15 по ADR-0007 с обновлёнными
