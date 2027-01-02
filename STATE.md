@@ -1,34 +1,43 @@
 Обновлено: 2027-01-02
-Текущий этап: Issue #100 (`docs/100-bridge-ghostlinkd-session-guide`, base main `f5d64a4`) —
-docs-only: добавлен русскоязычный root-гайд `Мост_и_ghost-linkd.md` для владельца о локальном
-TUI-мосте, `ghost-linkd`, hybrid single-poller режиме, проблеме `/projects` в мосте и выборе
-проектов/сессий/вкладок OpenCode; обновлены STATE/NEXT/CHANGELOG; PR открывается, ожидает 5
-зелёных CI и ревью, merge не выполнен; код/config/units/scripts/host не меняются. Текущий main
-`f5d64a4`: смержены Issue #93 multi-image albums (PR #96, `1a1650f`), Issue #94 single PDF
-documents (PR #97, `1ef394a`) и Issue #95 opt-in voice messages (PR #98, `f5d64a4`) по
-ADR-0006, schema v9 без миграции; также ранее смержены ADR-0006 (#91), spike #88,
-health-check #87 и image attachments #33 (main `4b5f4a1`, schema v9). Локальный TUI bridge parity
-(albums/PDF/voice) выполнен оперативно вне репозитория (Issue #99, без repo code changes).
-Финальный deploy и live verification новых media на целевом хосте ещё не выполнены: на
-целевом хосте остаётся release из main `4b5f4a1` (Issue #33, schema v9), `opencode.service`
-enabled+active, `ghost-linkd.service` disabled+inactive (hybrid manual), локальный TUI bridge
-active по умолчанию; albums/PDF/voice daemon на хосте не задеплоены и не live-verified,
-`poppler-utils` не устанавливался, production voice не enabled. Следующие шаги — в `NEXT.md`:
-deploy/live verification media-релиза, фиксация результатов/health-check и дальнейшие улучшения
-только через Issue/ADR/security review; optional Phase 5 остаётся optional/not implemented.
+Текущий этап: Issue #103 (`docs/103-agents-model-switch-ban`, base main `361124c`) —
+docs-only: в `AGENTS.md` добавлен жёсткий запрет на смену моделей без явного предварительного
+разрешения владельца (во всех местах, включая OpenCode TUI/конфиг, GhostLink `/model`/`/variant`/
+`[voice] transcription_model`, конфиги, CLI/API, локальный TUI-мост, тесты/пробы и
+defaults/fallback); обновлены STATE/NEXT/CHANGELOG; PR открывается, ожидает 5 зелёных CI и
+ревью, merge не выполнен; код/config/units/scripts/host не меняются. Текущий main `361124c`
+включает русскоязычный гайд Issue #100 (PR #101) и смерженные media-изменения по ADR-0006:
+Issue #93 multi-image albums (PR #96, `1a1650f`), Issue #94 single PDF documents (PR #97,
+`1ef394a`) и Issue #95 opt-in voice messages (PR #98, `f5d64a4`), schema v9 без миграции;
+ранее смержены ADR-0006 (#91), spike #88, health-check #87 и image attachments #33
+(main `4b5f4a1`, schema v9). Локальный TUI bridge parity (albums/PDF/voice) выполнен
+оперативно вне репозитория (Issue #99, без repo code changes). P0.1 deploy/live verification
+media-релиза выполнен на целевом хосте для release `f5d64a4`: albums и PDF live-verified
+(альбом из 2 изображений; PDF 622 байта, извлечено 47 символов; outbox delivered), schema v9;
+voice live gate не завершён и отложен владельцем — конфиг возвращён к pre-media без `[voice]`,
+voice disabled, локальный TUI bridge восстановлен active; `opencode.service` enabled+active,
+`ghost-linkd.service` disabled/inactive (hybrid manual). Детальный отчёт P0.1 ещё предстоит
+оформить отдельным docs PR (Issue #102 остаётся открытым). Следующие шаги — в `NEXT.md`:
+ADR-0007 single-poller plan, P0.3 flaky SSE, P1.1 schema v10 после ADR; optional Phase 5
+остаётся optional/not implemented.
 
 ## Сейчас
 
-- Текущий шаг — Issue #100 (`docs/100-bridge-ghostlinkd-session-guide`, docs-only, PR
-  открывается/ожидает CI и ревью, не смержен) — добавлен русскоязычный root-гайд
-  `Мост_и_ghost-linkd.md` для владельца (локальный TUI-мост, `ghost-linkd`, hybrid
-  single-poller, `/projects` в мосте, проекты/сессии/вкладки OpenCode) и обновлены
-  STATE/NEXT/CHANGELOG; код/config/units/scripts/host не менялись. Текущий main `f5d64a4`:
-  смержены Issue #93/#94/#95 (PR #96/#97/#98, коммиты `1a1650f`/`1ef394a`/`f5d64a4`),
-  локальный TUI bridge parity (albums/PDF/voice) выполнен оперативно вне репозитория
-  (Issue #99, без repo code changes); финальный deploy/live verification новых media на
-  целевом хосте ещё впереди (на хосте release `4b5f4a1`/schema v9, `poppler-utils` не
-  устанавливался, production voice disabled).
+- Текущий шаг — Issue #103 (`docs/103-agents-model-switch-ban`, docs-only, PR открывается/
+  ожидает CI и ревью, не смержен) — в `AGENTS.md` добавлен жёсткий запрет на смену моделей без
+  явного предварительного разрешения владельца (OpenCode, GhostLink `/model`/`/variant`/
+  `[voice] transcription_model`, конфиги, CLI/API, локальный мост, тесты/пробы,
+  defaults/fallback); обновлены STATE/NEXT/CHANGELOG; код/config/units/scripts/host не
+  менялись. Текущий main `361124c`: включён гайд Issue #100 (PR #101) и смержены
+  Issue #93/#94/#95 (PR #96/#97/#98, коммиты `1a1650f`/`1ef394a`/`f5d64a4`), локальный TUI
+  bridge parity (albums/PDF/voice) выполнен оперативно вне репозитория (Issue #99, без repo
+  code changes).
+
+- P0.1 deploy/live verification media-релиза выполнен на целевом хосте для release `f5d64a4`
+  (schema v9): albums и PDF live-verified (альбом из 2 изображений; PDF 622 байта, извлечено
+  47 символов; outbox delivered); voice live gate не завершён и отложен владельцем — конфиг
+  возвращён к pre-media без `[voice]`, voice disabled, локальный TUI bridge восстановлен
+  active; `opencode.service` enabled+active, `ghost-linkd.service` disabled/inactive. Детальный
+  отчёт P0.1 ещё предстоит оформить отдельным docs PR (Issue #102 остаётся открытым).
 
 - Предыдущий шаг — Issue #95 (`feat/95-voice-messages`, PR #98 смержен в main `f5d64a4`) —
   opt-in voice messages с bounded транскрибацией через экспериментальный OpenCode endpoint
@@ -189,7 +198,7 @@ deploy/live verification media-релиза, фиксация результат
   финальной валидации).
 
 - Gate G4 live verification завершена 2026-12-31 (Issue #68, PR #69): на целевом хосте с deployed binary
-  `03df7c2` (на тот момент; сейчас target host на `4b5f4a1`/schema v9)/schema v8 и startup journal без WARN/ERROR выполнен interactive owner-driven live
+  `03df7c2` (на тот момент; позже обновлён до `4b5f4a1`, затем media release `f5d64a4`/schema v9)/schema v8 и startup journal без WARN/ERROR выполнен interactive owner-driven live
   Telegram smoke (`/status`, `/projects`/`/project`, `/new`, `/models` с известным cold-start
   warm-up, `/model`, `/sessions`, streaming draft + durable outbox final answer, `/cancel`, native
   draft Stop, permission Once/Deny, form option/Cancel, stale confirmation Discard, >24h offline
@@ -1029,10 +1038,18 @@ deploy/live verification media-релиза, фиксация результат
 ## Блокеры
 
 - Блокеров для разработки нет; обязательной незавершённой работы по изображениям нет.
-- Финальный deploy/live verification смерженных albums/PDF/voice (main `f5d64a4`) и
-  `poppler-utils` под hardening ещё не выполнены; production voice disabled.
+- P0.1 deploy/live verification media-релиза (`f5d64a4`) выполнен: albums/PDF live-verified,
+  schema v9; voice live gate не завершён и отложен владельцем (конфиг возвращён к pre-media без
+  `[voice]`, production voice disabled). Детальный отчёт P0.1 — отдельным docs PR (Issue #102
+  открыт).
 - Production readiness (caveats, не блокеры):
-  - Target host (2026-12-31): deployed binary из main `4b5f4a1` (`ghost-linkd` SHA256
+  - Target host (2027-01-02, P0.1): deployed media release из main `f5d64a4`, SQLite schema
+    v9; albums/PDF live-verified (альбом 2 изображения; PDF 622 байта, извлечено 47 символов;
+    outbox delivered); voice live gate не завершён и отложен владельцем — конфиг возвращён к
+    pre-media без `[voice]`, voice disabled, локальный TUI bridge восстановлен active;
+    `opencode.service` enabled+active, `ghost-linkd.service` disabled+inactive (hybrid manual).
+    Детальный отчёт P0.1 — отдельным docs PR (Issue #102 открыт).
+  - Ранее (2026-12-31): deployed binary из main `4b5f4a1` (`ghost-linkd` SHA256
     `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`; root-only backups
     `/var/backups/ghostlink-4/ghost-linkd.pre-4b5f4a1` и
     `/var/backups/ghostlink-4/ghost-link.db.pre-v9`), SQLite schema v9 (v8→v9 с сохранением
@@ -1113,8 +1130,11 @@ deploy/live verification media-релиза, фиксация результат
     менялся; DB failure/leak сценарии покрыты unit-тестами); ADR-0006 (albums/PDF/voice) принят,
     albums/PDF/voice реализованы и смержены в main `f5d64a4` (PR #96/#97/#98), локальный
     TUI bridge parity выполнен оперативно вне репозитория (Issue #99, без repo code changes);
-    финальный deploy/live verification на целевом хосте (включая `poppler-utils` и voice
-    live-gate) ещё впереди; optional Phase 5
+    P0.1 deploy/live verification выполнен на release `f5d64a4` (schema v9): albums/PDF
+    live-verified, voice live gate не завершён и отложен владельцем (конфиг возвращён к
+    pre-media без `[voice]`, voice disabled); детальный отчёт P0.1 — отдельным docs PR
+    (Issue #102 открыт); следующие шаги — ADR-0007 single-poller plan, P0.3 flaky SSE и P1.1
+    schema v10 после ADR (см. `NEXT.md`); optional Phase 5
     Cloudflare heartbeat остаётся optional/not implemented; иные новые features (outbound bot
     media, video и т.п.) требуют отдельного Issue/ADR + security review без scope creep. Полная production readiness не заявлена сверх проверенного.
 
@@ -1128,9 +1148,12 @@ deploy/live verification media-релиза, фиксация результат
   Issue #80 follow-ups закрыты полностью; Issue #33 image attachments завершены, задеплоены
   (`4b5f4a1`/schema v9) и live-verified 2026-12-31 (отчёт
   `docs/isolation/2026-12-31-image-attachments-live.md`); ADR-0006 (albums/PDF/voice) принят
-  2026-12-31 (Issue #91), реализация — отдельными Issue/PR; hybrid manual `ghost-linkd` сохранён
-  по дизайну; optional Phase 5 Cloudflare heartbeat остаётся optional/not implemented. Открытых
-  архитектурных решений нет; оставшиеся optional/backlog пункты — в разделе «Блокеры»:
+  2026-12-31 (Issue #91), реализация смержена в main `f5d64a4` (PR #96/#97/#98), P0.1
+  deploy/live verification albums/PDF выполнен, voice live gate отложен владельцем
+  (disabled); следующий шаг — ADR-0007 single-poller plan, затем P0.3 flaky SSE и P1.1 schema
+  v10 после ADR; hybrid manual `ghost-linkd` сохранён по дизайну; optional Phase 5 Cloudflare
+  heartbeat остаётся optional/not implemented. Открытых архитектурных решений нет; оставшиеся
+  optional/backlog пункты — в разделе «Блокеры»:
   - D1 — собственный Rust-демон `ghost-linkd`, без adopt/fork
     ([ADR-0003](docs/adr/0003-build-custom-rust-daemon.md)).
   - D2 — прямой OpenCode V2 HTTP API (пин 2.7.0), Open WebUI исключён
