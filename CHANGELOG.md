@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Russian owner guide for the local TUI bridge, `ghost-linkd`, hybrid single-poller mode, the `/projects` routing problem, and OpenCode project/session/tab selection (2027-01-02, Issue #100): added root `Мост_и_ghost-linkd.md` covering bridge architecture and media parity (text, images, albums, PDF, opt-in voice, reverse TUI→Telegram text/images), daemon commands and security/recovery behavior, handoff/health-check procedures, why `/projects` becomes a TUI prompt under the default bridge owner, and current multi-tab limitations/options (future ideas marked not implemented). Updated `STATE.md`, `NEXT.md`, and this changelog to record merged media PRs #96/#97/#98 (`1a1650f`/`1ef394a`/`f5d64a4`), operational local bridge parity outside the repository (Issue #99; no repo code changes), the new guide, and still-pending final host deploy/live verification. Docs-only; no code/config/units/scripts/host changes.
+
 - Opt-in voice messages with bounded transcription (2026-12-31, Issue #95): implemented ADR-0006
   voice support in `ghost-link-core`, `ghost-link-tg`, `ghost-link-store`, `ghost-link-opencode`,
   and `ghost-linkd` with no local bridge, host/deploy, schema migration (v9 unchanged), or
