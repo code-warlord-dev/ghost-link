@@ -86,7 +86,7 @@ defense-in-depth layer and a usability contract, not the boundary.
 > dispatched atomically as one no-retry OpenCode prompt (ordered `files`, `MAX_PROMPT_FILES = 10`,
 > combined captions or plural fallback) or one static refusal. Any unsupported item, >10 items,
 > oversized/mismatched/download-failed item refuses the whole album with no OpenCode call/run or
-> retry; strangers/groups remain silent; inbox-before-ack and duplicate/no-replay rules hold;
+> retry; strangers/groups remain silent; inbox-before-ack for rate-limit-admitted items (I15-dropped items are acknowledged without inbox rows) and duplicate/no-replay rules hold;
 > stale/busy/queued paths keep only safe metadata lists and download only at dispatch. SQLite
 > schema remains v9 with no migration (`attachment_json` v2 list, legacy v9 single-image object
 > decoded as one item; metadata-only DB/logs/Debug). No host/deploy/config changes were made;

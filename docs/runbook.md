@@ -465,10 +465,11 @@ attached image.` when absent), or a Telegram media-group album of 1–10 such im
 10 MiB per image and 30 MiB decoded total) sharing `media_group_id`. Albums are collected in
 memory across adjacent polls with a 750 ms idle debounce and a 3 s maximum wait, flush at 10 items
 or before a same-chat non-album message, and are ordered by `message_id` ascending. While an album
-is pending the next `getUpdates` uses a 1 s timeout so the debounce flushes promptly. Every album
-item is inserted into `inbox` before its offset is acknowledged; duplicate `update_id` values are
-ignored, and collection state is memory-only, so a crash/restart never auto-dispatches or replays
-uncertain album rows.
+is pending the next `getUpdates` uses a 1 s timeout so the debounce flushes promptly. Every
+rate-limit-admitted album item is inserted into `inbox` before its offset is acknowledged (I15
+rate-limit drops are acknowledged without inbox rows); duplicate `update_id` values are ignored
+without consuming rate-limit tokens, and collection state is memory-only, so a crash/restart never
+auto-dispatches or replays uncertain album rows.
 
 At dispatch the daemon validates metadata for all items first, calls `getFile` and the Bot API
 file endpoint for each item with bounded chunks, 30 s timeout, disabled redirects, validated
