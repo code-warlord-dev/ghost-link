@@ -57,6 +57,7 @@ required_files=(
   docs/security.md
   docs/secrets.md
   scripts/check-config.py
+  scripts/check-markdown.sh
   scripts/check-repo.sh
   scripts/check-pr-title.sh
   scripts/health-check.py
