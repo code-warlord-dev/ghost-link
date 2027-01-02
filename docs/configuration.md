@@ -28,7 +28,7 @@ cargo run -p ghost-linkd -- --config config/ghost-link.local.toml
 
 Without `--check-config`, the daemon prepares the state directory (`0700`), acquires the
 single-instance lock, opens and migrates the SQLite store (repository schema v10; deployed host
-still schema v9 until the P1.1 deploy step), loads the Telegram bot token
+still schema v9 until the P1.7 deploy step), loads the Telegram bot token
 and OpenCode password, calls `deleteWebhook`, synchronizes the scoped `setMyCommands` menu for
 positive allowlisted owner private chats best-effort, records lifecycle markers, starts
 the durable outbox worker and best-effort sleep inhibitor monitor, and runs Telegram long polling
@@ -124,8 +124,10 @@ ingress rate limits in Issue #117/I15 (`[rate_limits]` below), the scoped comman
 in Issue #119, pult/bridge `/mode` inbound routing (reading/writing `chat_settings`) in Issue #121,
 the bounded reverse TUI→Telegram mirror (using `bridge_cursors` metadata only) in Issue #123, and
 chat-scoped session aliases plus durable switch markers (using `session_aliases` metadata only) in
-Issue #125/P1.6. None of these later issues changed schema v10; the host remains undeployed at
-schema v9. Alias commands add no TOML configuration fields and no migration.
+Issue #125/P1.6. None of these later issues changed schema v10; the target host remains
+`f5d64a4`/schema v9 (P1.1–P1.6 repository-only, pending P1.7 deploy; see the
+[P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md)). Alias commands
+add no TOML configuration fields and no migration.
 
 For file-backed databases older than schema v10, the store first creates (or reuses) a
 deterministic verified pre-migration backup at `<db_path>.pre-v10.bak` with mode `0600`. The
@@ -145,7 +147,9 @@ service ownership and `0600` permissions (after stopping `ghost-linkd`), verifyi
 schema 9, and running `scripts/health-check.py --expected-schema 9` for the transition; data
 written after the backup is lost. Health-check defaults to expected schema 10 and verifies the
 presence of the three v10 tables when expected schema is at least 10. The target host has not
-been deployed with schema v10 yet and remains release `f5d64a4`/schema v9.
+been deployed with schema v10 yet and remains release `f5d64a4`/schema v9, with P1.1–P1.6
+repository-only pending deploy (see the
+[P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md)).
 
 Root and section fields are strict: unknown keys are rejected at parse time, so typos fail fast
 instead of being silently ignored.
@@ -370,8 +374,12 @@ mirror smoke on the real host remains pending the P1.7 deploy/cutover window.
   match with `type` `chat` or `transcription` and `capabilities.input` containing `audio`.
   Missing/disabled/wrong-type/non-audio/catalog-error states get the static refusal
   `Voice transcription is not available right now.` with no download/transcription/prompt/run.
-  Production configuration remains disabled until the owner configures an audio-capable model and
-  live-verifies synthetic audio; see [Runbook](runbook.md).
+  Production configuration remains disabled/postponed and not live-verified: P0.1 on 2027-01-02
+  failed its temporary voice probe (HTTP 404 then empty/transient timeout), the owner postponed
+  voice, and config was reverted to pre-media without `[voice]` (`640 root:ghostlink`,
+  `voice_enabled=false`). Explicit owner opt-in with an audio-capable model and a separate live
+  gate are required before enabling; see [Runbook](runbook.md) and the
+  [P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md).
 
 ### Incoming media attachment limits (images, albums, PDF, voice)
 
@@ -432,7 +440,10 @@ and review):
   large. The maximum size is 10 MiB.`, `Could not download the PDF document from Telegram. It was
   not sent to OpenCode.`, `The PDF document could not be verified as a valid PDF file. It was not
   sent to OpenCode.`). `poppler-utils` (`pdftotext`) is a runtime deployment dependency verified
-  under service hardening (`pdftotext -v`); it is not installed automatically and a missing binary
+  under service hardening (`pdftotext -v`); on the target host `pdftotext` 26.12.0 was verified
+  executable/working as `ghostlink` under service hardening on 2027-01-02 (P0.1; see the
+  [P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md)). It is not
+  installed automatically and a missing binary
   yields the static extraction refusal.
 - Voice messages (Issue #95): only single non-album Telegram `message.voice` updates are accepted;
   `audio` music files and other media remain unsupported. Metadata requires a valid bounded
@@ -517,8 +528,13 @@ and standard systemd-provided environment variables read only by the daemon runt
   1–10,000/min; config file + service restart only, no live reload). PDF support
   requires `poppler-utils` (`pdftotext`) on the runtime host verified under service hardening;
   voice requires an explicit audio-capable model and live verification of the experimental
-  transcription endpoint; deploy and live-verify before relying on them (not yet deployed for
-  #93/#94/#95).
+  transcription endpoint. On 2027-01-02 P0.1 deployed release `f5d64a4`/schema v9 and
+  live-verified albums and single PDF documents (with `pdftotext` 26.12.0 verified as `ghostlink`);
+  voice remains disabled/postponed and not live-verified (config reverted to pre-media without
+  `[voice]`) and requires explicit opt-in plus a separate live gate before enabling. The host
+  remains `f5d64a4`/schema v9 while schema v10 and P1.2–P1.6 remain repository-only pending the
+  P1.7 deploy; see the
+  [P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md).
 
 `opencode.service` remains `Type=simple` with `Restart=on-failure`/`RestartSec=5` and no
 `WatchdogSec` because OpenCode 2.7.0 does not implement `sd_notify`. The repository template
@@ -539,8 +555,10 @@ parents/project directories, no read on contents); all other hardening lines are
 bind lines are used.
 
 The repository schema is v10 (schema v10 store code, tests, and health-check default 10; Issue
-109). The target host has **not** been deployed with schema v10 yet and remains on release
-`ghost-linkd` `f5d64a4` with SQLite schema v9 until the P1.1 deploy step (earlier on 2026-12-31
+109), and repository main also contains ADR-0007 P1.2–P1.6 (rate limits/I15, menu lifecycle,
+pult/bridge modes, reverse mirror, aliases/switch markers) in code/tests. The target host has
+**not** been deployed with schema v10 or those P1 features yet and remains on release
+`ghost-linkd` `f5d64a4` with SQLite schema v9 until the P1.7 deploy step (earlier on 2026-12-31
 the target host ran release built from main `4b5f4a1` with schema v9, migrated in place from
 schema v8 preserving all rows; root-only backups
 `/var/backups/ghostlink-4/ghost-linkd.pre-4b5f4a1` and
@@ -575,22 +593,36 @@ unchanged). Issue #33 incoming image attachments then completed and were live-ve
 2026-12-31: the owner's local TUI bridge (updated outside this repository) forwards images in both
 directions, and the GhostLink bot with the real OpenCode Go provider passed a real JPEG photo
 prompt (downloaded/validated, answered through the durable outbox) and a real `shell` permission
-Once flow; SQLite keeps metadata only and logs contain no base64/data URLs. Final state:
-`opencode.service` enabled and active, `ghost-linkd.service` disabled and inactive (hybrid
-manual), local bridge active, schema v9. `ghost-linkd` remains manual by hybrid design. Limits:
-deployed host supports one image per Telegram message up to 10 MiB, JPEG/PNG/WebP only.
-Issues #93 multi-image albums, #94 single PDF documents (with `poppler-utils` local extraction),
-and #95 opt-in voice messages (explicit `[voice] transcription_model`, disabled by default) are
-implemented in repository code/tests on the same schema v9 metadata columns (schema v10
-preserves them) and have not been deployed or live-verified on the target host yet; `audio` music/other documents, raw PDF pass-through, local
-STT, and outbound bot media beyond bounded P1.5 reverse-mirror images (repository code/tests, not
-deployed) remain unsupported; bot reports remain text/emoji only. The P1.5 mandatory manual mirror
-smoke remains pending deploy. Optional Phase 5 Cloudflare heartbeat remains optional and not
-implemented. No full production-readiness claim. A newly configured project path can return 0 models from `/api/model`
+Once flow; SQLite keeps metadata only and logs contain no base64/data URLs. On 2027-01-02 P0.1
+deployed release `ghost-linkd` built from main `f5d64a4` (albums, PDF, opt-in voice; SHA256
+`cfe04ce9fd766d6b3b3cc6b9864f81ca2330171c550c0ddb7153a583491bffba`; root-only backups
+`/var/backups/ghostlink-4/ghost-linkd.pre-f5d64a4`,
+`/var/backups/ghostlink-4/ghost-link.toml.pre-media`, and
+`/var/backups/ghostlink-4/ghost-link.db.pre-media`): synthetic live verification passed for a
+two-image album and a 622-byte synthetic PDF (47 extracted characters), both delivered through
+the durable outbox; `pdftotext` 26.12.0 was verified executable/working as `ghostlink` under
+service hardening; schema stayed v9 with no migration and no hardening/permission-baseline
+changes (10-rule baseline, no `--auto`; production model remains
+`opencode-go/deepseek-v4.1-flash`). Voice was not live-verified: the temporary probe failed (HTTP
+404 then empty/transient timeout), the owner postponed voice, and config was reverted to the
+pre-media state without `[voice]` (`640 root:ghostlink`, `voice_enabled=false`); voice remains
+disabled by default and requires explicit opt-in plus a separate live gate before enabling.
+Final state: `opencode.service` enabled and active (unauth loopback health 401),
+`ghost-linkd.service` disabled and inactive (hybrid manual), local bridge active, schema v9;
+`ghost-linkd` remains manual by hybrid design. `audio` music/other documents, raw PDF
+pass-through, local STT, and outbound bot media beyond bounded P1.5 reverse-mirror images
+(repository code/tests, not deployed) remain unsupported; bot reports remain text/emoji only.
+The host remains `f5d64a4`/schema v9 while repository schema v10 and P1.1–P1.6 (schema v10
+store/health-check, rate limits/I15, menu lifecycle, pult/bridge modes, reverse mirror, aliases
+and switch markers) wait for deployment; the P1.5 mandatory manual mirror smoke and P1.6 pilot
+checklist remain pending deploy, and P1.7 cutover/deploy, P1.8 security gate, and P2.1–P2.3 are
+pending. Optional Phase 5 Cloudflare heartbeat remains optional and not implemented. No full
+production-readiness claim. A newly configured project path can return 0 models from `/api/model`
 until the first session/provider warm-up; see the
 [production configuration report](isolation/2026-12-31-production-configuration.md), the
 [final production validation report](isolation/2026-12-31-production-validation.md), the
 [image attachments live report](isolation/2026-12-31-image-attachments-live.md), the
+[P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md), the
 [Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md), the
 [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md), and the
 [operator runbook](runbook.md).

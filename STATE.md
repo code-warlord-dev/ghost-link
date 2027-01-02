@@ -1,71 +1,44 @@
 Обновлено: 2027-01-02
-Текущий этап: Issue #125 (`feat/125-aliases-markers`, base main `6583ac5`) — P1.6 session aliases,
-durable switch markers и alias-aware UX по ADR-0007 §7: в `ghost-link-core` добавлены строгие
-`Command::Alias(String, Option<String>)`/`Command::Aliases`/`Command::Unalias(String)` и
-`CommandKind` с валидацией alias ровно `[a-z0-9][a-z0-9_-]{0,31}` (1–32 ASCII байт), optional
-session-id target через `is_valid_session_id`, `/aliases` без аргументов, `/unalias` ровно один
-валидный alias, `/resume` продолжает принимать alias-подобные session-ID токены; missing/
-invalid/extra/uppercase/leading-separator/malformed slash формы дают static `CommandError` без
-эха raw args; redacted `Debug`/`argument`/`as_str` обновлены, classifier относит новые команды к
-Message (не Emergency), menu `BotCommand::default_commands()` и `HELP_REPLY`/README обновлены.
-В `ghost-linkd::dialogue`: alias CRUD использует существующие schema v10 metadata APIs
-`upsert_alias`/`resolve_alias`/`list_aliases`/`delete_alias` без изменений схемы; chat-scoped
-aliases с trusted `project_name` (config key, не path); target session валидируется до
-сохранения/резолва — safe session ID, OpenCode `get_session` success (404/error static), reject
-archived, exact `location.directory` равенство текущему trusted project path без canonicalization;
-validation/collision/cross-project/duplicate/store errors статичны, не сохраняют и не меняют
-binding; alias-команды разрешены во время active run; `/alias <name>` (bound) / `/alias <name>
-<session-id>` (unbound или bound) / `/aliases` (across projects, trusted project key + alias +
-bounded short session ID first 8 chars, limit 50 + omitted note, empty/static failure) /
-`/unalias <name>` (removed/not-found, no binding change). `/resume <alias|session-id>` резолвит
-current chat/project alias первым, отклоняет alias другого проекта в этом чате static без
-fallback на session ID, иначе сохраняет все прежние direct-ID проверки (active-run block,
-trusted project, 404/error, exact location, archived reject, active_sessions, local active run);
-успех ставит session, вызывает mirror `request_recheck`, отправляет ровно один switch marker
-через durable outbox до reply, ошибки маркер не отправляют; alias precedence над одноимённым
-session ID задокументирован и протестирован. `/sessions` показывает `- <alias> (<short-id>) —
-<title>` при alias chat/current project (иначе прежний full ID/title), сохраняя current marker,
-order/limit, sanitization и отсутствие путей; `/status`/`/help` показывают
-`Session: <alias> (<id>)` либо прежние `Session: <id>`/`none`, live mirror state не меняется.
-Switch markers: точный plain text `─── переключено на <project> / <label> ───`, project trusted
-config key, label = alias для chat/project иначе short ID (first 8 ASCII) иначе `none`;
-enqueue через durable outbox `NewOutboxMessage::text` + `outbox_wake` ровно один раз, FIFO до
-command reply, plain text informational. События: successful `/project` только при реальной
-смене (session cleared => `none`, mirror `request_recheck`), successful `/resume` (включая
-explicit same-session), successful `/new` и automatic pult session creation в
-`ensure_new_session` (маркер один раз там, до reply/prompt, `/new` не дублирует), explicit
-`/mode pult|bridge` только при реальном изменении mode (same-mode reply без маркера, mirror
-recheck сохранён); failed/blocked/invalid/no-op и alias CRUD/list маркеров не дают. Маркер не
-попадает в prompts/OpenCode/captions/queued/pending/inbox; логи только static events без
-маркера/project/alias/session label; terminal outbox cleanup scrubs payload. Tests: core parser/
-menu/help/classifier, alias validation/CRUD/collisions/cross-project/active-run/other-project/
-resume precedence/all fail-closed/no marker, `/aliases` bounded/empty/no paths, `/unalias`,
-`/sessions` labels, `/status`/`/help` alias labels, exact marker helpers/events/no-op/failure/
-auto-session, durable outbox FIFO/retry/scrub/no prompt/log leaks, updated existing dialogue/
-poller/events/outbox assertions. Docs: architecture §5.19 + §5.17/§5.16/§6/schema table,
-configuration, runbook (aliases/markers + manual pilot checklist), security additional limits/
-threat row (I1–I15 preserved, no new invariant), isolation, roadmap, README, STATE/NEXT/
-CHANGELOG; ADR-0007 не менялся; schema/model/unit/host/voice/deploy не менялись. PR
-открывается/ожидает 5 зелёных CI и ревью, merge не выполнен. Текущий main `6583ac5` включает
-P1.5 bounded reverse TUI→Telegram mirror (Issue #123, PR #124, merge `6583ac5`), ранее P1.4
-pult/bridge modes и Telegram prompt marker (Issue #121, PR #122, `0a3cf7e`), P1.3 scoped
-command-menu lifecycle (Issue #119, PR #120, `60c92a1`), P1.2 ingress rate limits/I15 (Issue
-#117, PR #118, `7643024`), P1.1 schema v10 (Issue #109, PR #112, `51a4884`), P0.3 flaky SSE fix
-(`c5010c3`), ADR-0007 (`379287c`), запрет смены моделей (`56ca024`) и media-изменения
-ADR-0006 (schema v9 без миграции; release `f5d64a4`). Хост ещё не задеплоен на schema v10,
-rate limits, menu lifecycle, bridge modes, reverse mirror или aliases/switch markers: он
-остаётся на release `f5d64a4`/schema v9 до отдельного deploy-шага; P1.1–P1.6 присутствуют
-только в коде/тестах/документации репозитория; обязательный manual mirror smoke P1.5 и P1.6
-pilot checklist ещё предстоят после deploy вместе с P1.7. `opencode.service` enabled+active,
+Текущий этап: Issue #102 (`docs/102-p0-1-media-report`, base main `c957b0c`) — docs-only P0.1
+отчёт о media deploy/live verification: добавлен
+`docs/isolation/2027-01-02-media-albums-pdf-live.md` (release `ghost-linkd` из main `f5d64a4`,
+binary SHA256 `cfe04ce9fd766d6b3b3cc6b9864f81ca2330171c550c0ddb7153a583491bffba`; root-only backups
+`ghost-linkd.pre-f5d64a4`, `ghost-link.toml.pre-media`, `ghost-link.db.pre-media`; schema v9 без
+миграции; hardening/10-rule baseline/no `--auto`/production model
+`opencode-go/deepseek-v4.1-flash` без изменений; `pdftotext` 26.12.0 проверен как `ghostlink`
+под service hardening; synthetic 2-image album и 622-byte PDF/47 chars live-verified через
+durable outbox; voice live-гейт не пройден: временная проба failed (HTTP 404, затем
+empty/transient timeout), владелец отложил voice, конфиг возвращён к pre-media без `[voice]`
+(`640 root:ghostlink`, `voice_enabled=false`), voice disabled/not live-verified; cleanup
+`clean_shutdown=1`, active runs 0, outbox 56 rows all done, schema v9, attachment metadata 7
+(`image:3`/`pdf:2`/`voice:2`), bad payload/base64/data-URL counts `[0,0,0]`, journal scan 0,
+privileged/owner read-only health-check PASS; final state `opencode.service` enabled+active
+(unauth loopback health 401), `ghost-linkd.service` disabled+inactive (hybrid manual), локальный
+TUI bridge active). Обновлены ссылки/статусы в isolation, README, runbook, configuration,
+security, roadmap, ADR-0007 (P0.1 report done), guide, `2026-12-31-image-attachments-live.md`,
+STATE/NEXT/CHANGELOG; кода/config/units/scripts/host не менялось. PR открывается/ожидает 5
+зелёных CI и ревью, merge не выполнен, PR закрывает Issue #102. Текущий main `c957b0c` включает
+P1.6 session aliases/durable switch markers (Issue #125, PR #126, merge `c957b0c`), ранее P1.5
+bounded reverse TUI→Telegram mirror (`6583ac5`), P1.4 pult/bridge modes (`0a3cf7e`), P1.3 scoped
+command-menu lifecycle (`60c92a1`), P1.2 ingress rate limits/I15 (`7643024`), P1.1 schema v10
+(`51a4884`), P0.3 flaky SSE fix (`c5010c3`), ADR-0007 (`379287c`), запрет смены моделей
+(`56ca024`) и media-изменения ADR-0006 (schema v9 без миграции; release `f5d64a4`). Хост
+остаётся на release `f5d64a4`/schema v9: P1.1–P1.6 присутствуют только в коде/тестах/
+документации репозитория и не задеплоены; `opencode.service` enabled+active,
 `ghost-linkd.service` disabled/inactive (hybrid manual), локальный TUI bridge active; voice
-disabled/отложен, детальный отчёт P0.1 ещё предстоит отдельным docs PR (Issue #102 открыт).
-Следующие шаги — в `NEXT.md`: P0.1 report #102, затем P1.7 cutover/deploy/manual smoke,
-P1.8 security gate/P2 по ADR-0007; optional Phase 5 остаётся optional/not implemented.
+disabled/отложен и не live-verified. Следующие шаги — в `NEXT.md`: P1.7 cutover/deploy с
+обязательными P1.5 manual mirror smoke и P1.6 pilot checklist, затем P1.8 security gate и
+P2.1–P2.3; optional Phase 5 остаётся optional/not implemented.
 
 ## Сейчас
 
-- Текущий шаг — Issue #125 (`feat/125-aliases-markers`, P1.6 session aliases and durable switch
-  markers, PR открывается/ожидает 5 зелёных CI и ревью, не смержен) — реализованы строгий
+- Текущий шаг — Issue #102 (`docs/102-p0-1-media-report`, docs-only PR, закрывает Issue #102) —
+  опубликован санитизированный P0.1 отчёт `docs/isolation/2027-01-02-media-albums-pdf-live.md`
+  и синхронизированы ссылки/статусы в docs/STATE/NEXT/CHANGELOG; детали выше. Кода/config/
+  units/scripts/host не менялось; PR ожидает 5 зелёных CI и ревью, merge не выполнен.
+
+- Ранее — Issue #125 (`feat/125-aliases-markers`, P1.6 session aliases and durable switch
+  markers, PR #126 смержен в main `c957b0c`) — реализованы строгий
   `/alias`/`/aliases`/`/unalias` parsing и `/resume <alias|session-id>` разрешение с exact
   trusted-project валидацией до save/resolve, alias/short labels в `/sessions`/`/status`/`/help`,
   и один plain-text switch marker через durable outbox на успешные `/project`/`/resume`/`/new`/
@@ -153,10 +126,12 @@ P1.8 security gate/P2 по ADR-0007; optional Phase 5 остаётся optional/
 
 - P0.1 deploy/live verification media-релиза выполнен на целевом хосте для release `f5d64a4`
   (schema v9): albums и PDF live-verified (альбом из 2 изображений; PDF 622 байта, извлечено
-  47 символов; outbox delivered); voice live gate не завершён и отложен владельцем — конфиг
-  возвращён к pre-media без `[voice]`, voice disabled, локальный TUI bridge восстановлен
+  47 символов; outbox delivered); `pdftotext` 26.12.0 проверен как `ghostlink` под service
+  hardening; voice live gate не завершён и отложен владельцем — временная проба failed (HTTP
+  404, затем empty/transient timeout), конфиг возвращён к pre-media без `[voice]` (`640
+  root:ghostlink`, `voice_enabled=false`), voice disabled, локальный TUI bridge восстановлен
   active; `opencode.service` enabled+active, `ghost-linkd.service` disabled/inactive. Детальный
-  отчёт P0.1 ещё предстоит оформить отдельным docs PR (Issue #102 остаётся открытым).
+  отчёт: `docs/isolation/2027-01-02-media-albums-pdf-live.md` (Issue #102, docs-only PR).
 
 - Предыдущий шаг — Issue #95 (`feat/95-voice-messages`, PR #98 смержен в main `f5d64a4`) —
   opt-in voice messages с bounded транскрибацией через экспериментальный OpenCode endpoint
@@ -1156,22 +1131,25 @@ P1.8 security gate/P2 по ADR-0007; optional Phase 5 остаётся optional/
 
 ## Блокеры
 
-- Блокеров для разработки нет; обязательной незавершённой работы по изображениям нет.
-- P1.1 schema v10 (Issue #109) смержена в main `51a4884` и реализована в коде/тестах/docs
-  репозитория; P1.2 ingress rate limits (Issue #117, I15) реализованы в коде/тестах/docs и
-  ожидают ревью/merge PR; деплой на хост не выполнялся, хост остаётся `f5d64a4`/schema v9 до
-  отдельного deploy-шага.
+- Блокеров для разработки нет; обязательной незавершённой работы по изображениям/albums/PDF
+  нет.
+- P1.1–P1.6 (schema v10, ingress rate limits/I15, scoped command-menu lifecycle, pult/bridge
+  modes, bounded reverse mirror, session aliases/durable switch markers) смержены в main (до
+  `c957b0c`) и реализованы в коде/тестах/docs репозитория; деплой на хост не выполнялся, хост
+  остаётся `f5d64a4`/schema v9 до P1.7 deploy.
 - P0.1 deploy/live verification media-релиза (`f5d64a4`) выполнен: albums/PDF live-verified,
   schema v9; voice live gate не завершён и отложен владельцем (конфиг возвращён к pre-media без
-  `[voice]`, production voice disabled). Детальный отчёт P0.1 — отдельным docs PR (Issue #102
-  открыт).
+  `[voice]`, production voice disabled). Детальный отчёт:
+  `docs/isolation/2027-01-02-media-albums-pdf-live.md` (Issue #102, docs-only PR закрывает
+  Issue).
 - Production readiness (caveats, не блокеры):
   - Target host (2027-01-02, P0.1): deployed media release из main `f5d64a4`, SQLite schema
     v9; albums/PDF live-verified (альбом 2 изображения; PDF 622 байта, извлечено 47 символов;
     outbox delivered); voice live gate не завершён и отложен владельцем — конфиг возвращён к
     pre-media без `[voice]`, voice disabled, локальный TUI bridge восстановлен active;
     `opencode.service` enabled+active, `ghost-linkd.service` disabled+inactive (hybrid manual).
-    Детальный отчёт P0.1 — отдельным docs PR (Issue #102 открыт).
+    Детальный отчёт: `docs/isolation/2027-01-02-media-albums-pdf-live.md` (Issue #102,
+    docs-only PR).
   - Ранее (2026-12-31): deployed binary из main `4b5f4a1` (`ghost-linkd` SHA256
     `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`; root-only backups
     `/var/backups/ghostlink-4/ghost-linkd.pre-4b5f4a1` и
@@ -1255,9 +1233,10 @@ P1.8 security gate/P2 по ADR-0007; optional Phase 5 остаётся optional/
     TUI bridge parity выполнен оперативно вне репозитория (Issue #99, без repo code changes);
     P0.1 deploy/live verification выполнен на release `f5d64a4` (schema v9): albums/PDF
     live-verified, voice live gate не завершён и отложен владельцем (конфиг возвращён к
-    pre-media без `[voice]`, voice disabled); детальный отчёт P0.1 — отдельным docs PR
-    (Issue #102 открыт); следующие шаги — ADR-0007 single-poller plan, P0.3 flaky SSE и P1.1
-    schema v10 после ADR (см. `NEXT.md`); optional Phase 5
+    pre-media без `[voice]`, voice disabled); детальный отчёт:
+    `docs/isolation/2027-01-02-media-albums-pdf-live.md` (Issue #102, docs-only PR); следующие
+    шаги — P1.7 cutover/deploy с P1.5/P1.6 manual smoke, P1.8 security gate и P2.1–P2.3 (см.
+    `NEXT.md`); optional Phase 5
     Cloudflare heartbeat остаётся optional/not implemented; иные новые features (outbound bot
     media, video и т.п.) требуют отдельного Issue/ADR + security review без scope creep. Полная production readiness не заявлена сверх проверенного.
 
@@ -1273,8 +1252,10 @@ P1.8 security gate/P2 по ADR-0007; optional Phase 5 остаётся optional/
   `docs/isolation/2026-12-31-image-attachments-live.md`); ADR-0006 (albums/PDF/voice) принят
   2026-12-31 (Issue #91), реализация смержена в main `f5d64a4` (PR #96/#97/#98), P0.1
   deploy/live verification albums/PDF выполнен, voice live gate отложен владельцем
-  (disabled); следующий шаг — ADR-0007 single-poller plan, затем P0.3 flaky SSE и P1.1 schema
-  v10 после ADR; hybrid manual `ghost-linkd` сохранён по дизайну; optional Phase 5 Cloudflare
+  (disabled); P0.1 отчёт опубликован:
+  `docs/isolation/2027-01-02-media-albums-pdf-live.md` (Issue #102); main `c957b0c` включает
+  ADR-0007 P1.1–P1.6, но хост остаётся `f5d64a4`/schema v9 до P1.7 deploy; hybrid manual
+  `ghost-linkd` сохранён по дизайну; optional Phase 5 Cloudflare
   heartbeat остаётся optional/not implemented. Открытых архитектурных решений нет; оставшиеся
   optional/backlog пункты — в разделе «Блокеры»:
   - D1 — собственный Rust-демон `ghost-linkd`, без adopt/fork

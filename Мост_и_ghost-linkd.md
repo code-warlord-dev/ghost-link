@@ -559,7 +559,7 @@ Telegram Bot API разрешает только один активный long-
 | `opencode.service` | **enabled + active** | Работает под `agent` на loopback `127.0.0.1:4096` (OpenCode 2.7.0); unauthenticated `GET /api/info` возвращает HTTP 401 JSON; `SuccessExitStatus=143` установлен |
 | `ghost-linkd.service` | **disabled + inactive** | Гибридный manual-режим: запускается только вручную на время окна управления; `Type=notify`, `WatchdogSec=60`; `ProtectHome=read-only` |
 | `ghostlink-telegram-bridge.service` | **active** (user-сервис владельца) | Владеет ботом по умолчанию; `systemctl --user`; скрипт вне репозитория |
-| `ghost-linkd` на хосте | Release из main `f5d64a4` (schema v9; albums/PDF live-verified, voice отложен/disabled) | Репозиторий уже содержит schema v10 store/health-check (Issue #109, P1.1: `chat_settings`, `session_aliases`, `bridge_cursors`), но **на хост schema v10 ещё не задеплоена**; `poppler-utils` не устанавливался/не проверялся; production voice выключен |
+| `ghost-linkd` на хосте | Release из main `f5d64a4` (schema v9; P0.1: albums/PDF live-verified, voice отложен/disabled и не live-verified) | Репозиторий уже содержит schema v10 store/health-check (Issue #109, P1.1: `chat_settings`, `session_aliases`, `bridge_cursors`) и P1.2–P1.6 (rate limits/I15, menu lifecycle, pult/bridge modes, reverse mirror, aliases/switch markers), но **на хост они ещё не задеплоены**; `pdftotext` 26.12.0 проверен под hardening как `ghostlink`; конфиг возвращён к pre-media без `[voice]` (`640 root:ghostlink`, `voice_enabled=false`), production voice выключен. Отчёт: [P0.1](docs/isolation/2027-01-02-media-albums-pdf-live.md) |
 | Локальный TUI-мост | Parity albums/PDF/voice выполнена оперативно вне репозитория (Issue #99; без изменений кода в репозитории) | Поддерживает текст, изображения, альбомы, PDF, opt-in голос; обратная пересылка — текст/изображения из привязанной сессии |
 
 Поведение при загрузке: `opencode.service` стартует автоматически (enabled).
@@ -915,70 +915,73 @@ review (и, где нужно, live-проверки), а не ручного х
 
 ### 5.1 Что уже сделано в репозитории
 
-- Текущий `main` — `f5d64a4`. Смержены три отдельных media-PR по ADR-0006:
-  - Issue #93 / PR #96, commit `1a1650f` — multi-image albums (до 10
-    изображений, 30 MiB суммарно, 750 мс/3 с сборка, schema v9 без миграции,
-    `attachment_json` v2);
-  - Issue #94 / PR #97, commit `1ef394a` — single PDF documents с bounded
-    локальным `pdftotext` (10 MiB, `%PDF-`, первые 100 страниц/100 000
-    символов/10 с, без raw PDF pass-through);
-  - Issue #95 / PR #98, commit `f5d64a4` — opt-in voice messages с
-    `[voice] transcription_model` (по умолчанию disabled), проверкой
-    audio-capable модели в location-scoped каталоге, одной экспериментальной
-    транскрибацией, transient-транскриптом ≤20 000 символов, без записи
-    аудио/транскрипта в SQLite/логи.
-- Ранее смержены ADR-0006 (Issue #91), spike #88, health-check #87, image
-  attachments #33; схема остаётся v9, миграция не требовалась; тесты
-  репозитория зелёные (664 теста на момент #95).
+- Текущий `main` — `c957b0c`: смержены ADR-0007 P1.6 session aliases/durable
+  switch markers (Issue #125/PR #126), ранее P1.5 bounded reverse mirror
+  (Issue #123/PR #124), P1.4 pult/bridge modes (Issue #121/PR #122), P1.3
+  scoped command-menu lifecycle (Issue #119/PR #120), P1.2 ingress rate
+  limits/I15 (Issue #117/PR #118) и P1.1 schema v10 (Issue #109/PR #112).
+  Всё это — код/тесты/документация репозитория, **на хост ещё не
+  задеплоено**.
+- Media-изменения по ADR-0006 смержены в `f5d64a4`: albums (Issue #93/PR
+  #96, `1a1650f`), PDF (Issue #94/PR #97, `1ef394a`), opt-in voice (Issue
+  #95/PR #98, `f5d64a4`).
+- P0.1 deploy/live verification выполнен на целевом хосте 2027-01-02 на
+  release из main `f5d64a4` (schema v9 без миграции): albums и PDF
+  live-verified на синтетических входах через durable outbox (альбом из 2
+  изображений; PDF 622 байта, извлечено 47 символов), `pdftotext` 26.12.0
+  проверен как `ghostlink` под service hardening. Voice live-гейт **не
+  пройден**: временная проба завершилась ошибкой (HTTP 404, затем
+  пустой/transient timeout), владелец отложил voice, конфиг возвращён к
+  pre-media без `[voice]` (`640 root:ghostlink`, `voice_enabled=false`),
+  production voice disabled/not live-verified. Отчёт:
+  [P0.1 media albums/PDF live report](docs/isolation/2027-01-02-media-albums-pdf-live.md).
 - Локальный TUI-мост parity (albums/PDF/voice) выполнен **оперативно вне
   репозитория** (Issue #99); код/скрипты/тесты репозитория при этом не
   менялись. Скрипт моста по-прежнему живёт в `~/.local/bin/` и не входит в
   git.
-- Добавлен этот русскоязычный root-гайд (`Мост_и_ghost-linkd.md`, Issue #100,
-  docs-only); обновлены `STATE.md`, `NEXT.md`, `CHANGELOG.md`.
+- Добавлен русскоязычный root-гайд (`Мост_и_ghost-linkd.md`, Issue #100,
+  docs-only); `STATE.md`, `NEXT.md`, `CHANGELOG.md` обновляются по мере
+  шагов.
 
 ### 5.2 Что ещё не сделано (важные оговорки)
 
-- **Финальный deploy и live verification на целевом хосте ещё впереди.** На
-  2027-01-02 на хосте развёрнут предыдущий release `ghost-linkd` из main
-  `4b5f4a1` (Issue #33, schema v9): поддержка одиночных изображений. Новые
-  albums/PDF/voice из `f5d64a4` в нём **не задеплоены и не live-verified**;
-  `poppler-utils` (`pdftotext`) на хосте под hardening не устанавливался и не
-  проверялся; production `[voice] transcription_model` не включён (голос
-  остаётся disabled до явного opt-in и прохождения live-гейта на синтетическом
-  Ogg/Opus).
+- **Хост и репозиторий различаются:** хост остаётся на release
+  `ghost-linkd` из main `f5d64a4`/schema v9; P0.1 albums/PDF live-verified,
+  voice disabled/отложен/not live-verified. В репозитории main `c957b0c`
+  содержит ADR-0007 P1.1–P1.6 (schema v10 store/health-check, rate
+  limits/I15, menu lifecycle, pult/bridge modes, reverse mirror, aliases/
+  switch markers), но на хост это ещё не задеплоено.
+- **После deploy обязательны** P1.5 manual mirror smoke и P1.6 pilot checklist
+  до cutover; P1.7 cutover/deploy, P1.8 security gate и P2.1–P2.3 ещё
+  впереди. Полная production readiness не заявлена сверх проверенного.
 - `opencode.service` — enabled+active на loopback 4096 (health 401 JSON);
   `ghost-linkd.service` — disabled+inactive (hybrid manual); локальный мост
-  active и владеет ботом по умолчанию. Это состояние не менялось этим
-  docs-only Issue.
+  active и владеет ботом по умолчанию. P0.1 не оставил изменений хоста сверх
+  восстановленного pre-media конфига; hardening/permissions/схема/10-rule
+  baseline не менялись, model остаётся `opencode-go/deepseek-v4.1-flash`.
 - Локальный мост parity выполнен вне репозитория; его собственные live-тесты и
   состояние сервиса — операционная зона владельца (в репозитории их нет).
 - Будущие идеи из §4.5 (команды в мосте, единый поллер/TUI IPC,
-  active-tab discovery, несколько ботов, алиасы сессий) **не реализованы** и
-  требуют отдельных Issue/ADR/security review. Optional Phase 5 Cloudflare
-  heartbeat остаётся optional/not implemented. Полная production readiness не
-  заявлена сверх проверенного.
+  active-tab discovery, несколько ботов) **не реализованы** и требуют
+  отдельных Issue/ADR/security review. Optional Phase 5 Cloudflare heartbeat
+  остаётся optional/not implemented. Полная production readiness не заявлена
+  сверх проверенного.
 
 ### 5.3 Следующие шаги
 
-1. **Deploy и live verification медиа-релиза** после merge: выкатить release из
-   актуального main на целевой хост с обычными backup-процедурами, проверить
-   `poppler-utils` под hardening (`sudo -u ghostlink pdftotext -v`, без
-   автоустановки), выполнить синтетические live-проверки albums/PDF/voice с
-   нулём утечек секретов/base64/транскриптов/`file_id` в логах и SQLite.
-   Голос включать только после явного owner opt-in и отдельного live-гейта с
-   синтетическим Ogg/Opus; production voice до этого остаётся disabled.
-2. **Проверка гибридного режима и фиксация результатов:** после deploy
-   прогнать read-only `scripts/health-check.py` (owner-режим; при необходимости
-   `--skip-bridge --db ...` из локальной admin-консоли с `mode=ro`), убедиться в
-   single-poller состоянии и согласованности `clean_shutdown`, затем обновить
-   `STATE.md`/`NEXT.md`/`CHANGELOG.md` фактическими результатами. В ручном окне
-   не забыть вернуть локальный мост active.
-3. **Дальнейшие улучшения — только через отдельные Issue/ADR/security review:**
-   если понадобится маршрутизация команд в мосте, единый поллер с TUI
-   интеграцией, обнаружение активной вкладки или алиасы сессий — оформить
-   отдельно, не смешивая с эксплуатацией и не ослабляя инварианты
-   безопасности; optional Phase 5 остаётся optional/not implemented.
+1. **P1.7 cutover/deploy и manual smoke:** отдельный local-admin deploy
+   schema v10/rate limits/menu/bridge modes/reverse mirror/aliases+switch
+   markers с backup/rollback по ADR-0007, затем обязательный P1.5 manual
+   mirror smoke и P1.6 pilot checklist по `docs/runbook.md`. До этого хост
+   остаётся `f5d64a4`/schema v9. Voice не включать без отдельного явного
+   opt-in и live-гейта; модель не менять; hardening не ослаблять.
+2. **P1.8 security gate и P2.1–P2.3:** финальный security gate I1–I15 по
+   ADR-0007, затем ProtectHome symlink edge cases, systemd-inhibit
+   honest-denial policy confirmation и docs/health-check cleanup после
+   cutover.
+3. **Дальнейшие улучшения — только через отдельные Issue/ADR/security
+   review** без scope creep; optional Phase 5 Cloudflare heartbeat остаётся
+   optional/not implemented.
 
 ## 6. Короткий чек-лист владельца
 

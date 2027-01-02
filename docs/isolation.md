@@ -79,7 +79,35 @@ defense-in-depth layer and a usability contract, not the boundary.
 > Phase 5 Cloudflare heartbeat remains optional/not implemented. See the
 > [image attachments live report](isolation/2026-12-31-image-attachments-live.md).
 >
-> **Issue #93 multi-image albums (2026-12-31, repository code/tests; not yet deployed):**
+> **P0.1 media deploy and live verification completed (2027-01-02):** release `ghost-linkd` built
+> from main `f5d64a4` (albums, PDF, opt-in voice; later docs-only guide `361124c` did not alter
+> code; SHA256 `cfe04ce9fd766d6b3b3cc6b9864f81ca2330171c550c0ddb7153a583491bffba`) was deployed to
+> the target host with root-only backups
+> `/var/backups/ghostlink-4/ghost-linkd.pre-f5d64a4`,
+> `/var/backups/ghostlink-4/ghost-link.toml.pre-media`, and
+> `/var/backups/ghostlink-4/ghost-link.db.pre-media`; schema remained v9 with no migration,
+> hardening/config/unit/OpenCode 10-rule permission baseline were unchanged (no `--auto`), and the
+> production provider model remains `opencode-go/deepseek-v4.1-flash`. `pdftotext` 26.12.0 was
+> verified executable/working as `ghostlink` under service hardening. Synthetic live verification
+> passed for a two-image album accepted as one ordered prompt and a 622-byte synthetic PDF with 47
+> extracted characters, both delivered through the durable outbox; cleanup recorded
+> `clean_shutdown=1`, active runs 0, outbox 56 rows all done, schema v9, attachment metadata rows 7
+> (`image:3`, `pdf:2`, `voice:2`), bad payload/base64/data-URL counts `[0,0,0]`, 0 journal payload
+> findings, and passing privileged/owner read-only health checks. Voice live verification was
+> **not** completed: the temporary probe failed (HTTP 404 then empty/transient timeout), the owner
+> postponed voice, and config was reverted to pre-media without `[voice]` (`640 root:ghostlink`,
+> `voice_enabled=false`); voice remains disabled by default/not live-verified and requires explicit
+> opt-in plus a separate live gate before enabling. Final state: `opencode.service` enabled+active
+> (unauth loopback health 401), `ghost-linkd.service` disabled+inactive (hybrid manual), owner local
+> bridge active. The host remains `f5d64a4`/schema v9 while repository main `c957b0c` includes
+> ADR-0007 P1.1–P1.6 code/tests (schema v10 store/health-check, rate limits/I15, menu lifecycle,
+> pult/bridge modes, reverse mirror, aliases/switch markers) pending deploy; P1.5 manual mirror
+> smoke/P1.6 pilot checklist, P1.7 cutover/deploy, P1.8 security gate, and P2.1–P2.3 remain pending;
+> optional Phase 5 is optional/not implemented. Bounded synthetic verification only, not full
+> production readiness. See the
+> [P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md).
+>
+> **Issue #93 multi-image albums (2026-12-31, repository code/tests; deployed and live-verified in P0.1 on 2027-01-02):**
 > allowlisted private-chat Telegram media groups (`media_group_id`, 1–10 photos or
 > JPEG/PNG/WebP image documents, 10 MiB per image / 30 MiB decoded total) are collected in memory
 > across adjacent polls with 750 ms idle debounce / 3 s max wait, ordered by `message_id`, and
@@ -92,7 +120,7 @@ defense-in-depth layer and a usability contract, not the boundary.
 > decoded as one item; metadata-only DB/logs/Debug). No host/deploy/config changes were made;
 > PDF and voice followed as separate atomic Issues/PRs. No full production-readiness claim is made.
 >
-> **Issue #94 single PDF documents (2026-12-31, repository code/tests; not yet deployed):**
+> **Issue #94 single PDF documents (2026-12-31, repository code/tests; deployed and live-verified in P0.1 on 2027-01-02):**
 > allowlisted private-chat single non-album `application/pdf` documents up to 10 MiB are
 > downloaded with the existing bounded `getFile`/file endpoint path, validated by `%PDF-` magic,
 > and extracted locally with fixed-argv no-shell `pdftotext` (cleared env + minimal `PATH`, null
@@ -108,7 +136,7 @@ defense-in-depth layer and a usability contract, not the boundary.
 > automatically and a missing binary yields the static extraction refusal. No full
 > production-readiness claim is made.
 >
-> **Issue #95 opt-in voice messages (2026-12-31, repository code/tests; not yet deployed):**
+> **Issue #95 opt-in voice messages (2026-12-31, repository code/tests; deployed in P0.1 on 2027-01-02, disabled/not live-verified):**
 > allowlisted private-chat single non-album Telegram `voice` messages (Ogg/Opus, 10 MiB max,
 > 1–300 s, `OggS` + `OpusHead` within first 64 bytes, optional `audio/ogg` MIME) are supported
 > only with explicit `[voice] transcription_model = "<provider>/<model>"`; absent/empty disables
@@ -123,9 +151,10 @@ defense-in-depth layer and a usability contract, not the boundary.
 > refusals/no retry on failures. `audio` music files, voice in albums, local STT/Whisper, host/
 > deploy/config changes, and outbound bot voice remain out of scope; schema stays v9
 > (`attachment_json` v2 kind `voice` with `duration_secs`, no filename; legacy decode preserved).
-> Production voice stays disabled until the owner configures an audio-capable model and live-
-> verifies synthetic audio; no voice live verification has occurred. No full production-readiness
-> claim is made.
+> Production voice stays disabled and postponed: the P0.1 temporary probe failed (HTTP 404 then
+> empty/transient timeout) and config was reverted to pre-media without `[voice]`; no voice live
+> verification passed, and explicit opt-in plus a separate live gate remain required. No full
+> production-readiness claim is made.
 >
 > **Issue #109 schema v10 state scaffolding (2027-01-02, repository code/tests; host not yet
 > deployed):** schema v10 adds metadata-only `chat_settings` (`pult` default / `bridge`),
@@ -988,6 +1017,28 @@ albums/grouping, voice/PDF/other docs, or outbound bot images; bridge TUI→Tele
 4 images per message while the daemon stays single-attachment. See the
 [image attachments live report](isolation/2026-12-31-image-attachments-live.md).
 
+Media albums/PDF P0.1 deploy and live verification (2027-01-02): release `ghost-linkd` built from
+main `f5d64a4` (SHA256 `cfe04ce9fd766d6b3b3cc6b9864f81ca2330171c550c0ddb7153a583491bffba`; root-only
+backups `/var/backups/ghostlink-4/ghost-linkd.pre-f5d64a4`,
+`/var/backups/ghostlink-4/ghost-link.toml.pre-media`, and
+`/var/backups/ghostlink-4/ghost-link.db.pre-media`) was installed with schema v9 unchanged (no
+migration), no hardening/config/unit/permission-baseline changes (unit retained
+`ProtectHome=read-only`/hardening; 10-rule baseline, no `--auto`; production model remains
+`opencode-go/deepseek-v4.1-flash`). `pdftotext` 26.12.0 was verified executable/working as
+`ghostlink` under service hardening. Synthetic live verification passed for a two-image album (one
+ordered prompt) and a 622-byte PDF (47 extracted characters), both delivered through the durable
+outbox; cleanup recorded `clean_shutdown=1`, active runs 0, outbox 56 rows all done, schema v9,
+attachment metadata rows 7 (`image:3`, `pdf:2`, `voice:2`), bad payload/base64/data-URL counts
+`[0,0,0]`, 0 journal payload findings, and privileged/owner read-only health-check PASS. Voice live
+verification was not completed: the temporary probe failed, the owner postponed voice, and config
+was reverted to pre-media without `[voice]` (`640 root:ghostlink`, `voice_enabled=false`); voice
+remains disabled/not live-verified. Final state: `opencode.service` enabled+active (unauth loopback
+health 401), `ghost-linkd.service` disabled+inactive (hybrid manual), owner local bridge active.
+The host remains `f5d64a4`/schema v9 while repository main `c957b0c` includes ADR-0007 P1.1–P1.6
+code/tests pending deploy; P1.5 manual mirror smoke/P1.6 pilot checklist, P1.7 cutover/deploy,
+P1.8 security gate, and P2.1–P2.3 remain pending; optional Phase 5 is not implemented. See the
+[P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md).
+
 Remaining production-readiness items (caveats, not open Phase 1 gates):
 
 - [x] Run an interactive owner-driven live Telegram smoke of permission confirmations,
@@ -1056,6 +1107,28 @@ Remaining production-readiness items (caveats, not open Phase 1 gates):
       feature (voice, multi-image albums, etc.) requires a new Issue/ADR and security review, and
       no full production-readiness claim is made. See the
       [image attachments live report](isolation/2026-12-31-image-attachments-live.md).
+- [x] Completed P0.1 media deploy/live verification on 2027-01-02 (Issue #102): release
+      `ghost-linkd` built from main `f5d64a4` (SHA256
+      `cfe04ce9fd766d6b3b3cc6b9864f81ca2330171c550c0ddb7153a583491bffba`; root-only backups
+      `/var/backups/ghostlink-4/ghost-linkd.pre-f5d64a4`,
+      `/var/backups/ghostlink-4/ghost-link.toml.pre-media`, and
+      `/var/backups/ghostlink-4/ghost-link.db.pre-media`) deployed with schema v9 unchanged, no
+      hardening changes (`ProtectHome=read-only` retained), unchanged 10-rule permission baseline
+      (no `--auto`) and unchanged production model `opencode-go/deepseek-v4.1-flash`; `pdftotext`
+      26.12.0 verified executable/working as `ghostlink` under service hardening; synthetic
+      two-image album and 622-byte PDF (47 extracted characters) live-verified through the durable
+      outbox; voice temporary probe failed and was postponed by the owner, config reverted to
+      pre-media without `[voice]` (`640 root:ghostlink`, `voice_enabled=false`), voice
+      disabled/not live-verified; cleanup `clean_shutdown=1`, active runs 0, outbox 56 rows done,
+      attachment metadata 7 (`image:3`, `pdf:2`, `voice:2`), bad payload/base64/data-URL counts
+      `[0,0,0]`, journal payload scan 0 findings, privileged/owner read-only health-check PASS;
+      final state `opencode.service` enabled+active (unauth loopback health 401),
+      `ghost-linkd.service` disabled+inactive (hybrid manual), local bridge active, no host
+      changes left beyond restored pre-media config. Host remains `f5d64a4`/schema v9 while
+      repository main `c957b0c` contains P1.1–P1.6 code/tests pending deploy; P1.5 mirror smoke,
+      P1.6 pilot checklist, P1.7 cutover/deploy, P1.8 security gate, and P2.1–P2.3 remain
+      pending; optional Phase 5 not implemented. Report:
+      [P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md).
 
 See [Secrets](secrets.md), [Security model](security.md), and [Configuration](configuration.md) for
 the related contracts.

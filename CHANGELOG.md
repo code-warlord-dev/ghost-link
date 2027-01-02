@@ -9,6 +9,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- P0.1 media deploy/live verification report (2027-01-02, Issue #102): added sanitized docs-only
+  report `docs/isolation/2027-01-02-media-albums-pdf-live.md` for the target-host deploy of
+  `ghost-linkd` built from main `f5d64a4` (media release albums/PDF/opt-in voice; later docs-only
+  guide `361124c` did not alter code; SHA256
+  `cfe04ce9fd766d6b3b3cc6b9864f81ca2330171c550c0ddb7153a583491bffba`) with root-only backups
+  `ghost-linkd.pre-f5d64a4`, `ghost-link.toml.pre-media`, and `ghost-link.db.pre-media`; schema
+  stayed v9 with no migration, no hardening/config/unit changes (installed unit retained
+  `ProtectHome=read-only`/hardening), 10-rule OpenCode permission baseline unchanged with no
+  `--auto`, and production model unchanged (`opencode-go/deepseek-v4.1-flash`). Records
+  `pdftotext` 26.12.0 verification as `ghostlink` under service hardening; synthetic live
+  verification of a two-image album (one ordered prompt) and a 622-byte PDF (47 extracted
+  characters), both delivered through the durable outbox; voice gate not completed — temporary
+  probe failed (HTTP 404 then empty/transient timeout), owner postponed voice, config reverted to
+  pre-media without `[voice]` (`640 root:ghostlink`, `voice_enabled=false`), voice
+  disabled/not live-verified; and cleanup/final state (`clean_shutdown=1`, active runs 0, outbox
+  56 rows all done, schema v9, attachment metadata 7 with `image:3`/`pdf:2`/`voice:2`, bad
+  payload/base64/data-URL counts `[0,0,0]`, journal scan 0 findings, privileged/owner read-only
+  health-checks PASS, `opencode.service` enabled+active with unauth loopback health 401,
+  `ghost-linkd.service` disabled+inactive, local bridge active, no host changes left beyond
+  restored pre-media config). Notes host remains `f5d64a4`/schema v9 while repository main
+  `c957b0c` has ADR-0007 P1.1–P1.6 code/tests pending deploy; P1.5 manual mirror smoke and P1.6
+  pilot checklist pending deploy; P1.7 cutover/deploy, P1.8 security gate, P2.1–P2.3 pending;
+  optional Phase 5 not implemented; bounded synthetic verification, not full production
+  readiness. Updated status/links in `docs/isolation.md`, `README.md`, `docs/runbook.md`,
+  `docs/configuration.md`, `docs/security.md` (I13/I14 evidence/status only, invariants
+  unchanged), `docs/architecture.md` overview/status notes, `docs/roadmap.md`,
+  `docs/adr/0007-single-poller-and-bridge-absorption.md` (P0.1 report done),
+  `Мост_и_ghost-linkd.md` current-state sections,
+  `docs/isolation/2026-12-31-image-attachments-live.md` later-update note, `STATE.md`, `NEXT.md`,
+  and this changelog. Docs-only; no code/config/unit/script/host changes.
+
 - Session aliases and durable switch markers (2027-01-02, Issue #125): implemented ADR-0007 P1.6
   in `ghost-link-core` and `ghost-linkd` without schema, model, unit, host, voice, or deploy
   changes. Core adds strict `Command::Alias(String, Option<String>)`, `Command::Aliases`, and

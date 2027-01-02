@@ -20,8 +20,10 @@ current target-host state after the P0.1 media deploy/live verification on relea
 schema v9; multi-image albums and single PDF documents live-verified (a two-image album and a
 622-byte PDF with 47 extracted characters, delivered through the durable outbox); voice postponed
 and disabled (configuration returned to pre-media without `[voice]`); local bridge active;
-`opencode.service` enabled+active; `ghost-linkd.service` disabled/inactive. The detailed P0.1
-report is still tracked by Issue #102.
+`opencode.service` enabled+active; `ghost-linkd.service` disabled/inactive. The sanitized detailed
+P0.1 report is published at
+[2027-01-02 media albums/PDF live verification](../isolation/2027-01-02-media-albums-pdf-live.md)
+(Issue #102 closed by that docs-only PR).
 
 The hybrid mode creates concrete architectural and operational problems:
 
@@ -332,7 +334,7 @@ Phased plan (each P1/P2 item is a separate atomic Issue/PR unless noted; docs-on
 
 | Step | Status | Scope and gate |
 | --- | --- | --- |
-| P0.1 | Done | Media deploy/live verification on release `f5d64a4`: albums and PDF live-verified; voice postponed/disabled (config pre-media, no `[voice]`); schema v9 |
+| P0.1 | Done | Media deploy/live verification on release `f5d64a4`: albums and PDF live-verified; voice postponed/disabled (config pre-media, no `[voice]`); schema v9; [report](../isolation/2027-01-02-media-albums-pdf-live.md) |
 | P0.2 | This ADR | Accept single-poller architecture and bridge absorption; index/state/docs only; no code/config changes |
 | P0.3 | Next | Stabilize flaky SSE with tests; no scope creep, secret, or hardening changes |
 | P1.1 | Planned | Schema v10 migration, mandatory verified pre-migration backup, `integrity_check`/`quick_check`/row counts/legacy `attachment_json` read verification, health-check default 10 plus `--expected-schema 9`, tests/docs |
@@ -447,7 +449,8 @@ exception; and live config reload (rate-limit/bridge config uses file + restart)
 - Implement P0.3 and P1.1–P1.8 as separate atomic Issues/PRs in the stated order; each updates
   tests, architecture/configuration/runbook/security docs as applicable and preserves I1–I15.
 - Complete P2.1 ProtectHome symlink verification, P2.2 systemd-inhibit policy confirmation, and
-  P2.3 documentation/health-check cleanup; publish the detailed P0.1 report under Issue #102.
+  P2.3 documentation/health-check cleanup. The detailed P0.1 report was published under Issue
+  #102 ([report](../isolation/2027-01-02-media-albums-pdf-live.md)).
 - Perform the mandatory P1.5 manual mirror smoke and P1.7 pilot/cutover/reboot/rollback smoke on
   the target host only from the local admin console, then record sanitized evidence.
 
