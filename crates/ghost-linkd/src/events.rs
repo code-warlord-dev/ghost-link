@@ -453,15 +453,22 @@ mod tests {
             .push_sse_events(&[event("server.connected", json!({ "stream": "fake" }))]);
         rig.opencode
             .push_sse_events(&[event("server.connected", json!({ "stream": "fake" }))]);
-        // Long enough to update mock state before the second connection.
         let task = rig.start_runtime(Duration::from_millis(400), Duration::from_millis(800));
+        // Wait until the first connection's reconcile has queried the active
+        // sessions. The mock snapshots the active list while handling that
+        // request, so observing it guarantees the first reconcile saw the
+        // still-running session even if the backend state is updated below
+        // before the response reaches the runtime.
         wait_for(Duration::from_secs(2), || {
-            !rig.opencode.event_stream_requests().is_empty()
+            !rig.opencode
+                .requests_matching("GET", |path| path == "/api/session/active")
+                .is_empty()
         })
         .await;
 
-        // By reconnect time the backend run has finished; reconciliation must
-        // fetch the messages and deliver the pending answer without reprompt.
+        // By the time the reconnect happens the backend run has finished;
+        // reconciliation must fetch the messages and deliver the pending
+        // answer without reprompt.
         rig.opencode.set_active_sessions(&[]);
         rig.opencode
             .set_messages(&session_id, success_messages_for_prompt(&prompt_id));
@@ -471,6 +478,8 @@ mod tests {
                 && rig.run_status(1) == RunStatus::Done
         })
         .await;
+        task.abort();
+        let _ = task.await;
 
         assert_eq!(rig.opencode.prompt_requests().len(), 1);
         assert_eq!(rig.opencode.event_stream_requests().len(), 2);
@@ -481,8 +490,6 @@ mod tests {
             .opencode
             .requests_matching("GET", |path| path == "/api/session/active");
         assert!(active_requests.len() >= 2);
-        task.abort();
-        let _ = task.await;
     }
 
     #[tokio::test]

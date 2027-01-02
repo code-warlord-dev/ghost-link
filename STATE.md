@@ -1,12 +1,14 @@
 Обновлено: 2027-01-02
-Текущий этап: Issue #105 (`docs/105-adr-single-poller`, base main `56ca024`) —
-docs-only: добавлен принятый ADR-0007 (`docs/adr/0007-single-poller-and-bridge-absorption.md`,
-Status Accepted, 2027-01-02) — single-poller план (`ghost-linkd` sole poller после cutover,
-per-chat `pult`/`bridge`, bridge inbound через daemon pipeline, reverse mirror, schema v10,
-rate limits/I15, меню команд, алиасы/маркеры, fallback safeguards, фазы P0.3–P2.3,
-cutover/rollback); обновлены `docs/adr/README.md` (next ADR 0008) и STATE/NEXT/CHANGELOG;
-PR открывается, ожидает 5 зелёных CI и ревью, merge не выполнен; код/config/units/scripts/host
-не меняются. Текущий main `56ca024` включает Issue #103 (`docs/103-agents-model-switch-ban`,
+Текущий этап: Issue #107 (`fix/107-flaky-sse-reconnect`, base main `379287c`) — P0.3:
+исправлена flaky-синхронизация теста
+`events::tests::sse_disconnect_and_reconnect_reconciles_and_delivers_pending_answer_once`
+(тест обновлял mock backend до завершения `/api/session/active` запроса первого reconcile;
+теперь ждёт этот запрос, production SSE/reconcile/outbox код не менялся); targeted test
+200x parallel + 100x sequential passed; PR открывается, ожидает 5 зелёных CI и ревью, merge
+не выполнен. Текущий main `379287c` включает ADR-0007 (Issue #105, PR #106, docs-only:
+`docs/adr/0007-single-poller-and-bridge-absorption.md`, Status Accepted, 2027-01-02,
+single-poller план, schema v10, rate limits/I15, фазы P0.3–P2.3; обновлён
+`docs/adr/README.md`, next ADR 0008) и Issue #103 (`docs/103-agents-model-switch-ban`,
 PR #104) — жёсткий запрет смены моделей без явного предварительного разрешения владельца в
 `AGENTS.md`; ранее — русскоязычный гайд Issue #100 (PR #101) и смерженные media-изменения по
 ADR-0006: Issue #93 multi-image albums (PR #96, `1a1650f`), Issue #94 single PDF documents
@@ -19,17 +21,26 @@ media-релиза выполнен на целевом хосте для releas
 voice live gate не завершён и отложен владельцем — конфиг возвращён к pre-media без `[voice]`,
 voice disabled, локальный TUI bridge восстановлен active; `opencode.service` enabled+active,
 `ghost-linkd.service` disabled/inactive (hybrid manual). Детальный отчёт P0.1 ещё предстоит
-оформить отдельным docs PR (Issue #102 остаётся открытым). ADR-0007 PR не смержен до ревью/CI;
-следующие шаги — в `NEXT.md`: P0.3 flaky SSE, P1.1 schema v10 после ADR, отчёт P0.1 (#102);
-optional Phase 5 остаётся optional/not implemented.
+оформить отдельным docs PR (Issue #102 остаётся открытым). Следующие шаги — в `NEXT.md`:
+merge/review P0.3 fix (#107), затем P1.1 schema v10 после ADR, отчёт P0.1 (#102); optional
+Phase 5 остаётся optional/not implemented.
 
 ## Сейчас
 
-- Текущий шаг — Issue #105 (`docs/105-adr-single-poller`, docs-only, PR открывается/ожидает CI
-  и ревью, не смержен) — добавлен `docs/adr/0007-single-poller-and-bridge-absorption.md`
+- Текущий шаг — Issue #107 (`fix/107-flaky-sse-reconnect`, P0.3, PR открывается/ожидает CI
+  и ревью, не смержен) — устранена flaky-гонка в SSE reconnect тесте: `wait_for` ждёт
+  `GET /api/session/active` первого reconcile до перевода mock backend в завершённое состояние;
+  production SSE/reconcile/outbox не менялись; тест по-прежнему проверяет 1 prompt, 2 event
+  stream connections, 1 messages fetch и одну доставку final answer. Проверки: targeted тест
+  200 параллельных + 100 последовательных прогонов, full workspace tests, fmt/clippy/
+  check-repo/check-config; markdownlint и cargo-deny локально недоступны, проверяются в CI.
+  ADR-0007 уже в main `379287c` (Issue #105, PR #106).
+
+- Ранее — Issue #105 (`docs/105-adr-single-poller`, docs-only, PR #106 смержен в main
+  `379287c`) — добавлен `docs/adr/0007-single-poller-and-bridge-absorption.md`
   (Status Accepted, 2027-01-02) с решением single-poller архитектуры и поглощения локального
   TUI-моста; обновлены `docs/adr/README.md` (next ADR 0008), STATE/NEXT/CHANGELOG; код/config/
-  units/scripts/host не менялись. ADR-0007 ожидает merge (не смержен).
+  units/scripts/host не менялись.
 
 - Ранее — Issue #103 (`docs/103-agents-model-switch-ban`, PR #104 смержен в main `56ca024`) —
   docs-only: в `AGENTS.md` добавлен жёсткий запрет на смену моделей без явного предварительного
