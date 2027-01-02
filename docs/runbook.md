@@ -5,10 +5,11 @@ on release `f5d64a4` with SQLite schema v9 (Issue #33 image support was deployed
 SHA256 `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`) and the production
 configuration applied on 2026-12-31. Repository code now includes schema v10 (Issue #109 / P1.1)
 with tests and health-check default schema 10, and the scoped command-menu lifecycle (Issue #119),
-pult/bridge chat modes (Issue #121/P1.4), plus ingress rate limits (Issue #117/I15) are implemented
-in repository code/tests, but the target host has **not** been deployed with schema v10, rate
-limits, menu lifecycle, or bridge modes yet and remains release `f5d64a4`/schema v9 until the P1.1
-deploy step: `/etc/opencode/opencode.json` uses the built-in
+pult/bridge chat modes (Issue #121/P1.4), bounded reverse TUI→Telegram mirror (Issue #123/P1.5)
+with optional `[bridge]` config, plus ingress rate limits (Issue #117/I15) are implemented in
+repository code/tests, but the target host has **not** been deployed with schema v10, rate limits,
+menu lifecycle, bridge modes, or reverse mirror yet and remains release `f5d64a4`/schema v9 until
+the P1.1 deploy step: `/etc/opencode/opencode.json` uses the built-in
 OpenCode Go provider model `opencode-go/deepseek-v4.1-flash` with the mock provider removed and
 the 10-rule permission baseline unchanged; the OpenCode Go OAuth credential is imported into the
 agent-owned OpenCode data store; the current bot token was kept without rotation; 8 trusted
@@ -216,9 +217,10 @@ and do not treat them as permission to mutate host state or weaken hardening.
 
 Schema v10 store code (Issue #109 / ADR-0007) adds metadata-only `chat_settings` (`pult` default /
 `bridge`), `session_aliases`, and session-aware `bridge_cursors` tables while preserving all
-existing tables/rows. No daemon `/mode`, alias command, reverse-mirror, menu, config, unit, or
-model behavior is included in that schema step; ingress rate limits are implemented separately in
-Issue #117/I15 (see below).
+existing tables/rows. The schema step itself adds no daemon behavior; later repository issues use
+the tables without schema changes: ingress rate limits in Issue #117/I15, menu lifecycle in
+Issue #119, pult/bridge `/mode` in Issue #121, and bounded reverse mirror `bridge_cursors`
+metadata in Issue #123/P1.5 (see below). `session_aliases` remains for P1.6.
 
 For a file-backed v9 database, opening the schema v10 store requires a verified pre-migration
 backup at `<db_path>.pre-v10.bak` (for the default state directory,
@@ -386,7 +388,8 @@ menu clearing is P1.7 operational work and is not yet implemented in this reposi
 ### Pult and bridge modes (`/mode`)
 
 ADR-0007 §1–§2 / Issue #121 implements per-chat modes in repository code/tests (not yet deployed;
-target host remains `f5d64a4`/schema v9 and hybrid manual). Every chat defaults to `pult` when no
+target host remains `f5d64a4`/schema v9 and hybrid manual; reverse mirror P1.5 is repository-only and pending manual
+smoke). Every chat defaults to `pult` when no
 `chat_settings` row exists or the chat is new; `pult` preserves existing behavior (auto-create a
 session when none is bound, no Telegram prompt marker). `bridge` is entered only by explicit
 `/mode bridge` from the allowlisted owner in a private chat; `/mode pult` returns to default, and
@@ -405,11 +408,81 @@ persisted in SQLite inbox/`prompt_text`/pending/queued rows and never logged wit
 or stale-confirmed dispatch uses the chat's current mode then. Final answers and notices use the
 durable outbox exactly like pult mode (retries/429/FIFO/dedupe), which is an explicit improvement
 over the old local bridge's direct reply path. `/status` and `/help` show `Mode:`, trusted
-`Project:`, bound `Session:` (or `none`), and `Mirror: disabled` (pult/unbound) or
-`Mirror: not started` (bound bridge session placeholder until P1.5 wires live mirror state), never
-paths. The scoped menu includes `/mode` and stays identical in both modes. Reverse mirroring
-(P1.5), aliases/switch markers (P1.6), and cutover/fallback (P1.7) are not implemented yet; no
-config, unit, schema, model, or host changes are part of this step.
+`Project:`, bound `Session:` (or `none`), and the live mirror state line (`Mirror: disabled` in
+pult/unbound, `Mirror: active` in bound bridge, or `Mirror: paused: session unavailable`), never
+paths. The scoped menu includes `/mode` and stays identical in both modes. Bounded reverse mirror
+(P1.5, Issue #123) is implemented in repository code/tests with the optional `[bridge]` section;
+aliases/switch markers (P1.6) and cutover/fallback (P1.7) are not implemented yet. No unit,
+schema, model, or host changes are part of this repository work; the mandatory P1.5 manual mirror
+smoke remains pending deploy.
+
+### Reverse TUI→Telegram mirror (`[bridge]`) and mandatory manual smoke checklist
+
+ADR-0007 §3 / Issue #123 implements the bounded reverse mirror in repository code/tests; the
+target host remains release `f5d64a4`/schema v9 and the manual mirror smoke has **not** been run.
+Configuration is the optional strict `[bridge]` section (config file + restart, no live reload):
+
+- `mirror_poll_ms = 1000` valid `750..=5000`; `max_concurrent_mirrors = 4` valid `1..=32`;
+  `instance_label = "GhostLink"` valid 1–32 ASCII `[A-Za-z0-9._-]` (never hostname-derived).
+  Invalid/unknown values fail `--check-config`/startup with static errors that never echo raw
+  values; the safe summary logs numeric values and the safe label; `Config::Debug` remains
+  redacted for allowlist/paths.
+- Only allowlisted positive private chats in `bridge` mode with a bound safe session are polled;
+  idle sessions mirror, pult chats never poll. Only new `type=user` text/images are mirrored;
+  assistant/non-user and Telegram-origin echoes (`└─ Отправлено из Telegram`, legacy prefix,
+  `msg_tg_<update_id>`, daemon `msg_<32 lowercase hex>` prompt IDs, own bot messages) are
+  skipped. Images are inline JPEG/PNG/WebP with matching MIME/magic, at most 4 valid per message,
+  ≤10 MiB decoded each, validated before any send; unsupported files skip with static reasons.
+  Text is HTML-escaped/chunked ≤4000 UTF-16 with the italic signature
+  `<i>└─ Отправлено с <instance_label>.OpenCode.TUI</i>` on the last chunk only; first image
+  caption carries escaped text + newline + signature when ≤1000 UTF-16 units, otherwise a
+  signature-only caption and separate text chunks; later images have no caption.
+- Cursors are `bridge_cursors` metadata per `(chat_id, session_id)`; first bridge enable or
+  session switch bootstraps to newest existing user message/empty marker without forwarding
+  history; leaving bridge preserves the cursor; re-entering the same session/restart resumes it.
+  Errors back off 1/2/4/8/15 s capped at 15 s and reset on success; global concurrency is capped.
+  Direct delivery is best-effort and not durable: ambiguity/crash can duplicate at-least-once or
+  lose a message; no mirror payload/text/bytes/base64/signature is stored in SQLite or logged,
+  and outbox/menu/permissions are untouched.
+- Session availability requires successful `get_session` and exact `location.directory` equality
+  with the chat's trusted project path (no canonicalization); 404/deleted, archived, missing/
+  mismatched location, or invalid session IDs pause the chat/session with one static content-free
+  notice (`Reverse mirror paused: bound session unavailable. Use /resume, /new, or /mode to
+  resume mirroring.`) and status `Mirror: paused: session unavailable`, without spam or
+  auto-switch. Transient 5xx/network errors back off without pausing. Resume only after an
+  explicit successful `/resume`, `/new`, or `/mode` change (failed commands do not clear pause);
+  `/mode pult` stops and `/mode bridge` rechecks.
+- Logs contain only static event/status/reason/error kind/HTTP status/count/safe IDs; never text,
+  captions, filenames, base64/bytes, tokens/passwords, project paths, or the full signature.
+
+**Mandatory manual mirror smoke checklist (pending P1.7/deploy on the target host; local admin
+console only, after the separate deploy/migration step, not part of Issue #123):**
+
+1. Confirm the host is on the new release/schema as recorded by that deploy step, `--check-config`
+   passes with `[bridge]` defaults/overrides as configured, and `ghost-linkd.service` is the sole
+   poller.
+2. In an allowlisted private chat, `/mode bridge` + `/new` or `/resume`; verify `/status` and
+   `/help` show `Mirror: active` and no paths.
+3. Send new text in the bound session's TUI (not Telegram): verify escaped HTML text and exact
+   signature in Telegram; send a long (>4000 UTF-16) text and verify ordered chunks ≤4000 with
+   one signature on the last chunk; verify no assistant/TUI side-channel response is mirrored and
+   no Telegram-originated prompt echoes back.
+4. Send 1–4 supported JPEG/PNG/WebP images with a short caption and with >1000-UTF-16 text:
+   verify caption fit vs signature-only caption plus text chunks, later images captionless, and
+   unsupported/oversize/more-than-4 files skipped without blocking remaining valid content.
+5. Verify existing TUI history is not forwarded on first bridge enable/session switch; verify
+   new user message after cursor resumes; leave to `/mode pult`, add a TUI user message, re-enter
+   `/mode bridge` same session, and verify cursor resume without replaying old history; restart
+   the daemon and verify stored cursor resume.
+6. Delete/archive or mismatch a bound session or make it unavailable: verify one static pause
+   notice, `/status` `Mirror: paused: session unavailable`, no repeated notices while paused, and
+   resume only after explicit successful `/resume`, `/new`, or `/mode` change; verify `/mode
+   pult` stops mirroring and `/mode bridge` rechecks; verify a transient backend error backs off
+   without pausing.
+7. Confirm graceful shutdown remains prompt, menu clearing/`clean_shutdown=1` work, SQLite
+   `bridge_cursors` contains metadata only (no text/base64), outbox/inbox contain no mirror
+   payload, and logs contain no mirror text/caption/filename/base64/token/path/full signature.
+   Record sanitized evidence in the P1.7/P1.8 report, then proceed to cutover/fallback gates.
 
 ### Stale-message confirmation and >24-hour offline-gap notice
 

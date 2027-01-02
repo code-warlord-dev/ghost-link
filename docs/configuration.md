@@ -97,6 +97,14 @@ callback_refill_per_min = 12
 emergency_capacity = 5
 emergency_refill_per_min = 5
 
+[bridge]
+# Optional section; defaults shown apply when omitted. Reverse TUI→Telegram mirror settings.
+# mirror_poll_ms is 750-5000; max_concurrent_mirrors is 1-32; instance_label is 1-32 ASCII
+# characters from [A-Za-z0-9._-] (never auto-detected from the hostname).
+mirror_poll_ms = 1000
+max_concurrent_mirrors = 4
+instance_label = "GhostLink"
+
 [voice]
 # Optional section. Voice transcription is disabled by default and when unset/empty.
 # Set a plain provider/model reference (no variant, whitespace, URL, or path syntax) to opt in.
@@ -110,11 +118,12 @@ Repository code implements SQLite schema v10 (Issue #109 / ADR-0007): `chat_sett
 session ID, and lowercase alias with uniqueness per chat for alias and session), and
 `bridge_cursors` (session-aware `(chat_id, session_id)` cursor with optional bounded message ID
 and non-negative timestamp). All three tables store metadata only: no message content, prompt
-text, file bytes, base64, extracted text, transcripts, or filesystem paths. No daemon `/mode`,
-alias command, reverse-mirror, cutover, config, unit, or model change is part of this schema step;
-ingress rate limits are implemented separately in Issue #117/I15 (`[rate_limits]` below), the
-scoped command-menu lifecycle in Issue #119, and pult/bridge `/mode` inbound routing in Issue #121
-(no schema change; see below).
+text, file bytes, base64, extracted text, transcripts, or filesystem paths. The schema step itself
+adds no daemon behavior; later repository issues use these tables without changing the schema:
+ingress rate limits in Issue #117/I15 (`[rate_limits]` below), the scoped command-menu lifecycle
+in Issue #119, pult/bridge `/mode` inbound routing (reading/writing `chat_settings`) in Issue #121,
+and the bounded reverse TUI→Telegram mirror (using `bridge_cursors` metadata only) in Issue #123.
+`session_aliases` remains for P1.6 aliases.
 
 For file-backed databases older than schema v10, the store first creates (or reuses) a
 deterministic verified pre-migration backup at `<db_path>.pre-v10.bak` with mode `0600`. The
@@ -231,10 +240,11 @@ the next daemon startup resynchronizes it or the P1.7 emergency fallback script 
 startup/shutdown never advertises non-working commands. The fallback clear remains P1.7
 operational work. Logs carry static status/counts only (see Logging policy below).
 
-### Pult and bridge chat modes (no config fields)
+### Pult and bridge chat modes (and `[bridge]` mirror settings)
 
 ADR-0007 §1–§2 / Issue #121 adds per-chat `pult` (default for missing `chat_settings` rows and
-new chats) and `bridge` modes with no new TOML fields, schema changes, or config edits:
+new chats) and `bridge` modes with no mode-specific TOML fields or schema changes; reverse mirror
+polling/label settings live in the separate optional `[bridge]` section below:
 
 - `/mode` shows the current mode; `/mode pult` and `/mode bridge` switch it (exact lowercase
   arguments only, handler runs in both modes on the Message rate-limit stream; invalid/extra
@@ -257,13 +267,42 @@ new chats) and `bridge` modes with no new TOML fields, schema changes, or config
   notices for Telegram-originated runs use the durable outbox exactly like pult mode (an explicit
   improvement over the old local bridge).
 - `/status` and `/help` show `Mode:`, current trusted `Project:`, bound `Session:` (or `none`),
-  and a mirror state line without paths. Until P1.5 wires reverse mirroring, the honest static
-  placeholder is `Mirror: disabled` in pult/unbound state and `Mirror: not started` for a bound
-  bridge session (P1.5 replaces the structured helper with live `active`/`paused` state). Reverse
-  mirror, aliases/switch markers, and cutover are not implemented yet. The scoped command menu
-  includes `/mode` and stays identical in both modes; menu lifecycle/config semantics are
-  unchanged. Apply/deploy of these repository features remains a separate host step (target host
-  stays `f5d64a4`/schema v9).
+  and the live mirror state line without paths: `Mirror: disabled` in pult/unbound state,
+  `Mirror: active` for a bound bridge session, and `Mirror: paused: session unavailable` when the
+  bound session is unavailable. Reverse mirroring (P1.5, Issue #123) is implemented in repository
+  code/tests with `[bridge]`; aliases/switch markers (P1.6) and cutover/fallback (P1.7) are not
+  implemented yet. The scoped command menu includes `/mode` and stays identical in both modes;
+  menu lifecycle semantics are unchanged. Apply/deploy of these repository features remains a
+  separate host step (target host stays `f5d64a4`/schema v9; mandatory P1.5 manual mirror smoke
+  remains pending deploy).
+
+### Reverse mirror bridge settings (`[bridge]`)
+
+ADR-0007 §3 / Issue #123 adds the optional strict `[bridge]` section (`deny_unknown_fields`;
+defaults apply when the section or any field is omitted). Configuration is read only at startup:
+edit the file and restart `ghost-linkd`; there is no live reload.
+
+| Field | Default | Validation |
+| --- | --- | --- |
+| `mirror_poll_ms` | `1000` | Integer `750..=5000` (poll interval for bound bridge sessions); errors name only the field/range, never the raw value. |
+| `max_concurrent_mirrors` | `4` | Integer `1..=32` (global cap on concurrent mirror tasks/requests across chats). |
+| `instance_label` | `"GhostLink"` | 1–32 ASCII characters from `[A-Za-z0-9._-]`; rejects empty/whitespace/control/other/Unicode/long values with a static error that never echoes the raw label; never auto-detected from the hostname. Rendered HTML-escaped in the italic signature `└─ Отправлено с <instance_label>.OpenCode.TUI`. |
+
+Unknown `[bridge]` fields and wrong types fail `--check-config`/startup with sanitized errors
+(`unknown field`/`invalid TOML`, no raw value). The safe loaded-config log summary records
+`mirror_poll_ms`, `max_concurrent_mirrors`, and the validated `instance_label` (never secrets,
+allowlist IDs, or paths); `Config::Debug` remains redacted for allowlist/project paths and includes
+the safe bridge fields. Runtime behavior: only allowlisted positive private chats in `bridge` mode
+with a bound safe session are polled every `mirror_poll_ms`; only new `type=user` text/images are
+mirrored (JPEG/PNG/WebP, at most 4 valid images per message, each decoded ≤10 MiB, MIME+magic
+validated); assistant/Telegram-origin messages are skipped; cursor metadata is stored per
+`(chat_id, session_id)` in `bridge_cursors` and bootstrap/session-switch never forwards history;
+errors back off `1, 2, 4, 8, 15` s capped at 15 s and reset on success; unavailable/archived/deleted
+or wrong-location sessions pause the chat with one static notice and resume only after a
+successful `/resume`, `/new`, or `/mode` change. Delivery is direct best-effort (not the durable
+outbox): a crash or ambiguous send may duplicate at-least-once or lose a message; no mirror text,
+caption, bytes, base64, or signature is stored in SQLite or logged. The mandatory P1.5 manual
+mirror smoke on the real host remains pending the P1.7 deploy/cutover window.
 
 ### `voice.transcription_model`
 
@@ -385,12 +424,12 @@ and review):
 - Current scope limits: JPEG/PNG/WebP images and image-only albums up to 10 images / 30 MiB total,
   plus single PDF documents up to 10 MiB / first 100 pages / 100,000 extracted chars and opt-in
   single voice messages up to 10 MiB / 1–300 s / 20,000 transcript chars; no `audio` music files,
-  PDF or voice in albums, raw PDF/audio pass-through, OCR, local STT, or other document types;
-  GhostLink bot reports remain text/emoji only (no outbound bot media attachments). The owner's
-  local TUI bridge outside this repository also forwards up to 4 images per message to Telegram,
-  but the daemon bot path handles single images, albums, PDFs, and opt-in voice (local bridge
-  PDF/voice parity remains a later operational follow-up). Voice production config remains
-  disabled until live verification.
+  PDF or voice in albums, raw PDF/audio pass-through, OCR, local STT, or other document types.
+  GhostLink bot reports remain text/emoji only; the only bounded outbound bot images are reverse
+  TUI→Telegram mirror images in bridge mode (P1.5, `[bridge]` above, repository code/tests, not
+  yet deployed). The owner's local TUI bridge outside this repository remains the active fallback
+  until cutover; daemon bridge mode mirrors bounded user text/images from the bound session with
+  the configured label. Voice production config remains disabled until live verification.
 
 ## Laptop/systemd operations
 
@@ -496,8 +535,10 @@ Issues #93 multi-image albums, #94 single PDF documents (with `poppler-utils` lo
 and #95 opt-in voice messages (explicit `[voice] transcription_model`, disabled by default) are
 implemented in repository code/tests on the same schema v9 metadata columns (schema v10
 preserves them) and have not been deployed or live-verified on the target host yet; `audio` music/other documents, raw PDF pass-through, local
-STT, and outbound bot media remain unsupported, and bot reports remain text/emoji only. Optional Phase 5 Cloudflare
-heartbeat remains optional and not implemented. No full production-readiness claim. A newly configured project path can return 0 models from `/api/model`
+STT, and outbound bot media beyond bounded P1.5 reverse-mirror images (repository code/tests, not
+deployed) remain unsupported; bot reports remain text/emoji only. The P1.5 mandatory manual mirror
+smoke remains pending deploy. Optional Phase 5 Cloudflare heartbeat remains optional and not
+implemented. No full production-readiness claim. A newly configured project path can return 0 models from `/api/model`
 until the first session/provider warm-up; see the
 [production configuration report](isolation/2026-12-31-production-configuration.md), the
 [final production validation report](isolation/2026-12-31-production-validation.md), the

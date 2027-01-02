@@ -62,6 +62,9 @@ pub fn log_loaded_config(config: &Config) {
         rate_limit_emergency_capacity = config.rate_limits.emergency_capacity,
         rate_limit_emergency_refill_per_min = config.rate_limits.emergency_refill_per_min,
         voice_enabled = config.voice.transcription_model.is_some(),
+        mirror_poll_ms = config.bridge.mirror_poll_ms,
+        max_concurrent_mirrors = config.bridge.max_concurrent_mirrors,
+        instance_label = %config.bridge.instance_label,
         "configuration loaded"
     );
 }
@@ -186,6 +189,39 @@ stale_message_secs = 180
         assert!(!output.contains("987654321"), "{output}");
         assert!(!output.contains("http://"), "{output}");
         assert!(output.contains("voice_enabled=false"), "{output}");
+        assert!(output.contains("mirror_poll_ms=1000"), "{output}");
+        assert!(output.contains("max_concurrent_mirrors=4"), "{output}");
+        assert!(output.contains("instance_label=GhostLink"), "{output}");
+    }
+
+    #[test]
+    fn loaded_config_summary_logs_custom_bridge_values_safely() {
+        let dir = tempdir().expect("create tempdir");
+        let project_path = dir.path().display().to_string();
+        let input = format!(
+            r#"
+[telegram]
+allowed_user_ids = [987654321]
+
+[opencode]
+url = "http://127.0.0.1:4096"
+
+[projects]
+ghostlink = "{project_path}"
+
+[bridge]
+mirror_poll_ms = 2500
+max_concurrent_mirrors = 7
+instance_label = "Owner-Desk_1"
+"#
+        );
+        let config = Config::from_toml_str(&input).expect("valid config");
+        let output = capture_logs(|| log_loaded_config(&config));
+        assert!(output.contains("mirror_poll_ms=2500"), "{output}");
+        assert!(output.contains("max_concurrent_mirrors=7"), "{output}");
+        assert!(output.contains("instance_label=Owner-Desk_1"), "{output}");
+        assert!(!output.contains(&project_path), "{output}");
+        assert!(!output.contains("987654321"), "{output}");
     }
 
     #[test]

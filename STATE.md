@@ -1,66 +1,97 @@
 Обновлено: 2027-01-02
-Текущий этап: Issue #121 (`feat/121-bridge-mode`, base main `60c92a1`) — P1.4 pult/bridge modes
-по ADR-0007 §1–§2/§6–§7: в `ghost-link-core` добавлен строгий парсер `/mode` (`/mode` показывает
-режим, `/mode pult`/`/mode bridge` — точные lowercase аргументы, невалидные/лишние/сломанные
-slash-формы дают static invalid/usage; `/mode` идёт в Message rate-limit stream, не Emergency) и
-`ModeArg`; `/help`/menu обновлены, `BotCommand::default_commands()` включает `/mode` в обоих
-режимах. В `ghost-link-store` режимы читаются/пишутся через существующие `chat_settings` APIs
-(`ChatMode::default()` = Pult для отсутствующих/новых чатов, schema не менялась). В
-`ghost-linkd` команды парсятся/исполняются демоном в обоих режимах (unknown slash — static
-ответ, никогда не prompt; captions/attachments не команды/формы); pult сохраняет авто-создание
-сессии и prompts без маркера; bridge без bound session отвечает static инструкцией
-`/resume`/`/new` до metadata/download/backend/session/run/queue (stale сначала проходит обычное
-Send anyway/Discard подтверждение, затем при отсутствии сессии та же инструкция); bridge с bound
-session использует существующий pipeline (allowlist/rate-limit/inbox/stale/busy Queue-Interrupt/
-queue/permissions/forms/outbox/media) для точной trusted-сессии и никогда не авто-создаёт
-сессию; финальная plain-text строка `└─ Отправлено из Telegram` добавляется транзиентно при
-сборке prompt request ровно один раз для text/image/album/PDF/voice (PDF после delimiters/текста,
-voice после транскрипта), не пишется в SQLite inbox/`prompt_text`/pending/queued и не логируется
-с контентом; queued/busy/stale dispatch вычисляет маркер по текущему режиму чата на dispatch;
-pult prompts без маркера; final answers/notices/permissions/forms/outbox ведут себя как в pult
-(durable outbox). `/mode` обновляет store/static подтверждение (`Mode: pult.`/`Mode: bridge.`),
-`/status` и `/help` показывают `Mode:`, trusted `Project:`, bound `Session:`/none и mirror state
-(`Mirror: disabled` в pult/unbound, `Mirror: not started` для bound bridge как честный placeholder
-до P1.5, структурированный `MirrorState::placeholder`), без путей; смена режима разрешена во
-время active run, не меняет project/session и не переигрывает историю; switch marker ещё нет
-(P1.6). Тесты core/store/tg/daemon/poller/ratelimit: parser valid/invalid/case/args, default
-Pult, menu sync/validation, bridge no-session text/media без download/backend/session/run (включая
-stale confirm и poller), pult регрессии, маркеры text/image/album/PDF/voice (exact final line,
-once, no files для PDF/voice, не в DB/логах), команды/unknown slash/captions в bridge, busy/
-queue/interrupt, stale Send/Discard, permissions/forms/outbox, mode switching + status/help +
-active-run, mode-at-dispatch в обе стороны, `/mode` Message stream в обоих режимах, no leaks.
-Обновлены architecture §5.17/§5.16, security additional limits/threat (I1–I15 preserved, no new
-invariant/schema), configuration/runbook, isolation, roadmap, README, STATE/NEXT/CHANGELOG;
+Текущий этап: Issue #123 (`feat/123-reverse-mirror`, base main `0a3cf7e`) — P1.5 bounded reverse
+TUI→Telegram mirror по ADR-0007 §3: добавлен optional strict `[bridge]` config (`mirror_poll_ms`
+1000/750..=5000, `max_concurrent_mirrors` 4/1..=32, `instance_label` "GhostLink"/1–32 ASCII
+`[A-Za-z0-9._-]`, fail-fast без эха invalid values, safe summary + Debug); в
+`ghost-link-opencode` `SessionMessage.files`/`SessionFile` tolerant parse, `archived`/`time.archived`
+маркеры и redacted `Debug` (text/content/base64/names); в `ghost-link-tg` multipart
+`send_photo(chat_id, bytes, ImageMime, caption, parse_mode)` с валидацией positive chat_id,
+nonempty ≤10 MiB bytes, caption ≤1024 UTF-16, safe filename/MIME, single attempt и sanitized
+errors; в `ghost-linkd` новый `mirror.rs`: shared `MirrorControl`/bounded `MirrorWorker`,
+session-aware `bridge_cursors` через store metadata APIs (bootstrap newest user/empty без
+истории, resume pult/re-enter/restart, reset при смене bound session даже при старой cursor row,
+oldest→newest сортировка, id→created fallback, safe missing timestamps), poll `mirror_poll_ms`,
+backoff 1/2/4/8/15 s capped 15, global concurrency semaphore `max_concurrent_mirrors`, bounded
+maps/tasks и prompt shutdown join. Только allowlisted positive private chats в `bridge` с bound
+safe session (pult никогда не mirror-poll, idle сессии mirror); только `type=user`; echo skip по
+`└─ Отправлено из Telegram`, legacy prefix `Отправлено из Telegram:`, `msg_tg_<update_id>`,
+daemon `msg_<32 lowercase hex>` и own bot/assistant/non-user; skipped user messages двигают cursor
+со static reason. Text: HTML escape, chunks ≤4000 UTF-16 без разрыва surrogate/entities,
+italic signature `<i>└─ Отправлено с <escaped instance_label>.OpenCode.TUI</i>` только на
+последнем chunk, whitespace-only skip. Images: только inline user JPEG/PNG/WebP с declared MIME
+и magic, base64 length bound до decode, decoded ≤10 MiB, максимум 4 valid images на message,
+валидация всех files до любой отправки, skip unsupported/malformed/oversize/magic-mismatch с
+static reasons и продолжением valid text/images; пустое supported содержимое — permanent skip.
+`sendPhoto` по порядку; caption на первом изображении = escaped text + newline + signature если
+≤1000 UTF-16, иначе signature-only caption + отдельные text chunks (signature на последнем),
+остальные изображения без caption. Direct best-effort (не durable outbox): cursor только metadata
+в SQLite, никаких mirror text/bytes/base64/signature в SQLite/outbox/logs/Debug, логи только
+static kinds/reasons/counts/safe IDs/error kind/HTTP status; transient failure сохраняет cursor и
+backoff; at-least-once duplicate/crash loss документированы. Session availability: `get_session`
+должен успешно вернуть exact trusted project `location.directory` (без canonicalization);
+404/deleted/archived/missing/mismatched location/invalid ID => pause chat/session, одно static
+content-free notice на pause event, `Mirror: paused: session unavailable`, без spam/auto-switch;
+transient 5xx/network backoff без pause; resume только после explicit successful `/resume`,
+`/new` или `/mode` change через shared Dialogue hook (failed commands не resume; `/mode pult`
+останавливает, `/mode bridge` recheck). `/status`/`/help` показывают live shared state `Mirror:
+disabled` (pult/unbound), `Mirror: active` (bound bridge) или `Mirror: paused: session
+unavailable` без путей; удалён старый placeholder `MirrorState::placeholder` (not-started state). Daemon main
+создаёт shared runtime/control, передаёт в Dialogue и worker, запускает с allowlisted
+ID/projects/config, bounded join на shutdown; clean shutdown/menu clear/outbox сохранены. Tests:
+config defaults/overrides/bounds/invalid/unknown/no-echo/summary/Debug/CLI, opencode files/Debug/
+archived, tg sendPhoto payload/validation/errors/redaction, mirror helpers/cursors/bootstrap/
+session switch/restart/echo/assistant/text chunks/surrogates/escaping/signature/images base64/
+caps/4 images/magic/caption/caption overflow/unsupported/permanent skip/transient failure cursor
++backoff/pause 404/archived/location/transient 5xx/no spam/resume/control/mode pult/leave-reenter/
+restart/concurrency max=1/shutdown/no leaks logs DB outbox Debug, dialogue live status/help and
+resume/new/mode hooks + failed commands, daemon full bridge/pult composition tests. Обновлены
+architecture §5.17–§5.18/§6/flow/table, security P1.5 limits/threat row (I1–I15 preserved, no new
+invariant), configuration `[bridge]`/live mirror, runbook (reverse mirror + mandatory manual smoke
+checklist pending deploy), isolation, roadmap, README, example config, STATE/NEXT/CHANGELOG;
 ADR-0007 не менялся. PR открывается/ожидает 5 зелёных CI и ревью, merge не выполнен. Текущий main
-`60c92a1` включает P1.3 scoped command-menu lifecycle (Issue #119, PR #120, merge `60c92a1`),
-P1.2 ingress rate limits/I15 (Issue #117, PR #118, merge `7643024`) и P1.1 schema v10
-(Issue #109, PR #112, merge `51a4884`), ранее P0.3 flaky SSE fix (`c5010c3`), ADR-0007 (`379287c`),
-запрет смены моделей (`56ca024`) и media-изменения ADR-0006 (schema v9 без миграции; release
-`f5d64a4`). Хост ещё не задеплоен на schema v10, rate limits, menu lifecycle или bridge modes:
-он остаётся на release `f5d64a4`/schema v9 до отдельного deploy-шага; P1.1–P1.4 присутствуют
-только в коде/тестах/документации репозитория. `opencode.service` enabled+active,
-`ghost-linkd.service` disabled/inactive (hybrid manual), локальный TUI bridge active; voice
-disabled/отложен, детальный отчёт P0.1 ещё предстоит отдельным docs PR (Issue #102 открыт).
-Следующие шаги — в `NEXT.md`: P1.5 reverse mirror, P1.6 aliases/switch markers, P0.1 report #102,
-затем P1.7+/deploy/P1.8/P2 по ADR-0007; optional Phase 5 остаётся optional/not implemented.
+`0a3cf7e` включает P1.4 pult/bridge modes и Telegram prompt marker (Issue #121, PR #122, merge
+`0a3cf7e`), ранее P1.3 scoped command-menu lifecycle (Issue #119, PR #120, `60c92a1`), P1.2
+ingress rate limits/I15 (Issue #117, PR #118, `7643024`), P1.1 schema v10 (Issue #109, PR #112,
+`51a4884`), P0.3 flaky SSE fix (`c5010c3`), ADR-0007 (`379287c`), запрет смены моделей
+(`56ca024`) и media-изменения ADR-0006 (schema v9 без миграции; release `f5d64a4`). Хост ещё не
+задеплоен на schema v10, rate limits, menu lifecycle, bridge modes или reverse mirror: он
+остаётся на release `f5d64a4`/schema v9 до отдельного deploy-шага; P1.1–P1.5 присутствуют только
+в коде/тестах/документации репозитория, обязательный manual mirror smoke P1.5 ещё предстоит после
+deploy вместе с P1.7. `opencode.service` enabled+active, `ghost-linkd.service` disabled/inactive
+(hybrid manual), локальный TUI bridge active; voice disabled/отложен, детальный отчёт P0.1 ещё
+предстоит отдельным docs PR (Issue #102 открыт). Следующие шаги — в `NEXT.md`: P1.6 aliases/
+switch markers, P0.1 report #102, затем P1.7+/deploy/manual smoke/P1.8/P2 по ADR-0007; optional
+Phase 5 остаётся optional/not implemented.
 
 ## Сейчас
 
-- Текущий шаг — Issue #121 (`feat/121-bridge-mode`, P1.4 pult/bridge modes and Telegram prompt
-  marker, PR открывается/ожидает 5 зелёных CI и ревью, не смержен) — реализованы строгий
-  `/mode` и `ModeArg` в core, menu `/mode` в `BotCommand::default_commands()`, чтение/запись
-  `ChatMode` через существующий store, routed pult/bridge dialogue в `ghost-linkd`: команды в
-  обоих режимах, bridge без bound session static `/resume`/`/new` без download/backend/session/
-  run/queue (stale подтверждается и затем та же инструкция), bridge с bound session через
-  существующий pipeline с транзиентным plain-text маркером `└─ Отправлено из Telegram` в конце
-  text/image/album/PDF/voice prompt (ровно один раз, не в SQLite/logs с контентом, mode-at-
-  dispatch для queued/stale/busy, pult без маркера), durable outbox/perms/forms как pult,
-  `/status`/`/help` с Mode/Project/Session/Mirror placeholder (`MirrorState::placeholder`,
-  P1.5 заменит на live active/paused), `Mode: pult.`/`Mode: bridge.` static подтверждение,
-  смена режима во время active run без смены binding/истории. Тесты и docs/security/architecture/
-  configuration/runbook/isolation/roadmap/README/STATE/NEXT/CHANGELOG обновлены. SQLite schema
-  не менялась (v10); reverse mirror/P1.5, aliases/switch markers/P1.6, cutover/P1.7, model
-  defaults, host/deploy/config/units не затронуты; хост остаётся `f5d64a4`/schema v9.
+- Текущий шаг — Issue #123 (`feat/123-reverse-mirror`, P1.5 bounded reverse TUI→Telegram mirror,
+  PR открывается/ожидает 5 зелёных CI и ревью, не смержен) — реализованы `[bridge]` config
+  (defaults/bounds/instance_label validation/safe summary/Debug), OpenCode `files`/`archived`
+  parse и redacted `Debug`, Telegram `send_photo`, `ghost-linkd::mirror` worker/control,
+  session-aware cursors/bootstrap/resume/reset, bounded text/image mirroring with HTML escape/
+  chunking/signature/`instance_label`/caption budget, echo/assistant skip, exact project/session
+  availability pause/resume hooks, backoff/concurrency/shutdown, live `/status`/`/help` states
+  (`Mirror: disabled|active|paused: session unavailable`), daemon composition, tests and docs
+  (architecture/configuration/runbook + manual smoke checklist/security/isolation/roadmap/README/
+  example config/STATE/NEXT/CHANGELOG). SQLite schema не менялась (v10; используются существующие
+  `chat_settings`/`bridge_cursors` metadata APIs), запись mirror payload в SQLite/outbox
+  отсутствует, модель/units/host/deploy/voice не затронуты; ADR-0007 не менялся; хост остаётся
+  `f5d64a4`/schema v9.
+
+- Ранее — Issue #121 (`feat/121-bridge-mode`, P1.4 pult/bridge modes and Telegram prompt marker,
+  PR #122 смержен в main `0a3cf7e`) — реализованы строгий `/mode` и `ModeArg` в core, menu
+  `/mode`, pult/bridge routing в `ghost-linkd`: команды в обоих режимах, bridge без bound
+  session static `/resume`/`/new` без download/backend/session/run/queue, bridge с bound session
+  через существующий pipeline с транзиентным plain-text маркером `└─ Отправлено из Telegram` в
+  конце text/image/album/PDF/voice prompt (ровно один раз, не в SQLite/logs с контентом,
+  mode-at-dispatch для queued/stale/busy, pult без маркера), durable outbox/perms/forms как
+  pult, `/status`/`/help` с Mode/Project/Session и mirror state (тогда placeholder
+  `MirrorState::placeholder` с not-started state, заменён P1.5 на live disabled/active/paused),
+  `Mode: pult.`/`Mode: bridge.` static подтверждение, смена режима во время active run без
+  смены binding/истории. Тесты и docs обновлены; SQLite schema не менялась (v10); reverse
+  mirror/P1.5, aliases/P1.6, cutover/P1.7, model/host/deploy/config/units не затронуты; хост
+  остаётся `f5d64a4`/schema v9.
 
 - Ранее — Issue #119 (`feat/119-command-menu-lifecycle`, P1.3 scoped command-menu lifecycle, PR
   #120 смержен в main `60c92a1`) — добавлены scoped `setMyCommands`/`deleteMyCommands` в

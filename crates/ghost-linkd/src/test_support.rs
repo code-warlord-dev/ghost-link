@@ -10,7 +10,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -167,6 +167,8 @@ pub struct MockRequest {
     pub headers: HashMap<String, String>,
     /// Raw request body.
     pub body: Vec<u8>,
+    /// Monotonic arrival time used by concurrency timing tests.
+    pub received_at: Instant,
 }
 
 impl MockRequest {
@@ -258,6 +260,7 @@ async fn read_request(stream: &mut TcpStream) -> Option<MockRequest> {
         target,
         headers,
         body,
+        received_at: Instant::now(),
     })
 }
 
@@ -296,6 +299,23 @@ async fn write_response(stream: &mut TcpStream, status: u16, content_type: &str,
     let _ = stream.shutdown().await;
 }
 
+/// Parsed photo upload captured by the mock Telegram server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MockPhoto {
+    /// Target Telegram chat id.
+    pub chat_id: i64,
+    /// Uploaded filename from the multipart `Content-Disposition` header.
+    pub filename: String,
+    /// MIME type sent for the photo part.
+    pub content_type: String,
+    /// Uploaded photo bytes.
+    pub bytes: Vec<u8>,
+    /// Optional caption field.
+    pub caption: Option<String>,
+    /// Optional parse_mode field.
+    pub parse_mode: Option<String>,
+}
+
 /// Parsed document upload captured by the mock Telegram server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MockDocument {
@@ -322,6 +342,8 @@ struct TelegramMockState {
     send_errors: VecDeque<(u16, String, Option<u64>)>,
     drop_sends: VecDeque<bool>,
     document_errors: VecDeque<(u16, String)>,
+    photo_errors: VecDeque<(u16, String)>,
+    photo_delays: VecDeque<Duration>,
     draft_errors: VecDeque<(u16, String)>,
     answer_callback_errors: VecDeque<(u16, String)>,
     edit_errors: VecDeque<(u16, String)>,
@@ -361,6 +383,8 @@ impl MockTelegram {
             send_errors: VecDeque::new(),
             drop_sends: VecDeque::new(),
             document_errors: VecDeque::new(),
+            photo_errors: VecDeque::new(),
+            photo_delays: VecDeque::new(),
             draft_errors: VecDeque::new(),
             answer_callback_errors: VecDeque::new(),
             edit_errors: VecDeque::new(),
@@ -442,6 +466,18 @@ impl MockTelegram {
         lock(&self.state)
             .document_errors
             .push_back((status, description.to_owned()));
+    }
+
+    /// Makes the next `sendPhoto` call return a Telegram API error.
+    pub fn fail_next_photo(&self, status: u16, description: &str) {
+        lock(&self.state)
+            .photo_errors
+            .push_back((status, description.to_owned()));
+    }
+
+    /// Delays the next `sendPhoto` response by `delay`.
+    pub fn delay_next_photo(&self, delay: Duration) {
+        lock(&self.state).photo_delays.push_back(delay);
     }
 
     /// Makes the next `sendMessageDraft` call return a Telegram API error.
@@ -595,6 +631,15 @@ impl MockTelegram {
             .collect()
     }
 
+    /// Returns parsed multipart `sendPhoto` uploads in arrival order.
+    pub fn sent_photos(&self) -> Vec<MockPhoto> {
+        self.requests()
+            .into_iter()
+            .filter(|request| request.path() == "/bottest-token/sendPhoto")
+            .map(|request| parse_photo_request(&request))
+            .collect()
+    }
+
     /// Returns the JSON bodies of all `sendMessageDraft` calls.
     pub fn sent_drafts(&self) -> Vec<Value> {
         self.requests()
@@ -661,6 +706,7 @@ async fn handle_telegram(mut stream: TcpStream, state: Arc<Mutex<TelegramMockSta
         match path.as_str() {
             "/bottest-token/setMyCommands" => state.set_my_commands_delays.pop_front(),
             "/bottest-token/deleteMyCommands" => state.delete_my_commands_delays.pop_front(),
+            "/bottest-token/sendPhoto" => state.photo_delays.pop_front(),
             _ => None,
         }
     } else {
@@ -738,6 +784,26 @@ async fn handle_telegram(mut stream: TcpStream, state: Arc<Mutex<TelegramMockSta
             }
         } else if request.method == "POST" && path == "/bottest-token/sendDocument" {
             if let Some((status, description)) = state.document_errors.pop_front() {
+                (
+                    status,
+                    json!({
+                        "ok": false,
+                        "error_code": status,
+                        "description": description
+                    }),
+                )
+            } else {
+                state.next_message_id += 1;
+                (
+                    200,
+                    json!({
+                        "ok": true,
+                        "result": { "message_id": state.next_message_id }
+                    }),
+                )
+            }
+        } else if request.method == "POST" && path == "/bottest-token/sendPhoto" {
+            if let Some((status, description)) = state.photo_errors.pop_front() {
                 (
                     status,
                     json!({
@@ -957,6 +1023,32 @@ fn parse_document_request(request: &MockRequest) -> MockDocument {
     }
 }
 
+fn parse_photo_request(request: &MockRequest) -> MockPhoto {
+    let fields = parse_multipart_fields(request);
+    let find = |name: &str| fields.iter().find(|field| field.name == name);
+    let chat_id = String::from_utf8(find("chat_id").expect("chat_id field").data.clone())
+        .expect("chat_id UTF-8")
+        .parse::<i64>()
+        .expect("chat_id integer");
+    let photo = find("photo").expect("photo field");
+    let text_field = |name: &str| {
+        find(name).map(|field| {
+            String::from_utf8(field.data.clone()).unwrap_or_else(|_| panic!("{name} UTF-8"))
+        })
+    };
+    MockPhoto {
+        chat_id,
+        filename: photo.filename.clone().expect("photo filename"),
+        content_type: photo
+            .content_type
+            .clone()
+            .unwrap_or_else(|| "application/octet-stream".to_owned()),
+        bytes: photo.data.clone(),
+        caption: text_field("caption"),
+        parse_mode: text_field("parse_mode"),
+    }
+}
+
 struct OpencodeMockState {
     requests: Vec<MockRequest>,
     health_status: u16,
@@ -964,6 +1056,10 @@ struct OpencodeMockState {
     session_create_error: Option<u16>,
     session_list_error: Option<u16>,
     session_get_error: Option<u16>,
+    session_get_errors: HashMap<String, u16>,
+    session_messages_error: Option<u16>,
+    session_messages_errors: HashMap<String, u16>,
+    session_messages_delays: HashMap<String, VecDeque<Duration>>,
     sessions: Vec<Value>,
     model_list_error: Option<u16>,
     models: Vec<Value>,
@@ -1023,6 +1119,10 @@ impl MockOpencode {
             session_create_error: None,
             session_list_error: None,
             session_get_error: None,
+            session_get_errors: HashMap::new(),
+            session_messages_error: None,
+            session_messages_errors: HashMap::new(),
+            session_messages_delays: HashMap::new(),
             sessions: Vec::new(),
             model_list_error: None,
             models: Vec::new(),
@@ -1128,6 +1228,59 @@ impl MockOpencode {
     /// Restores successful `GET /api/session/{id}`.
     pub fn allow_session_get(&self) {
         lock(&self.state).session_get_error = None;
+    }
+
+    /// Makes `GET /api/session/{id}` fail only for `session_id`.
+    pub fn fail_session_get_for(&self, session_id: &str, status: u16) {
+        lock(&self.state)
+            .session_get_errors
+            .insert(session_id.to_owned(), status);
+    }
+
+    /// Clears a per-session `GET /api/session/{id}` failure.
+    pub fn allow_session_get_for(&self, session_id: &str) {
+        lock(&self.state).session_get_errors.remove(session_id);
+    }
+
+    /// Removes one mock session so `GET /api/session/{id}` returns 404.
+    pub fn remove_session(&self, session_id: &str) {
+        lock(&self.state).sessions.retain(|session| {
+            session
+                .get("id")
+                .and_then(Value::as_str)
+                .is_none_or(|id| id != session_id)
+        });
+    }
+
+    /// Makes all `GET /api/session/{id}/message` calls fail with a status.
+    pub fn fail_session_messages(&self, status: u16) {
+        lock(&self.state).session_messages_error = Some(status);
+    }
+
+    /// Restores successful `GET /api/session/{id}/message`.
+    pub fn allow_session_messages(&self) {
+        lock(&self.state).session_messages_error = None;
+    }
+
+    /// Makes `GET /api/session/{id}/message` fail only for `session_id`.
+    pub fn fail_session_messages_for(&self, session_id: &str, status: u16) {
+        lock(&self.state)
+            .session_messages_errors
+            .insert(session_id.to_owned(), status);
+    }
+
+    /// Clears a per-session message-list failure.
+    pub fn allow_session_messages_for(&self, session_id: &str) {
+        lock(&self.state).session_messages_errors.remove(session_id);
+    }
+
+    /// Delays the next `GET /api/session/{id}/message` response for `session_id`.
+    pub fn delay_next_session_messages(&self, session_id: &str, delay: Duration) {
+        lock(&self.state)
+            .session_messages_delays
+            .entry(session_id.to_owned())
+            .or_default()
+            .push_back(delay);
     }
 
     /// Sets the `data` array returned by `GET /api/model`.
@@ -1400,9 +1553,26 @@ async fn handle_opencode(mut stream: TcpStream, state: Arc<Mutex<OpencodeMockSta
     let Some(request) = read_request(&mut stream).await else {
         return;
     };
-    let (status, content_type, body): (u16, &'static str, Vec<u8>) = {
+    {
         let mut state = lock(&state);
         state.requests.push(request.clone());
+    }
+    let delay = {
+        let mut state = lock(&state);
+        let segments: Vec<&str> = request.path().trim_start_matches('/').split('/').collect();
+        match (request.method.as_str(), segments.as_slice()) {
+            ("GET", ["api", "session", session_id, "message"]) => state
+                .session_messages_delays
+                .get_mut(*session_id)
+                .and_then(VecDeque::pop_front),
+            _ => None,
+        }
+    };
+    if let Some(delay) = delay {
+        tokio::time::sleep(delay).await;
+    }
+    let (status, content_type, body): (u16, &'static str, Vec<u8>) = {
+        let mut state = lock(&state);
         let path = request.path().to_owned();
         let authorization = request.header("authorization").unwrap_or_default();
         if path.starts_with("/api/") && authorization != state.expected_authorization {
@@ -1712,7 +1882,12 @@ async fn handle_opencode(mut stream: TcpStream, state: Arc<Mutex<OpencodeMockSta
                 }
                 ("GET", ["api", "session", session_id]) => {
                     let session_id = *session_id;
-                    if let Some(status) = state.session_get_error {
+                    let error = state
+                        .session_get_errors
+                        .get(session_id)
+                        .copied()
+                        .or(state.session_get_error);
+                    if let Some(status) = error {
                         (
                             status,
                             "application/json",
@@ -1743,13 +1918,31 @@ async fn handle_opencode(mut stream: TcpStream, state: Arc<Mutex<OpencodeMockSta
                 }
                 ("GET", ["api", "session", session_id, "message"]) => {
                     let session_id = *session_id;
-                    let messages = state
-                        .messages
+                    let error = state
+                        .session_messages_errors
                         .get(session_id)
-                        .cloned()
-                        .unwrap_or_else(|| json!([]));
-                    let response = json!({ "data": messages, "cursor": {} });
-                    (200, "application/json", response.to_string().into_bytes())
+                        .copied()
+                        .or(state.session_messages_error);
+                    if let Some(status) = error {
+                        (
+                            status,
+                            "application/json",
+                            json!({
+                                "_tag": "InternalError",
+                                "message": "messages fetch failed"
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        )
+                    } else {
+                        let messages = state
+                            .messages
+                            .get(session_id)
+                            .cloned()
+                            .unwrap_or_else(|| json!([]));
+                        let response = json!({ "data": messages, "cursor": {} });
+                        (200, "application/json", response.to_string().into_bytes())
+                    }
                 }
                 ("GET", ["api", "session", session_id, "permission"]) => {
                     let session_id = *session_id;

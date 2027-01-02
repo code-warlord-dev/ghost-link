@@ -45,6 +45,22 @@ pub const DEFAULT_RATE_LIMIT_EMERGENCY_REFILL_PER_MIN: u32 = 5;
 pub const MAX_RATE_LIMIT_CAPACITY: u32 = 1000;
 /// Maximum allowed refill rate per minute.
 pub const MAX_RATE_LIMIT_REFILL_PER_MIN: u32 = 10_000;
+/// Default reverse-mirror poll interval in milliseconds.
+pub const DEFAULT_MIRROR_POLL_MS: u64 = 1000;
+/// Minimum allowed reverse-mirror poll interval in milliseconds.
+pub const MIN_MIRROR_POLL_MS: u64 = 750;
+/// Maximum allowed reverse-mirror poll interval in milliseconds.
+pub const MAX_MIRROR_POLL_MS: u64 = 5000;
+/// Default global concurrency cap for reverse-mirror tasks.
+pub const DEFAULT_MAX_CONCURRENT_MIRRORS: u32 = 4;
+/// Minimum allowed global reverse-mirror concurrency cap.
+pub const MIN_MAX_CONCURRENT_MIRRORS: u32 = 1;
+/// Maximum allowed global reverse-mirror concurrency cap.
+pub const MAX_MAX_CONCURRENT_MIRRORS: u32 = 32;
+/// Default configured signature label for reverse-mirror messages.
+pub const DEFAULT_INSTANCE_LABEL: &str = "GhostLink";
+/// Maximum length of the configured reverse-mirror instance label.
+pub const MAX_INSTANCE_LABEL_CHARS: usize = 32;
 
 /// Validated runtime configuration.
 #[derive(Clone, PartialEq, Eq)]
@@ -61,6 +77,38 @@ pub struct Config {
     pub rate_limits: RateLimitsConfig,
     /// Voice transcription settings (disabled by default).
     pub voice: VoiceConfig,
+    /// Reverse-mirror polling, concurrency, and signature settings.
+    pub bridge: BridgeConfig,
+}
+
+/// Validated reverse-mirror (`[bridge]`) settings (ADR-0007 §3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BridgeConfig {
+    /// Poll interval in milliseconds (750-5000).
+    pub mirror_poll_ms: u64,
+    /// Global cap on concurrent reverse-mirror tasks (1-32).
+    pub max_concurrent_mirrors: u32,
+    /// Safe explicit signature label (1-32 ASCII `[A-Za-z0-9._-]` characters).
+    pub instance_label: String,
+}
+
+impl Default for BridgeConfig {
+    fn default() -> Self {
+        Self {
+            mirror_poll_ms: DEFAULT_MIRROR_POLL_MS,
+            max_concurrent_mirrors: DEFAULT_MAX_CONCURRENT_MIRRORS,
+            instance_label: DEFAULT_INSTANCE_LABEL.to_owned(),
+        }
+    }
+}
+
+/// Returns whether `label` is a valid reverse-mirror instance label.
+pub fn is_valid_instance_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= MAX_INSTANCE_LABEL_CHARS
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 /// Validated ingress rate-limit settings (ADR-0007, invariant I15).
@@ -166,6 +214,7 @@ impl fmt::Debug for Config {
             .field("timeouts", &self.timeouts)
             .field("rate_limits", &self.rate_limits)
             .field("voice_enabled", &self.voice.transcription_model.is_some())
+            .field("bridge", &self.bridge)
             .finish()
     }
 }
@@ -243,6 +292,7 @@ impl Config {
         let timeouts = validate_timeouts(raw.timeouts)?;
         let rate_limits = validate_rate_limits(raw.rate_limits)?;
         let voice = validate_voice(raw.voice)?;
+        let bridge = validate_bridge(raw.bridge)?;
 
         Ok(Self {
             telegram: TelegramConfig { allowed_user_ids },
@@ -251,6 +301,7 @@ impl Config {
             timeouts,
             rate_limits,
             voice,
+            bridge,
         })
     }
 }
@@ -267,6 +318,8 @@ struct RawConfig {
     rate_limits: RawRateLimits,
     #[serde(default)]
     voice: RawVoice,
+    #[serde(default)]
+    bridge: RawBridge,
 }
 
 #[derive(Deserialize)]
@@ -380,6 +433,63 @@ fn validate_rate_limit_value(field: &str, value: i64, maximum: u32) -> Result<u3
 #[serde(deny_unknown_fields, default)]
 struct RawVoice {
     transcription_model: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct RawBridge {
+    mirror_poll_ms: i64,
+    max_concurrent_mirrors: i64,
+    instance_label: String,
+}
+
+impl Default for RawBridge {
+    fn default() -> Self {
+        let defaults = BridgeConfig::default();
+        Self {
+            mirror_poll_ms: i64::try_from(defaults.mirror_poll_ms).unwrap_or(i64::MAX),
+            max_concurrent_mirrors: i64::from(defaults.max_concurrent_mirrors),
+            instance_label: defaults.instance_label,
+        }
+    }
+}
+
+fn validate_bridge(raw: RawBridge) -> Result<BridgeConfig, ConfigError> {
+    if !(i64::try_from(MIN_MIRROR_POLL_MS).unwrap_or(i64::MIN)
+        ..=i64::try_from(MAX_MIRROR_POLL_MS).unwrap_or(i64::MAX))
+        .contains(&raw.mirror_poll_ms)
+    {
+        return Err(invalid(format!(
+            "`bridge.mirror_poll_ms` must be between {MIN_MIRROR_POLL_MS} and {MAX_MIRROR_POLL_MS}"
+        )));
+    }
+    let mirror_poll_ms = u64::try_from(raw.mirror_poll_ms).map_err(|_| {
+        invalid(format!(
+            "`bridge.mirror_poll_ms` must be between {MIN_MIRROR_POLL_MS} and {MAX_MIRROR_POLL_MS}"
+        ))
+    })?;
+    if !(i64::from(MIN_MAX_CONCURRENT_MIRRORS)..=i64::from(MAX_MAX_CONCURRENT_MIRRORS))
+        .contains(&raw.max_concurrent_mirrors)
+    {
+        return Err(invalid(format!(
+            "`bridge.max_concurrent_mirrors` must be between {MIN_MAX_CONCURRENT_MIRRORS} and {MAX_MAX_CONCURRENT_MIRRORS}"
+        )));
+    }
+    let max_concurrent_mirrors = u32::try_from(raw.max_concurrent_mirrors).map_err(|_| {
+        invalid(format!(
+            "`bridge.max_concurrent_mirrors` must be between {MIN_MAX_CONCURRENT_MIRRORS} and {MAX_MAX_CONCURRENT_MIRRORS}"
+        ))
+    })?;
+    if !is_valid_instance_label(&raw.instance_label) {
+        return Err(invalid(format!(
+            "`bridge.instance_label` must be 1-{MAX_INSTANCE_LABEL_CHARS} ASCII characters using only letters, digits, '.', '_', or '-'"
+        )));
+    }
+    Ok(BridgeConfig {
+        mirror_poll_ms,
+        max_concurrent_mirrors,
+        instance_label: raw.instance_label,
+    })
 }
 
 fn validate_voice(raw: RawVoice) -> Result<VoiceConfig, ConfigError> {
@@ -1279,6 +1389,127 @@ url = "http://127.0.0.1:4096"
                 }
             }
         }
+    }
+
+    #[test]
+    fn bridge_defaults_and_overrides_are_validated() {
+        let dir = tempdir().expect("create tempdir");
+        let base = basic_config(dir.path(), "http://127.0.0.1:4096");
+        let config = Config::from_toml_str(&base).expect("valid minimal config");
+        assert_eq!(config.bridge, BridgeConfig::default());
+        assert_eq!(config.bridge.mirror_poll_ms, 1000);
+        assert_eq!(config.bridge.max_concurrent_mirrors, 4);
+        assert_eq!(config.bridge.instance_label, "GhostLink");
+
+        let empty_section = format!("{base}\n[bridge]\n");
+        let config = Config::from_toml_str(&empty_section).expect("empty bridge section defaults");
+        assert_eq!(config.bridge, BridgeConfig::default());
+
+        let partial = format!("{base}\n[bridge]\nmax_concurrent_mirrors = 9\n");
+        let config = Config::from_toml_str(&partial).expect("partial bridge overrides");
+        assert_eq!(config.bridge.mirror_poll_ms, 1000);
+        assert_eq!(config.bridge.max_concurrent_mirrors, 9);
+        assert_eq!(config.bridge.instance_label, "GhostLink");
+
+        let full = format!(
+            "{base}\n[bridge]\nmirror_poll_ms = 750\nmax_concurrent_mirrors = 32\ninstance_label = \"Desk-1.example_ok\"\n"
+        );
+        let config = Config::from_toml_str(&full).expect("boundary bridge overrides");
+        assert_eq!(config.bridge.mirror_poll_ms, 750);
+        assert_eq!(config.bridge.max_concurrent_mirrors, 32);
+        assert_eq!(config.bridge.instance_label, "Desk-1.example_ok");
+
+        let max_poll = format!(
+            "{base}\n[bridge]\nmirror_poll_ms = 5000\nmax_concurrent_mirrors = 1\ninstance_label = \"GhostLink\"\n"
+        );
+        let config = Config::from_toml_str(&max_poll).expect("max poll and min concurrency");
+        assert_eq!(config.bridge.mirror_poll_ms, 5000);
+        assert_eq!(config.bridge.max_concurrent_mirrors, 1);
+
+        let debug = format!("{config:?}");
+        assert!(debug.contains("mirror_poll_ms: 5000"), "{debug}");
+        assert!(debug.contains("max_concurrent_mirrors: 1"), "{debug}");
+        assert!(debug.contains("instance_label: \"GhostLink\""), "{debug}");
+        assert!(!debug.contains(&ALLOWED_ID.to_string()), "{debug}");
+        assert!(
+            !debug.contains(&dir.path().display().to_string()),
+            "{debug}"
+        );
+    }
+
+    #[test]
+    fn bridge_rejects_out_of_range_values_without_echoing_them() {
+        let dir = tempdir().expect("create tempdir");
+        let base = basic_config(dir.path(), "http://127.0.0.1:4096");
+        for invalid in [-1i64, 0, 749, 5001, 999999] {
+            let input = format!("{base}\n[bridge]\nmirror_poll_ms = {invalid}\n");
+            let error = parse_error(&input);
+            assert!(
+                error.contains("`bridge.mirror_poll_ms` must be between 750 and 5000"),
+                "{invalid}: {error}"
+            );
+            let raw = invalid.to_string();
+            if raw != "0" {
+                assert!(!error.contains(&raw), "{invalid}: {error}");
+            }
+        }
+        for invalid in [-2i64, 0, 33, 999] {
+            let input = format!("{base}\n[bridge]\nmax_concurrent_mirrors = {invalid}\n");
+            let error = parse_error(&input);
+            assert!(
+                error.contains("`bridge.max_concurrent_mirrors` must be between 1 and 32"),
+                "{invalid}: {error}"
+            );
+            let raw = invalid.to_string();
+            if raw != "0" {
+                assert!(!error.contains(&raw), "{invalid}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn bridge_rejects_invalid_labels_and_unknown_fields_without_echoing_values() {
+        let dir = tempdir().expect("create tempdir");
+        let base = basic_config(dir.path(), "http://127.0.0.1:4096");
+        let long = "a".repeat(MAX_INSTANCE_LABEL_CHARS + 1);
+        let invalid_labels = [
+            "",
+            " ",
+            "bad label",
+            "bad\nlabel",
+            "bad/label",
+            "bad:label",
+            "bad@host",
+            "bad\"label",
+            "привет",
+            long.as_str(),
+        ];
+        for label in invalid_labels {
+            let escaped = label
+                .replace('\\', "\\\\")
+                .replace('\n', "\\n")
+                .replace('"', "\\\"");
+            let input = format!("{base}\n[bridge]\ninstance_label = \"{escaped}\"\n");
+            let error = parse_error(&input);
+            assert!(
+                error.contains("`bridge.instance_label` must be 1-32 ASCII characters"),
+                "{label:?}: {error}"
+            );
+            if !label.trim().is_empty() && label.len() < 64 {
+                assert!(!error.contains(label), "{label:?}: {error}");
+            }
+        }
+
+        let unknown = format!("{base}\n[bridge]\nunknown_bridge_field = \"SECRET_VALUE\"\n");
+        let error = parse_error(&unknown);
+        assert!(error.contains("unknown field"), "{error}");
+        assert!(!error.contains("unknown_bridge_field"), "{error}");
+        assert!(!error.contains("SECRET_VALUE"), "{error}");
+
+        let wrong_type = format!("{base}\n[bridge]\ninstance_label = 42\n");
+        let error = parse_error(&wrong_type);
+        assert!(error.contains("invalid TOML"), "{error}");
+        assert!(!error.contains("42"), "{error}");
     }
 
     #[test]

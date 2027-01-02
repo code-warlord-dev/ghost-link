@@ -90,6 +90,29 @@ pub struct Session {
     /// Creation/update timestamps, when reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time: Option<RecordTime>,
+    /// Explicit archived flag, when reported by OpenCode.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_bool_tolerant",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub archived: Option<bool>,
+}
+
+impl Session {
+    /// Returns whether this session reports an archived marker.
+    ///
+    /// OpenCode 2.7.0 does not currently document an archive field on the
+    /// session read response; archived or deleted sessions may instead surface
+    /// as unavailable/HTTP 404. This tolerant check honours either an explicit
+    /// top-level `archived` flag or a `time.archived` marker when present.
+    pub fn is_archived(&self) -> bool {
+        self.archived == Some(true)
+            || self
+                .time
+                .as_ref()
+                .is_some_and(|time| time.archived.is_some())
+    }
 }
 
 /// OpenCode `Session.Info` wire type used by create/list/get session calls.
@@ -304,6 +327,50 @@ pub struct RecordTime {
     /// Last update time in epoch milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated: Option<i64>,
+    /// Optional archive marker timestamp/flag reported by newer servers.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_archive_timestamp",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub archived: Option<i64>,
+}
+
+fn deserialize_optional_bool_tolerant<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(value),
+        Some(Value::Number(number)) => number.as_i64().map(|value| value != 0),
+        Some(Value::String(text)) => match text.as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+        Some(_) => None,
+    })
+}
+
+fn deserialize_archive_timestamp<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(true)) => Some(1),
+        Some(Value::Bool(false)) => None,
+        Some(Value::Number(number)) => number.as_i64().filter(|value| *value > 0),
+        Some(Value::String(text)) => match text.as_str() {
+            "true" => Some(1),
+            "false" => None,
+            _ => None,
+        },
+        Some(_) => None,
+    })
 }
 
 /// Prompt delivery mode.
@@ -468,7 +535,7 @@ pub struct MessageTime {
 }
 
 /// Structured error reported on an assistant or idle message.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MessageError {
     /// Error type, for example `aborted`.
     #[serde(rename = "type")]
@@ -488,11 +555,22 @@ pub struct MessageError {
     pub retry_after_ms: Option<u64>,
 }
 
+impl fmt::Debug for MessageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageError")
+            .field("kind", &self.kind)
+            .field("message", &self.message.as_ref().map(|_| "[REDACTED]"))
+            .field("status", &self.status)
+            .field("retry_after_ms", &self.retry_after_ms)
+            .finish()
+    }
+}
+
 /// One part of an assistant message's `content` array.
 ///
 /// Modeled as an open shape so unknown future part types do not break
 /// reconciliation. Text extraction uses parts with `kind == "text"`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct MessageContent {
     /// Part type: `text`, `reasoning`, or `tool`.
     #[serde(rename = "type")]
@@ -514,12 +592,112 @@ pub struct MessageContent {
     pub state: Option<Value>,
 }
 
+impl fmt::Debug for MessageContent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageContent")
+            .field("kind", &self.kind)
+            .field("text", &self.text.as_ref().map(|_| "[REDACTED]"))
+            .field("id", &self.id.as_ref().map(|_| "[REDACTED]"))
+            .field("name", &self.name.as_ref().map(|_| "[REDACTED]"))
+            .field("executed", &self.executed)
+            .field("state", &self.state.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// One file entry returned on a user message.
+///
+/// Inline user files are reported as `{data, mime, name, source}` where `data`
+/// is base64. The manual [`fmt::Debug`] implementation redacts base64 data,
+/// filenames, and source metadata; unknown fields are ignored tolerantly.
+#[derive(Clone, Default, Serialize, PartialEq)]
+pub struct SessionFile {
+    /// Base64 data payload.
+    #[serde(default)]
+    pub data: String,
+    /// Declared MIME type, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    /// Optional display filename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional OpenCode file source descriptor (for example `{"type":"inline"}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Value>,
+}
+
+impl<'de> Deserialize<'de> for SessionFile {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let Some(object) = value.as_object() else {
+            return Ok(Self::default());
+        };
+        let data = object
+            .get("data")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let mime = object
+            .get("mime")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let source = object
+            .get("source")
+            .filter(|value| !value.is_null())
+            .cloned();
+        Ok(Self {
+            data,
+            mime,
+            name,
+            source,
+        })
+    }
+}
+
+impl fmt::Debug for SessionFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionFile")
+            .field("data", &"[REDACTED]")
+            .field("mime", &self.mime)
+            .field("name", &self.name.as_ref().map(|_| "[REDACTED]"))
+            .field("source", &self.source.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// Maximum number of file entries retained from one message response.
+pub const MAX_SESSION_MESSAGE_FILES: usize = 64;
+
+fn deserialize_session_files<'de, D>(deserializer: D) -> Result<Vec<SessionFile>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    let Some(Value::Array(entries)) = value else {
+        return Ok(Vec::new());
+    };
+    Ok(entries
+        .into_iter()
+        .take(MAX_SESSION_MESSAGE_FILES)
+        .map(|entry| serde_json::from_value::<SessionFile>(entry).unwrap_or_default())
+        .collect())
+}
+
 /// One message returned by `GET /api/session/{id}/message`.
 ///
 /// OpenCode returns session messages newest-first. The struct keeps the fields
-/// needed for reconciliation and final-answer extraction and ignores unknown
-/// fields for forward compatibility.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// needed for reconciliation, final-answer extraction, and reverse mirroring
+/// and ignores unknown fields for forward compatibility. The manual
+/// [`fmt::Debug`] implementation redacts message text, content parts, and
+/// file payloads/filenames.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionMessage {
     /// Message ID.
     pub id: String,
@@ -537,6 +715,13 @@ pub struct SessionMessage {
     /// Content parts of an assistant message.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub content: Vec<MessageContent>,
+    /// Inline user files, when reported.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_session_files",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub files: Vec<SessionFile>,
     /// Finish reason of an assistant message, for example `stop`, `tool-calls`,
     /// or `error`; absent on partial messages left by a server crash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -547,6 +732,22 @@ pub struct SessionMessage {
     /// Outcome of an `idle` message: `succeeded`, `failed`, or `interrupted`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
+}
+
+impl fmt::Debug for SessionMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionMessage")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("time", &self.time)
+            .field("text", &self.text.as_ref().map(|_| "[REDACTED]"))
+            .field("content_parts", &self.content.len())
+            .field("files", &self.files.len())
+            .field("finish", &self.finish)
+            .field("error", &self.error)
+            .field("outcome", &self.outcome)
+            .finish()
+    }
 }
 
 impl SessionMessage {

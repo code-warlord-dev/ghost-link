@@ -102,9 +102,13 @@
 > `f5d64a4`/schema v9 until deploy). ADR-0007 P1.2 ingress rate limits/I15 (Issue #117), P1.3 scoped
 > command-menu lifecycle (Issue #119), and P1.4 pult/bridge modes `/mode` (Issue #121: bridge
 > no-session guidance, daemon pipeline with transient `└─ Отправлено из Telegram` marker, durable
-> outbox final answers, `/status`/`/help` mode/binding/mirror-placeholder fields, `/mode` in menu)
-> are implemented in repository code/tests but not yet deployed to the target host; reverse mirror
-> (P1.5), aliases/switch markers (P1.6), and cutover/fallback (P1.7) remain planned. Schema v9 had
+> outbox final answers, live `/status`/`/help` mode/binding/mirror fields, `/mode` in menu) and
+> P1.5 bounded reverse TUI→Telegram mirror (Issue #123: `[bridge]` config, session-aware
+> `bridge_cursors`, bounded user text/images with signature/`instance_label`, echo/assistant skip,
+> pause/resume, `sendPhoto`, live disabled/active/paused state, static logs/no payload persistence)
+> are implemented in repository code/tests but not yet deployed to the target host; the mandatory
+> P1.5 manual mirror smoke remains pending deploy. Aliases/switch markers (P1.6), and
+> cutover/fallback (P1.7) remain planned. Schema v9 had
 > added the attachment metadata columns; Phase
 > 4.3.1, native draft Stop, and Phase 4.4 added no migration. The Phase 4
 > live redeploy to main `03df7c2` completed on 2026-12-30: SQLite migrated in place from v6 to v8

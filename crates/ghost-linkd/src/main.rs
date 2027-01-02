@@ -28,6 +28,9 @@ mod lifecycle;
 mod lock;
 mod logging;
 mod menu;
+mod mirror;
+#[cfg(test)]
+mod mirror_tests;
 mod notify;
 mod outbox;
 #[cfg(test)]
@@ -69,6 +72,8 @@ const INHIBIT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(7);
 const WATCHDOG_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 /// Maximum wait for the outbox worker to stop gracefully before aborting.
 const OUTBOX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum wait for the reverse-mirror worker to stop before aborting.
+const MIRROR_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Command-line arguments for `ghost-linkd`.
 #[derive(Debug, Parser)]
@@ -194,16 +199,18 @@ async fn run_daemon_with_services(
     menu_timeouts: menu::MenuTimeouts,
     shutdown_wait: impl std::future::Future<Output = ()>,
 ) -> Result<(), DaemonError> {
+    let mirror_control = mirror::MirrorControl::new();
     let dialogue = Arc::new(
         Dialogue::new(
             Arc::clone(&telegram),
-            opencode,
+            Arc::clone(&opencode),
             Arc::clone(&store),
             config.projects.clone(),
             config.timeouts.confirmation_ttl_secs,
         )
         .with_stale_message_secs(config.timeouts.stale_message_secs)
-        .with_voice_transcription_model(config.voice.transcription_model.as_deref()),
+        .with_voice_transcription_model(config.voice.transcription_model.as_deref())
+        .with_mirror_control(mirror_control.clone()),
     );
 
     telegram.delete_webhook().await?;
@@ -261,8 +268,21 @@ async fn run_daemon_with_services(
     .with_rate_limits(config.rate_limits);
     let dialogue_for_shutdown = Arc::clone(&dialogue);
     let event_runtime = EventRuntime::new(dialogue);
+    let mirror_worker = mirror::MirrorWorker::new(
+        Arc::clone(&telegram),
+        Arc::clone(&opencode),
+        Arc::clone(&store),
+        config.projects.clone(),
+        &config.telegram.allowed_user_ids,
+        config.bridge.clone(),
+        mirror_control,
+    );
 
     let (shutdown_handle, shutdown_signal) = lifecycle::shutdown_channel();
+    let mirror_shutdown = shutdown_signal.clone();
+    let mirror_task = tokio::spawn(async move {
+        mirror_worker.run(mirror_shutdown).await;
+    });
     let inhibit_task =
         tokio::spawn(inhibit::InhibitMonitor::new(Arc::clone(&store)).run(shutdown_signal.clone()));
     let watchdog_task = notify::watchdog_config_from_env().map(|config| {
@@ -290,6 +310,7 @@ async fn run_daemon_with_services(
 
     join_with_timeout(poll_task, LOOP_SHUTDOWN_TIMEOUT).await;
     join_with_timeout(event_task, LOOP_SHUTDOWN_TIMEOUT).await;
+    join_with_timeout(mirror_task, MIRROR_SHUTDOWN_TIMEOUT).await;
     dialogue_for_shutdown.shutdown_background_tasks().await;
     join_with_timeout(inhibit_task, INHIBIT_SHUTDOWN_TIMEOUT).await;
     if let Some(task) = watchdog_task {
@@ -392,13 +413,16 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
-    use ghost_link_store::{RUNTIME_STATE_CLEAN_SHUTDOWN, Store};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use ghost_link_store::{ChatMode, RUNTIME_STATE_CLEAN_SHUTDOWN, Store};
     use serde_json::json;
 
     use super::*;
     use crate::config::{
-        OpencodeConfig, RateLimitsConfig, TelegramConfig, TimeoutsConfig, VoiceConfig,
+        BridgeConfig, OpencodeConfig, RateLimitsConfig, TelegramConfig, TimeoutsConfig, VoiceConfig,
     };
+    use crate::dialogue::lock_store;
     use crate::lifecycle::shutdown_channel;
     use crate::test_support::{
         LogCapture, MockOpencode, MockTelegram, TEST_TELEGRAM_TOKEN, wait_for,
@@ -420,6 +444,7 @@ mod tests {
             timeouts: TimeoutsConfig::default(),
             rate_limits: RateLimitsConfig::default(),
             voice: VoiceConfig::default(),
+            bridge: BridgeConfig::default(),
         }
     }
 
@@ -810,6 +835,304 @@ mod tests {
         );
         assert!(!captured.contains(TEST_TELEGRAM_TOKEN), "{captured}");
         assert_eq!(telegram.delete_my_commands_requests().len(), 1);
+    }
+
+    fn daemon_config_with_bridge(
+        opencode: &MockOpencode,
+        allowed_user_ids: Vec<u64>,
+        mirror_poll_ms: u64,
+    ) -> Config {
+        let mut config = daemon_config(opencode, allowed_user_ids);
+        config.bridge = BridgeConfig {
+            mirror_poll_ms,
+            max_concurrent_mirrors: 4,
+            instance_label: "GhostLink".to_owned(),
+        };
+        config
+    }
+
+    const MIRROR_PROJECT_DIR: &str = "/tmp/ghostlink-test-project";
+    const MIRROR_SESSION: &str = "ses_daemon_mirror";
+
+    #[tokio::test]
+    async fn daemon_bridge_composition_mirrors_new_text_photo_and_skips_echo_assistant() {
+        let telegram = Arc::new(MockTelegram::start().await);
+        let opencode = Arc::new(MockOpencode::start().await);
+        let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
+        {
+            let store_guard = lock_store(&store);
+            store_guard
+                .set_mode(OWNER_CHAT_A as i64, ChatMode::Bridge)
+                .expect("mode");
+            store_guard
+                .set_project(OWNER_CHAT_A as i64, "ghostlink")
+                .expect("project");
+            store_guard
+                .set_session(OWNER_CHAT_A as i64, MIRROR_SESSION)
+                .expect("session");
+        }
+        opencode.put_session(json!({
+            "id": MIRROR_SESSION,
+            "location": { "directory": MIRROR_PROJECT_DIR }
+        }));
+        opencode.set_messages(
+            MIRROR_SESSION,
+            json!([
+                {
+                    "id": "msg_history",
+                    "type": "user",
+                    "time": { "created": 100 },
+                    "text": "history must not forward"
+                }
+            ]),
+        );
+        let config = daemon_config_with_bridge(&opencode, vec![OWNER_CHAT_A], 10);
+        let logs = LogCapture::start();
+        let png = b"\x89PNG\r\n\x1a\nDAEMON-MIRROR-PNG";
+        let png_base64 = STANDARD.encode(png);
+        let png_base64_for_wait = png_base64.clone();
+        let opencode_for_wait = Arc::clone(&opencode);
+        let telegram_for_wait = Arc::clone(&telegram);
+        let store_for_wait = Arc::clone(&store);
+
+        let result = run_daemon_with_services(
+            &config,
+            Arc::clone(&store),
+            Arc::new(telegram.client()),
+            Arc::new(opencode.client()),
+            menu::MenuTimeouts::default(),
+            async move {
+                wait_for(Duration::from_secs(3), || {
+                    lock_store(&store_for_wait)
+                        .get_cursor(OWNER_CHAT_A as i64, MIRROR_SESSION)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|cursor| cursor.last_message_id.as_deref() == Some("msg_history"))
+                })
+                .await;
+                opencode_for_wait.set_messages(
+                    MIRROR_SESSION,
+                    json!([
+                        {
+                            "id": "msg_assistant",
+                            "type": "assistant",
+                            "time": { "created": 500 },
+                            "content": [{ "type": "text", "text": "assistant secret text" }]
+                        },
+                        {
+                            "id": "msg_tg_1",
+                            "type": "user",
+                            "time": { "created": 400 },
+                            "text": "echo\n└─ Отправлено из Telegram"
+                        },
+                        {
+                            "id": "msg_photo",
+                            "type": "user",
+                            "time": { "created": 300 },
+                            "text": "photo caption",
+                            "files": [{
+                                "data": png_base64_for_wait,
+                                "mime": "image/png",
+                                "name": "secret-photo-name.png",
+                                "source": { "type": "inline" }
+                            }]
+                        },
+                        {
+                            "id": "msg_text",
+                            "type": "user",
+                            "time": { "created": 200 },
+                            "text": "new TUI text <tag>"
+                        },
+                        {
+                            "id": "msg_history",
+                            "type": "user",
+                            "time": { "created": 100 },
+                            "text": "history must not forward"
+                        }
+                    ]),
+                );
+                wait_for(Duration::from_secs(3), || {
+                    lock_store(&store_for_wait)
+                        .get_cursor(OWNER_CHAT_A as i64, MIRROR_SESSION)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|cursor| cursor.last_message_id.as_deref() == Some("msg_tg_1"))
+                        && telegram_for_wait.sent_photos().len() == 1
+                        && telegram_for_wait
+                            .successful_sent_messages()
+                            .iter()
+                            .any(|message| {
+                                message.get("text").and_then(serde_json::Value::as_str)
+                                    == Some("new TUI text &lt;tag&gt;\n<i>└─ Отправлено с GhostLink.OpenCode.TUI</i>")
+                            })
+                })
+                .await;
+            },
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "daemon shutdown should be clean: {result:?}"
+        );
+        assert_eq!(
+            lock_store(&store)
+                .get_runtime_state(RUNTIME_STATE_CLEAN_SHUTDOWN)
+                .expect("clean marker"),
+            Some(1)
+        );
+
+        let texts: Vec<String> = telegram
+            .successful_sent_messages()
+            .into_iter()
+            .filter_map(|body| {
+                body.get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "new TUI text &lt;tag&gt;\n<i>└─ Отправлено с GhostLink.OpenCode.TUI</i>"
+                    .to_owned()
+            ]
+        );
+        let photos = telegram.sent_photos();
+        assert_eq!(photos.len(), 1);
+        assert_eq!(
+            photos[0].caption.as_deref(),
+            Some("photo caption\n<i>└─ Отправлено с GhostLink.OpenCode.TUI</i>")
+        );
+        assert_eq!(photos[0].parse_mode.as_deref(), Some("HTML"));
+        assert_eq!(photos[0].bytes, png);
+        assert_eq!(photos[0].filename, "image.png");
+        assert_eq!(photos[0].content_type, "image/png");
+        assert_eq!(telegram.set_my_commands_requests().len(), 1);
+        assert_eq!(telegram.delete_my_commands_requests().len(), 1);
+
+        let store_guard = lock_store(&store);
+        let cursor = store_guard
+            .get_cursor(OWNER_CHAT_A as i64, MIRROR_SESSION)
+            .expect("cursor")
+            .expect("cursor row");
+        assert_eq!(cursor.last_message_id.as_deref(), Some("msg_tg_1"));
+        assert_eq!(cursor.last_created, Some(400));
+        assert!(store_guard.list_outbox().expect("outbox").is_empty());
+        assert!(store_guard.list_all().expect("inbox").is_empty());
+        drop(store_guard);
+
+        let captured = logs.contents();
+        assert!(
+            captured.contains("Telegram bot command menu cleared"),
+            "{captured}"
+        );
+        assert!(
+            captured.contains("clean shutdown marker recorded"),
+            "{captured}"
+        );
+        for secret in [
+            "new TUI text",
+            "photo caption",
+            "assistant secret text",
+            "secret-photo-name.png",
+            "history must not forward",
+            png_base64.as_str(),
+            "DAEMON-MIRROR-PNG",
+            TEST_TELEGRAM_TOKEN,
+            MIRROR_PROJECT_DIR,
+            "└─ Отправлено с GhostLink.OpenCode.TUI",
+        ] {
+            assert!(
+                !captured.contains(secret),
+                "log leaked {secret}: {captured}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_pult_composition_does_not_poll_or_mirror_bound_session() {
+        let telegram = Arc::new(MockTelegram::start().await);
+        let opencode = Arc::new(MockOpencode::start().await);
+        let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
+        {
+            let store_guard = lock_store(&store);
+            store_guard
+                .set_mode(OWNER_CHAT_A as i64, ChatMode::Pult)
+                .expect("pult default");
+            store_guard
+                .set_project(OWNER_CHAT_A as i64, "ghostlink")
+                .expect("project");
+            store_guard
+                .set_session(OWNER_CHAT_A as i64, MIRROR_SESSION)
+                .expect("session");
+        }
+        opencode.put_session(json!({
+            "id": MIRROR_SESSION,
+            "location": { "directory": MIRROR_PROJECT_DIR }
+        }));
+        opencode.set_messages(
+            MIRROR_SESSION,
+            json!([{
+                "id": "msg_pult_new",
+                "type": "user",
+                "time": { "created": 200 },
+                "text": "pult session text must not mirror"
+            }]),
+        );
+        let config = daemon_config_with_bridge(&opencode, vec![OWNER_CHAT_A], 10);
+        let telegram_for_wait = Arc::clone(&telegram);
+
+        let result = run_daemon_with_services(
+            &config,
+            Arc::clone(&store),
+            Arc::new(telegram.client()),
+            Arc::new(opencode.client()),
+            menu::MenuTimeouts::default(),
+            async move {
+                wait_for(Duration::from_secs(2), || {
+                    telegram_for_wait
+                        .requests()
+                        .iter()
+                        .any(|request| request.path() == "/bottest-token/getUpdates")
+                })
+                .await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            },
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "daemon shutdown should be clean: {result:?}"
+        );
+        assert_eq!(
+            lock_store(&store)
+                .get_runtime_state(RUNTIME_STATE_CLEAN_SHUTDOWN)
+                .expect("clean marker"),
+            Some(1)
+        );
+        assert!(
+            opencode
+                .requests_matching("GET", |path| path
+                    == format!("/api/session/{MIRROR_SESSION}"))
+                .is_empty(),
+            "pult mode must not mirror-poll bound session"
+        );
+        assert!(
+            opencode
+                .requests_matching("GET", |path| {
+                    path == format!("/api/session/{MIRROR_SESSION}/message")
+                })
+                .is_empty(),
+            "pult mode must not fetch session messages for mirroring"
+        );
+        assert!(telegram.sent_messages().is_empty());
+        assert!(telegram.sent_photos().is_empty());
+        assert!(
+            lock_store(&store)
+                .get_cursor(OWNER_CHAT_A as i64, MIRROR_SESSION)
+                .expect("cursor")
+                .is_none()
+        );
     }
 
     #[tokio::test]

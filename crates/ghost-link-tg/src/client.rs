@@ -3,6 +3,8 @@
 use std::fmt;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use ghost_link_core::{
     CALLBACK_DATA_MAX_BYTES, CallbackQueryUpdate, ChatKind, ImageAttachment, ImageMime,
     MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGE_REPORTED_FILE_SIZE, MAX_VOICE_DURATION_SECS,
@@ -28,6 +30,7 @@ const MAX_PARSE_MODE_BYTES: usize = 32;
 const MAX_DOCUMENT_FILENAME_BYTES: usize = 255;
 const MAX_DOCUMENT_BYTES: usize = 50 * 1024 * 1024;
 const MAX_DOCUMENT_CAPTION_CHARS: usize = 1024;
+const MAX_PHOTO_CAPTION_UTF16_UNITS: usize = 1024;
 const MAX_REMOTE_FILE_PATH_BYTES: usize = 512;
 const FILE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const UNSUPPORTED_MEDIA_KEYS: &[&str] = &[
@@ -436,6 +439,70 @@ impl TelegramClient {
             .post_json("sendMessage", &body, DEFAULT_REQUEST_TIMEOUT)
             .await?;
         validate_sent_message(result, "sendMessage")
+    }
+
+    /// Uploads one photo to `chat_id` with `sendPhoto` multipart/form-data.
+    ///
+    /// Only JPEG, PNG, and WebP are accepted via [`ImageMime`]. The payload
+    /// must be non-empty and at most [`MAX_IMAGE_ATTACHMENT_BYTES`] (10 MiB).
+    /// `chat_id` must be positive. The optional caption is limited to 1024
+    /// UTF-16 code units; `parse_mode`, when present, is validated like
+    /// [`Self::send_formatted_message`]. The multipart filename is a fixed safe
+    /// name (`image.jpg`, `image.png`, or `image.webp`) with the matching MIME
+    /// type. Validation happens before any network request; errors are
+    /// sanitized without the token, payload bytes/base64, caption, or filename.
+    /// This performs one HTTP attempt and never retries.
+    pub async fn send_photo(
+        &self,
+        chat_id: i64,
+        bytes: &[u8],
+        mime: ImageMime,
+        caption: Option<&str>,
+        parse_mode: Option<&str>,
+    ) -> Result<(), TelegramError> {
+        validate_positive_chat_id(chat_id)?;
+        if bytes.is_empty() {
+            return Err(TelegramError::InvalidRequest(
+                "photo must not be empty".to_owned(),
+            ));
+        }
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_IMAGE_ATTACHMENT_BYTES {
+            return Err(TelegramError::InvalidRequest(format!(
+                "photo must be at most {MAX_IMAGE_ATTACHMENT_BYTES} bytes"
+            )));
+        }
+        if let Some(caption) = caption
+            && utf16_len(caption) > MAX_PHOTO_CAPTION_UTF16_UNITS
+        {
+            return Err(TelegramError::InvalidRequest(format!(
+                "photo caption must be at most {MAX_PHOTO_CAPTION_UTF16_UNITS} UTF-16 code units"
+            )));
+        }
+        if let Some(parse_mode) = parse_mode {
+            validate_parse_mode(parse_mode)?;
+        }
+
+        let filename = format!("image.{}", mime.extension());
+        let part = Part::bytes(bytes.to_vec())
+            .file_name(filename.clone())
+            .mime_str(mime.as_str())
+            .map_err(|_| TelegramError::InvalidRequest("photo MIME type is invalid".to_owned()))?;
+        let mut form = Form::new()
+            .text("chat_id", chat_id.to_string())
+            .part("photo", part);
+        if let Some(caption) = caption {
+            form = form.text("caption", caption.to_owned());
+        }
+        if let Some(parse_mode) = parse_mode {
+            form = form.text("parse_mode", parse_mode.to_owned());
+        }
+
+        let result: Result<MessageResult, TelegramError> = self
+            .post_multipart("sendPhoto", form, DEFAULT_REQUEST_TIMEOUT)
+            .await;
+        let result =
+            result.map_err(|error| scrub_photo_error(error, bytes, mime, caption, &filename))?;
+        validate_sent_message(result, "sendPhoto")
     }
 
     /// Sends an ephemeral draft preview with `sendMessageDraft` to a private chat.
@@ -896,6 +963,56 @@ fn utf16_len(text: &str) -> usize {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn scrub_photo_error(
+    error: TelegramError,
+    bytes: &[u8],
+    mime: ImageMime,
+    caption: Option<&str>,
+    filename: &str,
+) -> TelegramError {
+    let encoded = STANDARD.encode(bytes);
+    let data_url = format!("data:{};base64,{encoded}", mime.as_str());
+    let prefix = format!("data:{};base64,", mime.as_str());
+    let raw_lossy = String::from_utf8_lossy(bytes);
+    let mut secrets: Vec<&str> = vec![
+        filename,
+        encoded.as_str(),
+        data_url.as_str(),
+        prefix.as_str(),
+    ];
+    if let Some(caption) = caption
+        && !caption.is_empty()
+    {
+        secrets.push(caption);
+    }
+    if !raw_lossy.is_empty() && raw_lossy.len() <= 4096 {
+        secrets.push(raw_lossy.as_ref());
+    }
+    let scrub = |mut value: String| {
+        for secret in &secrets {
+            if !secret.is_empty() {
+                value = value.replace(secret, "[REDACTED]");
+            }
+        }
+        value
+    };
+    match error {
+        TelegramError::Request(message) => TelegramError::Request(scrub(message)),
+        TelegramError::Api {
+            error_code,
+            description,
+            retry_after,
+        } => TelegramError::Api {
+            error_code,
+            description: scrub(description),
+            retry_after,
+        },
+        TelegramError::InvalidResponse(message) => TelegramError::InvalidResponse(scrub(message)),
+        TelegramError::InvalidRequest(message) => TelegramError::InvalidRequest(scrub(message)),
+        other => other,
+    }
 }
 
 fn validate_positive_chat_id(chat_id: i64) -> Result<(), TelegramError> {

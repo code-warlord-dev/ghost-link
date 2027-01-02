@@ -1847,6 +1847,193 @@ async fn send_document_handles_api_errors_and_invalid_message_id_sanitized() {
 }
 
 #[tokio::test]
+async fn send_photo_posts_multipart_fields_mime_bytes_caption_and_parse_mode() {
+    let (base_url, server) = start_mock(vec![
+        MockResponse::ok(json!({ "message_id": 81 })),
+        MockResponse::ok(json!({ "message_id": 82 })),
+        MockResponse::ok(json!({ "message_id": 83 })),
+    ])
+    .await;
+    let client = test_client(base_url);
+    let jpeg = b"\xFF\xD8\xFFJPEG";
+    let png = b"\x89PNG\r\n\x1a\nPNGDATA";
+    let webp = b"RIFF\x00\x00\x00\x00WEBPDATA";
+
+    await_call(client.send_photo(
+        123_456_789,
+        jpeg,
+        ImageMime::Jpeg,
+        Some("<i>caption &amp; text</i>"),
+        Some("HTML"),
+    ))
+    .await
+    .expect("sendPhoto jpeg should succeed");
+    await_call(client.send_photo(123_456_789, png, ImageMime::Png, None, None))
+        .await
+        .expect("sendPhoto png should succeed");
+    await_call(client.send_photo(
+        123_456_789,
+        webp,
+        ImageMime::WebP,
+        Some("plain caption"),
+        None,
+    ))
+    .await
+    .expect("sendPhoto webp should succeed");
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.target, "/bottest-token/sendPhoto");
+        let content_type = request.content_type.as_deref().unwrap_or_default();
+        assert!(content_type.starts_with("multipart/form-data; boundary="));
+    }
+
+    let first = parse_multipart(&requests[0]);
+    assert_eq!(part_text(&first, "chat_id"), "123456789");
+    let photo = part(&first, "photo");
+    assert_eq!(photo.filename.as_deref(), Some("image.jpg"));
+    assert_eq!(photo.content_type.as_deref(), Some("image/jpeg"));
+    assert_eq!(photo.data, jpeg);
+    assert_eq!(part_text(&first, "caption"), "<i>caption &amp; text</i>");
+    assert_eq!(part_text(&first, "parse_mode"), "HTML");
+
+    let second = parse_multipart(&requests[1]);
+    let photo = part(&second, "photo");
+    assert_eq!(photo.filename.as_deref(), Some("image.png"));
+    assert_eq!(photo.content_type.as_deref(), Some("image/png"));
+    assert_eq!(photo.data, png);
+    assert!(second.iter().all(|part| part.name != "caption"));
+    assert!(second.iter().all(|part| part.name != "parse_mode"));
+
+    let third = parse_multipart(&requests[2]);
+    let photo = part(&third, "photo");
+    assert_eq!(photo.filename.as_deref(), Some("image.webp"));
+    assert_eq!(photo.content_type.as_deref(), Some("image/webp"));
+    assert_eq!(photo.data, webp);
+    assert_eq!(part_text(&third, "caption"), "plain caption");
+    assert!(third.iter().all(|part| part.name != "parse_mode"));
+}
+
+#[tokio::test]
+async fn send_photo_validation_rejects_bad_inputs_without_network() {
+    let (base_url, server) = start_mock(Vec::new()).await;
+    let client = test_client(base_url);
+    let too_long_caption = "c".repeat(1025);
+    let utf16_too_long_caption = "😀".repeat(513);
+    let oversized = vec![0xFFu8; usize::try_from(MAX_IMAGE_ATTACHMENT_BYTES).unwrap() + 1];
+
+    type PhotoCall<'a> = (i64, &'a [u8], ImageMime, Option<&'a str>, Option<&'a str>);
+    let invalid_calls: Vec<PhotoCall<'_>> = vec![
+        (0, b"\xFF\xD8\xFF", ImageMime::Jpeg, None, None),
+        (-5, b"\xFF\xD8\xFF", ImageMime::Jpeg, None, None),
+        (123, b"", ImageMime::Jpeg, None, None),
+        (123, oversized.as_slice(), ImageMime::Jpeg, None, None),
+        (
+            123,
+            b"\xFF\xD8\xFF",
+            ImageMime::Jpeg,
+            Some(too_long_caption.as_str()),
+            None,
+        ),
+        (
+            123,
+            b"\xFF\xD8\xFF",
+            ImageMime::Jpeg,
+            Some(utf16_too_long_caption.as_str()),
+            None,
+        ),
+        (123, b"\xFF\xD8\xFF", ImageMime::Jpeg, None, Some("")),
+        (123, b"\xFF\xD8\xFF", ImageMime::Jpeg, None, Some("   ")),
+        (
+            123,
+            b"\xFF\xD8\xFF",
+            ImageMime::Jpeg,
+            Some("captioned"),
+            Some("HTML\n"),
+        ),
+    ];
+    for (chat_id, bytes, mime, caption, parse_mode) in invalid_calls {
+        let error = await_call(client.send_photo(chat_id, bytes, mime, caption, parse_mode))
+            .await
+            .expect_err("invalid photo request must be rejected");
+        assert!(
+            matches!(error, TelegramError::InvalidRequest(_)),
+            "unexpected error: {error:?}"
+        );
+        if let Some(caption) = caption {
+            assert_error_is_sanitized(&error, &[caption]);
+        } else {
+            assert_error_is_sanitized(&error, &[]);
+        }
+    }
+    assert!(finish_mock(server).await.is_empty());
+}
+
+#[tokio::test]
+async fn send_photo_api_transport_and_invalid_response_errors_are_sanitized() {
+    let jpeg = b"\xFF\xD8\xFFJPEG";
+    let caption = "secret photo caption";
+    let encoded = "/9j/SlBFRw==";
+    let (base_url, server) = start_mock(vec![
+        MockResponse::json(
+            400,
+            json!({
+                "ok": false,
+                "error_code": 400,
+                "description": format!(
+                    "Bad Request test-token caption={caption} file=image.jpg data={encoded}"
+                )
+            }),
+        ),
+        MockResponse::ok(json!({ "message_id": 0 })),
+    ])
+    .await;
+    let client = test_client(base_url);
+
+    let error =
+        await_call(client.send_photo(123, jpeg, ImageMime::Jpeg, Some(caption), Some("HTML")))
+            .await
+            .expect_err("API error must be preserved");
+    assert_error_is_sanitized(&error, &[caption, "image.jpg", encoded]);
+    match error {
+        TelegramError::Api {
+            error_code,
+            description,
+            ..
+        } => {
+            assert_eq!(error_code, 400);
+            assert!(description.contains("[REDACTED]"), "{description}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let invalid = await_call(client.send_photo(123, jpeg, ImageMime::Jpeg, None, None))
+        .await
+        .expect_err("non-positive message id must be invalid");
+    assert!(matches!(invalid, TelegramError::InvalidResponse(_)));
+    assert_error_is_sanitized(&invalid, &[caption, "image.jpg", encoded]);
+
+    let requests = finish_mock(server).await;
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(request.target, "/bottest-token/sendPhoto");
+    }
+
+    // Transport error with no mock response: request fails without leaking
+    // token, photo bytes/base64, or caption.
+    let (base_url, _server) = start_mock(Vec::new()).await;
+    let client = test_client(base_url);
+    let error =
+        await_call(client.send_photo(123, jpeg, ImageMime::Jpeg, Some(caption), Some("HTML")))
+            .await
+            .expect_err("connection failure should be a transport error");
+    assert!(matches!(error, TelegramError::Request(_)), "{error:?}");
+    assert_error_is_sanitized(&error, &[caption, "image.jpg", encoded]);
+}
+
+#[tokio::test]
 async fn send_formatted_message_with_keyboard_includes_parse_mode_and_returns_message_id() {
     let (base_url, server) = start_mock(vec![MockResponse::ok(json!({ "message_id": 52 }))]).await;
     let client = test_client(base_url);
