@@ -137,8 +137,8 @@ python3 scripts/check-config.py
 # PR title (use your actual PR title)
 ./scripts/check-pr-title.sh "feat(tg): add private-chat filter"
 
-# Markdown lint (requires Node.js 26 LTS; CI uses markdownlint-cli2 0.25.0)
-npx --yes markdownlint-cli2@0.25.0
+# Markdown lint (Node.js/npx or Deno fallback; runs exact CI version 0.25.0)
+./scripts/check-markdown.sh
 
 # Secret scan (optional locally; always runs in CI)
 gitleaks git --config .gitleaks.toml --redact --verbose .
@@ -146,6 +146,9 @@ gitleaks git --config .gitleaks.toml --redact --verbose .
 # Optional Linux-only bubblewrap isolation smoke test (not part of required CI)
 ./scripts/isolation-check.sh
 ```
+
+The Markdown wrapper runs `deno run -A npm:markdownlint-cli2@0.25.0` when Deno is available
+and falls back to `npx --yes markdownlint-cli2@0.25.0` otherwise.
 
 Rust checks are mandatory as well. The workspace crates live under `crates/`
 (`ghost-link-core`, `ghost-link-tg`, `ghost-link-opencode`, `ghost-link-store`, and the

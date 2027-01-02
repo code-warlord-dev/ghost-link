@@ -49,7 +49,7 @@ description: >-
    ./scripts/check-repo.sh
    python3 scripts/check-config.py
    ./scripts/check-pr-title.sh "<type>(<scope>): <summary>"
-   npx --yes markdownlint-cli2@0.25.0
+   ./scripts/check-markdown.sh
    ```
 
    Rust-проверки обязательны:
