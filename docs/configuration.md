@@ -29,7 +29,8 @@ cargo run -p ghost-linkd -- --config config/ghost-link.local.toml
 Without `--check-config`, the daemon prepares the state directory (`0700`), acquires the
 single-instance lock, opens and migrates the SQLite store (repository schema v10; deployed host
 still schema v9 until the P1.1 deploy step), loads the Telegram bot token
-and OpenCode password, calls `deleteWebhook` and `setMyCommands`, records lifecycle markers, starts
+and OpenCode password, calls `deleteWebhook`, synchronizes the scoped `setMyCommands` menu for
+positive allowlisted owner private chats best-effort, records lifecycle markers, starts
 the durable outbox worker and best-effort sleep inhibitor monitor, and runs Telegram long polling
 alongside an OpenCode SSE subscription with reconnect and reconciliation. Commands, text, image,
 multi-image album, single PDF document, and opt-in voice message prompts (photos and JPEG/PNG/WebP
@@ -110,8 +111,9 @@ session ID, and lowercase alias with uniqueness per chat for alias and session),
 `bridge_cursors` (session-aware `(chat_id, session_id)` cursor with optional bounded message ID
 and non-negative timestamp). All three tables store metadata only: no message content, prompt
 text, file bytes, base64, extracted text, transcripts, or filesystem paths. No daemon `/mode`,
-alias command, reverse-mirror, menu, config, unit, or model change is part of this schema step;
-ingress rate limits are implemented separately in Issue #117/I15 (`[rate_limits]` below).
+alias command, reverse-mirror, cutover, config, unit, or model change is part of this schema step;
+ingress rate limits are implemented separately in Issue #117/I15 (`[rate_limits]` below) and the
+scoped command-menu lifecycle in Issue #119 (see below).
 
 For file-backed databases older than schema v10, the store first creates (or reuses) a
 deterministic verified pre-migration backup at `<db_path>.pre-v10.bak` with mode `0600`. The
@@ -207,6 +209,26 @@ instead of being silently ignored.
 - Configuration changes require editing the config file and a standard `ghost-linkd` service
   restart; there is no live reload. Restarting clears buckets, album reservations, and warning
   windows.
+
+### Command-menu lifecycle (no config fields)
+
+Issue #119 implements ADR-0007 §6 with no new TOML fields. At startup, after `deleteWebhook`,
+`ghost-linkd` synchronizes a scoped `setMyCommands` menu only for positive allowlisted owner
+private chats derived from `telegram.allowed_user_ids` (non-positive, duplicate, or out-of-range
+IDs are ignored). The menu contains only implemented, Telegram-validated commands
+(`BotCommand::default_commands()`); it is not set globally and strangers never receive a menu
+request. Synchronization is best-effort under a bounded 5 s total budget across owner chats:
+failures/timeouts log only static operation/error-kind/HTTP-status fields and counts, never chat
+IDs, tokens, command content, or Telegram error descriptions, and startup/`READY=1` continues.
+
+On graceful SIGTERM/SIGINT shutdown, after poll/event loops, background tasks, watchdog/inhibitor,
+and the outbox worker stop, the daemon clears the same scoped menu via `deleteMyCommands` for each
+owner chat under a bounded 5 s total budget, then persists `clean_shutdown=1` and exits 0. Clear
+failures/timeouts are static-logged and never block shutdown or the clean marker; repeated clear
+is idempotent. Crash edge: a crash, SIGKILL, or power loss can leave the scoped menu visible until
+the next daemon startup resynchronizes it or the P1.7 emergency fallback script clears it; normal
+startup/shutdown never advertises non-working commands. The fallback clear remains P1.7
+operational work. Logs carry static status/counts only (see Logging policy below).
 
 ### `voice.transcription_model`
 
@@ -349,9 +371,10 @@ and standard systemd-provided environment variables read only by the daemon runt
   daemon pings every `WATCHDOG_USEC/3`, clamped to 1 second–1 hour (20 seconds for `WatchdogSec=60`);
   absent, zero, malformed, or PID-mismatched values disable watchdog pings.
 - SIGTERM/SIGINT triggers graceful shutdown (cancels loops, stops background tasks and the sleep
-  inhibitor, persists pending outbox rows, sets `runtime_state.clean_shutdown=1`, exits 0).
-  SIGKILL/crash leaves the marker `0`; the next successful startup enqueues one deduplicated
-  content-free outbox notice per allowlisted private chat.
+  inhibitor, persists pending outbox rows, clears the scoped command menu best-effort with a
+  bounded total timeout, sets `runtime_state.clean_shutdown=1`, exits 0).
+  SIGKILL/crash leaves the marker `0`; the next successful startup resynchronizes the scoped menu
+  and enqueues one deduplicated content-free outbox notice per allowlisted private chat.
 - While `store.active_runs()` is non-empty, the daemon attempts a best-effort
   `systemd-inhibit --what=sleep --who=GhostLink --why=Active OpenCode run --mode=block cat` lock. It
   may be denied by polkit under the hardened service user; denial/failure is logged with a static
@@ -473,6 +496,10 @@ otherwise it defaults to `info`. Debug verbosity is opt-in through `RUST_LOG`.
   paths, full URLs, config file contents, or credentials.
 - Logs must never contain message text, prompts, callback keys/data, tool output, tokens, passwords,
   authorization headers, or raw update payloads. Debug logging does not relax these rules.
+- Command-menu lifecycle logs carry only static operation names, counts, error kinds, and numeric
+  Telegram API statuses. Menu failures/timeouts never log chat IDs, command content/descriptions,
+  tokens, or raw Telegram error descriptions; the startup summary keeps static counts and
+  `Telegram bot commands registered`.
 - Use `ghost_link_core::Redacted<T>` for secret values. Its `Debug` and `Display` implementations
   always render `[REDACTED]`; access the inner value only explicitly with `expose_secret()`. It does
   not implement `Serialize`.

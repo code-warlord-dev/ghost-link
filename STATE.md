@@ -1,48 +1,61 @@
 Обновлено: 2027-01-02
-Текущий этап: Issue #117 (`feat/117-rate-limits`, base main `51a4884`) — P1.2 ingress rate limits
-и инвариант I15 по ADR-0007: добавлены optional `[rate_limits]` (`enabled = true`, message 20/30
-per minute, callback 12/12, emergency 5/5, capacities 1–1000, refills 1–10000/min,
-`deny_unknown_fields`, fail-fast validation, safe `--check-config`/log summary без raw values,
-config file + restart без live reload, `enabled = false` rollback), memory-only `ratelimit.rs`
-(bounded token buckets per `(from_id, chat_id, stream)` с continuous per-second refill и
-injectable clock, bounded maps/GC/eviction, album reservation 1 Message token на `(chat_id,
-media_group_id)` с denied TTL 15s, warning window 60s, reset on restart), интеграция в poller
-после allowlist/private и duplicate `update_id` check до inbox/parse/backend/actions (over-limit
-offset ack/drop без inbox/parse/backend/actions; callback drops silent; `/cancel`/`/stop` с
-optional `@bot` в Emergency; static best-effort warning не чаще 1/chat/60s; warning failure не
-валит poll), тесты и docs/security I15. SQLite schema не менялась. PR открывается/ожидает 5
-зелёных CI и ревью, merge не выполнен. Текущий main `51a4884` включает P1.1 schema v10
-(Issue #109, PR #112, merge `51a4884`) и ранее P0.3 flaky SSE fix (Issue #107, PR #108) и ADR-0007
-(Issue #105, PR #106), Issue #103 (PR #104), русскоязычный гайд Issue #100 (PR #101) и
-смерженные media-изменения по ADR-0006: Issue #93 multi-image albums (PR #96, `1a1650f`),
-Issue #94 single PDF documents (PR #97, `1ef394a`) и Issue #95 opt-in voice messages (PR #98,
-`f5d64a4`), schema v9 без миграции; ранее смержены ADR-0006 (#91), spike #88, health-check #87
-и image attachments #33 (main `4b5f4a1`, schema v9). Локальный TUI bridge parity (albums/PDF/
-voice) выполнен оперативно вне репозитория (Issue #99, без repo code changes). P0.1 deploy/live
-verification media-релиза выполнен на целевом хосте для release `f5d64a4`: albums и PDF
-live-verified (альбом из 2 изображений; PDF 622 байта, извлечено 47 символов; outbox delivered),
-schema v9; voice live gate не завершён и отложен владельцем — конфиг возвращён к pre-media без
-`[voice]`, voice disabled, локальный TUI bridge восстановлен active; `opencode.service`
-enabled+active, `ghost-linkd.service` disabled/inactive (hybrid manual). **Хост ещё не задеплоен
-на schema v10 и rate limits: он остаётся на release `f5d64a4`/schema v9 до отдельного
-deploy-шага; schema v10 и rate limits присутствуют только в коде/тестах/документации
-репозитория.** Детальный отчёт P0.1 ещё предстоит оформить отдельным docs PR (Issue #102
-остаётся открытым). Следующие шаги — в `NEXT.md`: P1.3 command-menu lifecycle, P1.4 bridge
-inbound/`/mode`, P0.1 report #102, затем P1.5+/P2 по ADR-0007; optional Phase 5 остаётся
-optional/not implemented.
+Текущий этап: Issue #119 (`feat/119-command-menu-lifecycle`, base main `7643024`) — P1.3
+scoped command-menu lifecycle по ADR-0007 §6/10: в `ghost-link-tg` добавлены
+`set_my_commands_for_chat`/`delete_my_commands_for_chat` с точным `setMyCommands`/`deleteMyCommands`
+JSON (`commands` + `scope:{type:"chat", chat_id}`), проверкой положительного `chat_id` и лимитов
+`BotCommand` (имя 1–32 lowercase ASCII/цифры/подчёркивания, описание 1–256 без control, ≤100
+команд, пустой список допустим) до сети, token-scrubbed ошибками и сохранённым unscoped
+`set_my_commands`; `BotCommand::default_commands()` содержит только реализованные команды и
+проходит валидацию. В `ghost-linkd` добавлен `menu.rs` (`sync_command_menu`/`clear_command_menu`,
+`MenuTimeouts`, отчёт-счётчики): startup после `deleteWebhook` синхронизирует scoped-меню только
+для положительных allowlisted owner private chats (`allowed_user_ids` → positive i64,
+сортировка/dedupe, неположительные игнорируются) с bounded total timeout 5 с; ошибки/таймауты
+best-effort, static-логи только operation/error_kind/numeric status/счётчики без chat IDs,
+токенов, описаний и raw error descriptions, не валят startup и не мешают `READY=1`; graceful
+shutdown после остановки poll/event loops, background tasks, inhibitor/watchdog и outbox
+очищает то же scoped-меню `deleteMyCommands` с bounded total timeout 5 с, затем пишет
+`clean_shutdown=1` и выходит 0; ошибки/таймауты delete не валят shutdown, повторная очистка
+идемпотентна. Тесты tg mock (exact payloads, empty/multiple commands, validation before network,
+API/network redaction, default commands parser parity), menu helpers (scoped/only positive/
+idempotent/failure/timeout static bounded logs) и full daemon composition с mock Telegram
+(startup scoped set для allowlisted, non-allowlisted никогда, delete не до shutdown, set/delete
+failure/timeout → ready/clean_shutdown=1/exit ok без token/description leaks). Обновлены
+architecture §5.16/failure semantics, security additional limits/threat, configuration/runbook
+(menu lifecycle, crash edge, bounded shutdown), isolation, README, STATE/NEXT/CHANGELOG; ADR не
+менялся. PR открывается/ожидает 5 зелёных CI и ревью, merge не выполнен. Текущий main `7643024`
+включает P1.2 ingress rate limits/I15 (Issue #117, PR #118, merge `7643024`) и P1.1 schema v10
+(Issue #109, PR #112, merge `51a4884`), ранее P0.3 flaky SSE fix (`c5010c3`), ADR-0007 (`379287c`),
+запрет смены моделей (`56ca024`) и media-изменения ADR-0006 (schema v9 без миграции; release
+`f5d64a4`). Хост ещё не задеплоен на schema v10, rate limits или menu lifecycle: он остаётся на
+release `f5d64a4`/schema v9 до отдельного deploy-шага; schema v10, rate limits и scoped menu
+присутствуют только в коде/тестах/документации репозитория. `opencode.service` enabled+active,
+`ghost-linkd.service` disabled/inactive (hybrid manual), локальный TUI bridge active; voice
+disabled/отложен, детальный отчёт P0.1 ещё предстоит отдельным docs PR (Issue #102 открыт).
+Следующие шаги — в `NEXT.md`: P1.4 bridge inbound/`/mode`, P1.5 reverse mirror, P0.1 report #102,
+затем P1.6+/P1.7+/deploy/P1.8/P2 по ADR-0007; optional Phase 5 остаётся optional/not implemented.
 
 ## Сейчас
 
-- Текущий шаг — Issue #117 (`feat/117-rate-limits`, P1.2 ingress rate limits/I15, PR
-  открывается/ожидает 5 зелёных CI и ревью, не смержен) — добавлены optional `[rate_limits]`
-  config и fail-fast validation/safe summary, memory-only `ratelimit.rs` (bounded buckets/
-  reservations/warnings, continuous refill, fake clock injection, disabled bypass, reset on
-  restart), интеграция в poller после admission/duplicate до inbox/parse/backend/actions с
-  silent callback drops, independent Emergency `/cancel`/`/stop` bucket, album one-token
-  reservation и best-effort static warning, тесты и docs/security I15/architecture/configuration/
-  runbook/isolation/README/STATE/NEXT/CHANGELOG. SQLite schema не менялась; bridge/menu/aliases/
-  mirror/cutover, model defaults, host/deploy/config/units не затронуты; хост остаётся
-  `f5d64a4`/schema v9.
+- Текущий шаг — Issue #119 (`feat/119-command-menu-lifecycle`, P1.3 scoped command-menu lifecycle,
+  PR открывается/ожидает 5 зелёных CI и ревью, не смержен) — реализованы scoped
+  `setMyCommands`/`deleteMyCommands` в `ghost-link-tg` с валидацией и token-safe ошибками,
+  testable `ghost-linkd::menu` helpers с bounded total timeout 5 с и static best-effort логами,
+  startup sync только для положительных allowlisted owner chats (не валит `READY`), graceful
+  shutdown clear после остановки задач перед `clean_shutdown=1`/exit 0, тесты (включая mock
+  failure/timeout/redaction и full daemon composition), docs/security/architecture/
+  configuration/runbook/isolation/README/STATE/NEXT/CHANGELOG. SQLite schema не менялась;
+  bridge/mode/aliases/mirror/cutover, model defaults, host/deploy/config/units не затронуты;
+  fallback clear остаётся P1.7; хост остаётся `f5d64a4`/schema v9.
+
+- Ранее — Issue #117 (`feat/117-rate-limits`, P1.2 ingress rate limits/I15, PR #118 смержен в main
+  `7643024`) — добавлены optional `[rate_limits]` config и fail-fast validation/safe summary,
+  memory-only `ratelimit.rs` (bounded buckets/reservations/warnings, continuous refill, fake clock
+  injection, disabled bypass, reset on restart), интеграция в poller после admission/duplicate до
+  inbox/parse/backend/actions с silent callback drops, independent Emergency `/cancel`/`/stop`
+  bucket, album one-token reservation и best-effort static warning, тесты и
+  docs/security I15/architecture/configuration/runbook/isolation/README/STATE/NEXT/CHANGELOG.
+  SQLite schema не менялась; bridge/menu/aliases/mirror/cutover, model defaults,
+  host/deploy/config/units не затронуты; хост остаётся `f5d64a4`/schema v9.
 
 - Ранее — Issue #109 (`feat/109-schema-v10`, P1.1 schema v10, PR #112 смержен в main `51a4884`) —
   добавлены schema v10 таблицы `chat_settings`, `session_aliases`, `bridge_cursors`, store APIs

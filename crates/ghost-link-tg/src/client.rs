@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 use url::{Host, Url};
 
 use crate::error::TelegramError;
-use crate::types::{BotCommand, DraftOptions, InlineButton, Update};
+use crate::types::{BotCommand, DraftOptions, InlineButton, MAX_BOT_COMMANDS, Update};
 
 const DEFAULT_BASE_URL: &str = "https://api.telegram.org/";
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -101,6 +101,22 @@ pub struct TelegramClient {
     http: Client,
 }
 
+#[derive(Serialize)]
+struct BotCommandScopeChat {
+    #[serde(rename = "type")]
+    scope_type: &'static str,
+    chat_id: i64,
+}
+
+impl BotCommandScopeChat {
+    const fn new(chat_id: i64) -> Self {
+        Self {
+            scope_type: "chat",
+            chat_id,
+        }
+    }
+}
+
 impl fmt::Debug for TelegramClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TelegramClient")
@@ -144,8 +160,15 @@ impl TelegramClient {
             .await
     }
 
-    /// Calls `setMyCommands` with the given command menu.
+    /// Calls unscoped `setMyCommands` with the given command menu.
+    ///
+    /// Kept for compatibility; the daemon uses
+    /// [`Self::set_my_commands_for_chat`] to scope the menu to allowlisted
+    /// owner chats only. Command fields are validated before any network
+    /// request, and at most 100 commands may be supplied.
     pub async fn set_my_commands(&self, commands: &[BotCommand]) -> Result<bool, TelegramError> {
+        validate_bot_commands(commands)?;
+
         #[derive(Serialize)]
         struct SetMyCommandsRequest<'a> {
             commands: &'a [BotCommand],
@@ -153,6 +176,54 @@ impl TelegramClient {
 
         let body = SetMyCommandsRequest { commands };
         self.post_json("setMyCommands", &body, DEFAULT_REQUEST_TIMEOUT)
+            .await
+    }
+
+    /// Calls `setMyCommands` scoped to one positive Telegram chat ID.
+    ///
+    /// Sends `{commands: [...], scope: {type: "chat", chat_id}}` so the menu is
+    /// visible only in that allowlisted owner chat. The chat ID and command
+    /// fields are validated before any network request; errors are sanitized
+    /// like every other client call and never contain the bot token.
+    pub async fn set_my_commands_for_chat(
+        &self,
+        commands: &[BotCommand],
+        chat_id: i64,
+    ) -> Result<bool, TelegramError> {
+        validate_positive_chat_id(chat_id)?;
+        validate_bot_commands(commands)?;
+
+        #[derive(Serialize)]
+        struct SetMyCommandsForChatRequest<'a> {
+            commands: &'a [BotCommand],
+            scope: BotCommandScopeChat,
+        }
+
+        let body = SetMyCommandsForChatRequest {
+            commands,
+            scope: BotCommandScopeChat::new(chat_id),
+        };
+        self.post_json("setMyCommands", &body, DEFAULT_REQUEST_TIMEOUT)
+            .await
+    }
+
+    /// Calls `deleteMyCommands` scoped to one positive Telegram chat ID.
+    ///
+    /// Sends `{scope: {type: "chat", chat_id}}`, clearing the command menu for
+    /// that chat only. The chat ID is validated before any network request and
+    /// errors are sanitized like every other client call.
+    pub async fn delete_my_commands_for_chat(&self, chat_id: i64) -> Result<bool, TelegramError> {
+        validate_positive_chat_id(chat_id)?;
+
+        #[derive(Serialize)]
+        struct DeleteMyCommandsForChatRequest {
+            scope: BotCommandScopeChat,
+        }
+
+        let body = DeleteMyCommandsForChatRequest {
+            scope: BotCommandScopeChat::new(chat_id),
+        };
+        self.post_json("deleteMyCommands", &body, DEFAULT_REQUEST_TIMEOUT)
             .await
     }
 
@@ -825,6 +896,27 @@ fn utf16_len(text: &str) -> usize {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn validate_positive_chat_id(chat_id: i64) -> Result<(), TelegramError> {
+    if chat_id <= 0 {
+        return Err(TelegramError::InvalidRequest(
+            "chat_id must be positive".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_bot_commands(commands: &[BotCommand]) -> Result<(), TelegramError> {
+    if commands.len() > MAX_BOT_COMMANDS {
+        return Err(TelegramError::InvalidRequest(format!(
+            "at most {MAX_BOT_COMMANDS} bot commands may be supplied"
+        )));
+    }
+    for command in commands {
+        command.validate()?;
+    }
+    Ok(())
 }
 
 fn validate_parse_mode(parse_mode: &str) -> Result<(), TelegramError> {
