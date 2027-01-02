@@ -7,10 +7,19 @@
 //!    and callbacks (missing sender, not allowlisted, not a private chat, or
 //!    malformed callback data) advance the offset silently with no inbox row,
 //!    no store mutation, and no reply.
-//! 3. Admitted messages are inserted into the SQLite inbox first. Only after
+//! 3. Admitted messages check for an existing `update_id` (duplicates are
+//!    acknowledged without consuming rate-limit tokens), then pass the
+//!    in-memory ingress rate limiter (ADR-0007/I15) after allowlist/private
+//!    admission and before inbox insertion, parsing, backend calls, or
+//!    actions. Over-limit updates are acknowledged and dropped with no inbox
+//!    row; at most one static content-free warning per chat per 60 seconds is
+//!    sent best-effort for message/emergency drops. Album items reserve one
+//!    Message token per `(chat_id, media_group_id)` on the first item, and
+//!    denied groups are dropped without partial inbox rows.
+//! 4. Admitted messages are inserted into the SQLite inbox first. Only after
 //!    the insert call returns is the offset advanced, and only newly inserted
 //!    rows are queued for dispatch; duplicate `update_id` values are ignored.
-//! 4. Newly inserted rows are transitioned `received` -> `dispatching`, handed
+//! 5. Newly inserted rows are transitioned `received` -> `dispatching`, handed
 //!    to the OpenCode-aware [`Dialogue`] handler, and on success marked `done`.
 //!
 //! Callback queries are deliberately not inserted into `inbox`: its schema
@@ -59,8 +68,10 @@ use ghost_link_store::{NewInboxEntry, NewOutboxMessage, RUNTIME_STATE_LAST_POLL_
 use ghost_link_tg::{TelegramClient, TelegramError, Update};
 use thiserror::Error;
 
+use crate::config::RateLimitsConfig;
 use crate::dialogue::{Dialogue, RuntimeError, lock_store};
 use crate::outbox::unix_ms_now;
+use crate::ratelimit::{RateClock, RateLimitDecision, RateLimiter, is_emergency_update};
 
 /// Update types requested from Telegram long polling.
 pub const ALLOWED_UPDATES: &[&str] = &["message", "callback_query", "stopped_message_generation"];
@@ -76,6 +87,10 @@ pub const ALBUM_IDLE_DEBOUNCE_MS: u64 = 750;
 pub const ALBUM_MAX_WAIT_MS: u64 = 3_000;
 /// Shortened `getUpdates` timeout used while an album is pending (1 s).
 pub const ALBUM_PENDING_POLL_TIMEOUT_SECS: u64 = 1;
+/// Static, content-free warning sent at most once per chat per 60 seconds on
+/// over-limit message/emergency drops.
+pub const RATE_LIMIT_WARNING_TEXT: &str =
+    "Rate limit exceeded. Some updates were dropped; please wait and try again.";
 
 /// Returns whether a polling contact gap is strictly longer than `threshold_secs`.
 ///
@@ -100,6 +115,9 @@ pub struct PollReport {
     /// Number of messages, callbacks, and stopped-generation updates rejected
     /// by ingress admission.
     pub rejected: usize,
+    /// Number of admitted messages, album items, or callbacks dropped by the
+    /// ingress rate limiter.
+    pub rate_limited: usize,
     /// Number of admitted native draft-stop updates handed to the dialogue.
     pub stopped: usize,
     /// Number of unsupported update types ignored.
@@ -165,6 +183,8 @@ pub struct Poller {
     next_offset: Option<i64>,
     poll_timeout_secs: u64,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    rate_clock: RateClock,
+    rate_limiter: RateLimiter,
     album_clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     album_idle_debounce_ms: u64,
     album_max_wait_ms: u64,
@@ -180,6 +200,9 @@ impl Poller {
         dialogue: Arc<Dialogue>,
         allowed_user_ids: Vec<u64>,
     ) -> Self {
+        let rate_clock: RateClock = Arc::new(system_unix_ms);
+        let rate_limiter =
+            RateLimiter::with_clock(RateLimitsConfig::default(), Arc::clone(&rate_clock));
         Self {
             client,
             dialogue,
@@ -187,6 +210,8 @@ impl Poller {
             next_offset: None,
             poll_timeout_secs: DEFAULT_POLL_TIMEOUT_SECS,
             clock: Arc::new(system_unix_now),
+            rate_clock,
+            rate_limiter,
             album_clock: Arc::new(system_unix_ms),
             album_idle_debounce_ms: ALBUM_IDLE_DEBOUNCE_MS,
             album_max_wait_ms: ALBUM_MAX_WAIT_MS,
@@ -194,6 +219,21 @@ impl Poller {
             album_order: 0,
             pending_albums: BTreeMap::new(),
         }
+    }
+
+    /// Applies validated `[rate_limits]` configuration to the ingress limiter.
+    pub fn with_rate_limits(mut self, config: RateLimitsConfig) -> Self {
+        self.rate_limiter = RateLimiter::with_clock(config, Arc::clone(&self.rate_clock));
+        self
+    }
+
+    /// Overrides the rate-limiter millisecond clock (used by deterministic tests).
+    #[cfg(test)]
+    pub(crate) fn with_rate_limit_clock(mut self, clock: RateClock) -> Self {
+        let config = self.rate_limiter.config();
+        self.rate_clock = clock;
+        self.rate_limiter = RateLimiter::with_clock(config, Arc::clone(&self.rate_clock));
+        self
     }
 
     /// Overrides the poller clock (used by deterministic gap tests).
@@ -411,17 +451,61 @@ impl Poller {
                             report.rejected += 1;
                         }
                         Admission::Accepted(accepted) => {
-                            let entry = NewInboxEntry::from_accepted(&accepted, contact_now);
-                            let inserted =
-                                lock_store(self.dialogue.store()).insert_received(&entry)?;
-                            self.acknowledge(update_id);
-                            if inserted {
-                                report.inserted += 1;
-                                if accepted.media_group_id().is_some() {
-                                    self.collect_album_item(accepted, album_now_ms);
-                                } else {
-                                    self.flush_chat_albums(accepted.chat_id(), &mut to_dispatch);
-                                    to_dispatch.push(DispatchItem::single(accepted));
+                            let existing = { lock_store(self.dialogue.store()).get(update_id)? };
+                            if existing.is_some() {
+                                tracing::debug!(
+                                    update_id,
+                                    "duplicate Telegram update already in inbox; ignored"
+                                );
+                                self.acknowledge(update_id);
+                                continue;
+                            }
+
+                            let emergency = is_emergency_update(&accepted);
+                            let decision = if emergency {
+                                self.rate_limiter
+                                    .check_emergency(accepted.from_id(), accepted.chat_id())
+                            } else {
+                                self.rate_limiter.check_message(
+                                    accepted.from_id(),
+                                    accepted.chat_id(),
+                                    accepted.media_group_id(),
+                                )
+                            };
+                            match decision {
+                                RateLimitDecision::Allowed => {
+                                    let entry =
+                                        NewInboxEntry::from_accepted(&accepted, contact_now);
+                                    let inserted = lock_store(self.dialogue.store())
+                                        .insert_received(&entry)?;
+                                    self.acknowledge(update_id);
+                                    if inserted {
+                                        report.inserted += 1;
+                                        if accepted.media_group_id().is_some() {
+                                            self.collect_album_item(accepted, album_now_ms);
+                                        } else {
+                                            self.flush_chat_albums(
+                                                accepted.chat_id(),
+                                                &mut to_dispatch,
+                                            );
+                                            to_dispatch.push(DispatchItem::single(accepted));
+                                        }
+                                    }
+                                }
+                                RateLimitDecision::Dropped { warning } => {
+                                    self.acknowledge(update_id);
+                                    report.rate_limited += 1;
+                                    let stream = if emergency { "emergency" } else { "message" };
+                                    tracing::info!(
+                                        update_id,
+                                        chat_id = accepted.chat_id(),
+                                        stream,
+                                        warning,
+                                        "Telegram update dropped by ingress rate limit"
+                                    );
+                                    if warning {
+                                        self.send_rate_limit_warning(accepted.chat_id()).await;
+                                    }
                                 }
                             }
                         }
@@ -436,24 +520,41 @@ impl Poller {
                             report.rejected += 1;
                         }
                         CallbackAdmission::Accepted(accepted) => {
-                            match self.dialogue.handle_callback(&accepted).await {
-                                Ok(()) => {
+                            match self
+                                .rate_limiter
+                                .check_callback(accepted.from_id(), accepted.chat_id())
+                            {
+                                RateLimitDecision::Allowed => {
+                                    match self.dialogue.handle_callback(&accepted).await {
+                                        Ok(()) => {
+                                            self.acknowledge(update_id);
+                                        }
+                                        Err(RuntimeError::Store(error)) => {
+                                            tracing::warn!(
+                                                update_id,
+                                                "callback handling failed; leaving offset unadvanced"
+                                            );
+                                            return Err(PollError::Store(error));
+                                        }
+                                        Err(RuntimeError::Telegram(error)) => {
+                                            tracing::warn!(
+                                                update_id,
+                                                error = %error,
+                                                "callback handling failed; leaving offset unadvanced"
+                                            );
+                                            return Err(PollError::Telegram(error));
+                                        }
+                                    }
+                                }
+                                RateLimitDecision::Dropped { .. } => {
                                     self.acknowledge(update_id);
-                                }
-                                Err(RuntimeError::Store(error)) => {
-                                    tracing::warn!(
+                                    report.rate_limited += 1;
+                                    tracing::info!(
                                         update_id,
-                                        "callback handling failed; leaving offset unadvanced"
+                                        chat_id = accepted.chat_id(),
+                                        stream = "callback",
+                                        "Telegram callback dropped by ingress rate limit"
                                     );
-                                    return Err(PollError::Store(error));
-                                }
-                                Err(RuntimeError::Telegram(error)) => {
-                                    tracing::warn!(
-                                        update_id,
-                                        error = %error,
-                                        "callback handling failed; leaving offset unadvanced"
-                                    );
-                                    return Err(PollError::Telegram(error));
                                 }
                             }
                         }
@@ -553,6 +654,31 @@ impl Poller {
     fn acknowledge(&mut self, update_id: i64) {
         let next = update_id.saturating_add(1);
         self.next_offset = Some(self.next_offset.map_or(next, |current| current.max(next)));
+    }
+
+    async fn send_rate_limit_warning(&self, chat_id: i64) {
+        if let Err(error) = self
+            .client
+            .send_message(chat_id, RATE_LIMIT_WARNING_TEXT)
+            .await
+        {
+            tracing::warn!(
+                chat_id,
+                error_kind = rate_limit_warning_error_kind(&error),
+                "failed to send rate limit warning; continuing poll loop"
+            );
+        }
+    }
+}
+
+fn rate_limit_warning_error_kind(error: &TelegramError) -> &'static str {
+    match error {
+        TelegramError::Request(_) => "request",
+        TelegramError::Api { .. } => "api",
+        TelegramError::InvalidResponse(_) => "invalid_response",
+        TelegramError::InvalidBaseUrl => "invalid_base_url",
+        TelegramError::InvalidRequest(_) => "invalid_request",
+        TelegramError::FileTooLarge => "file_too_large",
     }
 }
 
@@ -671,6 +797,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::config::RateLimitsConfig;
     use crate::dialogue::{
         ALBUM_PROMPT_FALLBACK_TEXT, ALBUM_TOO_LARGE_REPLY, ALBUM_TOO_MANY_IMAGES_REPLY,
         BUSY_SESSION_REPLY, CALLBACK_FORM_SUBMITTED_REPLY, CALLBACK_INTERRUPT_FAILED_REPLY,
@@ -706,6 +833,7 @@ mod tests {
         dialogue: Arc<Dialogue>,
         poller: Poller,
         album_now: Arc<AtomicU64>,
+        rate_now: Arc<AtomicU64>,
     }
 
     impl TestRig {
@@ -728,6 +856,25 @@ mod tests {
             clock: TestClock,
             pdf_extractor: Arc<dyn PdfExtractor>,
         ) -> Self {
+            Self::with_options(allowed, clock, pdf_extractor, RateLimitsConfig::default()).await
+        }
+
+        async fn with_rate_limits(allowed: Vec<u64>, rate_limits: RateLimitsConfig) -> Self {
+            Self::with_options(
+                allowed,
+                TestClock::new(unix_now_secs()),
+                Arc::new(FakePdfExtractor::success("Extracted PDF text.")),
+                rate_limits,
+            )
+            .await
+        }
+
+        async fn with_options(
+            allowed: Vec<u64>,
+            clock: TestClock,
+            pdf_extractor: Arc<dyn PdfExtractor>,
+            rate_limits: RateLimitsConfig,
+        ) -> Self {
             let telegram = MockTelegram::start().await;
             let opencode = MockOpencode::start().await;
             let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
@@ -747,9 +894,13 @@ mod tests {
             );
             let album_now = Arc::new(AtomicU64::new(1_000_000));
             let album_clock_now = Arc::clone(&album_now);
+            let rate_now = Arc::new(AtomicU64::new(1_000_000));
+            let rate_clock_now = Arc::clone(&rate_now);
             let poller = Poller::new(telegram_client, Arc::clone(&dialogue), allowed)
                 .with_clock(clock.reader())
-                .with_album_clock(Arc::new(move || album_clock_now.load(Ordering::SeqCst)));
+                .with_album_clock(Arc::new(move || album_clock_now.load(Ordering::SeqCst)))
+                .with_rate_limits(rate_limits)
+                .with_rate_limit_clock(Arc::new(move || rate_clock_now.load(Ordering::SeqCst)));
             Self {
                 telegram,
                 opencode,
@@ -757,6 +908,7 @@ mod tests {
                 dialogue,
                 poller,
                 album_now,
+                rate_now,
             }
         }
 
@@ -766,6 +918,14 @@ mod tests {
 
         fn advance_album_ms(&self, delta: u64) {
             self.album_now.fetch_add(delta, Ordering::SeqCst);
+        }
+
+        fn set_rate_ms(&self, value: u64) {
+            self.rate_now.store(value, Ordering::SeqCst);
+        }
+
+        fn advance_rate_ms(&self, delta: u64) {
+            self.rate_now.fetch_add(delta, Ordering::SeqCst);
         }
 
         fn row(&self, update_id: i64) -> InboxEntry {
@@ -981,6 +1141,7 @@ mod tests {
                 inserted: 1,
                 dispatched: 1,
                 rejected: 0,
+                rate_limited: 0,
                 stopped: 0,
                 unsupported: 0,
             }
@@ -993,6 +1154,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 0,
+                rate_limited: 0,
                 stopped: 0,
                 unsupported: 0,
             }
@@ -1056,6 +1218,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 1,
+                rate_limited: 0,
                 stopped: 0,
                 unsupported: 0,
             }
@@ -1085,6 +1248,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 1,
+                rate_limited: 0,
                 stopped: 0,
                 unsupported: 0,
             }
@@ -1114,6 +1278,7 @@ mod tests {
                 inserted: 1,
                 dispatched: 1,
                 rejected: 0,
+                rate_limited: 0,
                 stopped: 0,
                 unsupported: 0,
             }
@@ -1126,6 +1291,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 0,
+                rate_limited: 0,
                 stopped: 0,
                 unsupported: 0,
             }
@@ -1175,6 +1341,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 0,
+                rate_limited: 0,
                 stopped: 0,
                 unsupported: 0,
             }
@@ -1214,6 +1381,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 1,
+                rate_limited: 0,
                 stopped: 0,
                 unsupported: 0,
             }
@@ -1242,6 +1410,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 0,
+                rate_limited: 0,
                 stopped: 0,
                 unsupported: 1,
             }
@@ -1299,6 +1468,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 0,
+                rate_limited: 0,
                 stopped: 1,
                 unsupported: 0,
             }
@@ -1348,6 +1518,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 0,
+                rate_limited: 0,
                 stopped: 1,
                 unsupported: 0,
             }
@@ -1431,6 +1602,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 9,
+                rate_limited: 0,
                 stopped: 0,
                 unsupported: 1,
             }
@@ -1473,6 +1645,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 0,
+                rate_limited: 0,
                 stopped: 2,
                 unsupported: 0,
             }
@@ -1529,6 +1702,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 0,
+                rate_limited: 0,
                 stopped: 1,
                 unsupported: 0,
             }
@@ -1624,6 +1798,7 @@ mod tests {
                 inserted: 1,
                 dispatched: 1,
                 rejected: 0,
+                rate_limited: 0,
                 stopped: 0,
                 unsupported: 0,
             }
@@ -1729,6 +1904,7 @@ mod tests {
                 inserted: 2,
                 dispatched: 2,
                 rejected: 0,
+                rate_limited: 0,
                 stopped: 0,
                 unsupported: 0,
             }
@@ -1792,6 +1968,7 @@ mod tests {
                 inserted: 1,
                 dispatched: 1,
                 rejected: 0,
+                rate_limited: 0,
                 stopped: 0,
                 unsupported: 0,
             }
@@ -1836,6 +2013,7 @@ mod tests {
                 inserted: 2,
                 dispatched: 2,
                 rejected: 0,
+                rate_limited: 0,
                 stopped: 0,
                 unsupported: 0,
             }
@@ -1919,6 +2097,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 0,
+                rate_limited: 0,
                 stopped: 0,
                 unsupported: 0,
             }
@@ -2378,6 +2557,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 5,
+                rate_limited: 0,
                 stopped: 0,
                 unsupported: 1,
             }
@@ -2859,6 +3039,7 @@ mod tests {
                 inserted: 0,
                 dispatched: 0,
                 rejected: 2,
+                rate_limited: 0,
                 stopped: 0,
                 unsupported: 1,
             }
@@ -3142,6 +3323,7 @@ mod tests {
                 inserted: 1,
                 dispatched: 1,
                 rejected: 0,
+                rate_limited: 0,
                 stopped: 0,
                 unsupported: 0,
             }
@@ -5583,5 +5765,704 @@ mod tests {
         assert_eq!(rig.row(420).status, InboxStatus::Done);
         assert_eq!(rig.row(421).status, InboxStatus::Done);
         assert!(rig.row(421).attachments.is_empty());
+    }
+
+    fn rate_config(capacity: u32, refill_per_min: u32) -> RateLimitsConfig {
+        RateLimitsConfig {
+            enabled: true,
+            message_capacity: capacity,
+            message_refill_per_min: refill_per_min,
+            callback_capacity: capacity,
+            callback_refill_per_min: refill_per_min,
+            emergency_capacity: capacity,
+            emergency_refill_per_min: refill_per_min,
+        }
+    }
+
+    fn custom_rate_config(
+        message_capacity: u32,
+        message_refill_per_min: u32,
+        callback_capacity: u32,
+        callback_refill_per_min: u32,
+        emergency_capacity: u32,
+        emergency_refill_per_min: u32,
+    ) -> RateLimitsConfig {
+        RateLimitsConfig {
+            enabled: true,
+            message_capacity,
+            message_refill_per_min,
+            callback_capacity,
+            callback_refill_per_min,
+            emergency_capacity,
+            emergency_refill_per_min,
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limit_applies_after_allowlist_and_private_admission() {
+        let mut rig = TestRig::with_rate_limits(vec![OWNER_ID], rate_config(1, 1)).await;
+        rig.telegram.push_updates(json!([
+            message_update(
+                1,
+                STRANGER_ID,
+                STRANGER_CHAT_ID,
+                "private",
+                Some("stranger secret")
+            ),
+            message_update(2, STRANGER_ID, STRANGER_CHAT_ID, "private", Some("/start")),
+            message_update(3, OWNER_ID, GROUP_CHAT_ID, "group", Some("/start")),
+            message_update(4, OWNER_ID, CHAT_ID, "private", Some("/start")),
+        ]));
+
+        let report = rig
+            .poll_once()
+            .await
+            .expect("admission then rate limit poll");
+        assert_eq!(
+            report,
+            PollReport {
+                fetched: 4,
+                inserted: 1,
+                dispatched: 1,
+                rejected: 3,
+                rate_limited: 0,
+                stopped: 0,
+                unsupported: 0,
+            }
+        );
+        assert_eq!(rig.telegram.sent_texts(), vec![START_REPLY.to_owned()]);
+        assert_eq!(rig.rows().len(), 1);
+        assert_eq!(rig.row(4).status, InboxStatus::Done);
+        assert!(rig.opencode.requests().is_empty());
+        assert!(
+            !rig.telegram
+                .sent_texts()
+                .contains(&RATE_LIMIT_WARNING_TEXT.to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limit_normal_prompt_passes_and_burst_drops_without_inbox_or_backend() {
+        let mut rig = TestRig::with_rate_limits(vec![OWNER_ID], rate_config(3, 1)).await;
+        let mut updates = vec![message_update(
+            10,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("SECRET_NORMAL_PROMPT"),
+        )];
+        for index in 0..5i64 {
+            updates.push(message_update(
+                11 + index,
+                OWNER_ID,
+                CHAT_ID,
+                "private",
+                Some("/start"),
+            ));
+        }
+        rig.telegram.push_updates(json!(updates));
+
+        let report = rig.poll_once().await.expect("burst poll");
+        assert_eq!(report.fetched, 6);
+        assert_eq!(report.inserted, 3);
+        assert_eq!(report.dispatched, 3);
+        assert_eq!(report.rejected, 0);
+        assert_eq!(report.rate_limited, 3);
+        assert_eq!(
+            rig.rows()
+                .iter()
+                .map(|row| row.update_id)
+                .collect::<Vec<_>>(),
+            vec![10, 11, 12]
+        );
+        for dropped_id in 13..=15 {
+            assert!(
+                lock_store(&rig.store)
+                    .get(dropped_id)
+                    .expect("get dropped")
+                    .is_none()
+            );
+        }
+        let prompts = rig.opencode.prompt_requests();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].json()["text"], json!("SECRET_NORMAL_PROMPT"));
+        let texts = rig.telegram.sent_texts();
+        assert_eq!(texts.iter().filter(|text| *text == START_REPLY).count(), 2);
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| *text == RATE_LIMIT_WARNING_TEXT)
+                .count(),
+            1
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.contains("SECRET_NORMAL_PROMPT"))
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limit_warning_is_at_most_once_per_chat_per_60s() {
+        let mut rig = TestRig::with_rate_limits(vec![OWNER_ID], rate_config(1, 1)).await;
+        rig.set_rate_ms(1_000_000);
+        rig.telegram.push_updates(json!([
+            message_update(20, OWNER_ID, CHAT_ID, "private", Some("/start")),
+            message_update(21, OWNER_ID, CHAT_ID, "private", Some("/start")),
+            message_update(22, OWNER_ID, OTHER_CHAT_ID, "private", Some("/start")),
+            message_update(23, OWNER_ID, OTHER_CHAT_ID, "private", Some("/start")),
+        ]));
+        let first = rig.poll_once().await.expect("initial burst");
+        assert_eq!(first.inserted, 2);
+        assert_eq!(first.dispatched, 2);
+        assert_eq!(first.rate_limited, 2);
+        let warning_count = |rig: &TestRig| {
+            rig.telegram
+                .sent_texts()
+                .iter()
+                .filter(|text| *text == RATE_LIMIT_WARNING_TEXT)
+                .count()
+        };
+        assert_eq!(warning_count(&rig), 2);
+
+        rig.advance_rate_ms(59_999);
+        rig.telegram.push_updates(json!([
+            message_update(24, OWNER_ID, CHAT_ID, "private", Some("/start")),
+            message_update(25, OWNER_ID, OTHER_CHAT_ID, "private", Some("/start")),
+        ]));
+        let inner_window = rig.poll_once().await.expect("before 60s");
+        assert_eq!(inner_window.rate_limited, 2);
+        assert_eq!(warning_count(&rig), 2);
+
+        rig.advance_rate_ms(1);
+        rig.telegram.push_updates(json!([
+            message_update(26, OWNER_ID, CHAT_ID, "private", Some("/start")),
+            message_update(27, OWNER_ID, CHAT_ID, "private", Some("/start")),
+            message_update(28, OWNER_ID, OTHER_CHAT_ID, "private", Some("/start")),
+            message_update(29, OWNER_ID, OTHER_CHAT_ID, "private", Some("/start")),
+        ]));
+        let after_window = rig.poll_once().await.expect("after 60s");
+        assert_eq!(after_window.inserted, 2);
+        assert_eq!(after_window.dispatched, 2);
+        assert_eq!(after_window.rate_limited, 2);
+        assert_eq!(warning_count(&rig), 4);
+        assert_eq!(
+            rig.telegram
+                .sent_texts()
+                .iter()
+                .filter(|text| *text == START_REPLY)
+                .count(),
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limit_warning_send_failure_is_static_and_does_not_fail_poll() {
+        let capture = LogCapture::start();
+        let mut rig = TestRig::with_rate_limits(vec![OWNER_ID], rate_config(1, 1)).await;
+        rig.telegram.fail_next_send(500, "mock failure");
+        rig.telegram.push_updates(json!([
+            message_update(30, OWNER_ID, CHAT_ID, "private", Some("/start")),
+            message_update(
+                31,
+                OWNER_ID,
+                CHAT_ID,
+                "private",
+                Some("SECRET_DROPPED_BODY")
+            ),
+        ]));
+
+        let report = rig
+            .poll_once()
+            .await
+            .expect("warning failure must not fail poll");
+        assert_eq!(report.fetched, 2);
+        assert_eq!(report.inserted, 1);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.rate_limited, 1);
+        assert_eq!(rig.rows().len(), 1);
+        assert_eq!(rig.row(30).status, InboxStatus::Done);
+        assert!(
+            lock_store(&rig.store)
+                .get(31)
+                .expect("get dropped")
+                .is_none()
+        );
+        let logs = capture.contents();
+        assert!(
+            logs.contains("failed to send rate limit warning; continuing poll loop"),
+            "{logs}"
+        );
+        assert!(!logs.contains("SECRET_DROPPED_BODY"), "{logs}");
+        assert!(!logs.contains(TEST_TELEGRAM_TOKEN), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn rate_limit_callback_spam_drops_without_answer_or_consuming_pending_action() {
+        let mut rig =
+            TestRig::with_rate_limits(vec![OWNER_ID], custom_rate_config(20, 30, 1, 1, 5, 5)).await;
+        rig.telegram.push_updates(json!([callback_update(
+            100,
+            "cb-drain",
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("q:0123456789abcdef0123456789abcdef"),
+        )]));
+        rig.poll_once().await.expect("drain callback token");
+        assert_eq!(rig.telegram.answer_callback_requests().len(), 1);
+
+        let (session_id, _) = rig.start_active_run("first").await;
+        let (queue_data, _) = rig.create_busy_choice(102, "queued prompt").await;
+        let key = queue_data.strip_prefix("q:").expect("queue key").to_owned();
+        assert_eq!(
+            lock_store(&rig.store)
+                .get_pending_action(&key)
+                .expect("get pending")
+                .expect("pending row")
+                .consumed_at,
+            None
+        );
+        let sent_before = rig.telegram.sent_texts().len();
+
+        rig.telegram.push_updates(json!([
+            callback_update(
+                103,
+                "cb-spam-1",
+                OWNER_ID,
+                CHAT_ID,
+                "private",
+                Some(&queue_data)
+            ),
+            callback_update(
+                104,
+                "cb-spam-2",
+                OWNER_ID,
+                CHAT_ID,
+                "private",
+                Some(&queue_data)
+            ),
+            callback_update(
+                105,
+                "cb-spam-3",
+                OWNER_ID,
+                CHAT_ID,
+                "private",
+                Some(&queue_data)
+            ),
+        ]));
+        let report = rig.poll_once().await.expect("callback spam");
+        assert_eq!(report.fetched, 3);
+        assert_eq!(report.inserted, 0);
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.rejected, 0);
+        assert_eq!(report.rate_limited, 3);
+        assert_eq!(rig.telegram.answer_callback_requests().len(), 1);
+        assert_eq!(rig.telegram.sent_texts().len(), sent_before);
+        assert_eq!(
+            lock_store(&rig.store)
+                .queued_prompt_count(&session_id)
+                .expect("count queue"),
+            0
+        );
+        assert_eq!(
+            lock_store(&rig.store)
+                .get_pending_action(&key)
+                .expect("get pending")
+                .expect("pending row")
+                .consumed_at,
+            None
+        );
+        assert_eq!(rig.opencode.prompt_requests().len(), 1);
+        assert_eq!(rig.rows().len(), 2);
+
+        rig.telegram.push_updates(json!([]));
+        rig.poll_once().await.expect("offset probe");
+        assert_eq!(
+            rig.get_updates_requests().last().expect("last poll").json()["offset"],
+            json!(106)
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limit_album_reserves_one_message_token_for_ten_items() {
+        let mut rig = TestRig::with_rate_limits(vec![OWNER_ID], rate_config(1, 1)).await;
+        let bytes = image_bytes_for(ImageMime::Jpeg);
+        let mut updates = Vec::new();
+        for index in 0..10i64 {
+            let file_id = format!("rl-album-{index}");
+            rig.telegram
+                .set_image_file(&file_id, &format!("photos/rl-{index}.jpg"), bytes.clone());
+            updates.push(album_photo_update(
+                500 + index,
+                index + 1,
+                CHAT_ID,
+                "rl-group",
+                (index == 0).then_some("album caption"),
+                &file_id,
+                &bytes,
+                None,
+            ));
+        }
+        rig.telegram.push_updates(json!(updates));
+
+        let report = rig.poll_once().await.expect("album poll");
+        assert_eq!(report.fetched, 10);
+        assert_eq!(report.inserted, 10);
+        assert_eq!(report.dispatched, 10);
+        assert_eq!(report.rate_limited, 0);
+        assert_eq!(rig.telegram.get_file_requests().len(), 10);
+        let prompts = rig.opencode.prompt_requests();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(
+            prompts[0].json()["files"].as_array().expect("files").len(),
+            10
+        );
+
+        rig.telegram.push_updates(json!([message_update(
+            600,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("/start")
+        )]));
+        let dropped = rig.poll_once().await.expect("post-album drop");
+        assert_eq!(dropped.inserted, 0);
+        assert_eq!(dropped.rate_limited, 1);
+        assert_eq!(rig.rows().len(), 10);
+        assert_eq!(
+            rig.telegram
+                .sent_texts()
+                .iter()
+                .filter(|text| *text == RATE_LIMIT_WARNING_TEXT)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limit_denied_album_drops_all_items_without_partial_inbox() {
+        let mut rig = TestRig::with_rate_limits(vec![OWNER_ID], rate_config(1, 1)).await;
+        let bytes = image_bytes_for(ImageMime::Jpeg);
+        let mut updates = vec![message_update(
+            10,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("/start"),
+        )];
+        for index in 0..10i64 {
+            updates.push(album_photo_update(
+                11 + index,
+                index + 2,
+                CHAT_ID,
+                "denied-group",
+                Some("SECRET_DENIED_ALBUM_CAPTION"),
+                &format!("denied-file-{index}"),
+                &bytes,
+                Some(bytes.len() as u64),
+            ));
+        }
+        rig.telegram.push_updates(json!(updates));
+
+        let report = rig.poll_once().await.expect("denied album poll");
+        assert_eq!(report.fetched, 11);
+        assert_eq!(report.inserted, 1);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.rate_limited, 10);
+        assert_eq!(rig.rows().len(), 1);
+        assert_eq!(rig.row(10).status, InboxStatus::Done);
+        for dropped_id in 11..=20 {
+            assert!(
+                lock_store(&rig.store)
+                    .get(dropped_id)
+                    .expect("get dropped album")
+                    .is_none()
+            );
+        }
+        assert!(rig.poller.pending_albums.is_empty());
+        assert!(rig.telegram.get_file_requests().is_empty());
+        assert!(rig.opencode.prompt_requests().is_empty());
+        let texts = rig.telegram.sent_texts();
+        assert_eq!(texts.iter().filter(|text| *text == START_REPLY).count(), 1);
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| *text == RATE_LIMIT_WARNING_TEXT)
+                .count(),
+            1
+        );
+        assert_eq!(texts.len(), 2);
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.contains("SECRET_DENIED_ALBUM_CAPTION"))
+        );
+        rig.telegram.push_updates(json!([]));
+        rig.poll_once().await.expect("offset probe");
+        assert_eq!(
+            rig.get_updates_requests().last().expect("last poll").json()["offset"],
+            json!(21)
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limit_duplicate_update_is_ignored_without_consuming_tokens() {
+        let mut rig = TestRig::with_rate_limits(vec![OWNER_ID], rate_config(2, 1)).await;
+        let update1 = message_update(201, OWNER_ID, CHAT_ID, "private", Some("/start"));
+        rig.telegram.push_updates(json!([update1.clone()]));
+        let first = rig.poll_once().await.expect("first");
+        assert_eq!(first.inserted, 1);
+        assert_eq!(first.dispatched, 1);
+        assert_eq!(first.rate_limited, 0);
+
+        rig.telegram.push_updates(json!([update1]));
+        let duplicate = rig.poll_once().await.expect("duplicate");
+        assert_eq!(duplicate.fetched, 1);
+        assert_eq!(duplicate.inserted, 0);
+        assert_eq!(duplicate.dispatched, 0);
+        assert_eq!(duplicate.rejected, 0);
+        assert_eq!(duplicate.rate_limited, 0);
+
+        rig.telegram.push_updates(json!([message_update(
+            202,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("/start")
+        )]));
+        let second = rig.poll_once().await.expect("second distinct");
+        assert_eq!(second.inserted, 1);
+        assert_eq!(second.dispatched, 1);
+        assert_eq!(second.rate_limited, 0);
+
+        rig.telegram.push_updates(json!([message_update(
+            203,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("/start")
+        )]));
+        let dropped = rig.poll_once().await.expect("over capacity");
+        assert_eq!(dropped.inserted, 0);
+        assert_eq!(dropped.rate_limited, 1);
+        assert_eq!(rig.rows().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn rate_limit_emergency_stop_and_cancel_work_while_message_bucket_is_depleted() {
+        let mut rig =
+            TestRig::with_rate_limits(vec![OWNER_ID], custom_rate_config(1, 1, 12, 12, 2, 1)).await;
+        let (_session_id, _) = rig.start_active_run("work").await;
+        assert_eq!(rig.active_runs().len(), 1);
+
+        rig.telegram.push_updates(json!([message_update(
+            301,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("/stop@ghost_link_bot")
+        )]));
+        let stop_report = rig.poll_once().await.expect("stop emergency");
+        assert_eq!(stop_report.inserted, 1);
+        assert_eq!(stop_report.dispatched, 1);
+        assert_eq!(stop_report.rate_limited, 0);
+        assert_eq!(rig.opencode.interrupt_requests().len(), 1);
+        assert!(
+            rig.telegram
+                .sent_texts()
+                .contains(&CANCEL_REQUESTED_REPLY.to_owned())
+        );
+
+        lock_store(&rig.store)
+            .transition_run(1, RunStatus::Aborted, unix_now_secs() + 1_000)
+            .expect("mark run aborted");
+        rig.telegram.push_updates(json!([message_update(
+            302,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("/cancel")
+        )]));
+        let cancel_report = rig.poll_once().await.expect("cancel emergency");
+        assert_eq!(cancel_report.inserted, 1);
+        assert_eq!(cancel_report.dispatched, 1);
+        assert_eq!(cancel_report.rate_limited, 0);
+        assert!(
+            rig.telegram
+                .sent_texts()
+                .contains(&CANCEL_NO_ACTIVE_REPLY.to_owned())
+        );
+
+        rig.telegram.push_updates(json!([message_update(
+            303,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("/cancel")
+        )]));
+        let emergency_drop = rig.poll_once().await.expect("emergency depleted");
+        assert_eq!(emergency_drop.inserted, 0);
+        assert_eq!(emergency_drop.dispatched, 0);
+        assert_eq!(emergency_drop.rate_limited, 1);
+        assert_eq!(rig.rows().len(), 3);
+
+        rig.telegram.push_updates(json!([message_update(
+            304,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("/start")
+        )]));
+        let message_drop = rig.poll_once().await.expect("message still depleted");
+        assert_eq!(message_drop.inserted, 0);
+        assert_eq!(message_drop.rate_limited, 1);
+        assert_eq!(rig.rows().len(), 3);
+        assert_eq!(
+            rig.telegram
+                .sent_texts()
+                .iter()
+                .filter(|text| *text == RATE_LIMIT_WARNING_TEXT)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limit_drops_do_not_store_or_log_content_or_file_ids() {
+        let capture = LogCapture::start();
+        let mut rig = TestRig::with_rate_limits(vec![OWNER_ID], rate_config(1, 1)).await;
+        let secret_text = "SECRET_RATE_LIMIT_MESSAGE_CONTENT";
+        let secret_caption = "SECRET_RATE_LIMIT_CAPTION";
+        let secret_file_id = "SECRET_RATE_LIMIT_FILE_ID";
+        rig.telegram.push_updates(json!([message_update(
+            401,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("/start")
+        )]));
+        rig.poll_once().await.expect("initial message");
+
+        rig.telegram.push_updates(json!([message_update(
+            402,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some(secret_text)
+        )]));
+        let dropped_text = rig.poll_once().await.expect("drop text");
+        assert_eq!(dropped_text.inserted, 0);
+        assert_eq!(dropped_text.rate_limited, 1);
+
+        let bytes = image_bytes_for(ImageMime::Jpeg);
+        let image = image_message_update(
+            403,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some(secret_caption),
+            photo_payload(secret_file_id, 800, 600, Some(bytes.len() as u64)),
+            unix_now_secs(),
+        );
+        rig.telegram.push_updates(json!([image]));
+        let dropped_image = rig.poll_once().await.expect("drop image");
+        assert_eq!(dropped_image.inserted, 0);
+        assert_eq!(dropped_image.rate_limited, 1);
+        assert!(rig.telegram.get_file_requests().is_empty());
+        assert!(rig.opencode.prompt_requests().is_empty());
+        assert_eq!(rig.rows().len(), 1);
+
+        for row in rig.rows() {
+            if let Some(text) = row.text {
+                assert!(!text.contains("SECRET_RATE_LIMIT"), "{text}");
+            }
+            assert!(row.attachments.is_empty());
+        }
+        let logs = capture.contents();
+        for secret in [
+            secret_text,
+            secret_caption,
+            secret_file_id,
+            STANDARD.encode(&bytes).as_str(),
+            "data:image/",
+            TEST_TELEGRAM_TOKEN,
+        ] {
+            assert!(!logs.contains(secret), "log leaked {secret}: {logs}");
+        }
+        let texts = rig.telegram.sent_texts();
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| *text == RATE_LIMIT_WARNING_TEXT)
+                .count(),
+            1
+        );
+        assert!(!texts.iter().any(|text| text.contains("SECRET_RATE_LIMIT")));
+    }
+
+    #[tokio::test]
+    async fn rate_limit_disabled_config_bypasses_limits_and_warnings() {
+        let mut config = rate_config(1, 1);
+        config.enabled = false;
+        let mut rig = TestRig::with_rate_limits(vec![OWNER_ID], config).await;
+        let updates: Vec<Value> = (0..5i64)
+            .map(|index| message_update(500 + index, OWNER_ID, CHAT_ID, "private", Some("/start")))
+            .collect();
+        rig.telegram.push_updates(json!(updates));
+
+        let report = rig.poll_once().await.expect("disabled poll");
+        assert_eq!(report.fetched, 5);
+        assert_eq!(report.inserted, 5);
+        assert_eq!(report.dispatched, 5);
+        assert_eq!(report.rate_limited, 0);
+        assert_eq!(rig.rows().len(), 5);
+        let texts = rig.telegram.sent_texts();
+        assert_eq!(texts.iter().filter(|text| *text == START_REPLY).count(), 5);
+        assert!(!texts.contains(&RATE_LIMIT_WARNING_TEXT.to_owned()));
+    }
+
+    #[tokio::test]
+    async fn rate_limit_refill_uses_injected_clock() {
+        let mut rig = TestRig::with_rate_limits(vec![OWNER_ID], rate_config(1, 60)).await;
+        rig.set_rate_ms(2_000_000);
+        rig.telegram.push_updates(json!([message_update(
+            601,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("/start")
+        )]));
+        assert_eq!(rig.poll_once().await.expect("first").inserted, 1);
+
+        rig.telegram.push_updates(json!([message_update(
+            602,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("/start")
+        )]));
+        let dropped = rig.poll_once().await.expect("drop");
+        assert_eq!(dropped.rate_limited, 1);
+
+        rig.advance_rate_ms(1_000);
+        rig.telegram.push_updates(json!([message_update(
+            603,
+            OWNER_ID,
+            CHAT_ID,
+            "private",
+            Some("/start")
+        )]));
+        let refilled = rig.poll_once().await.expect("refilled");
+        assert_eq!(refilled.inserted, 1);
+        assert_eq!(refilled.dispatched, 1);
+        assert_eq!(refilled.rate_limited, 0);
+        assert_eq!(
+            rig.rows()
+                .iter()
+                .map(|row| row.update_id)
+                .collect::<Vec<_>>(),
+            vec![601, 603]
+        );
     }
 }

@@ -351,3 +351,123 @@ transcription_model = "provider/model#variant"
     assert!(stderr.contains("voice.transcription_model"), "{stderr}");
     assert!(!stderr.contains("provider/model#variant"), "{stderr}");
 }
+
+#[test]
+fn check_config_validates_rate_limits_and_logs_safe_summary() {
+    let project_dir = tempdir().expect("create project tempdir");
+    let project = project_dir.path().display().to_string();
+    let config_dir = tempdir().expect("create config tempdir");
+    let config_path = config_dir.path().join("ghost-link.toml");
+    let valid = format!(
+        r#"
+[telegram]
+allowed_user_ids = [123456789]
+
+[opencode]
+url = "http://127.0.0.1:4096"
+
+[projects]
+ghostlink = "{project}"
+
+[rate_limits]
+enabled = false
+message_capacity = 7
+message_refill_per_min = 8
+callback_capacity = 9
+callback_refill_per_min = 10
+emergency_capacity = 11
+emergency_refill_per_min = 12
+"#
+    );
+    fs::write(&config_path, valid).expect("write valid rate-limit config");
+    let output = run_cli(&[
+        "--config",
+        config_path.to_str().expect("config path is UTF-8"),
+        "--check-config",
+    ]);
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("configuration loaded"), "{stderr}");
+    assert!(stderr.contains("rate_limits_enabled=false"), "{stderr}");
+    assert!(stderr.contains("rate_limit_message_capacity=7"), "{stderr}");
+    assert!(
+        stderr.contains("rate_limit_message_refill_per_min=8"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("rate_limit_callback_capacity=9"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("rate_limit_callback_refill_per_min=10"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("rate_limit_emergency_capacity=11"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("rate_limit_emergency_refill_per_min=12"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(&project), "{stderr}");
+    assert!(!stderr.contains("123456789"), "{stderr}");
+
+    let invalid = format!(
+        r#"
+[telegram]
+allowed_user_ids = [123456789]
+
+[opencode]
+url = "http://127.0.0.1:4096"
+
+[projects]
+ghostlink = "{project}"
+
+[rate_limits]
+message_capacity = 1001
+"#
+    );
+    fs::write(&config_path, invalid).expect("write invalid rate-limit config");
+    let output = run_cli(&[
+        "--config",
+        config_path.to_str().expect("config path is UTF-8"),
+        "--check-config",
+    ]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("failed to load configuration"), "{stderr}");
+    assert!(stderr.contains("rate_limits.message_capacity"), "{stderr}");
+    assert!(stderr.contains("between 1 and 1000"), "{stderr}");
+    assert!(!stderr.contains("1001"), "{stderr}");
+    assert!(!stderr.contains(&project), "{stderr}");
+
+    let unknown = format!(
+        r#"
+[telegram]
+allowed_user_ids = [123456789]
+
+[opencode]
+url = "http://127.0.0.1:4096"
+
+[projects]
+ghostlink = "{project}"
+
+[rate_limits]
+unknown_rate_limit = "SECRET_UNKNOWN_RATE_VALUE"
+"#
+    );
+    fs::write(&config_path, unknown).expect("write unknown rate-limit config");
+    let output = run_cli(&[
+        "--config",
+        config_path.to_str().expect("config path is UTF-8"),
+        "--check-config",
+    ]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("failed to load configuration"), "{stderr}");
+    assert!(stderr.contains("unknown field"), "{stderr}");
+    assert!(!stderr.contains("SECRET_UNKNOWN_RATE_VALUE"), "{stderr}");
+    assert!(!stderr.contains("unknown_rate_limit"), "{stderr}");
+    assert!(!stderr.contains(&project), "{stderr}");
+}

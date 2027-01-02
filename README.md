@@ -67,7 +67,10 @@
 > reads of pending OpenCode permissions/forms recover missed confirmation UI with the normal full
 > content/document-before-buttons/TTL flow, clear stale local actions/forms absent server-side
 > without backend decisions, preserve local progress, and fail safe on read errors with no
-> automatic approvals/answers) — all mock-tested. Gate G1
+> automatic approvals/answers) — all mock-tested. Ingress rate limits (Issue #117 / invariant I15:
+> optional `[rate_limits]`, per-chat Message/Callback/Emergency token buckets, album one-token
+> reservations, at most one static warning per chat/60 s, bounded memory maps) are implemented in
+> repository code/tests but not yet deployed to the target host. Gate G1
 > isolation is closed on the target host and Phase 1
 > is complete (a real Telegram dialogue with the test bot and mock OpenCode backend was verified
 > on 2026-12-29). On 2026-12-30 the target host was updated to main `03df7c2` (Phase 4.4):
@@ -243,6 +246,9 @@ These are non-negotiable product requirements, not nice-to-have features:
    asks the user.
 6. **Confirmation buttons are one-time and expire (TTL).** A user cannot confirm what was not shown
    in full.
+7. **Ingress rate limits are enforced after allowlist/private admission and before
+   inbox/parse/backend/actions.** Optional `[rate_limits]` config, independent Message/Callback/
+   Emergency token buckets, one token per album group, bounded in-memory maps, and no content logs.
 
 The full threat model and controls live in [Security model](docs/security.md); reporting a
 vulnerability is covered by [SECURITY.md](SECURITY.md).
@@ -305,6 +311,24 @@ interactive live Telegram verification of these paths also completed on 2026-12-
 | Any text | Send a prompt to the agent (busy sessions offer Queue or Interrupt and send) or answer a free-text form question while one awaits text. Stale messages (older than `timeouts.stale_message_secs`) require Send anyway / Discard first. |
 | Any image, album, PDF, or voice | Send one photo or JPEG/PNG/WebP image document (up to 10 MiB) with an optional caption (default `Please analyze the attached image.` if omitted), a Telegram media-group album of up to 10 such images (10 MiB each, 30 MiB total; captions combined in order or default `Please analyze the attached images.`), one non-album `application/pdf` document (up to 10 MiB; caption or default `Please analyze the attached PDF document.` plus transient locally extracted text in a fixed delimiter section; no raw PDF `files`), or one non-album Telegram `voice` message (Ogg/Opus up to 10 MiB and 1–300 s; requires explicit `[voice] transcription_model`; transcript becomes transient plain prompt text with no `files`). Media messages bypass form text routing; busy sessions offer Queue or Interrupt and send with attachment metadata preserved; stale media require Send anyway / Discard first. Voice without opt-in gets `Voice messages are not enabled.`; unavailable/non-audio transcription models get `Voice transcription is not available right now.`; `audio` music files, voice/PDF in albums, albums over 10 items, oversized/invalid media, and failed downloads/magic/extraction/transcription get a polite static refusal with no automatic retry. |
 | Inline buttons | Queue / Interrupt and send for busy sessions; permission Once / Always / Deny with Always-rule preview; form option buttons and Cancel; Send anyway / Discard for stale messages; Telegram's native draft Stop button for active streaming drafts (same interrupt/queue-clear semantics, only from the allowlisted private chat). |
+
+## Ingress rate limits
+
+Ingress rate limits (Issue #117, ADR-0007 / invariant I15; repository code/tests, not yet deployed
+to the target host) apply to allowlisted private chats strictly after admission and duplicate
+`update_id` checks and before inbox insertion, parsing, backend calls, or Telegram actions. Optional
+`[rate_limits]` configuration defaults to enabled with per-chat Message capacity 20 / refill
+30/min, Callback 12 / 12/min, and independent Emergency 5 / 5/min for `/cancel` and `/stop`
+(including optional valid `@bot` suffix); capacities are bounded 1–1000 and refills 1–10,000/min,
+changes require a config file edit plus service restart, and `enabled = false` bypasses limits for
+rollback. Album items reserve one Message token per `(chat_id, media_group_id)` on the first item,
+covered members consume no extra tokens, and a denied group drops all items without partial inbox
+rows. At most one static content-free warning per chat per 60 s is sent best-effort for over-limit
+message/emergency drops (callback drops are silent); buckets, reservations, and warning windows are
+bounded in memory with GC/eviction and reset on restart, and no SQLite schema change is involved.
+Logs contain no message text, captions, command arguments, callback data, file IDs, or tokens. See
+[Configuration](docs/configuration.md#rate_limits), [Architecture](docs/architecture.md#515-ingress-rate-limits-issue-117),
+and [Runbook](docs/runbook.md#ingress-rate-limits-drops-static-warning-triage-and-tuning).
 
 ## Image attachments, albums, PDF documents, and voice messages
 

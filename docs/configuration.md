@@ -84,6 +84,18 @@ http_request_secs = 15
 confirmation_ttl_secs = 300
 stale_message_secs = 300
 
+[rate_limits]
+# Optional section; defaults shown apply when omitted. Configuration is loaded only at startup
+# (edit the file and restart ghost-linkd; no live reload). enabled = false bypasses limits for
+# rollback. Capacities are 1-1000; refill rates are per minute in 1-10000.
+enabled = true
+message_capacity = 20
+message_refill_per_min = 30
+callback_capacity = 12
+callback_refill_per_min = 12
+emergency_capacity = 5
+emergency_refill_per_min = 5
+
 [voice]
 # Optional section. Voice transcription is disabled by default and when unset/empty.
 # Set a plain provider/model reference (no variant, whitespace, URL, or path syntax) to opt in.
@@ -98,8 +110,8 @@ session ID, and lowercase alias with uniqueness per chat for alias and session),
 `bridge_cursors` (session-aware `(chat_id, session_id)` cursor with optional bounded message ID
 and non-negative timestamp). All three tables store metadata only: no message content, prompt
 text, file bytes, base64, extracted text, transcripts, or filesystem paths. No daemon `/mode`,
-alias command, reverse-mirror, rate-limit, menu, config, unit, or model change is part of this
-schema step.
+alias command, reverse-mirror, menu, config, unit, or model change is part of this schema step;
+ingress rate limits are implemented separately in Issue #117/I15 (`[rate_limits]` below).
 
 For file-backed databases older than schema v10, the store first creates (or reuses) a
 deterministic verified pre-migration backup at `<db_path>.pre-v10.bak` with mode `0600`. The
@@ -171,6 +183,30 @@ instead of being silently ignored.
   stale) are not executed silently and require Send anyway / Discard confirmation.
 - The offline gap report threshold is fixed at 24 hours (86,400 seconds) and is reported once on
   the first successful poll after a longer gap.
+
+### `rate_limits`
+
+- Optional section with `deny_unknown_fields`; absent fields use the defaults
+  `enabled = true`, `message_capacity = 20`, `message_refill_per_min = 30`,
+  `callback_capacity = 12`, `callback_refill_per_min = 12`, `emergency_capacity = 5`, and
+  `emergency_refill_per_min = 5`. `enabled = false` disables ingress rate limiting for rollback
+  without removing the section.
+- Capacities are integers in `1..=1000`; refill rates are integers per minute in `1..=10_000`.
+  Zero, negative, out-of-range, wrong-type, or unknown values fail `--check-config`/startup fast
+  without echoing raw values or unknown field names. The safe loaded-config summary logs only
+  `rate_limits_enabled` and the seven numeric limits.
+- Buckets are per `(from_id, chat_id)` and independent for Message (text, media, non-emergency
+  commands), Callback (callback queries), and Emergency (`/cancel` and `/stop`, including an
+  optional valid `@bot` suffix and no extra arguments). Refill is continuous per second from the
+  per-minute rate. Album media groups reserve one Message token per `(chat_id, media_group_id)`
+  on the first item; covered members consume no extra tokens and denied groups drop all remaining
+  items for the 15 s reservation TTL. Over-limit updates are dropped after allowlist/private
+  admission and duplicate `update_id` check and before inbox/parse/backend/actions; at most one
+  static content-free warning per chat per 60 s is sent best-effort for message/emergency drops.
+  In-memory maps are bounded/GC'd and reset on restart; no SQLite schema change is involved.
+- Configuration changes require editing the config file and a standard `ghost-linkd` service
+  restart; there is no live reload. Restarting clears buckets, album reservations, and warning
+  windows.
 
 ### `voice.transcription_model`
 
@@ -330,8 +366,10 @@ and standard systemd-provided environment variables read only by the daemon runt
   metadata list and legacy object decoding; no SQL migration was required for them. Schema v10
   (Issue #109) adds only metadata-only `chat_settings`/`session_aliases`/`bridge_cursors` tables
   with the verified pre-v10 backup, transactional migration, and post-migration checks described
-  above; no new TOML configuration fields are added. Issue #95 adds only
-  the optional `[voice] transcription_model` configuration (disabled by default). PDF support
+  above; no new TOML configuration fields are added by that schema step. Issue #95 adds only
+  the optional `[voice] transcription_model` configuration (disabled by default), and Issue #117
+  adds the optional `[rate_limits]` section (enabled by default; capacities 1–1000, refills
+  1–10,000/min; config file + service restart only, no live reload). PDF support
   requires `poppler-utils` (`pdftotext`) on the runtime host verified under service hardening;
   voice requires an explicit audio-capable model and live verification of the experimental
   transcription endpoint; deploy and live-verify before relying on them (not yet deployed for
@@ -430,7 +468,8 @@ otherwise it defaults to `info`. Debug verbosity is opt-in through `RUST_LOG`.
 
 - Production logs record identifiers, statuses, counts, and validated connection metadata only.
 - The startup summary logs the number of allowed users, the number of configured projects, the
-  backend host and port, and the timeout values. It does **not** log allowlist IDs, project names or
+  backend host and port, the timeout values, and the rate-limit enabled flag plus numeric limits
+  (never unknown keys or raw invalid values). It does **not** log allowlist IDs, project names or
   paths, full URLs, config file contents, or credentials.
 - Logs must never contain message text, prompts, callback keys/data, tool output, tokens, passwords,
   authorization headers, or raw update payloads. Debug logging does not relax these rules.

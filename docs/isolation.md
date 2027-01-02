@@ -86,7 +86,7 @@ defense-in-depth layer and a usability contract, not the boundary.
 > dispatched atomically as one no-retry OpenCode prompt (ordered `files`, `MAX_PROMPT_FILES = 10`,
 > combined captions or plural fallback) or one static refusal. Any unsupported item, >10 items,
 > oversized/mismatched/download-failed item refuses the whole album with no OpenCode call/run or
-> retry; strangers/groups remain silent; inbox-before-ack and duplicate/no-replay rules hold;
+> retry; strangers/groups remain silent; inbox-before-ack for rate-limit-admitted items (I15-dropped items are acknowledged without inbox rows) and duplicate/no-replay rules hold;
 > stale/busy/queued paths keep only safe metadata lists and download only at dispatch. SQLite
 > schema remains v9 with no migration (`attachment_json` v2 list, legacy v9 single-image object
 > decoded as one item; metadata-only DB/logs/Debug). No host/deploy/config changes were made;
@@ -138,6 +138,21 @@ defense-in-depth layer and a usability contract, not the boundary.
 > mirror, rate-limit, menu, config/unit, or model changes are included; no host/deploy operation
 > was performed and the target host remains release `f5d64a4`/schema v9 until the P1.1 deploy
 > step.
+>
+> **Issue #117 ingress rate limits (2027-01-02, repository code/tests; not yet deployed):**
+> optional strict `[rate_limits]` configuration with defaults `enabled = true`,
+> message 20/30 per minute, callback 12/12, emergency 5/5, capacities 1–1000, refills
+> 1–10,000/min, fail-fast validation and safe summary (no raw invalid values), config file +
+> restart only with `enabled = false` rollback. Memory-only bounded token buckets per
+> `(from_id, chat_id)` for Message/Callback/Emergency streams use continuous per-second refill,
+> injectable test clock, 512-entry bounded maps with GC/eviction, album group one-token
+> reservations `(chat_id, media_group_id)` with 15 s denied TTL (no partial inbox), and at most
+> one static content-free warning per chat per 60 s (silent callback drops). Limits run after
+> allowlist/private admission and duplicate `update_id` check and before inbox/parse/backend/
+> actions; over-limit updates advance offsets and are dropped without content logs or schema
+> change; `/cancel`/`/stop` (optional `@bot`) use Emergency. No host/deploy/config/unit/model
+> changes; the target host remains release `f5d64a4`/schema v9 until the P1.1 deploy step. No
+> full production-readiness claim is made.
 >
 > The production
 > templates and the root-free bubblewrap development sandbox remain in place
