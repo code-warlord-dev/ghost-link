@@ -9,8 +9,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Bounded reverse TUI→Telegram mirror (2027-01-02, Issue #123): implemented ADR-0007 P1.5 in
+  `ghost-linkd`/`ghost-link-tg`/`ghost-link-opencode` without schema, model, unit, voice, host,
+  or deploy changes. Added optional strict `[bridge]` config (`mirror_poll_ms = 1000`, valid
+  `750..=5000`; `max_concurrent_mirrors = 4`, valid `1..=32`; `instance_label = "GhostLink"`,
+  valid 1–32 ASCII `[A-Za-z0-9._-]` never hostname-derived) with fail-fast validation that never
+  echoes raw invalid values, safe loaded-config summary fields (`mirror_poll_ms`,
+  `max_concurrent_mirrors`, safe label), redacted allowlist/paths plus safe bridge fields in
+  `Config::Debug`, example config `[bridge]` block, and unit/CLI tests including side-effect-free
+  `--check-config`. `ghost-link-opencode` parses tolerant user `SessionMessage.files` entries
+  (`data` base64, optional `mime`/`name`/`source`, unknown fields ignored, bounded entries) via
+  public `SessionFile` and tolerant top-level `archived`/`time.archived` markers with
+  `Session::is_archived`; manual `Debug` redacts message text/content, error/tool payloads, file
+  base64, filenames, and source metadata (archived sessions without a reported marker manifest as
+  unavailable/404). `ghost-link-tg` adds `send_photo(chat_id, bytes, ImageMime, caption,
+  parse_mode)` multipart `sendPhoto` with positive chat ID, non-empty ≤10 MiB bytes, caption
+  ≤1024 UTF-16 code units, validated `parse_mode`, fixed safe `image.jpg`/`image.png`/`image.webp`
+  filename and matching MIME, single request, and sanitized API/transport/validation errors
+  without token, bytes/base64, caption, or filename; existing `send_formatted_message` remains
+  the HTML text path. `ghost-linkd` adds `mirror.rs` with shared `MirrorControl` live
+  status/resume hooks and bounded `MirrorWorker`: only allowlisted positive private chats in
+  `bridge` mode with a bound safe session (pult never mirror-polls, idle sessions mirror); poll
+  every `mirror_poll_ms`, error backoff `1, 2, 4, 8, 15` s capped at 15 s reset on success,
+  global `max_concurrent_mirrors` semaphore, bounded maps/tasks, prompt cancellation and bounded
+  shutdown join. Session-aware cursors use existing `bridge_cursors` metadata APIs: first enable
+  (no usable cursor) and bound-session switches bootstrap to newest existing `type=user` message
+  or empty marker without forwarding history (reset even if the new session has an old row);
+  leaving bridge preserves the cursor, re-entering the same session/restart resumes it; messages
+  sort oldest→newest, select strictly after `last_message_id` in the list else fallback
+  `created > last_created`, with safe missing-timestamp/malformed handling; cursor advances only
+  after delivered or permanently skipped. Mirrors only `type=user` messages; assistant/idle/
+  system/synthetic/shell/skill/compaction/switching messages never mirror; echo suppression skips
+  `└─ Отправлено из Telegram` markers, legacy `Отправлено из Telegram:` prefix, legacy
+  `msg_tg_<update_id>` and daemon `msg_<32 lowercase hex>` prompt IDs, and own bot messages.
+  Text is HTML-escaped and chunked to ≤4000 UTF-16 code units without splitting surrogates or
+  entities, with the italic signature `<i>└─ Отправлено с <instance_label>.OpenCode.TUI</i>`
+  appended only to the last chunk (label escaped), and whitespace-only text skipped. Inline
+  user images support only JPEG/PNG/WebP with declared MIME parsing `ImageMime` and matching
+  magic, base64 length bounded before decode, ≤10 MiB decoded each, at most 4 valid images per
+  message, all files validated before any send; unsupported/non-inline/malformed/oversize/
+  magic-mismatch/more-than-4 files are skipped with static reasons while remaining valid
+  text/images still mirror, and nothing-supported messages permanently skip. Photos send in
+  order via `sendPhoto`; first caption carries escaped text + newline + signature when it fits
+  the 1000 UTF-16 safe caption budget, otherwise a signature-only caption with separate text
+  chunks (signature last chunk); later images have no caption. Session availability requires
+  successful `get_session` and exact `location.directory` equality with the trusted project path
+  (no canonicalization); 404/deleted, archived, missing/mismatched location, or invalid session
+  IDs pause that chat/session with `Mirror: paused: session unavailable` and one static
+  content-free notice per pause event (best-effort direct, no spam, no auto-switch); transient
+  5xx/network errors back off without pausing; mirroring resumes only after explicit successful
+  `/resume`, `/new`, or `/mode` change via shared Dialogue hooks (failed commands do not clear
+  pause; `/mode pult` stops, `/mode bridge` rechecks). Reverse delivery is direct best-effort,
+  not the durable outbox: no mirror text/caption/bytes/base64/signature is stored in SQLite
+  inbox/outbox/pending/queued rows or `Debug`; ambiguity/crash duplication (at-least-once) and
+  loss are documented; logs contain only static kinds/reasons/counts/safe IDs/error kind/HTTP
+  status. `/status` and `/help` replace the P1.4 static `MirrorState::placeholder` (not-started)
+  with live
+  shared `Mirror: disabled` (pult/unbound), `Mirror: active` (bound bridge), or `Mirror: paused:
+  session unavailable` without paths; `HELP_REPLY` notes reverse mirroring and skipped
+  assistant/Telegram-origin messages. Daemon main wires shared control into `Dialogue` and
+  spawns/joins the worker with allowlisted IDs/projects/config without changing clean-shutdown
+  marker, menu clearing, or outbox behavior. Added config/CLI/logging tests, OpenCode
+  files/redaction/archived tests, Telegram `sendPhoto` payload/validation/redaction tests, mirror
+  unit/loopback tests (cursors/bootstrap/resume/session switch/restart/fallback, echo/assistant
+  skip, text chunking/escaping/signature/surrogates, image bounds/magic/captions/overflow/
+  unsupported skip, backoff/transient cursor retention/pause-no-spam/resume/transient 5xx, pult
+  no-poll, concurrency max=1, shutdown, no logs/DB/outbox/`Debug` content leaks), dialogue live
+  state and `/resume`/`/new`/`/mode` hook tests including failed commands, and full daemon
+  bridge/pult composition tests. Updated architecture §5.17–§5.18/§6/flow/table, configuration
+  (`[bridge]` and live mirror state), runbook (reverse mirror behavior and mandatory pending
+  P1.5 manual smoke checklist), security additional limits/threat row (I1–I15 preserved, no new
+  invariant), isolation, roadmap, README, example config, STATE/NEXT. ADR-0007 untouched; target
+  host remains `f5d64a4`/schema v9 with `opencode.service` enabled+active, `ghost-linkd.service`
+  disabled/inactive, local TUI bridge active, voice disabled; mandatory manual mirror smoke is
+  pending deploy/P1.7.
+
 - Pult/bridge chat modes and Telegram prompt marker (2027-01-02, Issue #121): implemented ADR-0007
-  P1.4 inside `ghost-linkd` without reverse mirror (P1.5), aliases/switch markers (P1.6),
+  P1.4 inside `ghost-linkd` before reverse mirror (later P1.5), aliases/switch markers (P1.6),
   cutover/fallback (P1.7), schema changes, or model changes. `ghost-link-core` adds strict `/mode`
   parsing (`/mode` shows current; `/mode pult`/`/mode bridge` accept only exact lowercase
   arguments; invalid/extra/uppercase/malformed slash forms become static invalid/usage replies)
@@ -43,9 +118,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   confirmation, and outbox semantics match pult mode (durable outbox final answers for
   Telegram-originated runs as the explicit UX improvement over the old local bridge).
   `/status` and `/help` show `Mode:`, trusted `Project:`, bound `Session:` (or `none`), and a
-  mirror state line without paths; until P1.5 wires live mirror workers, structured
-  `MirrorState::placeholder` reports honest static `Mirror: disabled` (pult/unbound) or
-  `Mirror: not started` (bound bridge session), documented as P1.5 wiring. `/status` keeps model/
+  mirror state line without paths; at that P1.4 stage structured `MirrorState::placeholder`
+  reported static disabled (pult/unbound) or not-started (bound bridge session) lines, later
+  replaced by live P1.5 states above. `/status` keeps model/
   active-run/pending lines unchanged. Added core parser tests, tg menu/parser parity tests,
   daemon dialogue/loopback tests (bridge no-session text/media and stale confirm without download/
   backend/session/run, pult regressions, marker exact-final-line/once/no-DB-or-log-leak for text/
@@ -57,7 +132,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no content/bytes/secret leaks). Updated architecture §5.16/§5.17, security additional limits/
   threat notes (I1–I15 preserved, no new invariant/schema, marker plain text, exact bound trusted
   session), configuration/runbook (`/mode` usage, default pult, bridge no-session guidance,
-  outbox final answers, reverse mirror not yet implemented), isolation, roadmap, README,
+  outbox final answers; reverse mirror not yet implemented at that P1.4 stage and added in the
+  P1.5 entry above), isolation, roadmap, README,
   STATE/NEXT. Main includes P1.3 command-menu lifecycle merged in `60c92a1` (Issue #119/PR #120);
   target host remains `f5d64a4`/schema v9 with no host/deploy/config/unit/model changes. ADR-0007
   untouched.

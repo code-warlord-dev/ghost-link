@@ -56,6 +56,7 @@ use tokio::task::AbortHandle;
 use uuid::Uuid;
 
 use crate::format::{escape_html_text, utf16_len};
+use crate::mirror::MirrorControl;
 use crate::outbox::{
     OutboxWake, build_final_answer_messages, build_run_notice_messages, unix_ms_now,
 };
@@ -370,38 +371,25 @@ pub const BRIDGE_NO_SESSION_REPLY: &str =
 /// SQLite, never parsed as a command, and never logged with prompt content.
 pub const TELEGRAM_ORIGIN_MARKER: &str = "└─ Отправлено из Telegram";
 
-/// Honest static mirror state shown by `/status` and `/help` until P1.5 wires
-/// the live reverse-mirror worker.
-///
-/// P1.5 replaces this placeholder with live `active` / `paused: session
-/// unavailable` states; the structured helper keeps the status/help contract
-/// stable while no reverse mirror is running.
+/// Live reverse-mirror state shown by `/status` and `/help`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MirrorState {
     /// Reverse mirroring is disabled (pult mode or bridge without a bound session).
     Disabled,
-    /// Bridge mode has a bound session, but P1.5 reverse mirroring is not started yet.
-    NotStarted,
+    /// Bridge mode has a bound session available for reverse mirroring.
+    Active,
+    /// Bridge mode's bound session is unavailable; mirroring is paused until an
+    /// explicit successful `/resume`, `/new`, or `/mode` change.
+    Paused,
 }
 
 impl MirrorState {
-    /// Computes the placeholder mirror state for the current mode/binding.
-    ///
-    /// This is intentionally not live worker state: P1.5 replaces the
-    /// placeholder with active/paused reporting.
-    pub const fn placeholder(mode: ChatMode, has_bound_session: bool) -> Self {
-        match mode {
-            ChatMode::Pult => Self::Disabled,
-            ChatMode::Bridge if has_bound_session => Self::NotStarted,
-            ChatMode::Bridge => Self::Disabled,
-        }
-    }
-
     /// Complete `/status` and `/help` line.
     pub const fn status_line(self) -> &'static str {
         match self {
             Self::Disabled => "Mirror: disabled",
-            Self::NotStarted => "Mirror: not started",
+            Self::Active => "Mirror: active",
+            Self::Paused => "Mirror: paused: session unavailable",
         }
     }
 }
@@ -409,7 +397,7 @@ impl MirrorState {
 /// Static greeting for `/start`.
 pub const START_REPLY: &str = "GhostLink is running. Use /help to see available commands.";
 /// Static help text for `/help` (mode/bound context is appended per chat).
-pub const HELP_REPLY: &str = "/start — show greeting\n/help — show this help\n/mode [pult|bridge] — show or switch the chat mode (default pult)\n/projects — list trusted projects\n/project <name> — select a trusted project\n/new — start a new OpenCode session in the current project\n/sessions — list sessions in the current project\n/resume <session-id> — resume a session from the current project\n/models — list available chat models for the current project\n/model <provider/model[#variant]> — set the model and optional variant for the current session\n/variant <name> — select a variant for the current model (default resets)\n/status — show GhostLink status\n/cancel — interrupt the active run (/stop alias)\nSend any text, a JPEG/PNG/WebP image or bounded image album (up to 10 MiB per image, 30 MiB total), a single PDF document (up to 10 MiB; caption becomes the prompt), or a voice message (Ogg/Opus, up to 10 MiB, 1-300 seconds; requires opt-in transcription) to prompt the current session. Media messages do not answer forms; send text for free-text form answers or use option buttons or Cancel on form questions. In pult mode a missing session is created automatically; in bridge mode bind a session with /resume or /new before sending messages. Final answers and notices for Telegram-originated runs are delivered through the durable outbox.";
+pub const HELP_REPLY: &str = "/start — show greeting\n/help — show this help\n/mode [pult|bridge] — show or switch the chat mode (default pult)\n/projects — list trusted projects\n/project <name> — select a trusted project\n/new — start a new OpenCode session in the current project\n/sessions — list sessions in the current project\n/resume <session-id> — resume a session from the current project\n/models — list available chat models for the current project\n/model <provider/model[#variant]> — set the model and optional variant for the current session\n/variant <name> — select a variant for the current model (default resets)\n/status — show GhostLink status\n/cancel — interrupt the active run (/stop alias)\nSend any text, a JPEG/PNG/WebP image or bounded image album (up to 10 MiB per image, 30 MiB total), a single PDF document (up to 10 MiB; caption becomes the prompt), or a voice message (Ogg/Opus, up to 10 MiB, 1-300 seconds; requires opt-in transcription) to prompt the current session. Media messages do not answer forms; send text for free-text form answers or use option buttons or Cancel on form questions. In pult mode a missing session is created automatically; in bridge mode bind a session with /resume or /new before sending messages. In bridge mode, new user text/images from the bound session are mirrored to Telegram with a signature; assistant messages and Telegram-originated messages are not mirrored. Final answers and notices for Telegram-originated runs are delivered through the durable outbox.";
 /// Confirmation after `/new` creates and stores a session.
 pub const NEW_SESSION_REPLY: &str = "New OpenCode session created.";
 /// Reply when `/new` is requested while the current session has an active run.
@@ -676,6 +664,7 @@ pub struct Dialogue {
     outbox_wake: Arc<OutboxWake>,
     pdf_extractor: Arc<dyn PdfExtractor>,
     voice_transcription_model: Option<ModelRef>,
+    mirror_control: MirrorControl,
     #[cfg(test)]
     auto_drain_outbox: bool,
 }
@@ -714,9 +703,16 @@ impl Dialogue {
             outbox_wake: OutboxWake::new(),
             pdf_extractor: Arc::new(LocalPdfExtractor::new()),
             voice_transcription_model: None,
+            mirror_control: MirrorControl::new(),
             #[cfg(test)]
             auto_drain_outbox: true,
         }
+    }
+
+    /// Shares the live mirror state/control handle with the reverse-mirror worker.
+    pub fn with_mirror_control(mut self, mirror_control: MirrorControl) -> Self {
+        self.mirror_control = mirror_control;
+        self
     }
 
     /// Overrides the PDF text extractor (used by deterministic tests).
@@ -1226,7 +1222,9 @@ impl Dialogue {
         };
         let (mode_line, session_line, mirror_line) = match snapshot {
             Ok((mode, session)) => {
-                let mirror = MirrorState::placeholder(mode, session.is_some());
+                let mirror = self
+                    .mirror_control
+                    .state_for(chat_id, mode, session.as_deref());
                 (
                     format!("Mode: {}", mode.as_str()),
                     match session {
@@ -1264,6 +1262,7 @@ impl Dialogue {
                 {
                     lock_store(&self.store).set_mode(chat_id, mode)?;
                 }
+                self.mirror_control.request_recheck(chat_id);
                 tracing::info!(
                     chat_id,
                     mode = mode.as_str(),
@@ -1289,7 +1288,10 @@ impl Dialogue {
             return self.reply(chat_id, NEW_BLOCKED_ACTIVE_RUN_REPLY).await;
         }
         match self.ensure_new_session(chat_id).await? {
-            Some(_) => self.reply(chat_id, NEW_SESSION_REPLY).await,
+            Some(_) => {
+                self.mirror_control.request_recheck(chat_id);
+                self.reply(chat_id, NEW_SESSION_REPLY).await
+            }
             None => self.reply(chat_id, NEW_SESSION_FAILED_REPLY).await,
         }
     }
@@ -1479,6 +1481,7 @@ impl Dialogue {
         if local_active {
             return self.reply(chat_id, RESUME_SESSION_ACTIVE_REPLY).await;
         }
+        self.mirror_control.request_recheck(chat_id);
         let title = sanitize_session_title(session.title.as_deref());
         let reply = if title == UNTITLED_SESSION_TITLE {
             format!("{RESUMED_SESSION_PREFIX}{session_id}.")
@@ -1861,7 +1864,9 @@ impl Dialogue {
                     Some(status) => format!("Active run: {}", status_label(status)),
                     None => "Active run: none".to_owned(),
                 };
-                let mirror_line = MirrorState::placeholder(mode, session.is_some())
+                let mirror_line = self
+                    .mirror_control
+                    .state_for(chat_id, mode, session.as_deref())
                     .status_line()
                     .to_owned();
                 (

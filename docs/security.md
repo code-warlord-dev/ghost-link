@@ -112,11 +112,51 @@ Additional limits:
   inbox/`prompt_text`/pending/queued rows, logs, or `Debug` with content, and cannot trigger
   commands/actions. Queued/busy/stale dispatch uses current chat mode at dispatch. Final answers
   and notices use the same durable outbox/permission/form semantics as pult mode. `/status` and
-  `/help` show mode/trusted project/session/none and an honest placeholder mirror state
-  (`Mirror: disabled` in pult/unbound, `Mirror: not started` for a bound bridge session until
-  P1.5 wires live mirror state), never paths. **No new security invariant is added: I1–I15
-  remain preserved**, and there are no schema, config, unit, model, host, reverse-mirror, alias,
-  switch-marker, or cutover changes.
+  `/help` show mode/trusted project/session/none and the live shared mirror state
+  (`Mirror: disabled` in pult/unbound, `Mirror: active` in bound bridge, or `Mirror: paused:
+  session unavailable`), never paths. **No new security invariant is added: I1–I15 remain
+  preserved**, and this P1.4 step added no schema, config, unit, model, host, alias, switch-marker,
+  or cutover changes; the reverse mirror is the separate P1.5 bullet below.
+- Reverse TUI→Telegram mirror (Issue #123, ADR-0007 §3 / P1.5): only allowlisted positive
+  private chats in `bridge` mode with a bound safe session are polled every
+  `[bridge] mirror_poll_ms` (default 1000, valid 750–5000) with global
+  `max_concurrent_mirrors` (default 4, valid 1–32) bounded tasks and error backoff 1/2/4/8/15 s
+  capped at 15 s; pult/unbound chats never mirror-poll, idle sessions continue mirroring, and
+  shutdown cancels/joins bounded. Only new `type=user` text and inline images are mirrored;
+  assistant/system/synthetic/shell/skill/compaction/switching and other non-user messages are
+  never mirrored. Echo suppression skips `└─ Отправлено из Telegram` markers, legacy
+  `Отправлено из Telegram:` prefixes, legacy `msg_tg_<update_id>` and daemon
+  `msg_<32 lowercase hex>` prompt IDs, and own bot messages; skipped user messages advance the
+  cursor and logs carry static reasons only. Images must be inline JPEG/PNG/WebP with declared
+  MIME parsing `ImageMime` and matching magic; base64 length is bounded before decode, decoded
+  size ≤10 MiB each, at most 4 valid images per message; malformed/non-inline/unsupported/
+  oversize/magic-mismatch files are skipped statically while valid text/images still mirror;
+  nothing supported means permanent skip. `[bridge] instance_label` defaults to `GhostLink`,
+  must be 1–32 ASCII `[A-Za-z0-9._-]`, never auto-detected from the hostname, validated
+  fail-fast with no raw value echo, and HTML-escaped in the italic signature
+  `<i>└─ Отправлено с <instance_label>.OpenCode.TUI</i>` appended only to the last chunk
+  (text HTML-escaped, chunks ≤4000 UTF-16 without splitting surrogates/entities; first image
+  caption ≤1000 UTF-16 budget with escaped text + signature, else signature-only caption and
+  separate text chunks; later images captionless). Session auth uses the exact trusted project
+  path comparison (`location.directory`, no canonicalization) before syncing; 404/deleted,
+  archived, missing/mismatched location, or invalid session IDs pause that chat/session with
+  `Mirror: paused: session unavailable` and one static content-free notice per pause event
+  (best-effort direct, no spam, no auto-switch); transient 5xx/network errors back off without
+  pausing. Resume occurs only after an explicit successful `/resume`, `/new`, or `/mode` change
+  (failed commands do not clear pause); `/mode pult` stops and `/mode bridge` rechecks. Cursors
+  are session-aware `bridge_cursors` metadata only (`last_message_id`/`last_created`), with
+  bootstrap/session-switch newest-without-history, same-session/pult/restart resume, oldest→
+  newest selection, ID-then-timestamp fallback, and cursor advance only after delivered or
+  permanently skipped; no mirror text/caption/bytes/base64/signature enters SQLite
+  inbox/outbox/pending/queued, logs, or `Debug`. Direct delivery is best-effort and not the
+  durable outbox (ambiguous sends/crash may duplicate at-least-once or lose a message).
+  `SessionMessage`/`SessionFile` `Debug` and `send_photo` errors redact text/content/data/names/
+  captions/bytes/token; logs contain only static kinds/reasons/counts/safe IDs/error kinds/HTTP
+  statuses, never content, filenames, base64, paths, tokens/passwords, or the full signature.
+  OpenCode archived markers are parsed tolerantly (`archived`/`time.archived`); when absent,
+  archived sessions manifest as unavailable/404. No schema, model, unit, or host changes; I1–I15
+  remain preserved with no new invariant; manual mirror smoke remains pending deploy (host stays
+  `f5d64a4`/schema v9).
 - `callback_data` is limited to 64 bytes; it carries a short random key and action prefix, never a
   command or path.
 - Native draft Stop is an interactive action: `stopped_message_generation` is not persisted in
@@ -495,10 +535,10 @@ Additional limits:
   verified pre-v10 backup with service owner/`0600` permissions, verifying schema 9 and integrity,
   and checking with `--expected-schema 9`; data written after the backup is lost. Store/health
   errors and logs never include attachment content, prompts, paths, secrets, or raw SQLite error
-  payloads. No host deployment, config/unit change, or daemon mode/alias/mirror/rate-limit/menu
-  behavior is part of this step; ingress rate limits are implemented separately in Issue #117
-  under I15 and the architecture §5.15 flow, and daemon `/mode`/bridge inbound routing is
-  implemented separately in Issue #121 (architecture §5.17) with no schema change.
+  payloads. No host deployment or config/unit change is part of this schema step; ingress rate
+  limits are implemented separately in Issue #117 under I15 (architecture §5.15), daemon `/mode`/
+  bridge inbound routing in Issue #121 (architecture §5.17), and bounded reverse mirror in Issue
+  #123/P1.5 (architecture §5.18), all without schema changes.
 
 ## 5. Threat scenarios and controls
 
@@ -530,7 +570,8 @@ Additional limits:
 | Unclean crash/restart marker spoofing or duplicate crash notices | Markers are numeric `runtime_state` values (`clean_shutdown`, `last_started_at`) in service-only SQLite; crash notice uses fixed content-free text, allowlisted positive private chats only, outbox dedupe key per previous start + chat; logs carry counts/static statuses only; first start/clean stop silent | A crash after startup marker update but before `READY=1` can produce one notice; repeated crashes of distinct starts notify per incident; ambiguous informational outbox sends may duplicate after timeout as documented for all notices. |
 | Telegram outage or rate limiting | Durable outbox with `retry_after`, bounded backoff/jitter, startup recovery, deterministic final-answer dedupe; action-bearing UI remains direct/fail-closed and never retried; final answers finalized only after delivery | Informational responses may be delayed or duplicated after an ambiguous timeout/crash; never lose or duplicate an approval decision/action. |
 | Stale/non-working Telegram command menu, scoped menu API failure, or slow shutdown cleanup | Scoped `setMyCommands`/`deleteMyCommands` only for positive allowlisted owner private chats; only validated implemented commands (no secrets/paths/user content); bounded 5 s total per sync/clear; failure/timeout static logs only (operation/count/error kind/numeric status, no chat IDs/tokens/descriptions) and never fails startup/READY/shutdown/clean marker/exit 0; idempotent clear; crash edge documented | A crash/SIGKILL can leave the scoped menu visible until the next daemon start or P1.7 fallback clear; Telegram may reject a menu call temporarily, in which case startup/stop continues and the menu refreshes on the next start/change event. |
-| Bridge mode used without a bound session, stale bridge input confirmed after mode switch, or prompt marker/command injection | Per-chat mode defaults to `pult` (missing rows/new chats); `/mode` strict parsing/static replies and allowed in both modes; bridge without bound session returns static `/resume`/`/new` guidance before metadata/download/backend/session/run/queue; stale messages still confirm through one-time TTL actions and post-confirm no-session check returns static guidance; bound bridge input uses the existing pipeline targeting the exact trusted session with no auto-create; marker is a fixed plain-text final line appended transiently at dispatch, never persisted/logged with content, never parsed as a command or form answer; commands/captions remain daemon-only; outbox/permissions/forms/queue semantics identical to pult; mirror state is an honest placeholder until P1.5 | A compromised owner account can switch to bridge or bind any trusted session, which is within owner authority; reverse mirroring (P1.5), aliases/switch markers (P1.6), and cutover/fallback (P1.7) remain future reviewed work; marker text can appear in model context by design and is not a command/action. |
+| Bridge mode used without a bound session, stale bridge input confirmed after mode switch, or prompt marker/command injection | Per-chat mode defaults to `pult` (missing rows/new chats); `/mode` strict parsing/static replies and allowed in both modes; bridge without bound session returns static `/resume`/`/new` guidance before metadata/download/backend/session/run/queue; stale messages still confirm through one-time TTL actions and post-confirm no-session check returns static guidance; bound bridge input uses the existing pipeline targeting the exact trusted session with no auto-create; marker is a fixed plain-text final line appended transiently at dispatch, never persisted/logged with content, never parsed as a command or form answer; commands/captions remain daemon-only; outbox/permissions/forms/queue semantics identical to pult; live mirror state is disabled/active/paused from shared worker state | A compromised owner account can switch to bridge or bind any trusted session, which is within owner authority; aliases/switch markers (P1.6) and cutover/fallback (P1.7) remain future reviewed work; marker text can appear in model context by design and is not a command/action. |
+| Reverse mirror leaks content, injects assistant/echo messages, exfiltrates an unavailable/wrong session, or stores/logs payloads | P1.5 follows P1.4; user-only `type=user` text/images; echo markers/prefixes/legacy+daemon prompt IDs and own bot messages skipped; assistant/non-user never mirrored; inline JPEG/PNG/WebP only with MIME+magic check, ≤4 valid images, ≤10 MiB decoded each, base64-length cap before decode, all files validated before any send; HTML-escaped/chunked text ≤4000 UTF-16 with escaped safe configured `instance_label` signature last-chunk only and caption budget ≤1000; exact trusted project `location.directory` check before sync; 404/archived/location mismatch/invalid ID pause with `Mirror: paused: session unavailable` and one static notice, no spam/auto-switch, resume only explicit successful `/resume`/`/new`/`/mode`; transient errors back off bounded without pausing; session-aware `bridge_cursors` metadata only (no content/base64/signature), direct best-effort sends never outboxed; logs static kinds/reasons/counts/IDs/status only; OpenCode `SessionMessage`/`SessionFile` `Debug` and Telegram `send_photo` validation/error scrubbing redact text/content/data/names/captions/bytes/token; `[bridge]` fail-fast config errors never echo raw values; I1–I15 preserved | Owner-authorized bound-session content may be forwarded to the owner's private chat; transient/ambiguous sends can duplicate at-least-once or lose a message on crash; unavailable session pauses until explicit resume; mandatory manual mirror smoke pending deploy; no auto-switch and no model/schema/unit/host changes. |
 | Leaked workflow token or malicious dependency | Least-privilege `permissions: contents: read`, pinned action SHAs, Dependabot, protected `main`, no `pull_request_target` | Review dependency and workflow changes carefully. |
 | Local database or config read by another user | Service-user-only directory (`0700`), database (`0600`), config and credentials inaccessible to agent user | Backups must preserve restrictive permissions. |
 

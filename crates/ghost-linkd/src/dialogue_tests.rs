@@ -111,6 +111,7 @@ struct DialogueRig {
     opencode: MockOpencode,
     store: Arc<Mutex<Store>>,
     dialogue: Arc<Dialogue>,
+    mirror_control: crate::mirror::MirrorControl,
 }
 
 fn default_projects() -> BTreeMap<String, PathBuf> {
@@ -191,6 +192,7 @@ impl DialogueRig {
         let telegram = MockTelegram::start().await;
         let opencode = MockOpencode::start().await;
         let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
+        let mirror_control = crate::mirror::MirrorControl::new();
         let dialogue = Arc::new(
             Dialogue::new(
                 Arc::new(telegram.client()),
@@ -200,13 +202,15 @@ impl DialogueRig {
                 ttl_secs,
             )
             .with_pdf_extractor(Arc::new(FakePdfExtractor::success("Extracted PDF text.")))
-            .with_streaming_throttle(draft_throttle),
+            .with_streaming_throttle(draft_throttle)
+            .with_mirror_control(mirror_control.clone()),
         );
         Self {
             telegram,
             opencode,
             store,
             dialogue,
+            mirror_control,
         }
     }
 
@@ -239,6 +243,7 @@ impl DialogueRig {
         let telegram = MockTelegram::start().await;
         let opencode = MockOpencode::start().await;
         let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
+        let mirror_control = crate::mirror::MirrorControl::new();
         let dialogue = Arc::new(
             Dialogue::new(
                 Arc::new(telegram.client()),
@@ -250,13 +255,15 @@ impl DialogueRig {
             .with_pdf_extractor(pdf_extractor)
             .with_stale_message_secs(stale_secs)
             .with_clock(clock.reader())
-            .with_streaming_throttle(draft_throttle),
+            .with_streaming_throttle(draft_throttle)
+            .with_mirror_control(mirror_control.clone()),
         );
         Self {
             telegram,
             opencode,
             store,
             dialogue,
+            mirror_control,
         }
     }
 
@@ -283,6 +290,7 @@ impl DialogueRig {
         let telegram = MockTelegram::start().await;
         let opencode = MockOpencode::start().await;
         let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
+        let mirror_control = crate::mirror::MirrorControl::new();
         let dialogue = Arc::new(
             Dialogue::new(
                 Arc::new(telegram.client()),
@@ -295,13 +303,15 @@ impl DialogueRig {
             .with_stale_message_secs(stale_secs)
             .with_clock(clock.reader())
             .with_pdf_extractor(Arc::new(FakePdfExtractor::success("Extracted PDF text.")))
-            .with_streaming_throttle(Duration::from_millis(5)),
+            .with_streaming_throttle(Duration::from_millis(5))
+            .with_mirror_control(mirror_control.clone()),
         );
         Self {
             telegram,
             opencode,
             store,
             dialogue,
+            mirror_control,
         }
     }
 
@@ -326,6 +336,7 @@ impl DialogueRig {
         let telegram = MockTelegram::start().await;
         let opencode = MockOpencode::start().await;
         let store = Arc::new(Mutex::new(Store::open_in_memory().expect("open store")));
+        let mirror_control = crate::mirror::MirrorControl::new();
         let dialogue = Arc::new(
             Dialogue::new(
                 Arc::new(telegram.client()),
@@ -337,13 +348,15 @@ impl DialogueRig {
             .with_stale_message_secs(stale_secs)
             .with_clock(clock.reader())
             .with_pdf_extractor(Arc::new(FakePdfExtractor::success("Extracted PDF text.")))
-            .with_streaming_throttle(draft_throttle),
+            .with_streaming_throttle(draft_throttle)
+            .with_mirror_control(mirror_control.clone()),
         );
         Self {
             telegram,
             opencode,
             store,
             dialogue,
+            mirror_control,
         }
     }
 
@@ -579,22 +592,52 @@ async fn start_and_help_replies_are_static_and_do_not_touch_opencode() {
 }
 
 #[test]
-fn mirror_state_placeholder_is_honest_for_pult_and_bridge_bindings() {
+fn mirror_state_reports_disabled_active_and_paused_lines() {
+    assert_eq!(MirrorState::Disabled.status_line(), "Mirror: disabled");
+    assert_eq!(MirrorState::Active.status_line(), "Mirror: active");
     assert_eq!(
-        MirrorState::placeholder(ChatMode::Pult, false).status_line(),
+        MirrorState::Paused.status_line(),
+        "Mirror: paused: session unavailable"
+    );
+
+    let control = crate::mirror::MirrorControl::new();
+    assert_eq!(
+        control
+            .state_for(CHAT_ID, ChatMode::Pult, None)
+            .status_line(),
         "Mirror: disabled"
     );
     assert_eq!(
-        MirrorState::placeholder(ChatMode::Pult, true).status_line(),
+        control
+            .state_for(CHAT_ID, ChatMode::Pult, Some("ses_test_1"))
+            .status_line(),
         "Mirror: disabled"
     );
     assert_eq!(
-        MirrorState::placeholder(ChatMode::Bridge, false).status_line(),
+        control
+            .state_for(CHAT_ID, ChatMode::Bridge, None)
+            .status_line(),
         "Mirror: disabled"
     );
     assert_eq!(
-        MirrorState::placeholder(ChatMode::Bridge, true).status_line(),
-        "Mirror: not started"
+        control
+            .state_for(CHAT_ID, ChatMode::Bridge, Some("ses_test_1"))
+            .status_line(),
+        "Mirror: active"
+    );
+    assert!(control.mark_paused(CHAT_ID, "ses_test_1"));
+    assert_eq!(
+        control
+            .state_for(CHAT_ID, ChatMode::Bridge, Some("ses_test_1"))
+            .status_line(),
+        "Mirror: paused: session unavailable"
+    );
+    control.request_recheck(CHAT_ID);
+    assert_eq!(
+        control
+            .state_for(CHAT_ID, ChatMode::Bridge, Some("ses_test_1"))
+            .status_line(),
+        "Mirror: active"
     );
 }
 
@@ -15577,13 +15620,13 @@ async fn mode_command_switches_modes_updates_status_help_and_allows_active_run()
         status.contains(&format!("Session: {session_id}\n")),
         "{status}"
     );
-    assert!(status.ends_with("Mirror: not started"), "{status}");
+    assert!(status.ends_with("Mirror: active"), "{status}");
     assert!(!status.contains(PROJECT_DIR), "{status}");
 
     rig.handle(7, Some("/help")).await;
     assert_eq!(
         rig.telegram.sent_texts()[6],
-        help_text("bridge", PROJECT_NAME, &session_id, "not started")
+        help_text("bridge", PROJECT_NAME, &session_id, "active")
     );
 
     // Mode switching is allowed during an active run and keeps binding/history.
@@ -15661,6 +15704,126 @@ async fn mode_command_switches_modes_updates_status_help_and_allows_active_run()
         ChatMode::Pult
     );
     assert_eq!(rig.session().as_deref(), Some(session_id.as_str()));
+}
+
+#[tokio::test]
+async fn live_mirror_pause_state_resumes_only_after_successful_resume_new_or_mode() {
+    let rig = DialogueRig::new().await;
+    rig.handle(1, Some("/mode bridge")).await;
+    rig.handle(2, Some("/new")).await;
+    let session_id = rig.session().expect("new session");
+    assert_eq!(
+        rig.mirror_control
+            .state_for(CHAT_ID, ChatMode::Bridge, Some(&session_id))
+            .status_line(),
+        "Mirror: active"
+    );
+
+    assert!(rig.mirror_control.mark_paused(CHAT_ID, &session_id));
+    rig.handle(3, Some("/status")).await;
+    let status = rig.telegram.sent_texts().last().cloned().expect("status");
+    assert!(
+        status.ends_with("Mirror: paused: session unavailable"),
+        "{status}"
+    );
+    assert!(!status.contains(PROJECT_DIR), "{status}");
+    rig.handle(4, Some("/help")).await;
+    let help = rig.telegram.sent_texts().last().cloned().expect("help");
+    assert!(
+        help.ends_with("Mirror: paused: session unavailable"),
+        "{help}"
+    );
+    assert!(!help.contains(PROJECT_DIR), "{help}");
+
+    // Failed commands do not clear the pause.
+    rig.handle(5, Some("/resume ses_missing")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some(RESUME_SESSION_NOT_FOUND_REPLY)
+    );
+    assert!(rig.mirror_control.is_paused(CHAT_ID, &session_id));
+    rig.opencode.fail_session_create(500);
+    rig.handle(6, Some("/new")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some(NEW_SESSION_FAILED_REPLY)
+    );
+    assert!(rig.mirror_control.is_paused(CHAT_ID, &session_id));
+    rig.handle(7, Some("/mode BAD")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some(MODE_INVALID_ARGUMENT_REPLY)
+    );
+    assert!(rig.mirror_control.is_paused(CHAT_ID, &session_id));
+    rig.handle(8, Some("/mode")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some("Mode: bridge.")
+    );
+    assert!(rig.mirror_control.is_paused(CHAT_ID, &session_id));
+
+    // Successful /resume clears the pause and reports active.
+    rig.handle(9, Some(&format!("/resume {session_id}"))).await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .last()
+            .is_some_and(|reply| reply.starts_with(RESUMED_SESSION_PREFIX)),
+        "{:?}",
+        rig.telegram.sent_texts().last()
+    );
+    assert!(!rig.mirror_control.is_paused(CHAT_ID, &session_id));
+    rig.handle(10, Some("/status")).await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .last()
+            .is_some_and(|status| status.ends_with("Mirror: active")),
+        "{:?}",
+        rig.telegram.sent_texts().last()
+    );
+
+    // Successful /new clears the pause for the newly bound session.
+    assert!(rig.mirror_control.mark_paused(CHAT_ID, &session_id));
+    rig.opencode.allow_session_create();
+    rig.handle(11, Some("/new")).await;
+    let new_session = rig.session().expect("new session");
+    assert_ne!(new_session, session_id);
+    assert!(!rig.mirror_control.is_paused(CHAT_ID, &new_session));
+    assert_eq!(
+        rig.mirror_control
+            .state_for(CHAT_ID, ChatMode::Bridge, Some(&new_session))
+            .status_line(),
+        "Mirror: active"
+    );
+
+    // Successful /mode bridge clears a pause even for the same session.
+    assert!(rig.mirror_control.mark_paused(CHAT_ID, &new_session));
+    rig.handle(12, Some("/mode bridge")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some("Mode: bridge.")
+    );
+    assert!(!rig.mirror_control.is_paused(CHAT_ID, &new_session));
+    rig.handle(13, Some("/status")).await;
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .last()
+            .is_some_and(|status| status.ends_with("Mirror: active"))
+    );
+
+    // /mode pult disables mirror status regardless of a pause; /mode bridge rechecks.
+    assert!(rig.mirror_control.mark_paused(CHAT_ID, &new_session));
+    rig.handle(14, Some("/mode pult")).await;
+    rig.handle(15, Some("/status")).await;
+    let status = rig.telegram.sent_texts().last().cloned().expect("status");
+    assert!(status.contains("Mode: pult\n"), "{status}");
+    assert!(status.ends_with("Mirror: disabled"), "{status}");
+    rig.handle(16, Some("/mode bridge")).await;
+    rig.handle(17, Some("/status")).await;
+    let status = rig.telegram.sent_texts().last().cloned().expect("status");
+    assert!(status.ends_with("Mirror: active"), "{status}");
 }
 
 #[tokio::test]

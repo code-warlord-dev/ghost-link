@@ -999,3 +999,131 @@ fn streaming_tool_fixture_events_decode_status_without_error_or_input_payload() 
     .unwrap();
     assert!(decode_session_tool_event(&unsupported).is_err());
 }
+
+#[test]
+fn user_message_files_parse_tolerantly_and_debug_redacts_content_and_payloads() {
+    let secret_text = "secret user mirror text";
+    let sample_file_data = "aGVsbG8=";
+    let secret_name = "private-screenshot.png";
+    let message: SessionMessage = serde_json::from_value(json!({
+        "id": "msg_files_1",
+        "type": "user",
+        "time": { "created": 1234 },
+        "text": secret_text,
+        "futureField": { "nested": true },
+        "files": [
+            {
+                "data": sample_file_data,
+                "mime": "image/png",
+                "name": secret_name,
+                "source": { "type": "inline" },
+                "unknownFileField": "ignored"
+            },
+            { "mime": "image/jpeg" },
+            "malformed-entry"
+        ]
+    }))
+    .expect("parse user message with files");
+    assert_eq!(message.kind, "user");
+    assert_eq!(message.files.len(), 3);
+    assert_eq!(message.files[0].data, sample_file_data);
+    assert_eq!(message.files[0].mime.as_deref(), Some("image/png"));
+    assert_eq!(message.files[0].name.as_deref(), Some(secret_name));
+    assert_eq!(
+        message.files[0].source.as_ref().unwrap()["type"],
+        json!("inline")
+    );
+    assert!(message.files[1].data.is_empty());
+    assert_eq!(message.files[1].mime.as_deref(), Some("image/jpeg"));
+
+    let message_debug = format!("{message:?}");
+    for secret in [
+        secret_text,
+        sample_file_data,
+        secret_name,
+        "private-screenshot",
+    ] {
+        assert!(
+            !message_debug.contains(secret),
+            "Debug leaked {secret}: {message_debug}"
+        );
+    }
+    assert!(message_debug.contains("[REDACTED]"), "{message_debug}");
+
+    let file_debug = format!("{:?}", message.files[0]);
+    for secret in [sample_file_data, secret_name, "private-screenshot"] {
+        assert!(!file_debug.contains(secret), "{file_debug}");
+    }
+    assert!(file_debug.contains("[REDACTED]"), "{file_debug}");
+
+    let assistant: SessionMessage = serde_json::from_value(json!({
+        "id": "msg_assistant_secret",
+        "type": "assistant",
+        "content": [{
+            "type": "text",
+            "text": "secret assistant reply",
+            "id": "secret-tool-id",
+            "name": "secret-tool-name",
+            "state": { "output": "secret tool output" }
+        }],
+        "error": { "type": "failed", "message": "secret error text" }
+    }))
+    .unwrap();
+    let assistant_debug = format!("{assistant:?}");
+    for secret in [
+        "secret assistant reply",
+        "secret-tool-id",
+        "secret-tool-name",
+        "secret tool output",
+        "secret error text",
+    ] {
+        assert!(
+            !assistant_debug.contains(secret),
+            "Debug leaked {secret}: {assistant_debug}"
+        );
+    }
+    assert!(assistant_debug.contains("[REDACTED]"), "{assistant_debug}");
+}
+
+#[test]
+fn session_archived_markers_are_parsed_tolerantly() {
+    let plain: Session = serde_json::from_value(json!({
+        "id": "ses_plain",
+        "location": { "directory": "/tmp/project" }
+    }))
+    .unwrap();
+    assert!(!plain.is_archived());
+    assert_eq!(plain.archived, None);
+
+    let top_level: Session = serde_json::from_value(json!({
+        "id": "ses_archived_flag",
+        "archived": true
+    }))
+    .unwrap();
+    assert!(top_level.is_archived());
+
+    let time_marker: Session = serde_json::from_value(json!({
+        "id": "ses_archived_time",
+        "time": { "created": 10, "archived": 5000 }
+    }))
+    .unwrap();
+    assert_eq!(time_marker.time.unwrap().archived, Some(5000));
+    assert!(time_marker.is_archived());
+
+    let false_flag: Session = serde_json::from_value(json!({
+        "id": "ses_active",
+        "archived": false,
+        "time": { "archived": false }
+    }))
+    .unwrap();
+    assert!(!false_flag.is_archived());
+
+    let malformed: Session = serde_json::from_value(json!({
+        "id": "ses_malformed_archive",
+        "archived": { "unexpected": true },
+        "time": { "archived": "not-a-number" },
+        "unknown": "ignored"
+    }))
+    .unwrap();
+    assert!(!malformed.is_archived());
+}

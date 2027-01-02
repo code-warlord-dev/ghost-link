@@ -1,6 +1,7 @@
 //! End-to-end CLI checks for configuration loading and logging.
 
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -163,6 +164,55 @@ fn check_config_is_side_effect_free_with_state_dir_option() {
         !state_dir.exists(),
         "--check-config must not create the state directory"
     );
+}
+
+#[test]
+fn check_config_bridge_section_validates_safely_and_is_side_effect_free() {
+    let project_dir = tempdir().expect("create project tempdir");
+    let (config_dir, config_path) = write_config(project_dir.path(), "http://127.0.0.1:4096");
+    let state_dir = config_dir.path().join("state-should-not-exist");
+    let bridge = "\n[bridge]\nmirror_poll_ms = 2500\nmax_concurrent_mirrors = 7\ninstance_label = \"OwnerDesk\"\n";
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&config_path)
+        .expect("open config")
+        .write_all(bridge.as_bytes())
+        .expect("append bridge");
+    let output = run_cli(&[
+        "--config",
+        config_path.to_str().expect("config path is UTF-8"),
+        "--state-dir",
+        state_dir.to_str().expect("state path is UTF-8"),
+        "--check-config",
+    ]);
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("mirror_poll_ms=2500"), "{stderr}");
+    assert!(stderr.contains("max_concurrent_mirrors=7"), "{stderr}");
+    assert!(stderr.contains("instance_label=OwnerDesk"), "{stderr}");
+    assert!(!state_dir.exists());
+
+    let secret_label = "NOT A SAFE LABEL SECRET123";
+    let base = fs::read_to_string(&config_path)
+        .expect("read config")
+        .lines()
+        .filter(|line| !line.starts_with("instance_label"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let invalid_config = format!("{base}\ninstance_label = \"{secret_label}\"\n");
+    fs::write(&config_path, invalid_config).expect("write invalid config");
+    let output = run_cli(&[
+        "--config",
+        config_path.to_str().expect("config path is UTF-8"),
+        "--state-dir",
+        state_dir.to_str().expect("state path is UTF-8"),
+        "--check-config",
+    ]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("bridge.instance_label"), "{stderr}");
+    assert!(!stderr.contains(secret_label), "{stderr}");
+    assert!(!state_dir.exists());
 }
 
 #[test]

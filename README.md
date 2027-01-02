@@ -76,9 +76,13 @@
 > is also implemented in repository code/tests but not yet deployed to the target host. Pult/bridge
 > chat modes (Issue #121 / ADR-0007 P1.4: `/mode [pult|bridge]` default `pult`, bridge no-session
 > guidance, daemon pipeline with transient `└─ Отправлено из Telegram` marker, durable outbox
-> final answers, `/status`/`/help` mode/binding/mirror-placeholder fields, `/mode` in the scoped
-> menu) are implemented in repository code/tests but not yet deployed; reverse mirror (P1.5),
-> aliases/switch markers (P1.6), and cutover/fallback (P1.7) remain unimplemented. Gate G1
+> final answers, live `/status`/`/help` mode/binding/mirror fields, `/mode` in the scoped menu)
+> and P1.5 bounded reverse TUI→Telegram mirror (Issue #123: optional `[bridge]` config,
+> session-aware `bridge_cursors`, bounded user text/images with signature/`instance_label`,
+> echo/assistant skip, pause/resume, Telegram `sendPhoto`, live disabled/active/paused state,
+> static logs/no payload persistence) are implemented in repository code/tests but not yet
+> deployed; the mandatory P1.5 manual mirror smoke remains pending deploy. Aliases/switch markers
+> (P1.6) and cutover/fallback (P1.7) remain unimplemented. Gate G1
 > isolation is closed on the target host and Phase 1
 > is complete (a real Telegram dialogue with the test bot and mock OpenCode backend was verified
 > on 2026-12-29). On 2026-12-30 the target host was updated to main `03df7c2` (Phase 4.4):
@@ -286,9 +290,19 @@ text/media gets a static `/resume`/`/new` instruction with no download, session,
 bound session it uses the normal daemon pipeline and appends the plain-text final line
 `└─ Отправлено из Telegram` transiently (never stored in SQLite or logged with content) to text,
 image/album, PDF, and voice prompts, while final answers/notices use the durable outbox exactly
-like pult mode. `/status` and `/help` show mode, trusted project, bound session (or `none`), and
-mirror state (`disabled` in pult/unbound, `not started` for a bound bridge session as the honest
-P1.5 placeholder); reverse mirroring, aliases/switch markers, and cutover remain unimplemented.
+like pult mode. In bridge mode the daemon also mirrors new `type=user` text and bounded inline
+JPEG/PNG/WebP images (≤4 valid images, ≤10 MiB each, MIME+magic, HTML-escaped/chunked text ≤4000
+UTF-16, italic signature with configured `[bridge] instance_label` default `GhostLink`) from the
+bound session to Telegram directly best-effort; assistant messages and Telegram-origin echoes are
+skipped, images/captions are bounded (first caption ≤1000 UTF-16), cursors are session-aware
+`bridge_cursors` metadata (bootstrap/session switch without history, same-session/restart resume),
+and an unavailable/archived/wrong-location session pauses with one static notice and status
+`Mirror: paused: session unavailable` until an explicit successful `/resume`, `/new`, or `/mode`
+change. `/status` and `/help` show mode, trusted project, bound session (or `none`), and live
+mirror state (`disabled` in pult/unbound, `active` in bound bridge, or `paused: session
+unavailable`), never paths. Reverse mirror delivery is not durable (duplicates/loss possible on
+crash/ambiguous send); mirror payloads are never stored in SQLite or logged. Aliases/switch
+markers (P1.6) and cutover (P1.7) remain unimplemented; P1.5 manual smoke remains pending deploy.
 Active runs also emit throttled ephemeral `sendMessageDraft` previews in private chats with a short
 tool status line and native Stop (`can_stop`/`keep_on_stop`): pressing Stop sends
 `stopped_message_generation`, which is accepted only from an allowlisted private chat, interrupts
@@ -325,7 +339,7 @@ interactive live Telegram verification of these paths also completed on 2026-12-
 | `/models` | List enabled chat models for the current trusted project (sorted, capped at 30 with a count/hint, current marker when available). |
 | `/model <provider/model[#variant]>` | Set the model and optional advertised variant for the verified current session from the current project's enabled catalog (`#default` resets the variant); blocked during an active run; unknown/disabled models and unavailable variants are refused. |
 | `/variant <name>` | Switch the verified current session model to an advertised catalog variant without changing the model, or reset it with `default`; blocked during an active run; unknown/unavailable variants are refused with a bounded list of available variants. |
-| `/status` | Show backend health, current mode (`pult`/`bridge`), current trusted project name, current bound session (or `none`), session model (`provider/model[#variant]`, `none`, or `unavailable`), active run, pending confirmation/form counts, and mirror state (`disabled` or `not started` placeholder until P1.5). |
+| `/status` | Show backend health, current mode (`pult`/`bridge`), current trusted project name, current bound session (or `none`), session model (`provider/model[#variant]`, `none`, or `unavailable`), active run, pending confirmation/form counts, and live mirror state (`disabled` in pult/unbound, `active` in bound bridge, or `paused: session unavailable`). |
 | `/cancel` (`/stop`) | Interrupt the active run and clear queued prompts for the session. |
 | Any text | Send a prompt to the agent (busy sessions offer Queue or Interrupt and send) or answer a free-text form question while one awaits text. Stale messages (older than `timeouts.stale_message_secs`) require Send anyway / Discard first. |
 | Any image, album, PDF, or voice | Send one photo or JPEG/PNG/WebP image document (up to 10 MiB) with an optional caption (default `Please analyze the attached image.` if omitted), a Telegram media-group album of up to 10 such images (10 MiB each, 30 MiB total; captions combined in order or default `Please analyze the attached images.`), one non-album `application/pdf` document (up to 10 MiB; caption or default `Please analyze the attached PDF document.` plus transient locally extracted text in a fixed delimiter section; no raw PDF `files`), or one non-album Telegram `voice` message (Ogg/Opus up to 10 MiB and 1–300 s; requires explicit `[voice] transcription_model`; transcript becomes transient plain prompt text with no `files`). Media messages bypass form text routing; busy sessions offer Queue or Interrupt and send with attachment metadata preserved; stale media require Send anyway / Discard first. Voice without opt-in gets `Voice messages are not enabled.`; unavailable/non-audio transcription models get `Voice transcription is not available right now.`; `audio` music files, voice/PDF in albums, albums over 10 items, oversized/invalid media, and failed downloads/magic/extraction/transcription get a polite static refusal with no automatic retry. |
@@ -514,7 +528,7 @@ mutates host state or prints secrets, IDs, rows, paths, or raw errors. See the
 | **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | Done — Gate G1 closed; Phase 1.3 live bot run passed (test token + mock OpenCode provider); production provider configured 2026-12-31 (OpenCode Go, mock removed, 10-rule baseline unchanged); final real-provider validation passed 2026-12-31 |
 | **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | Done — Phase 2.1–2.4 complete (dialogue, busy controls, formatted output/documents; mock-tested) |
 | **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | Implementation done (mock-tested) — Phase 3.1 permissions, Phase 3.2 forms/questions, Phase 3.3 `/cancel` + native draft Stop, and Phase 3.4 trusted project/session/model context plus `/variant` done; target-host redeploy done, interactive live smoke and real-provider validation completed 2026-12-31 |
-| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Implementation complete (mock-tested; schema v9) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale-message confirmation + >24h offline gap reporting, Phase 4.3.1 confirmation reconciliation, and Phase 4.4 laptop/systemd operations (watchdog/notify, graceful shutdown, sleep inhibition, crash notices); live redeploy and non-interactive Gate G4 technical smoke passed 2026-12-30; Gate G4 live verification completed 2026-12-31 (interactive smoke, sleep/wake, accepted honest inhibit denial); production configuration applied 2026-12-31 (OpenCode Go provider, 8 trusted projects with ACLs, hybrid enablement: opencode enabled/active, ghost-linkd disabled/manual, local bridge owns bot); final production validation completed 2026-12-31 on deployed `53d9304` (real provider `/variant`, prompt, and permission flows; `ProtectHome=read-only` unit sync); Issue #80 added `SuccessExitStatus=143` to the opencode template; host apply verified 2026-12-31 (Issue #82: stop inactive/success ExecMainStatus 143, start active+enabled, health 401), accepted honest inhibit denial; Issue #33 image attachments completed and live-verified 2026-12-31 on deployed `4b5f4a1`/schema v9 (daemon + local bridge both directions, real OpenCode Go photo prompt + permission Once, metadata-only DB/logs); ADR-0007 P1.1–P1.4 implemented in repository code/tests (schema v10, rate limits/I15, menu lifecycle, pult/bridge modes with marker/outbox) but not yet deployed; hybrid manual ghost-linkd remains by design |
+| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Implementation complete (mock-tested; schema v9) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale-message confirmation + >24h offline gap reporting, Phase 4.3.1 confirmation reconciliation, and Phase 4.4 laptop/systemd operations (watchdog/notify, graceful shutdown, sleep inhibition, crash notices); live redeploy and non-interactive Gate G4 technical smoke passed 2026-12-30; Gate G4 live verification completed 2026-12-31 (interactive smoke, sleep/wake, accepted honest inhibit denial); production configuration applied 2026-12-31 (OpenCode Go provider, 8 trusted projects with ACLs, hybrid enablement: opencode enabled/active, ghost-linkd disabled/manual, local bridge owns bot); final production validation completed 2026-12-31 on deployed `53d9304` (real provider `/variant`, prompt, and permission flows; `ProtectHome=read-only` unit sync); Issue #80 added `SuccessExitStatus=143` to the opencode template; host apply verified 2026-12-31 (Issue #82: stop inactive/success ExecMainStatus 143, start active+enabled, health 401), accepted honest inhibit denial; Issue #33 image attachments completed and live-verified 2026-12-31 on deployed `4b5f4a1`/schema v9 (daemon + local bridge both directions, real OpenCode Go photo prompt + permission Once, metadata-only DB/logs); ADR-0007 P1.1–P1.5 implemented in repository code/tests (schema v10, rate limits/I15, menu lifecycle, pult/bridge modes with marker/outbox, bounded reverse mirror with `[bridge]` config/session cursors/signature/pause-resume) but not yet deployed; P1.5 manual mirror smoke pending deploy; hybrid manual ghost-linkd remains by design |
 | **5. Heartbeat (optional)** | External offline alert via Cloudflare Worker, Cron, D1. | Optional — not implemented; any future work requires a scoped Issue/ADR |
 | **6. Verification & release** | Tests, attack scenarios, security checklist, runbook, release. | Planned |
 

@@ -96,10 +96,13 @@
 > config, in-memory bounded token buckets, and scoped `setMyCommands`/`deleteMyCommands`;
 > pult/bridge modes (Issue #121, P1.4, §5.17) add per-chat `/mode`, bridge no-session guidance,
 > the daemon pipeline with transient `└─ Отправлено из Telegram` marker, outbox final answers,
-> `/status`/`/help` mode/binding/mirror-placeholder fields, and `/mode` in the scoped menu, while
-> reverse mirror (P1.5), aliases/switch markers (P1.6), and cutover (P1.7) are not implemented
-> yet. The host has not been deployed with schema v10 or P1.2–P1.4 features (host remains release
-> `f5d64a4`/schema v9 until the P1.1 deploy step). Historical
+> live `/status`/`/help` mode/binding/mirror fields, and `/mode` in the scoped menu, while bounded
+> reverse TUI→Telegram mirror (Issue #123, P1.5, §5.18) adds `[bridge]` config, session-aware
+> `bridge_cursors`, `sendPhoto`, OpenCode message files, text/image mirroring with signature, and
+> pause/resume handling. Aliases/switch markers (P1.6) and cutover (P1.7) are not implemented yet;
+> the mandatory P1.5 manual mirror smoke remains pending deploy. The host has not been deployed with
+> schema v10 or P1.2–P1.5 features (host remains release `f5d64a4`/schema v9 until the P1.1 deploy
+> step). Historical
 > sections below that mention schema v9 describe the deployed host or earlier release; the
 > repository schema is v10. No full production-readiness claim. `ghost-link-core`
 > has the pure run state machine and callback/command ingress rules, and the
@@ -1141,8 +1144,8 @@ non-working command hints:
 ### 5.17 Pult and bridge modes (Issue #121)
 
 ADR-0007 §1–§2 / P1.4 implements per-chat modes and bridge inbound routing inside `ghost-linkd`
-without reverse mirror (P1.5), aliases/switch markers (P1.6), cutover/fallback (P1.7), schema
-changes, or model changes:
+with the bounded reverse mirror in §5.18, without aliases/switch markers (P1.6), cutover/fallback
+(P1.7), schema changes, or model changes:
 
 - **Mode state and `/mode`.** Every chat has `pult` (default for missing `chat_settings` rows and
   new chats) or `bridge`, read/written through existing store `get_mode`/`set_mode` APIs. Core
@@ -1186,19 +1189,78 @@ changes, or model changes:
   429 handling, FIFO/dedupe, and terminal payload scrubbing (an explicit improvement over the old
   local bridge's direct prompt/reply path).
 - **`/status` and `/help`.** Both show `Mode: pult|bridge`, the current trusted project
-  (`Project: <name>` or `none`), bound session (`Session: <id>` or `none`), and a mirror state
-  line; never filesystem paths. Until P1.5 wires the reverse-mirror worker, a structured
-  `MirrorState::placeholder(mode, has_bound_session)` reports an honest static state:
-  `Mirror: disabled` in pult/unbound state and `Mirror: not started` for a bound bridge session
-  (P1.5 will replace the placeholder with live `active`/`paused: session unavailable` state).
-  `/status` keeps backend, model, active-run, pending-confirmation, and pending-form lines
-  unchanged otherwise; mode changes during an active run are reflected immediately while the
-  run's final answer is unaffected. `/help` includes `/mode` usage and the bridge
-  binding/outbox note.
+  (`Project: <name>` or `none`), bound session (`Session: <id>` or `none`), and a live mirror
+  state line shared with the reverse-mirror worker (§5.18); never filesystem paths.
+  `Mirror: disabled` appears in pult/unbound state, `Mirror: active` for a bound bridge session,
+  and `Mirror: paused: session unavailable` after an unavailable bound session. `/status` keeps
+  backend, model, active-run, pending-confirmation, and pending-form lines unchanged otherwise;
+  mode changes during an active run are reflected immediately while the run's final answer is
+  unaffected. `/help` includes `/mode` usage, the bridge binding/outbox note, and the bridge
+  reverse-mirror note.
 - **Menu and scope.** `BotCommand::default_commands()` includes `/mode`
   (`mode` — "Show or switch pult or bridge mode"); the scoped menu helper and lifecycle are
-  unchanged and both modes advertise the same working command list. No aliases/mirror/switch
-  markers/cutover, no new tables/columns, no config/unit/host changes, and no model changes.
+  unchanged and both modes advertise the same working command list. No aliases/switch
+  markers/cutover, no new tables/columns, no unit/host changes, and no model changes.
+
+### 5.18 Reverse TUI→Telegram mirror (Issue #123)
+
+ADR-0007 §3 / P1.5 implements the bounded reverse mirror inside `ghost-linkd` as a shared
+runtime/control (`MirrorControl`) with a bounded poll worker (`MirrorWorker`):
+
+- **Targets and polling.** Only allowlisted positive private chats in `bridge` mode with a bound
+  safe session are considered; pult chats and unbound chats never poll OpenCode for mirroring.
+  Idle sessions continue mirroring (no active run required). The worker polls every
+  `[bridge] mirror_poll_ms` (default 1000, valid 750–5000), enforces a global
+  `max_concurrent_mirrors` cap (default 4, valid 1–32; bounded tasks/chats), and uses bounded
+  deterministic error backoff `1, 2, 4, 8, 15` s capped at 15 s, reset on success. Shutdown
+  cancels pending requests and joins bounded before menu clearing/clean shutdown marker.
+- **Session-aware cursors.** Cursors live in `bridge_cursors` keyed by `(chat_id, session_id)`
+  with metadata only (`last_message_id`, `last_created`, `updated_at`). On first bridge enable
+  with no usable cursor, the daemon bootstraps to the newest existing `type=user` message ID or
+  empty marker **without forwarding history**. Leaving `bridge` stops mirroring and preserves
+  the cursor; re-entering with the same session resumes it. A bound-session change/switch resets
+  (deletes/bootstraps newest) even if the target session has an old cursor row; daemon restart
+  with an existing cursor resumes safely. User messages are sorted oldest→newest; selection uses
+  the stored message ID if present in the current list, otherwise the `created > last_created`
+  fallback when available, with safe handling for missing timestamps. The cursor advances only
+  after a message is delivered or permanently skipped; transient failures retain it and retry.
+- **Message filtering.** Only `type=user` messages are mirrored; assistant/idle/system/synthetic/
+  shell/skill/compaction/switching messages are never mirrored. Echo suppression skips messages
+  with the `└─ Отправлено из Telegram` marker, legacy `Отправлено из Telegram:` prefix, legacy
+  `msg_tg_<update_id>` IDs, daemon `msg_<32 lowercase hex>` prompt IDs, and own bot messages.
+  Echo/assistant/unsupported skips send nothing and log static reasons; permanently skipped user
+  messages advance the cursor.
+- **Text and images.** Text is HTML-escaped and chunked to ≤4000 UTF-16 code units without
+  splitting surrogates or HTML entities, with the italic signature
+  `<i>└─ Отправлено с <instance_label>.OpenCode.TUI</i>` appended only to the last chunk.
+  `[bridge] instance_label` defaults to `GhostLink` (1–32 safe ASCII `[A-Za-z0-9._-]`, validated
+  fail-fast, never hostname-derived, HTML-escaped). Inline user files are validated fully before
+  any send: JPEG/PNG/WebP declared MIME must parse `ImageMime` and match magic, base64 length is
+  bounded before decode (≤10 MiB decoded), at most 4 valid images per message, non-inline/
+  unsupported/malformed/oversize/mismatch attachments are skipped with static reasons while
+  remaining text/images still mirror; if nothing supported remains the message is permanently
+  skipped. Images send `sendPhoto` in order; the first carries escaped text + newline + signature
+  when it fits the 1000 UTF-16 safe caption budget, otherwise a signature-only caption with text
+  sent separately in chunks (signature on the last chunk); later images carry no caption.
+- **Availability/pause.** Before syncing, `get_session` must succeed and return a matching
+  `location.directory` exactly equal to the chat's trusted project path (no canonicalization);
+  404/deleted, archived (`archived`/`time.archived` markers, otherwise unavailable/404), missing/
+  mismatched location, or invalid session IDs pause that chat/session with status
+  `Mirror: paused: session unavailable` and one static content-free notice per pause event
+  (best-effort direct). No notice spam, no automatic switch. Transient 5xx/network errors back off
+  without pausing. Mirroring resumes only after an explicit successful `/resume`, `/new`, or mode
+  change (shared Dialogue control hook clears pause and wakes/rechecks; failed commands do not);
+  `/mode pult` stops mirroring and `/mode bridge` re-enables/rechecks.
+- **Delivery and privacy.** Reverse delivery is direct best-effort, **not** the durable outbox:
+  no mirror payload/text/bytes/base64/signature enters SQLite outbox/inbox/pending/queued rows or
+  `Debug`; only cursor metadata is stored. A crash or ambiguous send can duplicate at-least-once
+  or lose a message. Logs carry static event/status/reason/error kind/HTTP status/count/safe IDs
+  only; never mirror text, captions, filenames, base64/bytes, tokens/passwords, project paths, or
+  the full signature. `SessionMessage`/`SessionFile` `Debug` redacts text/content/data/names;
+  `TelegramClient::send_photo` validates positive chat ID, 10 MiB bytes, 1024 UTF-16 caption,
+  MIME-correct safe filename/part, and sanitizes API/transport errors. No schema, model, unit, or
+  host changes; mandatory manual mirror smoke remains pending P1.7/deploy (host stays
+  `f5d64a4`/schema v9).
 
 ## 6. State and persistence
 
@@ -1238,10 +1300,11 @@ already-v10 databases reopen idempotently without touching a backup. The target 
 database from schema v8 to v9 in place on 2026-12-31 preserving rows (root-only backup
 `/var/backups/ghostlink-4/ghost-link.db.pre-v9`), and schema v9 is the current deployed host
 schema; see the
-[image attachments live report](isolation/2026-12-31-image-attachments-live.md). Schema v10
-store scaffolding adds no daemon `/mode`, alias command, or reverse-mirror behavior yet
-(later P1.4–P1.6 issues); ingress rate limits (Issue #117/I15, §5.15) and the scoped command-menu
-lifecycle (Issue #119, §5.16) are implemented in `ghost-linkd` with no schema change.
+[image attachments live report](isolation/2026-12-31-image-attachments-live.md). The schema step
+itself added no daemon behavior; later repository issues use it without schema changes: ingress
+rate limits (Issue #117/I15, §5.15), scoped command-menu lifecycle (Issue #119, §5.16),
+pult/bridge `/mode` using `chat_settings` (Issue #121, §5.17), and the bounded reverse mirror
+using `bridge_cursors` metadata only (Issue #123, §5.18). `session_aliases` remains for P1.6.
 
 | Table | Purpose |
 | --- | --- |
@@ -1253,9 +1316,9 @@ lifecycle (Issue #119, §5.16) are implemented in `ghost-linkd` with no schema c
 | `queued_prompts` | Implemented: local per-session queue with `chat_id`, `session_id`, `prompt_text`, reserved client `prompt_message_id`, integer `priority` (higher first), `created_at`, and nullable `attachment_json` safe media metadata list (schema v9; never bytes/base64); index `(session_id, priority DESC, id ASC)`; atomic dequeue deletes the claimed row. `Debug` redacts prompt text and attachment identifiers. |
 | `outbox` | Implemented schema v7: durable outbound informational Telegram messages (`kind` text/HTML/document, payload/fallback BLOBs, parse mode, optional filename/caption, `purpose` notification/final_answer/run_notice, optional `run_id`, unique optional `dedupe_key`), delivery state (`pending`/`sending`/`done`/`failed`/`superseded`), attempts, `next_attempt_at`/timestamps in Unix ms, optional `sent_message_id`, and static `last_error_kind`. Payload/fallback/filename/caption are cleared on terminal statuses; `Debug` redacts content. Atomic enqueue/dedupe/batch, strict-FIFO claim, retry reschedule, done/failed scrub, startup recovery, HTML plain fallback conversion, document supersede+chunk insertion, and run-state/count queries are implemented. Offline-gap notices use this outbox with per-incident dedupe keys. |
 | `runtime_state` | Implemented schema v8: `key` (validated 1–64 lowercase ASCII letters/digits/underscores), numeric `value`, `updated_at`; stores small non-content runtime markers: `last_poll_at` (Unix seconds), `clean_shutdown` (`0` running/unclean, `1` clean stop), and `last_started_at` (Unix ms). Migration v7→v8 preserves all existing tables/rows; migration v8→v9 adds only nullable `attachment_json` columns on `inbox`/`pending_actions`/`queued_prompts`; migration v9→v10 adds the three schema v10 metadata-only tables below and preserves all existing rows/tables. |
-| `chat_settings` | Implemented schema v10 (Issue #109): `chat_id` primary key, `mode` (`pult` default or `bridge`, enforced by `CHECK`), `updated_at`; missing rows/new chats resolve to `Pult`; store `ChatMode` enum parse/set/get with upsert timestamps and corrupt-value rejection. No daemon `/mode` behavior is implemented yet (P1.4); the scoped command-menu lifecycle is implemented in §5.16 (Issue #119). |
+| `chat_settings` | Implemented schema v10 (Issue #109): `chat_id` primary key, `mode` (`pult` default or `bridge`, enforced by `CHECK`), `updated_at`; missing rows/new chats resolve to `Pult`; store `ChatMode` enum parse/set/get with upsert timestamps and corrupt-value rejection. Daemon `/mode` uses these APIs §5.17 (Issue #121); the scoped command-menu lifecycle is implemented in §5.16 (Issue #119). |
 | `session_aliases` | Implemented schema v10 (Issue #109): `id`, `chat_id`, trusted `project_name` config key (not a path), validated `session_id`, lowercase `alias` matching `[a-z0-9][a-z0-9_-]{0,31}`, `created_at`, `UNIQUE(chat_id, alias)` and `UNIQUE(chat_id, session_id)`. Store APIs upsert/replace aliases for the same session/project, reject alias collisions and cross-project session moves, resolve by chat/project/alias, list sorted per chat, and delete by alias or session; cross-chat/cross-project lookups are isolated and corrupt rows fail as `InvalidData`. No daemon alias/command behavior is implemented yet (P1.6). |
-| `bridge_cursors` | Implemented schema v10 (Issue #109): composite primary key `(chat_id, session_id)`, optional bounded non-whitespace `last_message_id`, optional non-negative `last_created`, `updated_at`. Store APIs get/upsert/delete/reset with validation, per-chat and per-session isolation, and `InvalidData` rejection of corrupt stored values. No reverse-mirror polling behavior is implemented yet (P1.5). |
+| `bridge_cursors` | Implemented schema v10 (Issue #109): composite primary key `(chat_id, session_id)`, optional bounded non-whitespace `last_message_id`, optional non-negative `last_created`, `updated_at`. Store APIs get/upsert/delete/reset with validation, per-chat and per-session isolation, and `InvalidData` rejection of corrupt stored values. The reverse mirror §5.18 (Issue #123/P1.5) uses these APIs for session-aware bootstrap/resume/reset metadata only. |
 
 Run transitions are defined by the pure state machine in `ghost-link-core::run` and enforced by the
 store on update. The daemon wires commands, prompts, busy callbacks, `/cancel`, SSE
@@ -1381,6 +1444,7 @@ auto-resume after a crash; `--service` auto-resume remains unverified. See
 | Incoming image attachment or album (photos or JPEG/PNG/WebP image documents; max 10 MiB per image, 10 items / 30 MiB total per album) | Metadata parsed only after allowlist/private admission; `media_group_id` albums collected in memory with 750 ms idle / 3 s max debounce, 10-item flush, same-chat non-album flush, `message_id` ordering, 1 s pending poll timeout, inbox-before-ack for I15-admitted items (I15-dropped items are acknowledged without inbox rows), duplicate suppression without token consumption, and no restart replay. Captions become prompt text (combined or static fallback), slash captions never run commands, media messages bypass free-text form routing. All-item download/getFile/file-path/size/magic/MIME validation runs atomically only at dispatch (fresh/confirmed/queued) with per-item/total caps, no redirects, and no retry; static polite refusals for unsupported media, over-limit counts/sizes, download failures, and unknown/mismatched magic. Only safe metadata lists are persisted (schema v9 v2 JSON with legacy decode) and redacted in Debug; logs never contain `file_id`, filename, caption, base64, token, or error descriptions. |
 | Stale Telegram message update (`message.date` older than `stale_message_secs`) | Not parsed or executed; creates a durable one-time TTL `stale_message` action, shows the full escaped content (document before buttons when long) with `sa:` Send anyway / `sd:` Discard, and marks the inbox row done. Stale images/albums show full caption or placeholders (`(image attachment)` / `(image album, N images)`) plus MIME/size metadata and re-download only at confirmed dispatch with safe failure notices; discard/expiry discard without download. Confirm dispatches the stored original once via the normal fresh path (commands, busy/queue, current free-text form, or image prompt); discard has no backend effect; expired/wrong-user/group/replayed callbacks answer unavailable and never execute; expiry is rejected lazily and cleared on reconcile without automatic execution. |
 | Laptop sleep or long offline gap | The first successful poll records `last_poll_at` in `runtime_state`; a strict >24-hour gap enqueues one deduplicated outbox notice per allowlisted private chat that Telegram may have dropped updates, then advances contact. First start, <=24-hour gaps, and failed polls do not report; stale messages that still arrive require confirmation. While runs are active, a best-effort `systemd-inhibit` sleep lock is held and released on idle/shutdown. Lid close/power loss are handled by the OS; on wake reconnect, reconciliation, stale confirmation, and gap reporting apply. Polkit may deny sleep inhibition under the hardened unit; that is logged sanitized and never blocks runs. |
+| New TUI `type=user` message in a bound bridge session (reverse mirror §5.18) | Single bounded poll worker per allowlisted bridge chat, global `max_concurrent_mirrors` semaphore, per-chat `[bridge] mirror_poll_ms` cadence and 1/2/4/8/15 s backoff; session-aware `bridge_cursors` bootstrap/session-switch without history replay; only `type=user` text/images; echo markers/prefixes/legacy/daemon prompt IDs skipped; assistant/non-user skipped; images validated (JPEG/PNG/WebP, MIME+magic, ≤4, ≤10 MiB decoded, base64 cap) before any send; escaped/chunked HTML text ≤4000 UTF-16 with last-chunk signature and caption ≤1000 UTF-16; direct best-effort `sendMessage`/`sendPhoto` (never durable outbox); cursor persisted only after delivered/permanently skipped; exact session/project availability check with one static pause notice and explicit resume only; no content/base64/signature/path in SQLite/logs/`Debug`. Transient/ambiguous sends can duplicate at-least-once and a crash can lose an in-flight message; unsupported files are skipped with static logs; unavailable sessions pause until explicit `/resume`, `/new`, or `/mode`; manual mirror smoke pending deploy; mirroring is owner-authorized outbound content from the bound session only. |
 | systemd notify/watchdog failure or hung daemon | Minimal datagram `sd_notify` with static one-time error logging; `READY=1` only after startup is ready; `WATCHDOG=1` at bounded `WATCHDOG_USEC/3` interval; unit `WatchdogSec=60`/`Restart=on-failure`. Notifications never fail the daemon or a run and never bypass authorization/confirmation invariants. A hung daemon is restarted by systemd, then reconciles persisted state on startup. |
 | SIGTERM/SIGINT graceful shutdown vs crash (`kill -9`) | Signal cancels poll/event loops and backoffs, stops inhibitor/outbox/watchdog tasks, persists clean marker `1`, and exits 0; a crash/SIGKILL cannot set the marker and leaves `clean_shutdown=0`. Pending outbox rows and active runs persist; restart reconciles runs/open confirmations and enqueues one deduplicated content-free restart notice per allowlisted private chat. A crash in the narrow window after startup marker update but before `READY=1` may notify once. |
 | Active-run sleep inhibition unavailable | Best-effort `systemd-inhibit` with cleared child environment, piped stdin, `/dev/null` output; spawn errors/early exits logged once with static kind/status and retried only on the next idle→active transition; release/reap on idle/shutdown. Without a working inhibitor the laptop may sleep during a run, which recovery handles via reconnect/reconciliation, stale confirmation, and >24h gap reporting. |

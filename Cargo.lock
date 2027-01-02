@@ -413,6 +413,7 @@ dependencies = [
 name = "ghost-link-tg"
 version = "0.1.0-alpha.0"
 dependencies = [
+ "base64",
  "ghost-link-core",
  "reqwest",
  "serde",

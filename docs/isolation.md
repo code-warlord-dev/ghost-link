@@ -134,10 +134,11 @@ defense-in-depth layer and a usability contract, not the boundary.
 > read-only schema/integrity/quick/row-count verification) with post-migration
 > `quick_check`/`integrity_check`, row-count preservation, and legacy `attachment_json` decode
 > checks that roll back to schema 9 on failure; health-check defaults to expected schema 10 with
-> `--expected-schema 9` supported for rollback/transition. No daemon `/mode`, alias, reverse
-> mirror, rate-limit, menu, config/unit, or model changes are included; no host/deploy operation
-> was performed and the target host remains release `f5d64a4`/schema v9 until the P1.1 deploy
-> step.
+> `--expected-schema 9` supported for rollback/transition. That schema step itself added no
+> daemon behavior; later repository issues use the tables without schema changes: rate limits
+> (#117), menu lifecycle (#119), pult/bridge `/mode` (#121), and reverse-mirror cursor metadata
+> (#123/P1.5). No host/deploy/config/unit/model operation was performed and the target host
+> remains release `f5d64a4`/schema v9 until the separate deploy step.
 >
 > **Issue #117 ingress rate limits (2027-01-02, repository code/tests; not yet deployed):**
 > optional strict `[rate_limits]` configuration with defaults `enabled = true`,
@@ -171,11 +172,30 @@ defense-in-depth layer and a usability contract, not the boundary.
 > queue actions; bound bridge input uses the existing daemon pipeline for the exact trusted session
 > with the plain-text final-line marker `└─ Отправлено из Telegram` appended transiently at dispatch
 > (never stored in SQLite/logs with content); durable outbox final answers/notices; `/status`/
-> `/help` mode/project/session/mirror-placeholder fields (no paths); menu includes `/mode` in both
-> modes. Reverse mirror (P1.5), aliases/switch markers (P1.6), and cutover (P1.7) are not
-> implemented. No OS permissions, ACLs, systemd hardening, paths, schema, model, config, unit, or
-> host changes; target host remains `f5d64a4`/schema v9. No full production-readiness claim is
-> made.
+> `/help` live mode/project/session/mirror fields (no paths); menu includes `/mode` in both
+> modes. Bounded reverse TUI→Telegram mirror (P1.5, Issue #123) is implemented separately below;
+> aliases/switch markers (P1.6) and cutover (P1.7) are not implemented. No OS permissions, ACLs,
+> systemd hardening, paths, schema, model, unit, or host changes; target host remains
+> `f5d64a4`/schema v9. No full production-readiness claim is made.
+>
+> **Issue #123 bounded reverse mirror (2027-01-02, repository code/tests; not yet deployed):**
+> optional strict `[bridge]` config (`mirror_poll_ms` 750–5000 default 1000,
+> `max_concurrent_mirrors` 1–32 default 4, `instance_label` 1–32 safe ASCII default `GhostLink`)
+> with fail-fast validation/no raw-value echo/safe summary and redacted allowlist/paths Debug;
+> OpenCode user `files` parsing with redacted `SessionMessage`/`SessionFile` Debug and tolerant
+> archived markers; Telegram multipart `sendPhoto` validation/redaction; daemon shared mirror
+> state/control and bounded worker polling only allowlisted positive private bridge chats with
+> bound safe sessions (idle sessions mirror, pult never polls), session-aware `bridge_cursors`
+> metadata bootstrap/resume/session-switch, user-only text/images (JPEG/PNG/WebP, ≤4 valid,
+> ≤10 MiB decoded, MIME+magic, base64 length bound), echo/assistant skip, HTML-escaped chunks
+> ≤4000 UTF-16 with escaped configured signature, caption budget ≤1000, exact project/session
+> availability check, one static pause notice with explicit `/resume`/`/new`/`/mode` resume,
+> bounded backoff/concurrency/shutdown, direct best-effort sends with no mirror payload in
+> SQLite/outbox/logs/`Debug`. `/status` and `/help` report live `Mirror: disabled|active|paused:
+> session unavailable` without paths. No OS permissions, ACLs, systemd hardening, paths, schema,
+> model, unit, host/deploy, voice, or hardening changes; target host remains `f5d64a4`/schema v9
+> and the mandatory manual mirror smoke remains pending P1.7/deploy. No full production-readiness
+> claim is made.
 >
 > The production
 > templates and the root-free bubblewrap development sandbox remain in place

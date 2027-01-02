@@ -32,6 +32,16 @@ http_request_secs = 15
 confirmation_ttl_secs = 300
 stale_message_secs = 300
 
+[bridge]
+# Optional section for the bounded reverse TUI→Telegram mirror (ADR-0007 §3).
+# Defaults shown below apply when the section or a field is omitted.
+# mirror_poll_ms must be in 750..=5000; max_concurrent_mirrors in 1..=32;
+# instance_label must be 1-32 ASCII characters using only [A-Za-z0-9._-]
+# (never auto-detected from the hostname).
+mirror_poll_ms = 1000
+max_concurrent_mirrors = 4
+instance_label = "GhostLink"
+
 [voice]
 # Optional section. Voice transcription is disabled by default and when
 # transcription_model is empty. To opt in, set a plain provider/model
