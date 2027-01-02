@@ -173,10 +173,18 @@
 > local `pdftotext` extraction), and Issue #95 adds opt-in single voice messages (Ogg/Opus up to
 > 10 MiB and 1–300 s; explicit `[voice] transcription_model`; location-scoped audio-capable
 > catalog validation; single-attempt experimental transcription; trimmed ≤20,000-character
-> transient transcript; schema v9 unchanged with v2 metadata list). None of #93/#94/#95 is
-> deployed/live-verified on the target host yet, PDF requires verified `poppler-utils`, and voice
-> is disabled by default and requires explicit owner configuration plus live verification with
-> synthetic audio before enabling. Optional Phase 5 Cloudflare heartbeat remains
+> transient transcript; schema v9 unchanged with v2 metadata list). P0.1 media deploy/live
+> verification on 2027-01-02 deployed release `ghost-linkd` built from main `f5d64a4` on the
+> target host (`f5d64a4`/schema v9): multi-image albums and single PDF documents were
+> live-verified with synthetic inputs and the durable outbox, and `pdftotext` 26.12.0 was verified
+> under the hardened `ghostlink` service user. Voice was not live-verified: the owner postponed
+> voice after the temporary probe failed, config was reverted to pre-media without `[voice]`
+> (`640 root:ghostlink`, `voice_enabled=false`), and voice remains disabled by default and
+> requires explicit owner opt-in plus a separate live gate before enabling. See the
+> [P0.1 media albums/PDF live report](docs/isolation/2027-01-02-media-albums-pdf-live.md).
+> Remaining P1.1–P1.6 work (schema v10, rate limits/I15, menu lifecycle, pult/bridge modes,
+> reverse mirror, aliases/switch markers) is in repository code/tests pending deployment; the
+> host stays `f5d64a4`/schema v9. Optional Phase 5 Cloudflare heartbeat remains
 > optional/not implemented. The earlier 2026-12-31 live smoke did not
 > press Send anyway, reconciliation, or outbox HTTP 429 retries individually (covered by automated
 > tests). No full production-readiness claim. Phase 3.4 (work context
@@ -333,9 +341,11 @@ metadata) run once through the normal current-state path, and failed confirmatio
 If polling was unavailable for more than 24 hours, the next
 successful poll sends one notice per allowlisted private chat through the durable outbox that
 Telegram may have dropped updates; stale messages that still arrive are confirmed normally. The
-target host remains on release `f5d64a4` with schema v9 (P0.1 media deployment; the repository
-now contains schema v10 store/health-check code and tests from Issue #109, not yet deployed to
-the host; see the
+target host remains on release `f5d64a4` with schema v9 (P0.1 media deployment: multi-image
+albums and single PDF documents live-verified, voice disabled/postponed and not live-verified;
+the repository now contains schema v10 store/health-check plus P1.2–P1.6 code and tests, not yet
+deployed to the host; see the
+[P0.1 media albums/PDF live report](docs/isolation/2027-01-02-media-albums-pdf-live.md) and the
 [image attachments live report](docs/isolation/2026-12-31-image-attachments-live.md)); the
 earlier 2026-12-31 final production validation with the real OpenCode Go provider passed on
 `53d9304`/schema v8 (see the
@@ -446,12 +456,17 @@ Discard confirmation showing the full caption (or `(image attachment)` / `(image
 plus per-item MIME/size metadata, with the full content as a document before buttons when long,
 and re-download only at confirmed dispatch; busy Queue / Interrupt pending actions and queued
 prompts preserve metadata and download at dispatch time, with safe failure notices and no
-automatic prompt replay. Issues #93 albums, #94 PDF support, and #95 opt-in voice are implemented
-and mock-tested in repository code on the schema v9 media columns preserved in schema v10; none
-has been deployed to the host yet.
+automatic prompt replay. Issues #93 albums and #94 PDF support are deployed and live-verified on
+the target host release `f5d64a4`/schema v9 (P0.1, 2027-01-02; see the
+[P0.1 media albums/PDF live report](docs/isolation/2027-01-02-media-albums-pdf-live.md));
+Issue #95 opt-in voice is deployed in that release but remains disabled by default/postponed and
+not live-verified (config reverted to pre-media without `[voice]`). The repository's P1.1–P1.6 work
+on schema v10 remains pending deploy; the host stays `f5d64a4`/schema v9.
 
-Single PDF documents (Issue #94, implemented in repository code/tests; not yet deployed or
-live-verified) follow the same admission/metadata-only persistence rules. Only non-album
+Single PDF documents (Issue #94; deployed and live-verified on the target host release
+`f5d64a4`/schema v9 on 2027-01-02, see the
+[P0.1 media albums/PDF live report](docs/isolation/2027-01-02-media-albums-pdf-live.md)) follow
+the same admission/metadata-only persistence rules. Only non-album
 `message.document` messages with exact trimmed/case-normalized MIME `application/pdf` are
 accepted; PDF inside a media group is refused atomically with the album. Metadata is bounded
 (`file_id`, optional sanitized filename, optional `file_size` up to 1 GiB with >10 MiB retained
@@ -474,14 +489,18 @@ Queue/Interrupt and queued prompts keep only safe metadata and caption and extra
 dispatch, with static failure notices and no retry. Schema v9 `attachment_json` v2 lists carry
 kind `pdf` metadata alongside images (legacy single-image decoding preserved). `poppler-utils`
 (`pdftotext`) must be installed and verified under service hardening on the deployment host (`sudo
--u ghostlink pdftotext -v`); GhostLink never installs packages automatically and a missing binary
-yields the static extraction refusal. Static PDF refusals cover too large (10 MiB), download
+-u ghostlink pdftotext -v`); on the target host `pdftotext` 26.12.0 was verified executable and
+working as `ghostlink` under service hardening on 2027-01-02 (P0.1). GhostLink never installs
+packages automatically and a missing binary yields the static extraction refusal. Static PDF
+refusals cover too large (10 MiB), download
 failure, invalid/mismatched magic, and extraction failure/empty text without filenames or raw
 errors.
 
-Single voice messages (Issue #95, implemented in repository code/tests; not yet deployed or
-live-verified, disabled by default) are accepted only from Telegram `message.voice` (Ogg/Opus up
-to 10 MiB and 1–300 s); `audio` music files and voice in albums remain unsupported. Transcription
+Single voice messages (Issue #95; present in the deployed `f5d64a4`/schema v9 release but
+disabled by default and not live-verified; owner postponed voice on 2027-01-02 and config was
+reverted to pre-media without `[voice]`) are accepted only from Telegram `message.voice` (Ogg/Opus
+up to 10 MiB and 1–300 s); `audio` music files and voice in albums remain unsupported.
+Transcription
 requires explicit opt-in `[voice] transcription_model = "<provider>/<model>"` (strict plain
 `provider/model` syntax, no variant/whitespace/path/URL); absent or empty disables voice and
 returns `Voice messages are not enabled.` with no download/catalog/transcription/prompt/run.
@@ -505,8 +524,11 @@ executes slash commands/forms even if it starts with `/`. Stale voice confirmati
 download/transcribe, Send anyway transcribes once. Busy Queue/Interrupt pending actions and
 queued prompts store only Voice metadata (no transcript) and transcribe once at dispatch; failures
 mark the run failed with a static notice and never requeue/retry. No local STT/Whisper engine is
-added. Production voice remains disabled until the owner configures an audio-capable model and
-passes the live-verification gate in the [Runbook](docs/runbook.md#incoming-voice-messages-opt-in-enablement-refusals-and-live-verification-gate).
+added. Production voice remains disabled/postponed and not live-verified until the owner
+explicitly opts in with an audio-capable model and passes a separate live-verification gate in
+the [Runbook](docs/runbook.md#incoming-voice-messages-opt-in-enablement-refusals-and-live-verification-gate);
+the failed temporary P0.1 probe and reverted pre-media config are recorded in the
+[P0.1 media albums/PDF live report](docs/isolation/2027-01-02-media-albums-pdf-live.md).
 
 On 2026-12-31 the daemon was deployed to the target host from main `4b5f4a1` (schema v9,
 v8→v9 migration preserving rows) and the real-provider photo live test passed end-to-end through
@@ -515,12 +537,15 @@ TUI bridge (outside this repository) was also updated and live-verified for imag
 directions: Telegram photos/image documents up to 10 MiB forward to the TUI/OpenCode, and up to
 4 TUI images per message forward to Telegram via `sendPhoto` with escaped caption and italic
 signature; no echo or content logging. At that deployment the bot supported one image per
-Telegram message (10 MiB maximum, JPEG/PNG/WebP only); Issues #93 albums, #94 PDF support,
-and #95 opt-in voice support are implemented in repository code/tests on the schema v9 media columns preserved in schema v10
-but are not yet deployed/live-verified on the target host; `audio` music/other document support,
-PDF/voice-in-albums, raw PDF pass-through, local STT, and outbound bot media remain unsupported,
-voice stays disabled by default until explicit config/live verification, and GhostLink bot
-reports remain text/emoji only. See
+Telegram message (10 MiB maximum, JPEG/PNG/WebP only). On 2027-01-02 P0.1 deployed the media
+release from main `f5d64a4` (schema v9 unchanged): multi-image albums and single PDF documents
+were live-verified with synthetic inputs and the durable outbox, `pdftotext` 26.12.0 was verified
+under `ghostlink` service hardening, and voice remained disabled/postponed/not live-verified
+after the temporary probe failed and config was reverted to pre-media without `[voice]`; see the
+[P0.1 media albums/PDF live report](docs/isolation/2027-01-02-media-albums-pdf-live.md). `audio`
+music/other document support, PDF/voice-in-albums, raw PDF pass-through, local STT, and outbound
+bot media remain unsupported, voice stays disabled by default until explicit opt-in and a
+separate live gate, and GhostLink bot reports remain text/emoji only. See
 the [image attachments live report](docs/isolation/2026-12-31-image-attachments-live.md).
 
 ## Read-only health check
@@ -548,7 +573,7 @@ mutates host state or prints secrets, IDs, rows, paths, or raw errors. See the
 | **1. Foundation & isolation** | Cargo workspace, config validation, OS sandbox, rollback, secrets. | Done — Gate G1 closed; Phase 1.3 live bot run passed (test token + mock OpenCode provider); production provider configured 2026-12-31 (OpenCode Go, mock removed, 10-rule baseline unchanged); final real-provider validation passed 2026-12-31 |
 | **2. MVP dialogue** | Polling loop, inbox, `/new`, prompt, OpenCode adapter, reliable output. | Done — Phase 2.1–2.4 complete (dialogue, busy controls, formatted output/documents; mock-tested) |
 | **3. Agent control** | Confirmations, forms, cancel, projects, sessions, models. | Implementation done (mock-tested) — Phase 3.1 permissions, Phase 3.2 forms/questions, Phase 3.3 `/cancel` + native draft Stop, and Phase 3.4 trusted project/session/model context plus `/variant` done; target-host redeploy done, interactive live smoke and real-provider validation completed 2026-12-31 |
-| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Implementation complete (mock-tested; schema v9) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale-message confirmation + >24h offline gap reporting, Phase 4.3.1 confirmation reconciliation, and Phase 4.4 laptop/systemd operations (watchdog/notify, graceful shutdown, sleep inhibition, crash notices); live redeploy and non-interactive Gate G4 technical smoke passed 2026-12-30; Gate G4 live verification completed 2026-12-31 (interactive smoke, sleep/wake, accepted honest inhibit denial); production configuration applied 2026-12-31 (OpenCode Go provider, 8 trusted projects with ACLs, hybrid enablement: opencode enabled/active, ghost-linkd disabled/manual, local bridge owns bot); final production validation completed 2026-12-31 on deployed `53d9304` (real provider `/variant`, prompt, and permission flows; `ProtectHome=read-only` unit sync); Issue #80 added `SuccessExitStatus=143` to the opencode template; host apply verified 2026-12-31 (Issue #82: stop inactive/success ExecMainStatus 143, start active+enabled, health 401), accepted honest inhibit denial; Issue #33 image attachments completed and live-verified 2026-12-31 on deployed `4b5f4a1`/schema v9 (daemon + local bridge both directions, real OpenCode Go photo prompt + permission Once, metadata-only DB/logs); ADR-0007 P1.1–P1.6 implemented in repository code/tests (schema v10, rate limits/I15, menu lifecycle, pult/bridge modes with marker/outbox, bounded reverse mirror with `[bridge]` config/session cursors/signature/pause-resume, session aliases/durable switch markers with exact trusted-project validation) but not yet deployed; P1.5 manual mirror smoke and P1.6 pilot checks pending deploy; P1.7 planned; hybrid manual ghost-linkd remains by design |
+| **4. Reliability** | Streaming draft, outbox, restart recovery, systemd integration. | Implementation complete (mock-tested; schema v9) — Phase 3.3 native draft Stop, Phase 4.1 streaming drafts, Phase 4.2 durable outbox, Phase 4.3a stale-message confirmation + >24h offline gap reporting, Phase 4.3.1 confirmation reconciliation, and Phase 4.4 laptop/systemd operations (watchdog/notify, graceful shutdown, sleep inhibition, crash notices); live redeploy and non-interactive Gate G4 technical smoke passed 2026-12-30; Gate G4 live verification completed 2026-12-31 (interactive smoke, sleep/wake, accepted honest inhibit denial); production configuration applied 2026-12-31 (OpenCode Go provider, 8 trusted projects with ACLs, hybrid enablement: opencode enabled/active, ghost-linkd disabled/manual, local bridge owns bot); final production validation completed 2026-12-31 on deployed `53d9304` (real provider `/variant`, prompt, and permission flows; `ProtectHome=read-only` unit sync); Issue #80 added `SuccessExitStatus=143` to the opencode template; host apply verified 2026-12-31 (Issue #82: stop inactive/success ExecMainStatus 143, start active+enabled, health 401), accepted honest inhibit denial; Issue #33 image attachments completed and live-verified 2026-12-31 on deployed `4b5f4a1`/schema v9 (daemon + local bridge both directions, real OpenCode Go photo prompt + permission Once, metadata-only DB/logs); P0.1 media deploy/live verification completed 2027-01-02 on deployed `f5d64a4`/schema v9 (synthetic two-image album and 622-byte PDF with 47 extracted chars delivered via durable outbox; `pdftotext` 26.12.0 verified under `ghostlink` hardening; voice probe failed and was postponed, config reverted to pre-media without `[voice]`, voice disabled/not live-verified); see [P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md); ADR-0007 P1.1–P1.6 implemented in repository code/tests (schema v10, rate limits/I15, menu lifecycle, pult/bridge modes with marker/outbox, bounded reverse mirror with `[bridge]` config/session cursors/signature/pause-resume, session aliases/durable switch markers with exact trusted-project validation) but not yet deployed; host remains `f5d64a4`/schema v9; P1.5 manual mirror smoke and P1.6 pilot checks pending deploy; P1.7 planned; hybrid manual ghost-linkd remains by design |
 | **5. Heartbeat (optional)** | External offline alert via Cloudflare Worker, Cron, D1. | Optional — not implemented; any future work requires a scoped Issue/ADR |
 | **6. Verification & release** | Tests, attack scenarios, security checklist, runbook, release. | Planned |
 
@@ -593,6 +618,7 @@ deny.toml           cargo-deny policy for advisories, bans, licenses, and source
 | [Production configuration applied](docs/isolation/2026-12-31-production-configuration.md) | OpenCode Go provider/model, OAuth credential import, token decision, hybrid systemd enablement, trusted project ACLs, and follow-up status. |
 | [Final production validation](docs/isolation/2026-12-31-production-validation.md) | Deployed `53d9304` binary, `ProtectHome=read-only` unit fix, real-provider `/variant`, prompt, and permission validation, cleanup, and follow-up status (earlier state; later updated to `4b5f4a1`/schema v9). |
 | [Image attachments deploy and live verification](docs/isolation/2026-12-31-image-attachments-live.md) | Deployed `4b5f4a1` binary/schema v9, v8→v9 migration, local TUI bridge images both directions, real-provider bot photo + permission Once, metadata-only DB/logs, cleanup, final state, and limits. |
+| [Media albums and PDF deploy and live verification](docs/isolation/2027-01-02-media-albums-pdf-live.md) | Deployed `f5d64a4` media release/schema v9: albums/PDF live-verified, `pdftotext` verified, voice postponed/disabled after failed probe and config revert, cleanup/final state, P1.1–P1.6 pending deploy. |
 | [Hybrid read-only health check](docs/isolation/2026-12-31-hybrid-health-check.md) | Owner read-only checks of hybrid services, bridge, and OpenCode 401 JSON health plus privileged `mode=ro` SQLite checks (schema 9, `quick_check`, aggregates/metadata); no host mutation. |
 | [Secrets](docs/secrets.md) | How credentials are stored, delivered, rotated, and redacted. |
 | [Repository settings](docs/repository-settings.md) | Rulesets, required checks, merge policy, labels, security features. |

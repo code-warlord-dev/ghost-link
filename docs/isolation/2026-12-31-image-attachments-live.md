@@ -137,6 +137,17 @@ The owner's local bridge was stopped for exclusive bot polling during the manual
   scoped without adding new features (voice, multi-image albums, or other media require a new
   Issue/ADR and security review). No mandatory image implementation work remains pending.
 
+## Later update (2027-01-02)
+
+P0.1 media deploy/live verification on the target host deployed release `ghost-linkd` built from
+main `f5d64a4` with SQLite schema v9 unchanged (no migration), live-verified synthetic
+multi-image albums and single PDF documents through the durable outbox, and verified `pdftotext`
+26.12.0 as `ghostlink` under service hardening. Voice live verification failed and was postponed
+by the owner; config was reverted to pre-media without `[voice]` and voice remains disabled/not
+live-verified. The limits above describe the earlier `4b5f4a1` image deployment and are preserved
+as historical. See the
+[P0.1 media albums/PDF live report](2027-01-02-media-albums-pdf-live.md).
+
 ## Related documents
 
 - [Isolation and sandbox](../isolation.md) — production model, unit hardening, provisioning, and

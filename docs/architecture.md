@@ -82,13 +82,16 @@
 > [production configuration report](isolation/2026-12-31-production-configuration.md), the
 > [final production validation report](isolation/2026-12-31-production-validation.md), and the
 > [image attachments live report](isolation/2026-12-31-image-attachments-live.md). Issue #93
-> multi-image albums and Issue #94 single PDF documents are implemented in repository code/tests
-> with schema v9 unchanged; neither has been deployed or live-verified on the target host yet,
-> and PDF extraction requires `poppler-utils` (`pdftotext`) on the deployment host; Issue #95
-> opt-in voice transcription is implemented in repository code/tests with `[voice]
-> transcription_model`, location-scoped audio-capable catalog validation, experimental
-> transcription endpoint bounds, transient transcript, and schema v9 unchanged, disabled by
-> default and not yet deployed/live-verified on the target host. Issue #109 adds the schema v10
+> multi-image albums and Issue #94 single PDF documents were deployed and live-verified on the
+> target host under P0.1 (2027-01-02, release `f5d64a4`/schema v9; synthetic two-image album and
+> 622-byte PDF/47 extracted chars via durable outbox, `pdftotext` 26.12.0 verified as `ghostlink`;
+> see the [P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md)),
+> while PDF extraction requires `poppler-utils` (`pdftotext`) on deployment hosts; Issue #95
+> opt-in voice transcription is implemented in repository code/tests and deployed in that release
+> with `[voice] transcription_model`, location-scoped audio-capable catalog validation,
+> experimental transcription endpoint bounds, transient transcript, and schema v9 unchanged, but
+> remains disabled by default and not live-verified (P0.1 temporary probe failed, owner postponed
+> voice, config reverted to pre-media without `[voice]`). Issue #109 adds the schema v10
 > store state scaffolding (`chat_settings`, `session_aliases`, `bridge_cursors`), transactional
 > v9→v10 migration with mandatory verified pre-v10 backup and post-migration integrity/row/legacy
 > attachment checks, and health-check default schema 10 with `--expected-schema 9` rollback
@@ -905,12 +908,13 @@ up to 10 MiB and TUI→Telegram `sendPhoto` up to 4 images per message (no echo;
 tests), and the GhostLink bot passed a real OpenCode Go photo prompt delivered through the
 durable outbox plus a real `shell` permission Once flow. SQLite stores metadata only (inbox
 metadata rows 1, pending/queued metadata 0) and journal scans found 0 base64/data URLs. At that
-step the bot supported one image per message up to 10 MiB (JPEG/PNG/WebP); multi-image albums
-from Issue #93 are implemented in repository code with schema v9 unchanged and v2 metadata JSON,
-but have not been deployed to the target host yet; single PDF documents are implemented in
-repository code/tests (§5.13) with schema v9 unchanged and are not yet deployed/live-verified;
-opt-in voice transcription is implemented in repository code/tests (§5.14) with schema v9
-unchanged, disabled by default, and not yet deployed/live-verified. See the
+step the bot supported one image per message up to 10 MiB (JPEG/PNG/WebP). Later P0.1
+(2027-01-02) deployed release `ghost-linkd` built from main `f5d64a4`/schema v9 (no migration)
+and live-verified synthetic multi-image albums (§5.12) and single PDF documents (§5.13;
+`pdftotext` 26.12.0 verified as `ghostlink` under service hardening) through the durable outbox;
+opt-in voice transcription (§5.14) is deployed but remains disabled by default/not live-verified
+(owner postponed voice; config reverted to pre-media without `[voice]`). See the
+[P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md) and the
 [image attachments live report](isolation/2026-12-31-image-attachments-live.md).
 
 Read-only operational tooling (2026-12-31, Issue #87): `scripts/health-check.py` is a
@@ -1362,7 +1366,7 @@ Idle ──▶ Running ⇄ AwaitingInput ──▶ Done
 ```
 
 SQLite schema v10 is implemented in `ghost-link-store` (repository code/tests; the target host
-has not been deployed with schema v10 and remains release `f5d64a4`/schema v9 until the P1.1
+has not been deployed with schema v10 and remains release `f5d64a4`/schema v9 until the P1.7
 deployment step) with stepwise `PRAGMA user_version`
 migrations: `inbox` landed in Phase 2.1b, `chat_state` and `runs` in Phase 2.3a,
 `pending_actions` plus `queued_prompts` in Phase 2.3c, Phase 3.1 adds Telegram message IDs and
