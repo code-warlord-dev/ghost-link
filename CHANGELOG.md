@@ -1217,6 +1217,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Stabilized the flaky SSE reconnect pending-answer test (2027-01-02, Issue #107): the
+  `events::tests::sse_disconnect_and_reconnect_reconciles_and_delivers_pending_answer_once`
+  test now waits for the first connection's `/api/session/active` reconciliation query before
+  marking the mock backend run finished, preventing the test from finalizing on the first
+  connection and asserting a second reconnect that had not happened yet. Production SSE,
+  reconciliation, and outbox behavior is unchanged; the test still verifies one prompt, two
+  event-stream connections, one messages fetch, and one delivered final answer. Since the fix is
+  test-only, no runtime/config/host changes; 200 parallel and 100 sequential repetitions passed.
 - `scripts/check-config.py` now skips non-YAML/JSON tracked files before UTF-8 decoding, so
   tracked binary assets such as the README cover and social preview no longer fail configuration
   validation.
