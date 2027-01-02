@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Single-poller architecture and TUI bridge absorption decision (2027-01-02, Issue #105): added
+  accepted `docs/adr/0007-single-poller-and-bridge-absorption.md` defining `ghost-linkd` as the
+  sole Telegram poller after cutover with per-chat `pult`/`bridge` modes, bridge inbound through
+  the daemon pipeline (allowlist/rate-limit/run/permissions/forms/outbox/media parity, Telegram
+  marker and durable outbox final answers), bounded reverse user text/image mirroring with
+  session-aware cursors, schema v10 (`chat_settings`, `session_aliases`, `bridge_cursors`,
+  transactional migration/backup/verification/rollback), `[rate_limits]` defaults and new
+  invariant I15, command-menu lifecycle, session aliases/switch markers, guarded emergency
+  fallback, phased P0.3–P2.3 delivery with cutover/rollback steps, and explicit non-goals/
+  alternatives. Updated `docs/adr/README.md` (next ADR 0008), `STATE.md`, and `NEXT.md` to record
+  Issue #103 merged in `56ca024` (AGENTS.md model-switch ban), ADR-0007 PR awaiting review/merge
+  (not merged), and P0.1 media live verification status (albums/PDF verified on `f5d64a4`; voice
+  postponed/disabled, Issue #102 report still open). Docs-only; no code/config/units/scripts/tests/
+  host changes.
+
 - Russian owner guide for the local TUI bridge, `ghost-linkd`, hybrid single-poller mode, the `/projects` routing problem, and OpenCode project/session/tab selection (2027-01-02, Issue #100): added root `Мост_и_ghost-linkd.md` covering bridge architecture and media parity (text, images, albums, PDF, opt-in voice, reverse TUI→Telegram text/images), daemon commands and security/recovery behavior, handoff/health-check procedures, why `/projects` becomes a TUI prompt under the default bridge owner, and current multi-tab limitations/options (future ideas marked not implemented). Updated `STATE.md`, `NEXT.md`, and this changelog to record merged media PRs #96/#97/#98 (`1a1650f`/`1ef394a`/`f5d64a4`), operational local bridge parity outside the repository (Issue #99; no repo code changes), the new guide, and still-pending final host deploy/live verification. Docs-only; no code/config/units/scripts/host changes.
 
 - Opt-in voice messages with bounded transcription (2026-12-31, Issue #95): implemented ADR-0006

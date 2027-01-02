@@ -1,14 +1,17 @@
 Обновлено: 2027-01-02
-Текущий этап: Issue #103 (`docs/103-agents-model-switch-ban`, base main `361124c`) —
-docs-only: в `AGENTS.md` добавлен жёсткий запрет на смену моделей без явного предварительного
-разрешения владельца (во всех местах, включая OpenCode TUI/конфиг, GhostLink `/model`/`/variant`/
-`[voice] transcription_model`, конфиги, CLI/API, локальный TUI-мост, тесты/пробы и
-defaults/fallback); обновлены STATE/NEXT/CHANGELOG; PR открывается, ожидает 5 зелёных CI и
-ревью, merge не выполнен; код/config/units/scripts/host не меняются. Текущий main `361124c`
-включает русскоязычный гайд Issue #100 (PR #101) и смерженные media-изменения по ADR-0006:
-Issue #93 multi-image albums (PR #96, `1a1650f`), Issue #94 single PDF documents (PR #97,
-`1ef394a`) и Issue #95 opt-in voice messages (PR #98, `f5d64a4`), schema v9 без миграции;
-ранее смержены ADR-0006 (#91), spike #88, health-check #87 и image attachments #33
+Текущий этап: Issue #105 (`docs/105-adr-single-poller`, base main `56ca024`) —
+docs-only: добавлен принятый ADR-0007 (`docs/adr/0007-single-poller-and-bridge-absorption.md`,
+Status Accepted, 2027-01-02) — single-poller план (`ghost-linkd` sole poller после cutover,
+per-chat `pult`/`bridge`, bridge inbound через daemon pipeline, reverse mirror, schema v10,
+rate limits/I15, меню команд, алиасы/маркеры, fallback safeguards, фазы P0.3–P2.3,
+cutover/rollback); обновлены `docs/adr/README.md` (next ADR 0008) и STATE/NEXT/CHANGELOG;
+PR открывается, ожидает 5 зелёных CI и ревью, merge не выполнен; код/config/units/scripts/host
+не меняются. Текущий main `56ca024` включает Issue #103 (`docs/103-agents-model-switch-ban`,
+PR #104) — жёсткий запрет смены моделей без явного предварительного разрешения владельца в
+`AGENTS.md`; ранее — русскоязычный гайд Issue #100 (PR #101) и смерженные media-изменения по
+ADR-0006: Issue #93 multi-image albums (PR #96, `1a1650f`), Issue #94 single PDF documents
+(PR #97, `1ef394a`) и Issue #95 opt-in voice messages (PR #98, `f5d64a4`), schema v9 без
+миграции; ранее смержены ADR-0006 (#91), spike #88, health-check #87 и image attachments #33
 (main `4b5f4a1`, schema v9). Локальный TUI bridge parity (albums/PDF/voice) выполнен
 оперативно вне репозитория (Issue #99, без repo code changes). P0.1 deploy/live verification
 media-релиза выполнен на целевом хосте для release `f5d64a4`: albums и PDF live-verified
@@ -16,21 +19,23 @@ media-релиза выполнен на целевом хосте для releas
 voice live gate не завершён и отложен владельцем — конфиг возвращён к pre-media без `[voice]`,
 voice disabled, локальный TUI bridge восстановлен active; `opencode.service` enabled+active,
 `ghost-linkd.service` disabled/inactive (hybrid manual). Детальный отчёт P0.1 ещё предстоит
-оформить отдельным docs PR (Issue #102 остаётся открытым). Следующие шаги — в `NEXT.md`:
-ADR-0007 single-poller plan, P0.3 flaky SSE, P1.1 schema v10 после ADR; optional Phase 5
-остаётся optional/not implemented.
+оформить отдельным docs PR (Issue #102 остаётся открытым). ADR-0007 PR не смержен до ревью/CI;
+следующие шаги — в `NEXT.md`: P0.3 flaky SSE, P1.1 schema v10 после ADR, отчёт P0.1 (#102);
+optional Phase 5 остаётся optional/not implemented.
 
 ## Сейчас
 
-- Текущий шаг — Issue #103 (`docs/103-agents-model-switch-ban`, docs-only, PR открывается/
-  ожидает CI и ревью, не смержен) — в `AGENTS.md` добавлен жёсткий запрет на смену моделей без
-  явного предварительного разрешения владельца (OpenCode, GhostLink `/model`/`/variant`/
-  `[voice] transcription_model`, конфиги, CLI/API, локальный мост, тесты/пробы,
-  defaults/fallback); обновлены STATE/NEXT/CHANGELOG; код/config/units/scripts/host не
-  менялись. Текущий main `361124c`: включён гайд Issue #100 (PR #101) и смержены
-  Issue #93/#94/#95 (PR #96/#97/#98, коммиты `1a1650f`/`1ef394a`/`f5d64a4`), локальный TUI
-  bridge parity (albums/PDF/voice) выполнен оперативно вне репозитория (Issue #99, без repo
-  code changes).
+- Текущий шаг — Issue #105 (`docs/105-adr-single-poller`, docs-only, PR открывается/ожидает CI
+  и ревью, не смержен) — добавлен `docs/adr/0007-single-poller-and-bridge-absorption.md`
+  (Status Accepted, 2027-01-02) с решением single-poller архитектуры и поглощения локального
+  TUI-моста; обновлены `docs/adr/README.md` (next ADR 0008), STATE/NEXT/CHANGELOG; код/config/
+  units/scripts/host не менялись. ADR-0007 ожидает merge (не смержен).
+
+- Ранее — Issue #103 (`docs/103-agents-model-switch-ban`, PR #104 смержен в main `56ca024`) —
+  docs-only: в `AGENTS.md` добавлен жёсткий запрет на смену моделей без явного предварительного
+  разрешения владельца (во всех местах, включая OpenCode TUI/конфиг, GhostLink `/model`/`/variant`/
+  `[voice] transcription_model`, конфиги, CLI/API, локальный TUI-мост, тесты/пробы и
+  defaults/fallback); обновлены STATE/NEXT/CHANGELOG; код/config/units/scripts/host не менялись.
 
 - P0.1 deploy/live verification media-релиза выполнен на целевом хосте для release `f5d64a4`
   (schema v9): albums и PDF live-verified (альбом из 2 изображений; PDF 622 байта, извлечено
