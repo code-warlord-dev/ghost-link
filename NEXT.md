@@ -1,7 +1,8 @@
 # NEXT — GhostLink
 
 Обновлено: 2027-01-02
-Текущий main — `4eec820`: включает P0.1 media deploy/live report (Issue #102, PR #127) и ранее
+Текущий main — `f38e79f`: включает P1.7 repository-side readiness (Issue #128, PR #130, merge
+`f38e79f`) и P0.1 media deploy/live report (Issue #102, PR #127), а также P1.1–P1.6 code/tests:
 P1.6 session aliases/durable switch markers (Issue #125, PR #126, `c957b0c`), P1.5 bounded reverse
 TUI→Telegram mirror (Issue #123, PR #124, `6583ac5`), P1.4 pult/bridge modes и Telegram prompt
 marker (Issue #121, PR #122, `0a3cf7e`), P1.3 scoped command-menu lifecycle (Issue #119, PR #120,
@@ -18,21 +19,24 @@ image attachments #33. P0.1 deploy/live verification выполнен на це�
 `640 root:ghostlink`, `voice_enabled=false`; voice disabled/not live-verified). Детальный отчёт:
 `docs/isolation/2027-01-02-media-albums-pdf-live.md`.
 
-Issue #128 (`chore/128-p1-7-prep`, base main `4eec820`) — repository-side P1.7 readiness в
-работе/PR: добавлены `scripts/health-check.py --mode {hybrid,cutover}` (default `hybrid` сохраняет
-существующее поведение; `cutover` проверяет `ghost-linkd.service` и `opencode.service`
-active+enabled, user bridge inactive+disabled, `single_poller` sole poller/конфликт/fallback WARN,
-skip flags, DB schema 10/`--expected-schema 9`), cutover-тесты (50 tests OK), выделенный runbook
-раздел P1.7 cutover/reboot smoke/fallback safeguards/rollback, обновления health-check заметок
-README/configuration/isolation/roadmap/ADR-0007/STATE/NEXT/CHANGELOG. Код daemon/config/units/
-schema/model, local bridge и host не менялись; host/systemd/config/DB/sudo/cutover/fallback script
-update не выполнялись. Это только repository readiness: фактические P1.7 host deploy/schema v10
-migration/cutover/fallback script update/reboot/rollback smoke, а также обязательные P1.5 manual
-mirror smoke и P1.6 pilot checklist ещё не выполнены и ждут owner local-admin window. Хост
-остаётся `f5d64a4`/schema v9: P1.1–P1.6 и P1.7 readiness присутствуют только в репозитории;
-`opencode.service` enabled+active, `ghost-linkd.service` disabled/inactive (hybrid manual),
-локальный TUI bridge active; voice disabled/отложен и не live-verified. P1.8 security gate и
-P2.1–P2.3 впереди. Phase 5 Cloudflare heartbeat optional/not implemented.
+Issue #129 (`docs/129-multibackend-backlog`, base main `f38e79f`) — docs-only PR в работе:
+в `docs/backlog.md` добавлена будущая multi-backend архитектура (`AgentBackend` port + adapters,
+Section 16, статус backlog/not implemented/not accepted/not scheduled; planning reference
+Issue #129) и минимальные prerequisites/reuse notes; обновлены STATE/NEXT/CHANGELOG. Код/config/
+schema/ADR acceptance/host не менялись; multi-backend — backlog only, без реализации и без
+принятого ADR сейчас. PR закрывает Issue #129.
+
+Issue #128 (`chore/128-p1-7-prep`, PR #130) смержен в main `f38e79f`: repository-side P1.7
+readiness включает `scripts/health-check.py --mode {hybrid,cutover}`, cutover-тесты (50 tests OK)
+и выделенный runbook раздел P1.7 cutover/reboot/fallback/rollback; это только repository
+readiness. Фактические P1.7 host deploy/schema v10 migration/cutover/fallback script
+update/reboot/rollback smoke, а также обязательные P1.5 manual mirror smoke и P1.6 pilot checklist
+ещё не выполнены и ждут owner local-admin window. Хост остаётся `f5d64a4`/schema v9: P1.1–P1.6 и
+P1.7 readiness присутствуют только в репозитории; `opencode.service` enabled+active,
+`ghost-linkd.service` disabled/inactive (hybrid manual), локальный TUI bridge active; voice
+disabled/отложен и не live-verified. P1.8 security gate и P2.1–P2.3 впереди; multi-backend
+остаётся backlog-планом после завершения ADR-0007 и отдельного ADR. Phase 5 Cloudflare heartbeat
+optional/not implemented.
 
 Ближайшие шаги (1–3):
 

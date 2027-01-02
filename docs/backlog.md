@@ -79,6 +79,11 @@ Additional reuse notes:
   design and security review.
 - P2.1 (`ProtectHome=read-only` symlink verification) and P2.2 (`systemd-inhibit` policy) are separate
   operational follow-ups; backlog work must not weaken either.
+- Multi-backend agent support (item 16) is future architecture beyond the current plan: it depends
+  on the completed ADR-0007 P1.1–P1.8 cutover and security gate and on its own separately accepted
+  "Multi-backend support" ADR before any implementation. It is not part of current P1.7/P1.8 or
+  the Priority 0 interactive command input UX; its future ADR must account for adapter boundaries,
+  backend-scoped aliases, and reverse-mirror reuse without breaking current OpenCode state.
 
 ## Highest priority after bridge absorption: interactive command input UX (Priority 0 / #1)
 
@@ -595,6 +600,176 @@ Suggested order only, after P1.1–P1.8 complete; each step still needs its own 
   message-read API from the existing adapter/spike; existing outbox document rules or separately
   reviewed controlled local channel; P1.2 rate limits. New Issue and ADR/security review for
   exporting message content and outbox/temp-file handling.
+
+### 16. Multi-backend agent support (`AgentBackend` port + adapters)
+
+**Status:** Backlog / not implemented / not accepted scope / not scheduled.
+
+**Planning reference:** [Issue #129](https://github.com/code-warlord-dev/ghost-link/issues/129).
+Future architecture only: it is not part of current ADR-0007 P1.7/P1.8 work or the Priority 0
+interactive command input UX, and it does not change existing backlog priorities. Requires a
+separately accepted "Multi-backend support" ADR and security review after the ADR-0007
+single-poller cutover and final security gate; no implementation starts before that ADR.
+
+#### Problem: different agent world models
+
+Avoid making the core OpenCode-specific before adding other agent backends. A "universal
+OpenCode-compatible" abstraction is a bad idea because agent backends differ fundamentally:
+
+| Concept | OpenCode | Codex / Claude Code | Aider | Cursor-like |
+| --- | --- | --- | --- | --- |
+| Project | `location.directory` | Usually folder + git root | Git root | Workspace |
+| Session | Explicit `session_id` + history | Thread/conversation | Almost always one per folder | Composer/Chat |
+| Run | Explicit run + SSE events | Often just streaming | CLI process | Inside IDE |
+| Permissions | Separate protocol | Different (sometimes y/n) | Often via CLI | IDE dialogs |
+| Models | Per-location catalog | Own lists | Own lists | Own |
+| API | HTTP + SSE (good) | HTTP/CLI/SDK mix | Mostly CLI | Often closed |
+
+Use a clean port (`AgentBackend` trait) plus per-agent adapters instead so `ghost-linkd` core stays
+about Telegram, allowlist, rate limits, chat state, outbox, commands, bridge mode, aliases/markers,
+pending actions, queues, and security. Do not build a "universal OpenCode-compatible" layer.
+
+#### Architecture
+
+```text
+ghost-linkd core (Telegram, allowlist, rate limit, chat_state, outbox,
+                  commands, bridge-mode, aliases, markers, pending_actions)
+        │  AgentBackend trait (port)
+        ├── OpenCodeAdapter → OpenCode API
+        ├── CodexAdapter → Codex API/CLI
+        ├── ClaudeCodeAdapter → Claude Code
+        └── AiderAdapter → Aider process
+```
+
+Core knows nothing about backend-specific HTTP endpoints, session ID formats, permission wire
+shapes, or other backend specifics. Adapters own their worlds.
+
+#### `AgentBackend` port operations
+
+- **Identity:** `id()`, `display_name()`, `capabilities()`.
+- **Projects/workspaces:** `list_projects()`, `resolve_project(name)` only from trusted config (no
+  arbitrary user-supplied paths), and optional `validate_project`.
+- **Sessions:** `list_sessions(project)`, `create_session(project, title?)`,
+  `get_session(session)`, and `validate_session(session, expected_project)`.
+- **Runs:** `prompt(session, PromptInput) -> RunRef`, `interrupt(run)`, and
+  `get_run_status(run) -> RunStatus`.
+- **Events:** `subscribe(session) -> EventStream`; the adapter handles reconnects internally and
+  normalizes native events into `AgentEvent`.
+- **Models (optional, may return `NotSupported`):** `list_models(project)`,
+  `set_model(session, model)`, and `get_current_model(session)`; the core degrades gracefully and
+  hides or refuses unsupported commands.
+- **Permissions/forms (most varied):** `reply_permission(permission, decision)` and
+  `reply_form(form_id, answers)`; the core decides and degrades gracefully when a backend cannot
+  expose permissions via API, never bypassing security or `--auto`, and always failing closed.
+- **Capabilities:** `BackendCapabilities`, for example `supports_bridge_mirror`,
+  `supports_models`, `supports_permissions`, `supports_forms`, `supports_interrupt`, and
+  `supports_session_list`. If `supports_bridge_mirror=false`, `/mode bridge` is unavailable or
+  returns a clear static error.
+
+#### Opaque refs and normalized types
+
+- **Opaque refs:** `ProjectRef`, `SessionRef`, `RunRef`, and `PermissionRef` each contain
+  `backend_id` + an `opaque` string. Core stores them but never parses `opaque`; only the adapter
+  knows the format.
+- **Normalized types:** `ProjectInfo`; `SessionInfo` (safe title/short_id/current/active/updated_at);
+  `ModelInfo` (`provider/model` + variants/current) and `ModelRef`; `RunStatus` (`Queued`,
+  `Running`, `WaitingPermission`, `WaitingForm`, `Succeeded`, `Failed`, `Interrupted`, `Unknown`);
+  `PromptInput` (text, safe attachment metadata/temporary data URLs, delivery
+  `Queue`/`InterruptAndSend`/`Normal`, and `MessageOrigin` `Telegram`/`Mirror`/`System`);
+  `AgentEvent` (`RunStarted`, `RunProgress`, `RunFinished`, `PermissionRequired`, `FormRequired`,
+  `Error` — no secrets or raw content) and `PermissionOption`; `BackendCapabilities`; and
+  `EventStream`, an async trait with `next() -> Result<Option<AgentEvent>>` and clean close.
+
+#### State and storage implications
+
+- `chat_state` gains backend identity; selected project/session references are opaque:
+  `backend_id`, `project_ref`, optional `session_ref`, `mode` (`pult|bridge`), and waiting state;
+  existing Telegram chat binding fields evolve.
+- Aliases become chat-scoped and keyed by `(backend_id, project_name, alias) -> session_ref`.
+- Reverse-mirror cursors are keyed by `(chat_id, session_ref)` / backend-aware.
+- Switching `backend_id` resets or safely handles session bindings and aliases for that chat (no
+  silent cross-backend reuse).
+- Requires a schema migration with verified backup, integrity/row checks, rollback, ADR, and
+  security review; existing OpenCode data/state must be migrated or retained without breaking
+  current sessions, aliases, or cursors.
+
+#### Configuration direction (not approved yet)
+
+```toml
+[backends.opencode]
+enabled = true
+type = "opencode"
+url = "http://127.0.0.1:4096"
+# credentials via systemd
+
+[backends.codex]
+enabled = false
+type = "codex"
+
+[projects]
+# legacy format may evolve, or:
+
+[[workspaces]]
+name = "backend"
+backend = "opencode"
+root = "/home/user/work/backend"   # only adapters that need root
+
+[[workspaces]]
+name = "experiments"
+backend = "codex"
+root = "/home/user/work/experiments"
+```
+
+The user still cannot provide arbitrary paths; only trusted configured entries are allowed.
+Credentials remain systemd/local-admin only. Config validation is fail-fast with safe summaries and
+no raw values or secrets.
+
+#### Hard parts and open design questions
+
+1. **Event model:** OpenCode has rich SSE; other backends may only stream text + final result. Core
+   needs event normalization and limited capabilities.
+2. **Permissions:** backends differ between a protocol, CLI y/n, or none; define fail-closed
+   behavior and which commands/flows are available per backend. Never relax the no-`--auto` rule
+   or permission security.
+3. **Bridge-mode reverse mirror (TUI→Telegram):** depends on a history-read API; not all agents
+   support it; capabilities are required and unavailability must be explicit.
+4. **Session identity:** stable IDs vs "current conversation in folder"; `/resume`, aliases,
+   session-switch markers, and mirror cursors behave differently per backend; keep core semantics
+   deterministic and honest.
+5. **Filesystem/project validation:** exact trusted root/directory per adapter; no canonicalization
+   bypass; the user cannot supply arbitrary paths; no path leakage in logs or Telegram.
+6. **Persistence/model fields:** never store model values persistently; per
+   [`AGENTS.md`](../AGENTS.md), explicit owner approval is required for any model switch, with no
+   automatic defaults or fallbacks; per-backend model support degrades statically.
+7. **Multi-backend security/isolation:** OS users, credentials, and hardening per backend;
+   plugin/CLI command execution is high risk and needs an ADR threat model before implementation.
+
+#### Rollout order
+
+1. Finish the current ADR-0007 single-poller plan (P1.7 cutover/fallback/manual smoke, P1.8
+   security gate, P2 follow-ups).
+2. Refactor the repository: introduce the `AgentBackend` port/trait and move current OpenCode code
+   behind `OpenCodeAdapter` with zero behavior change; update tests and docs accordingly.
+3. Write and accept a separate ADR "Multi-backend support" (port semantics, capability degradation,
+   config/schema migration, security model, permissions/bridge limits).
+4. Only then implement a second backend (likely Codex or Claude Code based on predictable API/CLI
+   at that time) and fix port rough edges.
+5. Later consider CLI-oriented Aider and others if needed.
+
+#### Guardrails and non-goals
+
+- No universal OpenCode-compatible layer; no pretending all agents support identical
+  sessions/permissions/history.
+- No implementation now and no scope creep into P1.7/P1.8 or the Priority 0 interactive command UX;
+  record only as future planning.
+- Preserve invariants I1–I15, allowlist/private-chat rules, local-admin-only credentials and host
+  operations, no hardening relaxation, no `--auto`, one active run per session, no automatic
+  prompt replay, fail-closed one-time TTL permissions/forms, exact trusted project/root config
+  only, static safe errors/logs, and no secrets/paths/content in SQLite or logs.
+- Core never parses opaque refs; switching backends resets bindings and aliases safely; adapters
+  cannot accept arbitrary user paths.
+- No code, config, or schema changes and no ADR acceptance before a separately accepted
+  "Multi-backend support" ADR.
 
 ## Explicitly not doing now
 
