@@ -417,14 +417,20 @@ impl OpencodeClient {
     }
 
     /// Lists one bounded page of session messages with
-    /// `GET /api/session/{id}/message?limit=...&order=...` and optional
-    /// `type=user|assistant` and opaque `cursor`.
+    /// `GET /api/session/{id}/message?limit=...` plus either `order=...` for
+    /// the first page or an opaque `cursor` for a following page, and optional
+    /// `type=user|assistant`.
     ///
     /// `limit` must be between 1 and [`MAX_SESSION_MESSAGE_LIMIT`] (200). The
     /// cursor is an opaque non-whitespace value up to
     /// [`MAX_SESSION_MESSAGE_CURSOR_BYTES`] bytes; returned cursors are
-    /// validated the same way before being exposed. Every message must have a
-    /// non-empty ID. This performs exactly one HTTP request and never retries.
+    /// validated the same way before being exposed. `order` is required for
+    /// the first page and is omitted when `cursor` is present because OpenCode
+    /// rejects combining cursor with order and infers order from the cursor.
+    /// When following a cursor, pass the same optional `type` filter used for
+    /// the first page (OpenCode documents that type must not change across a
+    /// cursor chain). Every message must have a non-empty ID. This performs
+    /// exactly one HTTP request and never retries.
     pub async fn session_messages_page(
         &self,
         session_id: &str,
@@ -449,12 +455,13 @@ impl OpencodeClient {
         let limit_text = limit.to_string();
         let mut query: Vec<(&str, &str)> = Vec::with_capacity(4);
         query.push(("limit", limit_text.as_str()));
-        query.push(("order", order.as_str()));
-        if let Some(kind) = kind {
-            query.push(("type", kind.as_str()));
-        }
         if let Some(cursor) = cursor {
             query.push(("cursor", cursor));
+        } else {
+            query.push(("order", order.as_str()));
+        }
+        if let Some(kind) = kind {
+            query.push(("type", kind.as_str()));
         }
         let url = self.endpoint_url(&["api", "session", session_id, "message"], &query)?;
         let envelope: SessionMessagePageEnvelope =

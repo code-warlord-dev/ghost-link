@@ -26,8 +26,9 @@ Multi-backend — backlog only, без реализации и без приня
   text через `assistant_text()` с отдельной подписью, partial без `finish` блокирует cursor до
   финализации; origin dedupe по ближайшему предыдущему user (Telegram-origin run assistant
   entries пропускаются, final answer идёт один раз через durable outbox) с bounded OpenCode
-  pagination (≤4 message pages + ≤4 user-only origin lookup pages; unknown origin fail-safe
-  skip); безусловный transient marker `└─ Отправлено из Telegram` в обоих режимах для
+  pagination (≤4 message pages + ≤4 older origin-lookup pages по той же unfiltered cursor
+  chain, cursor-страницы без order и с тем же optional type, только user nodes; unknown origin
+  fail-safe skip); безусловный transient marker `└─ Отправлено из Telegram` в обоих режимах для
   text/image/album/PDF/voice/queued/stale dispatch; docs/ADR-0008, security/architecture/
   configuration/runbook/README/roadmap/isolation/backlog и тесты обновлены. Без изменений
   schema/config/model/voice/hardening; host deploy ожидает owner local-admin window; P1.8

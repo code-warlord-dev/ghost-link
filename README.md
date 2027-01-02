@@ -341,7 +341,8 @@ wait for `finish`, empty/tool-only steps skipped, escaped/chunked ≤4000 UTF-16
 assistant signature `└─ Ответ из <instance_label>.OpenCode.TUI` on the last chunk only; no
 assistant images) go to Telegram directly best-effort. Telegram-origin user echoes and all
 assistant entries after their Telegram user prompt are skipped via nearest-preceding-user origin
-dedupe with bounded OpenCode pagination (≤4 message pages + ≤4 user-only lookup pages per cycle;
+dedupe with bounded OpenCode pagination (≤4 message pages + ≤4 older origin-lookup pages per
+cycle; cursor pages omit `order` and keep the same optional type, only user nodes retained;
 unknown origin fails safe with a static skip), so Telegram final answers arrive once through the
 durable outbox without duplicates. User images/captions are bounded (first caption ≤1000 UTF-16),
 cursors are session-aware `bridge_cursors` metadata (unchanged schema v10; bootstrap newest

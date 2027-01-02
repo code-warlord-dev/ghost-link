@@ -28,9 +28,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bridge marker, legacy IDs/prefix) with static reasons/cursor advance so durable outbox final
   answers are delivered once, while TUI-origin finalized assistant text mirrors once even across
   tool-call steps. Origin lookup uses bounded OpenCode `GET /api/session/{id}/message` pagination
-  (`limit` ≤200, `order=asc|desc`, optional `type=user|assistant`, opaque `cursor`; max 4
-  message pages + 4 user-only origin lookup pages per cycle), with owner-safe unknown-origin
-  skip instead of duplicate answers. Added OpenCode paginated message-page client types/query
+  (`limit` ≤200, first page `order=asc|desc`, optional `type=user|assistant`, opaque `cursor`;
+  cursor pages omit `order` as required by OpenCode and keep the same optional `type` filter;
+  max 4 message pages + 4 older origin-lookup pages on the same unfiltered cursor chain with
+  only `type=user` nodes retained per cycle), with owner-safe unknown-origin skip instead of
+  duplicate answers. Follow-up contract fix: cursor+order is rejected by the live API, so
+  `session_messages_page` omits `order` when `cursor` is present and origin lookup follows the
+  same unfiltered cursor chain (also updating mock enforcement/tests and docs). Added OpenCode paginated message-page client types/query
   support and contract tests, mirror unit/loopback mock tests (pult active, unbound disabled,
   paused/resume, assistant finalized/chunking/signatures, partial wait, empty/tool-only,
   ordering, Telegram-origin tool-chain dedupe, paginated origin/bound, unknown-origin, leaks),

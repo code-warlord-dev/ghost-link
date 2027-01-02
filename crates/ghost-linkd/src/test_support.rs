@@ -1616,14 +1616,34 @@ fn mock_invalid_request(message: &str) -> Value {
     json!({ "_tag": "InvalidRequestError", "message": message })
 }
 
-fn encode_mock_cursor(offset: usize) -> String {
-    STANDARD.encode(format!("offset:{offset}"))
+fn mock_invalid_cursor(message: &str) -> Value {
+    json!({ "_tag": "InvalidCursorError", "message": message })
 }
 
-fn decode_mock_cursor(cursor: &str) -> Option<usize> {
+fn encode_mock_cursor(offset: usize, kind: Option<&str>, order: &str) -> String {
+    STANDARD.encode(format!(
+        "offset:{offset}|type:{}|order:{order}",
+        kind.unwrap_or("-")
+    ))
+}
+
+fn decode_mock_cursor(cursor: &str) -> Option<(usize, Option<String>, String)> {
     let bytes = STANDARD.decode(cursor).ok()?;
     let text = String::from_utf8(bytes).ok()?;
-    text.strip_prefix("offset:")?.parse().ok()
+    let rest = text.strip_prefix("offset:")?;
+    let (offset_text, rest) = rest.split_once("|type:")?;
+    let (kind_text, order_text) = rest.split_once("|order:")?;
+    let offset = offset_text.parse().ok()?;
+    let kind = match kind_text {
+        "-" => None,
+        "user" | "assistant" => Some(kind_text.to_owned()),
+        _ => return None,
+    };
+    let order = match order_text {
+        "asc" | "desc" => order_text.to_owned(),
+        _ => return None,
+    };
+    Some((offset, kind, order))
 }
 
 fn build_mock_messages_response(
@@ -1644,25 +1664,37 @@ fn build_mock_messages_response(
         },
         None => 200,
     };
-    let order = match params.get("order").map(String::as_str) {
-        None | Some("desc") => "desc",
-        Some("asc") => "asc",
-        Some(_) => return Err(mock_invalid_request("invalid order")),
-    };
-    let kind = match params.get("type").map(String::as_str) {
+    if params.contains_key("cursor") && params.contains_key("order") {
+        return Err(mock_invalid_cursor("Cursor cannot be combined with order"));
+    }
+    let requested_kind = match params.get("type").map(String::as_str) {
         None => None,
-        Some("user") => Some("user"),
-        Some("assistant") => Some("assistant"),
+        Some("user") => Some("user".to_owned()),
+        Some("assistant") => Some("assistant".to_owned()),
         Some(_) => return Err(mock_invalid_request("invalid type")),
     };
-    let offset = match params.get("cursor") {
-        None => 0,
+    let (offset, kind, order) = match params.get("cursor") {
         Some(cursor) => {
-            decode_mock_cursor(cursor).ok_or_else(|| mock_invalid_request("invalid cursor"))?
+            let (offset, cursor_kind, cursor_order) =
+                decode_mock_cursor(cursor).ok_or_else(|| mock_invalid_cursor("invalid cursor"))?;
+            if requested_kind != cursor_kind {
+                return Err(mock_invalid_cursor(
+                    "type must stay the same when following a cursor",
+                ));
+            }
+            (offset, cursor_kind, cursor_order)
+        }
+        None => {
+            let order = match params.get("order").map(String::as_str) {
+                None | Some("desc") => "desc",
+                Some("asc") => "asc",
+                Some(_) => return Err(mock_invalid_request("invalid order")),
+            };
+            (0, requested_kind, order.to_owned())
         }
     };
     if offset > all.len() {
-        return Err(mock_invalid_request("cursor out of range"));
+        return Err(mock_invalid_cursor("cursor out of range"));
     }
     let mut ordered = all;
     if order == "asc" {
@@ -1676,7 +1708,7 @@ fn build_mock_messages_response(
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if let Some(kind) = kind
+        if let Some(kind) = kind.as_deref()
             && message_type != kind
         {
             continue;
@@ -1693,13 +1725,13 @@ fn build_mock_messages_response(
     let cursor = if force_next_cursor {
         json!({
             "previous": null,
-            "next": encode_mock_cursor(offset)
+            "next": encode_mock_cursor(offset, kind.as_deref(), &order)
         })
     } else {
         match next_offset {
             Some(next) => json!({
                 "previous": null,
-                "next": encode_mock_cursor(next)
+                "next": encode_mock_cursor(next, kind.as_deref(), &order)
             }),
             None => json!({ "previous": null, "next": null }),
         }

@@ -367,9 +367,11 @@ and finalized text is HTML-escaped/chunked ≤4000 UTF-16 with the assistant sig
 chunk only (no assistant images). Nearest-preceding-user origin dedupe skips all assistant entries
 after a Telegram-originated user prompt so outbox final answers are delivered once; TUI-origin
 assistant text mirrors once. Origin lookup uses bounded OpenCode message pagination (`limit` ≤200,
-`order=asc|desc`, optional `type=user|assistant`, opaque `cursor`): at most 4 message pages and 4
-user-only origin lookup pages per cycle; unknown origin is fail-safe skipped with a static reason
-and cursor advance. Cursor metadata stays per `(chat_id, session_id)` in existing schema v10
+first page `order=asc|desc`, optional `type=user|assistant`, opaque `cursor`): at most 4 message
+pages and 4 older origin-lookup pages per cycle. Cursor pages omit `order` (API rejects cursor
+combined with order) and keep the same optional `type` filter as the first page; origin lookup
+follows the same unfiltered cursor chain as the first message page and retains only `type=user`
+nodes. Unknown origin is fail-safe skipped with a static reason and cursor advance. Cursor metadata stays per `(chat_id, session_id)` in existing schema v10
 `bridge_cursors` (no migration); bootstrap picks the newest mirrorable user/assistant message
 without forwarding history, session-switch resets, restart resumes. Errors back off
 `1, 2, 4, 8, 15` s capped at 15 s and reset on success; unavailable/archived/deleted or

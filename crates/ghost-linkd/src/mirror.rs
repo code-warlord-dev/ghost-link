@@ -25,7 +25,7 @@ use base64::engine::general_purpose::STANDARD;
 use ghost_link_core::{ImageMime, MAX_IMAGE_ATTACHMENT_BYTES, is_valid_session_id};
 use ghost_link_opencode::{
     MAX_SESSION_MESSAGE_LIMIT, OpencodeClient, OpencodeError, Session, SessionFile, SessionMessage,
-    SessionMessageKind, SessionMessageOrder,
+    SessionMessageOrder,
 };
 use ghost_link_store::{BridgeCursor, ChatMode, Store, StoreError};
 use ghost_link_tg::{TelegramClient, TelegramError};
@@ -51,7 +51,8 @@ pub const MAX_MIRROR_TRACKED_CHATS: usize = 256;
 pub const MIRROR_MESSAGE_PAGE_LIMIT: u32 = MAX_SESSION_MESSAGE_LIMIT;
 /// Maximum newest→older message pages fetched in one polling cycle.
 pub const MIRROR_MAX_MESSAGE_PAGES: usize = 4;
-/// Maximum older user-only pages fetched in one cycle to resolve origin.
+/// Maximum older origin-lookup pages fetched in one cycle to resolve origin
+/// by following the same unfiltered cursor chain as the first message page.
 pub const MIRROR_MAX_ORIGIN_LOOKUP_PAGES: usize = 4;
 /// Static content-free notice sent once when a bound session becomes unavailable.
 pub const MIRROR_PAUSED_NOTICE: &str = "Reverse mirror paused: bound session unavailable. Use /resume, /new, or /mode to resume mirroring.";
@@ -1344,6 +1345,9 @@ impl MirrorWorker {
             let Some(cursor) = origin_next_cursor.clone() else {
                 return Ok(OriginResolution::Unknown);
             };
+            // Follow the same unfiltered cursor chain as the first message
+            // page (cursor requests omit order and keep the same type filter);
+            // only user nodes are retained for origin resolution.
             let page = match self
                 .inner
                 .opencode
@@ -1351,7 +1355,7 @@ impl MirrorWorker {
                     session_id,
                     MIRROR_MESSAGE_PAGE_LIMIT,
                     SessionMessageOrder::Desc,
-                    Some(SessionMessageKind::User),
+                    None,
                     Some(&cursor),
                 )
                 .await

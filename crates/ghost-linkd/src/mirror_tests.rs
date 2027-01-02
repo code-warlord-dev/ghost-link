@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use ghost_link_opencode::SessionMessage;
+use ghost_link_opencode::{SessionMessage, Url};
 use ghost_link_store::{BridgeCursor, ChatMode, Store};
 use serde_json::{Value, json};
 
@@ -25,7 +25,8 @@ use crate::mirror::{
     signature_html, sorted_mirror_messages, telegram_origin_skip_reason, validate_mirror_images,
 };
 use crate::test_support::{
-    LogCapture, MockOpencode, MockRequest, MockTelegram, TEST_TELEGRAM_TOKEN, wait_for,
+    LogCapture, MockOpencode, MockRequest, MockTelegram, TEST_OPENCODE_PASSWORD,
+    TEST_TELEGRAM_TOKEN, wait_for,
 };
 
 const OWNER_ID: u64 = 383_333_111;
@@ -222,6 +223,57 @@ fn image_file(mime: &str, bytes: &[u8], name: &str) -> Value {
 
 fn parse_message(value: Value) -> SessionMessage {
     serde_json::from_value(value).expect("parse SessionMessage")
+}
+
+fn request_query(request: &MockRequest) -> BTreeMap<String, String> {
+    Url::parse(&format!("http://127.0.0.1{}", request.target))
+        .expect("parse mock request target")
+        .query_pairs()
+        .into_owned()
+        .collect()
+}
+
+fn mock_message_target(session_id: &str, params: &[(&str, &str)]) -> String {
+    let mut url = Url::parse("http://127.0.0.1/").expect("parse base url");
+    url.set_path(&format!("/api/session/{session_id}/message"));
+    url.query_pairs_mut().extend_pairs(params);
+    format!(
+        "{}?{}",
+        url.path(),
+        url.query().expect("mock message query string")
+    )
+}
+
+async fn mock_raw_get(url: &Url, path_and_query: &str) -> (u16, Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let host = url.host_str().expect("mock host");
+    let port = url.port_or_known_default().expect("mock port");
+    let mut stream = tokio::net::TcpStream::connect((host, port))
+        .await
+        .expect("connect mock opencode");
+    let auth = STANDARD.encode(format!("opencode:{TEST_OPENCODE_PASSWORD}"));
+    let request = format!(
+        "GET {path_and_query} HTTP/1.1\r\nHost: {host}:{port}\r\nAuthorization: Basic {auth}\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write raw request");
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .await
+        .expect("read raw response");
+    let text = String::from_utf8(response).expect("response utf8");
+    let (head, body) = text.split_once("\r\n\r\n").expect("response split");
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse().ok())
+        .expect("response status");
+    let json = serde_json::from_str(body).unwrap_or(Value::Null);
+    (status, json)
 }
 
 #[test]
@@ -1687,19 +1739,168 @@ async fn paginated_origin_lookup_resolves_tui_and_telegram_origin() {
             .filter(|request| request.path() == format!("/api/session/{SESSION_A}/message"))
             .collect();
         assert_eq!(message_requests.len(), 2, "{case}");
-        assert!(
-            message_requests[0].target.contains("limit=200")
-                && message_requests[0].target.contains("order=desc"),
-            "{case}: {}",
-            message_requests[0].target
+        let first_query = request_query(&message_requests[0]);
+        assert_eq!(
+            first_query.get("limit").map(String::as_str),
+            Some("200"),
+            "{case}"
         );
-        assert!(
-            message_requests[1].target.contains("type=user")
-                && message_requests[1].target.contains("cursor="),
-            "{case}: {}",
-            message_requests[1].target
+        assert_eq!(
+            first_query.get("order").map(String::as_str),
+            Some("desc"),
+            "{case}"
         );
+        assert!(!first_query.contains_key("cursor"), "{case}");
+        assert!(!first_query.contains_key("type"), "{case}");
+        let second_query = request_query(&message_requests[1]);
+        assert_eq!(
+            second_query.get("limit").map(String::as_str),
+            Some("200"),
+            "{case}"
+        );
+        assert!(second_query.contains_key("cursor"), "{case}");
+        assert!(!second_query.contains_key("order"), "{case}");
+        assert!(!second_query.contains_key("type"), "{case}");
     }
+}
+
+#[tokio::test]
+async fn paginated_origin_lookup_spans_multiple_unfiltered_cursor_pages() {
+    let rig = MirrorRig::new().await;
+    lock_store(&rig.store)
+        .upsert_cursor(CHAT_ID, SESSION_A, Some("msg_cursor"), Some(1900))
+        .expect("cursor");
+    let mut messages = vec![
+        assistant_message("msg_final", 2000, "final from multi page"),
+        assistant_message("msg_cursor", 1900, "already seen"),
+    ];
+    for index in 2..450 {
+        messages.push(assistant_message(
+            &format!("msg_older_{index}"),
+            1800 - i64::from(index),
+            "tool step assistant",
+        ));
+    }
+    messages.push(user_message("msg_tui_user", Some(50), "earlier TUI prompt"));
+    rig.opencode.set_messages(SESSION_A, Value::Array(messages));
+
+    rig.cycle().await;
+    assert_eq!(
+        rig.telegram.sent_texts(),
+        vec![format!("final from multi page\n{ASSISTANT_SIGNATURE}")]
+    );
+    assert_eq!(
+        rig.cursor(SESSION_A)
+            .expect("cursor")
+            .last_message_id
+            .as_deref(),
+        Some("msg_final")
+    );
+
+    let message_requests: Vec<MockRequest> = rig
+        .opencode
+        .requests()
+        .into_iter()
+        .filter(|request| request.path() == format!("/api/session/{SESSION_A}/message"))
+        .collect();
+    assert_eq!(message_requests.len(), 3);
+    let first_query = request_query(&message_requests[0]);
+    assert_eq!(first_query.get("order").map(String::as_str), Some("desc"));
+    assert!(!first_query.contains_key("cursor"));
+    let mut seen_cursors = Vec::new();
+    for request in &message_requests[1..] {
+        let query = request_query(request);
+        let cursor = query.get("cursor").cloned().expect("origin lookup cursor");
+        seen_cursors.push(cursor);
+        assert!(!query.contains_key("order"));
+        assert!(!query.contains_key("type"));
+        assert_eq!(query.get("limit").map(String::as_str), Some("200"));
+    }
+    assert_ne!(seen_cursors[0], seen_cursors[1]);
+}
+
+#[tokio::test]
+async fn mock_message_pagination_rejects_cursor_with_order_and_type_mismatch() {
+    let rig = MirrorRig::new().await;
+    rig.opencode.set_messages(
+        SESSION_A,
+        json!([
+            user_message("msg_a", Some(30), "newest user"),
+            user_message("msg_b", Some(20), "second user"),
+            user_message("msg_old", Some(10), "old user")
+        ]),
+    );
+    let base = rig.opencode.url();
+
+    let first = mock_message_target(SESSION_A, &[("limit", "1"), ("order", "desc")]);
+    let (status, body) = mock_raw_get(&base, &first).await;
+    assert_eq!(status, 200, "{body}");
+    let cursor = body["cursor"]["next"]
+        .as_str()
+        .expect("first page cursor")
+        .to_owned();
+
+    let invalid_order = mock_message_target(
+        SESSION_A,
+        &[("limit", "1"), ("order", "desc"), ("cursor", &cursor)],
+    );
+    let (status, body) = mock_raw_get(&base, &invalid_order).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["_tag"], json!("InvalidCursorError"));
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Cursor cannot be combined with order"),
+        "{body}"
+    );
+
+    let mismatched_type = mock_message_target(
+        SESSION_A,
+        &[("limit", "1"), ("type", "user"), ("cursor", &cursor)],
+    );
+    let (status, body) = mock_raw_get(&base, &mismatched_type).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["_tag"], json!("InvalidCursorError"));
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("type must stay the same"),
+        "{body}"
+    );
+
+    let valid_follow = mock_message_target(SESSION_A, &[("limit", "1"), ("cursor", &cursor)]);
+    let (status, body) = mock_raw_get(&base, &valid_follow).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"][0]["id"], json!("msg_b"));
+
+    let filtered_first = mock_message_target(
+        SESSION_A,
+        &[("limit", "1"), ("order", "desc"), ("type", "user")],
+    );
+    let (status, body) = mock_raw_get(&base, &filtered_first).await;
+    assert_eq!(status, 200, "{body}");
+    let filtered_cursor = body["cursor"]["next"]
+        .as_str()
+        .expect("filtered cursor")
+        .to_owned();
+    let filtered_same = mock_message_target(
+        SESSION_A,
+        &[
+            ("limit", "1"),
+            ("type", "user"),
+            ("cursor", &filtered_cursor),
+        ],
+    );
+    let (status, body) = mock_raw_get(&base, &filtered_same).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"][0]["id"], json!("msg_b"));
+    let filtered_missing_type =
+        mock_message_target(SESSION_A, &[("limit", "1"), ("cursor", &filtered_cursor)]);
+    let (status, body) = mock_raw_get(&base, &filtered_missing_type).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["_tag"], json!("InvalidCursorError"));
 }
 
 #[tokio::test]

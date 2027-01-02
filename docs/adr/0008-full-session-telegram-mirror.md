@@ -99,10 +99,14 @@ single-poller, admission, confirmation, outbox, and privacy architecture unchang
     steps with a `finish` value and non-empty visible text are mirrored once; empty/tool-only
     steps are skipped/advanced.
 - Message retrieval uses OpenCode `GET /api/session/{id}/message` pagination (`limit` up to
-  200, `order=desc|asc`, optional `type=user|assistant`, opaque `cursor`) with a strict bound:
-  at most **4 message pages** (200 per page) per chat polling cycle and at most **4 older
-  user-only lookup pages** to resolve an assistant origin. No unbounded history fetch is
-  allowed.
+  200, `order=desc|asc` on the first page only, optional `type=user|assistant`, opaque `cursor`)
+  with a strict bound: at most **4 message pages** (200 per page) per chat polling cycle and at
+  most **4 older origin-lookup pages** to resolve an assistant origin. Following a cursor omits
+  `order` (OpenCode rejects cursor combined with order and infers order from the cursor) and
+  keeps the same optional `type` filter as the first page (OpenCode documents that type must not
+  change across a cursor chain). Origin lookup follows the same unfiltered cursor chain as the
+  first message page and retains only `type=user` nodes from those older pages. No unbounded
+  history fetch is allowed.
 - If the nearest preceding user truly cannot be determined after the bounded lookup (for
   example an orphan assistant message or an origin beyond the page bound), fail safe by
   skipping the assistant message with a static log reason and advancing the cursor rather than

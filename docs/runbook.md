@@ -955,9 +955,12 @@ pending an owner local-admin window. Configuration is the optional strict `[brid
   static reason and cursor advance (final answer stays outbox-only, no duplicate); TUI-origin
   finalized assistant entries with visible text mirror once (empty/tool-only tool steps
   skipped/advanced). Origin lookup uses bounded OpenCode message pagination (`limit` ≤200,
-  `order=asc|desc`, optional `type=user|assistant`, opaque `cursor`): at most 4 message pages +
-  4 user-only origin lookup pages per cycle; unknown/orphan origin is fail-safe skipped with a
-  static reason and cursor advance.
+  first page `order=asc|desc`, optional `type=user|assistant`, opaque `cursor`): at most 4
+  message pages + 4 older origin-lookup pages per cycle. Cursor pages omit `order` (API rejects
+  cursor combined with order) and keep the same optional `type` filter as the first page; origin
+  lookup follows the same unfiltered cursor chain as the first message page and retains only
+  `type=user` nodes. Unknown/orphan origin is fail-safe skipped with a static reason and cursor
+  advance.
 - User images are inline JPEG/PNG/WebP with matching MIME/magic, at most 4 valid per message,
   ≤10 MiB decoded each, validated before any send; unsupported files skip with static reasons.
   User text is HTML-escaped/chunked ≤4000 UTF-16 with the user signature

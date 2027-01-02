@@ -163,8 +163,9 @@ defense-in-depth layer and a usability contract, not the boundary.
 > absent `finish` blocks cursor and stops cycle until finalized; empty/tool-only skipped/advanced;
 > escaped/chunked ≤4000 UTF-16 with distinct assistant signature last chunk only; no assistant
 > images), nearest-preceding-user origin dedupe skipping all assistant entries after
-> Telegram-origin user prompts with bounded pagination (≤4 message pages + ≤4 user-only lookup
-> pages per cycle; unknown origin fail-safe skip), caption budget ≤1000, exact project/session
+> Telegram-origin user prompts with bounded pagination (≤4 message pages + ≤4 older
+> origin-lookup pages per cycle on the same unfiltered cursor chain, cursor pages omit `order`
+> and keep the same optional type, only user nodes retained; unknown origin fail-safe skip), caption budget ≤1000, exact project/session
 > availability check, one static pause notice with explicit `/resume`/`/new`/`/mode` resume in
 > either mode, bounded backoff/concurrency/shutdown, direct best-effort sends with no mirror
 > payload/marker/signature in SQLite/outbox/logs/`Debug`. `/status` and `/help` report live
