@@ -10,9 +10,11 @@
 
 ## Purpose and rules
 
-The ideas below are grouped by rough value/risk and are **not ordered commitments**. The recommended
-owner priority in [Recommended owner priority after ADR-0007](#recommended-owner-priority-after-adr-0007)
-is a suggestion for sequencing after the current single-poller cutover and security gate; it is not
+The ideas below are grouped by rough value/risk and are **not ordered commitments**. The owner's
+highest-priority post-bridge-absorption feature is the interactive command input UX described below
+(Priority 0 / #1); the remaining recommended priority in
+[Recommended owner priority after ADR-0007](#recommended-owner-priority-after-adr-0007) is a
+suggestion for sequencing after the current single-poller cutover and security gate; it is not
 approval to implement anything.
 
 Every picked idea must:
@@ -50,19 +52,26 @@ gate** completes. The ideas intentionally reuse that work instead of creating pa
 | ADR-0007 step | Why future ideas depend on it |
 | --- | --- |
 | P0.3 | Stabilized SSE reconnects are needed before SSE health/liveness reporting is trustworthy. |
-| P1.1 | Schema v10 migration, verified pre-migration backup, integrity/row/legacy-metadata checks, and rollback rules provide the base for any later metadata table or migration. |
-| P1.2 | `[rate_limits]` and invariant I15 protect new commands, status refreshes, buttons, and callbacks from floods. |
-| P1.3 | Scoped `setMyCommands` lifecycle ensures only working commands are advertised to the owner. |
+| P1.1 | Schema v10 migration, verified pre-migration backup, integrity/row/legacy-metadata checks, and rollback rules provide the base for any later metadata table or migration, including interactive callback payload and waiting-state storage. |
+| P1.2 | `[rate_limits]` and invariant I15 protect new commands, status refreshes, buttons, and callbacks from floods; interactive selection callbacks count in the callback bucket and ForceReply answers count as messages. |
+| P1.3 | Scoped `setMyCommands` lifecycle ensures only working commands are advertised to the owner; bare interactive commands are advertised only once their selector/ForceReply UX works. |
 | P1.4 | Per-chat `pult`/`bridge` mode, `/mode`, unified daemon pipeline, and `/status`/`/help` fields provide mode and bridge context. |
 | P1.5 | Session-aware reverse-mirror cursors and pause/unavailable state provide the mirror state reported by status and `/where`. |
-| P1.6 | Chat-scoped session aliases, `/sessions` labels, `/resume` by alias or session ID, and switch markers via the durable outbox are the base for workspaces, pins, and recent history. |
+| P1.6 | Chat-scoped session aliases, `/sessions` labels, `/resume` by alias or session ID, and switch markers via the durable outbox are the base for interactive `/resume`/`/alias` selection and for workspaces, pins, and recent history. |
 | P1.7 | Cutover/fallback safeguards establish `ghost-linkd` as the sole poller and remove the manual handoff window before health/idle semantics are defined. |
-| P1.8 | Final I1–I15 security review, log/SQLite scans, and sanitized evidence are required before any new feature work. |
+| P1.8 | Final I1–I15 security review, log/SQLite scans, and sanitized evidence are required before any new feature work, including new callback/waiting-state handlers. |
 
 Additional reuse notes:
 
+- Interactive command input UX must reuse the existing `pending_actions`/one-time TTL machinery
+  (currently schema v9 with `busy_choice`, `permission_choice`,
+  `permission_always_confirm`, `form_choice`, and `stale_message` actions), the strict 64-byte
+  callback parser, and P1.2/I15, P1.3, and P1.6; never weaken existing permission/form/stale/busy
+  callback semantics or add a second confirmation mechanism.
 - Workspaces must reuse P1.6 aliases and existing project/session binding state; do not add a second
-  alias system or session resolver.
+  alias system or session resolver. Workspaces, pinned sessions, `/recent`, and quick action
+  buttons must also reuse the interactive selection/ForceReply mechanism and callback safety model
+  from the highest-priority section rather than adding parallel callback or waiting-state systems.
 - Rich `/status`, `/where`, and local status views must reuse P1.3/P1.4/P1.6 fields and existing
   `runtime_state` poll markers rather than duplicating state.
 - Health degradation notifications must reuse the existing durable outbox and deterministic dedupe /
@@ -71,19 +80,194 @@ Additional reuse notes:
 - P2.1 (`ProtectHome=read-only` symlink verification) and P2.2 (`systemd-inhibit` policy) are separate
   operational follow-ups; backlog work must not weaken either.
 
+## Highest priority after bridge absorption: interactive command input UX (Priority 0 / #1)
+
+> **Status: Backlog / not implemented / not accepted scope.**
+> This is the owner's highest-priority post-bridge-absorption feature: implement it as the first
+> product feature immediately after the ADR-0007 P1.1–P1.8 bridge absorption/cutover, before
+> workspaces, rich `/status`/`/where`, pinned sessions, `/recent`, or quick action buttons. It
+> requires its own Issue, ADR, and security review before implementation.
+
+### Problem
+
+Telegram's command menu (`setMyCommands`) can send only bare commands; it cannot send command
+arguments. After picking a command from the menu, the owner must type arguments manually, which is
+slow and error-prone on mobile and makes bare `/project`, `/resume`, `/model`, `/variant`,
+`/alias`, `/ws`, `/pins`, and `/recent` awkward or unusable. GhostLink needs an interactive
+argument-input UX for both finite choices and free-form values while keeping every existing
+explicit-argument command working.
+
+**Current baseline (for accuracy):** `/project`, `/resume`, `/model`, and `/variant` exist today
+and require exactly one validated argument; bare forms currently return static usage replies.
+`/alias` arrives with ADR-0007 P1.6; `/ws`, `/pins`, and `/recent` belong to backlog items 1, 3,
+and 9. Existing `pending_actions` (currently schema v9) already backs one-time TTL callbacks for
+busy choice, permissions, forms, and stale-message confirmation with `chat_id`/`from.id` binding,
+atomic consumption, and a strict 64-byte `callback_data` parser (`q`, `x`, `po`, `pa`, `pd`,
+`ya`, `yn`, `fo`, `fc`, `sa`, `sd`). This design extends those patterns without weakening existing
+parsers, unique indexes, or flows.
+
+### Hybrid interaction model
+
+Use inline keyboards backed by one-time TTL `pending_actions` for finite known option lists, and
+Telegram `ForceReply` with a short-lived waiting state for free-form input.
+
+#### Finite option lists: inline keyboards + one-time TTL `pending_actions`
+
+- Create one `pending_actions` entry per selector with TTL **5–10 minutes**, bound to `chat_id`
+  and `from.id`, fail-closed, and consumed at most once (`consumed_at` / used state). Consuming
+  the row is atomic and happens before any state mutation or backend call.
+- `callback_data` format is `gl:<type>:<token>`: `type` is a short action kind such as `proj`,
+  `res`, `mdl`, `ws`, `pins`, `recent`, `cancel`, and `token` is a cryptographically random
+  **8–12** character string in `[a-z0-9]`; total length is at most **64 bytes**. Never put raw
+  session IDs, paths, model IDs, project names, or other long names in `callback_data`.
+- Store the full validated action server-side in safe payload JSON (for example a nullable
+  `payload_json` column on `pending_actions` or an equivalent dedicated table): the action plus
+  validated `project_name`, `session_id`, `model`/`variant`, page cursor if needed, or `cancel`.
+  Payload JSON holds only validated identifiers from trusted configuration/enabled catalogs and
+  never raw unvalidated user strings, prompts, message content, media, paths, or secrets.
+- Reuse `pending_actions` safely or add a dedicated metadata table/column only under a new
+  migration with verified backup, integrity/row checks, rollback, ADR, and security review.
+  Existing pending-action key rules (16–32 lowercase hex) and existing action parsers must stay
+  strict for existing kinds; `gl:<type>:<token>` is a separately validated extension that keeps
+  the 64-byte limit and all existing `CallbackAction` safety.
+- Answer stale, expired, replayed, double-clicked, wrong-user, wrong-chat, or group callbacks with
+  an "unavailable" answer and execute nothing. Include a **Cancel** button on every keyboard
+  (`gl:cancel:<token>` or equivalent one-time token) that clears the pending action, waiting
+  state, and keyboard with no side effects.
+- Logs contain only static kind/token/result metadata (an opaque action reference where needed,
+  never a reusable secret), never payload JSON, raw user input, message content, paths, or
+  model/session details; follow existing redaction rules.
+
+#### Free-form input: ForceReply + waiting state
+
+- For free-form arguments (manual session ID/alias entry, alias name/target, manual
+  `provider/model#variant`, and similar), send `ForceReply` with `selective: true` and a concise
+  static `input_field_placeholder`, and persist a waiting state with TTL **2–3 minutes** in a
+  dedicated table or bounded chat state: `waiting_kind`, `waiting_token`, `waiting_expires`, and a
+  small safe `waiting_meta_json`.
+- Waiting kinds include at least `resume_manual`, `alias_name`, `alias_target`, and
+  `model_manual`; future free-form kinds use the same bounded state shape.
+- The next allowlisted owner private message is treated as the command argument only when the
+  waiting state is active, unexpired, and matches the expected chat/user/kind context (and reply
+  linkage when Telegram provides it); otherwise it is handled as a normal prompt or command.
+  Expired or mismatched text is never reinterpreted as a session ID, alias, model, or other
+  argument.
+- Always clear the waiting state on success, failure, cancellation, or expiry, including backend
+  validation failures and command errors. While waiting, ordinary prompts are not mixed with the
+  pending argument: they are queued or receive a polite static hint mentioning `/cancel` (no
+  prompt-plus-argument mixing). `/cancel` and Cancel clear the waiting state and keyboard; media
+  or unrelated messages never get stored as the argument.
+
+#### Per-command hybrid behavior
+
+Existing explicit-argument commands (`/project <name>`, `/resume <session-id or alias>`,
+`/model <provider/model[#variant]>`, `/variant <name>`, `/alias ...`, `/ws ...`) keep working
+unchanged; only the missing-argument path becomes interactive. `/alias`, `/ws`, `/pins`, and
+`/recent` arrive with their own feature work and must reuse this mechanism when they do.
+
+| Command | Bare command (no argument) | Explicit argument |
+| --- | --- | --- |
+| `/project` | Inline keyboard listing trusted projects from `[projects]` config plus Cancel; clicking switches project and clears the bound session | `/project <name>` switches directly, as today |
+| `/resume` | Inline keyboard of 5–8 recent sessions for the current trusted project plus **Manual entry**; Manual entry opens ForceReply for a session ID or alias (waiting kind `resume_manual`) plus Cancel | `/resume <session-id or alias>` resolves and validates directly |
+| `/model` | Inline keyboard of enabled chat models for the current trusted project catalog, up to 30, with **Prev**/**Next** pagination when long plus Cancel; clicking is an explicit owner model selection | `/model <provider/model[#variant]>` changes the model as today |
+| `/variant` | Inline keyboard of advertised variants for the current model (including `default` reset), paginated if long, plus Cancel; clicking is an explicit owner variant selection | `/variant <name>` changes the variant as today |
+| `/alias` | ForceReply for the alias name (`alias_name`) for the current bound session; if no session is bound or another target is chosen, a follow-up ForceReply (`alias_target`) for the validated target session ID | `/alias <name>` and `/alias <name> <session-id>` keep working per P1.6 |
+| `/ws` | Inline keyboard listing the chat's workspaces plus Cancel (when the workspaces feature lands); clicking applies the validated workspace | `/ws <name>` / `/ws list` as defined by the workspaces feature |
+| `/pins` / `/recent` | Inline keyboards of bounded pinned sessions (3–5) or recent contexts (5–7) plus Cancel (when those features land); clicking validates the target like `/resume` before switching | Existing direct `/pin`, `/unpin`, `/resume`, and related arguments remain unchanged |
+
+### `/project` flow example
+
+1. Owner sends bare `/project`.
+2. GhostLink replies with an inline keyboard listing trusted projects from the `[projects]`
+   config (callback data `gl:proj:<token>`) and a **Cancel** button (`gl:cancel:<token>`). No
+   project name or path is placed in `callback_data`.
+3. The owner taps a project. Admission (allowlist, private chat, I15), atomic one-time TTL
+   consumption bound to `chat_id`/`from.id`, and server-side payload validation against the
+   trusted project config must all succeed. Wrong-user, expired, replayed, or group callbacks
+   answer unavailable and execute nothing.
+4. On success GhostLink switches the chat to the trusted project, clears the bound session,
+   sends the P1.6 switch marker through the durable outbox, and replies. The exact user-visible
+   marker is `─── переключено на <project> / none ───` and the exact reply is
+   ``Проект `<name>` выбран. Теперь `/sessions` или `/new`.``
+5. Direct `/project <name>` performs the same switch, marker, and reply without a keyboard.
+
+### Minimum first command set and sequencing
+
+- Implement this interactive command-input UX as the **first product feature** immediately after
+  the ADR-0007 bridge absorption/cutover, before the workspaces, rich status, pins, and recent
+  features.
+- Minimum first command set: `/project`, `/resume`, `/model` + `/variant`, `/ws`, `/alias`,
+  `/pins`/`/recent`. The shared selection/ForceReply mechanism is built once; commands that exist
+  after bridge absorption (`/project`, `/resume`, `/model`, `/variant`, and `/alias` with P1.6)
+  integrate it immediately, and `/ws`, `/pins`, and `/recent` must use the same mechanism in
+  their feature Issues rather than introducing parallel selectors or waiting-state systems.
+- Keep the existing explicit-argument commands (`/project <name>`, `/resume <session-id or
+  alias>`, `/model ...`, `/variant ...`, `/alias ...`, `/ws ...`) working exactly as specified;
+  do not remove or break scripted/direct usage.
+- P1.3 `setMyCommands` advertises a bare command only once its interactive path works; update
+  `/help`, `/status`, and the relevant docs when bare commands become available.
+
+### Security, privacy, and UX rules
+
+- **Fail-closed admission and binding:** every selection callback and ForceReply reply passes the
+  existing numeric `from.id` allowlist and private-chat admission first. Callback actions and
+  waiting states are bound to `from.id` and `chat_id`, one-time, TTL-bounded, and fail closed;
+  expired, replayed, double-clicked, wrong-user, wrong-chat, or group callbacks never execute and
+  answer unavailable. Stale keyboards are removed best-effort; Cancel is always present.
+- **Safe tokens and payloads:** crypto-random 8–12 character `[a-z0-9]` tokens, strict
+  `gl:<type>:<token>` parser, `callback_data` at most 64 bytes, no raw session IDs/paths/long
+  names in callback data, and only validated safe payload JSON stored server-side. No raw
+  unvalidated user strings in payload or waiting metadata.
+- **Trusted validation:** use exact trusted `[projects]` config keys and exact
+  `location.directory` validation against the trusted project for session, resume, and
+  model/variant actions (via the P1.6 alias/session resolver and existing session checks). Never
+  accept user-supplied paths or expose filesystem paths, titles, or content in replies; use safe
+  bounded labels only.
+- **Explicit model/variant changes:** per [`AGENTS.md`](../AGENTS.md), model and variant changes
+  require an explicit owner action/selection and are never silent, automatic, defaulted, or
+  fallback-driven. Browsing, pagination, cancel, expiry, or failure never mutates the selected
+  model/variant; all existing active-run, current-session, trusted-project, and exact
+  enabled-catalog checks remain required.
+- **Active-run and flow semantics preserved:** `/project`, `/new`, `/resume`, `/model`, and
+  `/variant` keep their active-run blocking, one active run per session, no automatic prompt
+  replay, no silent session creation, and no bypass of OpenCode permission/form flows. Callback
+  execution failures are static and never retried automatically.
+- **Rate limits and bounds:** I15 applies to all new selection callbacks (callback bucket) and
+  ForceReply messages (message bucket), with `/cancel` in the existing independent emergency
+  bucket; over-limit warnings stay static. Lists, pages, variants, payloads, and waiting metadata
+  are bounded; pagination Prev/Next is bounded and side-effect-free. `callback_data` stays within
+  64 bytes and malformed/oversized data is rejected.
+- **Logs and storage:** logs carry only static kind/token/result metadata, never payload JSON,
+  raw user input, message content, prompts, paths, or secrets. No raw content, media, or
+  transcripts are persisted beyond existing delivery rules. Any new table/column needs a new
+  post-v10 migration under P1.1 backup/integrity/rollback rules, an ADR, and security review.
+- **Privacy and UX:** no paths or content in replies, HTML-escape rendered values, keep replies
+  static and bounded, and ensure expired/replayed/wrong-user/group callbacks never execute or
+  mutate state.
+
 ## Recommended owner priority after ADR-0007
 
 Suggested order only, after P1.1–P1.8 complete; each step still needs its own Issue and reviews:
 
-1. **Workspaces (`/ws`)** — highest return, reuses P1.6 aliases/session state and switch markers.
-2. **Rich `/status` + `/where`** — read-only visibility first; reuses P1.3–P1.6 fields and existing
-   polling/runtime metadata.
-3. **Pinned sessions + `/recent`** — fast switching; reuses P1.6 aliases, workspace selection
-   validation, and bounded metadata.
-4. **System health degradation notifications** — reliability with quiet, deduplicated notices; reuses
-   outbox/dedupe and poller/SSE/outbox state.
-5. **Quick action buttons after agent answer** — convenience with the largest callback and UX
-   security surface; requires new ADR/security review and bounded one-time/TTL actions.
+- **Priority 0 / #1 — Interactive command input UX** — first product feature immediately after
+  bridge absorption/cutover, before existing priorities 1–5. Inline keyboards backed by one-time
+  TTL `pending_actions` plus ForceReply waiting state for bare `/project`, `/resume`, `/model` +
+  `/variant`, `/ws`, `/alias`, and `/pins`/`/recent`; see the section above. Depends on P1.1–P1.8
+  (especially P1.2/I15, P1.3 menu, P1.6 aliases/markers) and existing `pending_actions`/TTL; needs
+  its own ADR/security review for callbacks, waiting state, and any schema addition.
+- **Existing priority 1 — Workspaces (`/ws`)** — high return, reuses P1.6 aliases/session state and
+  switch markers; must reuse the interactive selection/ForceReply UX from Priority 0 for bare
+  `/ws`.
+- **Existing priority 2 — Rich `/status` + `/where`** — read-only visibility first; reuses
+  P1.3–P1.6 fields and existing polling/runtime metadata.
+- **Existing priority 3 — Pinned sessions + `/recent`** — fast switching; reuses P1.6 aliases,
+  workspace selection validation, bounded metadata, and the interactive selection UX from
+  Priority 0 for `/pins` and `/recent`.
+- **Existing priority 4 — System health degradation notifications** — reliability with quiet,
+  deduplicated notices; reuses outbox/dedupe and poller/SSE/outbox state.
+- **Existing priority 5 — Quick action buttons after agent answer** — convenience with the largest
+  callback and UX security surface; requires new ADR/security review, bounded one-time/TTL
+  actions, and reuse of the same safe callback/pending-action model from Priority 0.
 
 ## High priority (high return, relatively low risk)
 
@@ -96,7 +280,8 @@ Suggested order only, after P1.1–P1.8 complete; each step still needs its own 
   model/variant reference. Commands: `/ws work`, `/ws side`, and `/ws list` (create/edit/delete
   command details TBD in the Issue). Selecting a workspace updates the chat's bound project/session
   state and emits the normal P1.6 switch marker through the durable outbox; it does not create a
-  session or send a prompt.
+  session or send a prompt. Bare `/ws` uses the Priority 0 interactive selection keyboard instead
+  of adding a separate selector UX.
 - **Security and privacy:** Allowlisted private chat only; preset names and stored values are
   bounded metadata (trusted project key, safe session ID/alias, optional validated model/variant
   reference). Resolve aliases/sessions through the existing P1.6 resolver with exact
@@ -107,7 +292,8 @@ Suggested order only, after P1.1–P1.8 complete; each step still needs its own 
   bypass the validated location-scoped catalog flow. If a preset includes a model/variant, applying
   it must be an explicit owner-approved action, not an automatic side effect.
 - **Dependencies:** ADR-0007 P1.1–P1.8; P1.6 schema/alias commands, session validation, and switch
-  markers; existing trusted project/session/model context and active-run checks. New Issue, schema
+  markers; existing trusted project/session/model context and active-run checks; Priority 0
+  interactive selection/ForceReply UX for bare `/ws` and create/edit flows. New Issue, schema
   review if persisted, and ADR/security review for preset storage and model/variant semantics.
 
 ### 2. Richer `/status` + quick actions
@@ -141,7 +327,8 @@ Suggested order only, after P1.1–P1.8 complete; each step still needs its own 
 - **Scope and UX:** Pin a small bounded set of 3–5 important sessions per chat. `/pins` lists them
   with short aliases and allows fast switching without showing the full `/sessions` list.
   Likely commands are `/pin <alias|session-id>`, `/unpin <alias|session-id>`, and `/pins`; exact
-  command names and selection UX are TBD in the Issue.
+  command names and selection UX are TBD in the Issue, but bare `/pins` reuses the Priority 0
+  inline selection keyboard and validates every click like `/resume`.
 - **Security and privacy:** Metadata-only bounded storage (trusted project key, safe session ID,
   short alias/label; no paths, titles, content, or history). Validate the session ID as a safe
   segment and fetch/verify the exact trusted `location.directory` before pinning and before every
@@ -150,8 +337,9 @@ Suggested order only, after P1.1–P1.8 complete; each step still needs its own 
   prompt. Stale pins show a static unavailable state and are not automatically repaired or
   switched.
 - **Dependencies:** ADR-0007 P1.1–P1.8; P1.6 aliases, `/sessions`, `/resume` validation and switch
-  markers; schema v10 migration foundation for bounded metadata or alias reuse. New Issue and
-  ADR/security review if new persistence or aliases are added.
+  markers; Priority 0 interactive selection/ForceReply UX for bare `/pins`; schema v10 migration
+  foundation for bounded metadata or alias reuse. New Issue and ADR/security review if new
+  persistence or aliases are added.
 
 ### 4. System health degradation notifications
 
@@ -212,7 +400,8 @@ Suggested order only, after P1.1–P1.8 complete; each step still needs its own 
   bytes, TTL, bound to `from.id`/chat/run/session, expired or superseded answers reject without
   action. Callback payloads contain no prompt/answer content; no pre-approval; no auto-replay after
   failure. Do not add a new content store to render buttons; use metadata and existing final-answer
-  delivery paths.
+  delivery paths. Reuse the Priority 0 callback/pending-action safety model (bounded one-time
+  tokens, safe server-side payloads, one-time TTL binding) instead of a separate action scheme.
 - **Dependencies:** ADR-0007 P1.1–P1.8; P1.2 rate limits/I15 callback bucket; existing Phase 4.2
   outbox final-answer delivery if buttons attach to outbox messages; existing prompt/queue/
   permission flows. New Issue and ADR/security review for attaching action keyboards to final
@@ -267,8 +456,10 @@ Suggested order only, after P1.1–P1.8 complete; each step still needs its own 
 **Status:** Backlog / not implemented / not accepted scope.
 
 - **Scope and UX:** Remember the last 5–7 work contexts (bounded per chat) and expose `/recent`
-  for quick selection and switching. A context is a trusted project plus session/alias (and any
-  documented mode component if approved); switching emits the normal P1.6 switch marker.
+  for quick selection and switching. Bare `/recent` reuses the Priority 0 inline selection
+  keyboard and validates every click like `/resume`. A context is a trusted project plus
+  session/alias (and any documented mode component if approved); switching emits the normal P1.6
+  switch marker.
 - **Security and privacy:** Bounded metadata-only history (trusted project key, safe session
   ID/alias; no paths, titles, content, or transcripts). Newest-first dedupe, bounded length, and
   no unbounded growth. `/recent` only lists safe labels and switches through the existing
@@ -276,9 +467,10 @@ Suggested order only, after P1.1–P1.8 complete; each step still needs its own 
   active checks); stale/deleted entries fail with a static reply and never auto-switch or replay
   prompts. If selectable via callbacks, obey one-time/TTL/from.id/private-chat rules and rate
   limits. Logs static only.
-- **Dependencies:** ADR-0007 P1.1–P1.8; P1.6 aliases/session state and switch markers; P1.4 if
-  mode is included; schema v10 foundation for bounded persistence. New Issue and ADR/security
-  review for history persistence (or reuse of metadata-only runtime state).
+- **Dependencies:** ADR-0007 P1.1–P1.8; P1.6 aliases/session state and switch markers; Priority 0
+  interactive selection UX for bare `/recent`; P1.4 if mode is included; schema v10 foundation for
+  bounded persistence. New Issue and ADR/security review for history persistence (or reuse of
+  metadata-only runtime state).
 
 ### 10. Read-only/maintenance mode
 
