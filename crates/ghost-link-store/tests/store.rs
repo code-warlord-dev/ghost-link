@@ -80,7 +80,7 @@ fn in_memory_migration_creates_schema_and_user_version() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 9);
+    assert_eq!(SCHEMA_VERSION, 10);
 
     let mut statement = conn
         .prepare(
@@ -97,6 +97,8 @@ fn in_memory_migration_creates_schema_and_user_version() {
     assert_eq!(
         tables,
         [
+            "bridge_cursors",
+            "chat_settings",
             "chat_state",
             "inbox",
             "outbox",
@@ -104,7 +106,8 @@ fn in_memory_migration_creates_schema_and_user_version() {
             "pending_forms",
             "queued_prompts",
             "runs",
-            "runtime_state"
+            "runtime_state",
+            "session_aliases"
         ]
     );
 
@@ -470,7 +473,7 @@ fn migrates_v1_database_in_place_preserving_inbox_rows() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 9);
+    assert_eq!(SCHEMA_VERSION, 10);
     let inbox_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM inbox", [], |row| row.get(0))
         .expect("count inbox rows");
@@ -1237,7 +1240,7 @@ fn migrates_v2_database_in_place_preserving_all_rows_and_adds_v3_tables() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 9);
+    assert_eq!(SCHEMA_VERSION, 10);
     let mut statement = conn
         .prepare(
             "SELECT name FROM sqlite_master
@@ -1669,7 +1672,7 @@ fn migrates_v3_database_in_place_preserving_busy_pending_actions_and_queued_prom
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 9);
+    assert_eq!(SCHEMA_VERSION, 10);
     let mut statement = conn
         .prepare(
             "SELECT name FROM sqlite_master
@@ -4048,7 +4051,7 @@ fn migrates_v6_database_in_place_preserving_all_rows_and_adds_outbox_table() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
     let outbox_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
         .expect("count outbox");
@@ -4435,7 +4438,10 @@ fn migrates_v7_database_in_place_preserving_rows_and_adds_runtime_state_table() 
     {
         let conn = Connection::open(&path).expect("open raw database");
         conn.execute_batch(
-            "DROP TABLE runtime_state;
+            "DROP TABLE chat_settings;
+             DROP TABLE session_aliases;
+             DROP TABLE bridge_cursors;
+             DROP TABLE runtime_state;
              ALTER TABLE inbox DROP COLUMN attachment_json;
              ALTER TABLE pending_actions DROP COLUMN attachment_json;
              ALTER TABLE queued_prompts DROP COLUMN attachment_json;",
@@ -4571,7 +4577,7 @@ fn migrates_v7_database_in_place_preserving_rows_and_adds_runtime_state_table() 
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
     let runtime_rows: i64 = conn
         .query_row("SELECT COUNT(*) FROM runtime_state", [], |row| row.get(0))
         .expect("count runtime_state");
@@ -4892,7 +4898,7 @@ fn legacy_v9_single_image_object_decodes_as_one_item_list() {
             file_name: Some("legacy.jpg".to_owned()),
         })]
     );
-    assert_eq!(SCHEMA_VERSION, 9);
+    assert_eq!(SCHEMA_VERSION, 10);
 }
 
 #[test]
@@ -5033,7 +5039,7 @@ fn pdf_attachment_metadata_round_trips_through_inbox_pending_and_queued_with_res
         .expect("queued row");
     assert_eq!(dequeued.prompt_message_id, queued_id);
     assert_eq!(dequeued.attachments, media);
-    assert_eq!(SCHEMA_VERSION, 9);
+    assert_eq!(SCHEMA_VERSION, 10);
 
     let conn = Connection::open(&path).expect("open raw connection");
     for table in ["inbox", "pending_actions", "queued_prompts"] {
@@ -5313,7 +5319,10 @@ fn migrates_v8_database_in_place_preserving_rows_and_adds_attachment_columns() {
     {
         let conn = Connection::open(&path).expect("open raw database");
         conn.execute_batch(
-            "ALTER TABLE inbox DROP COLUMN attachment_json;
+            "DROP TABLE chat_settings;
+             DROP TABLE session_aliases;
+             DROP TABLE bridge_cursors;
+             ALTER TABLE inbox DROP COLUMN attachment_json;
              ALTER TABLE pending_actions DROP COLUMN attachment_json;
              ALTER TABLE queued_prompts DROP COLUMN attachment_json;",
         )
@@ -5396,7 +5405,7 @@ fn migrates_v8_database_in_place_preserving_rows_and_adds_attachment_columns() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
     for table in ["inbox", "pending_actions", "queued_prompts"] {
         let has_column: i64 = conn
             .query_row(
@@ -5626,7 +5635,7 @@ fn voice_attachment_metadata_round_trips_through_inbox_pending_and_queued_with_r
         .expect("queued row");
     assert_eq!(dequeued.prompt_message_id, queued_id);
     assert_eq!(dequeued.attachments, media);
-    assert_eq!(SCHEMA_VERSION, 9);
+    assert_eq!(SCHEMA_VERSION, 10);
 
     let conn = Connection::open(&path).expect("open raw connection");
     for table in ["inbox", "pending_actions", "queued_prompts"] {

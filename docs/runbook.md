@@ -1,9 +1,11 @@
 # Operator runbook: "bot is silent" and laptop/systemd operations
 
-Operational guide for the laptop/systemd deployment of GhostLink. The verified target host runs the
-binary from main `4b5f4a1` (Issue #33 daemon image support; SHA256
-`32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`) with SQLite schema v9 and the
-production configuration applied on 2026-12-31: `/etc/opencode/opencode.json` uses the built-in
+Operational guide for the laptop/systemd deployment of GhostLink. The verified target host remains
+on release `f5d64a4` with SQLite schema v9 (Issue #33 image support was deployed from `4b5f4a1`;
+SHA256 `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`) and the production
+configuration applied on 2026-12-31. Repository code now includes schema v10 (Issue #109 / P1.1)
+with tests and health-check default schema 10, but the target host has **not** been deployed with
+schema v10 yet and remains release `f5d64a4`/schema v9 until the P1.1 deploy step: `/etc/opencode/opencode.json` uses the built-in
 OpenCode Go provider model `opencode-go/deepseek-v4.1-flash` with the mock provider removed and
 the 10-rule permission baseline unchanged; the OpenCode Go OAuth credential is imported into the
 agent-owned OpenCode data store; the current bot token was kept without rotation; 8 trusted
@@ -167,10 +169,13 @@ inactive/disabled daemon, active runs 0, outbox pending/sending 0, and attachmen
 with 0 base64/data URL patterns (exit 0; see the
 [host verification report](isolation/2026-12-31-hybrid-health-check.md)). SQLite was opened with
 `mode=ro` only; no database writes, service changes, or host configuration changes were made.
+For the current deployed host schema 9 transition window, pass `--expected-schema 9` explicitly
+(see below); after schema v10 deployment use the default expected schema 10.
 
 Options: `--base-url` (default `http://127.0.0.1:4096`; loopback `http/https` only, URLs with
 credentials/query/fragment are rejected), `--db PATH` (optional), `--expected-schema` (default
-`9`), `--skip-systemd`, `--skip-bridge`, `--skip-db` (explicit no-op when `--db` is omitted),
+`10`; `--expected-schema 9` remains supported for rollback/transition verification),
+`--skip-systemd`, `--skip-bridge`, `--skip-db` (explicit no-op when `--db` is omitted),
 `--json`, and `--timeout SECONDS` (default `5`).
 
 Expected checks under the current hybrid configuration:
@@ -188,6 +193,8 @@ Expected checks under the current hybrid configuration:
   or malformed/non-object JSON, other statuses, and connection errors/timeouts are FAIL with static
   safe reasons.
 - With `--db`: read-only open must succeed; `PRAGMA user_version` must equal `--expected-schema`;
+  when expected schema is at least 10, the three v10 tables (`chat_settings`, `session_aliases`,
+  `bridge_cursors`) must be present (when expected schema is 9 this check is SKIP/not required);
   `PRAGMA quick_check` must return `ok`; `runtime_state.clean_shutdown` must be `1` when
   `ghost-linkd.service` is inactive/not running and `0` when it is active (with `--skip-systemd`,
   either `0` or `1` is accepted); active runs (`running`/`awaiting_input`) and outbox
@@ -201,6 +208,34 @@ Human output uses one line per check: `[PASS] check: detail`, `[WARN]`, `[FAIL]`
 other output. Exit codes: `0` when no check fails (warnings are allowed), `1` when any check fails,
 `2` for usage or invalid arguments (including non-loopback `--base-url`). Run the checks locally
 and do not treat them as permission to mutate host state or weaken hardening.
+
+### Schema v10 migration, backup, and rollback (repository code; host not yet deployed)
+
+Schema v10 store code (Issue #109 / ADR-0007) adds metadata-only `chat_settings` (`pult` default /
+`bridge`), `session_aliases`, and session-aware `bridge_cursors` tables while preserving all
+existing tables/rows. No daemon `/mode`, alias command, reverse-mirror, rate-limit, menu, config,
+unit, or model behavior is included yet.
+
+For a file-backed v9 database, opening the schema v10 store requires a verified pre-migration
+backup at `<db_path>.pre-v10.bak` (for the default state directory,
+`/var/lib/ghostlink/ghost-link.db.pre-v10.bak`), created with mode `0600` and owned by the service
+account. If the backup already exists it is opened read-only and verified (`PRAGMA user_version = 9`,
+`quick_check`/`integrity_check` = `ok`, and table row counts matching the live pre-migration
+database); a corrupt, wrong-schema, or mismatched-count existing backup blocks migration and
+leaves the live database at schema v9. Migration runs in one transaction, then verifies
+`quick_check`/`integrity_check`, preserved row counts for existing tables, and decode/validation
+of all existing `attachment_json` rows (v2 lists and legacy v9 single-image objects); any failure
+rolls back so the live database stays schema v9 with the backup still present for restore. Fresh
+databases create v10 directly without a backup; already-v10 opens are idempotent and do not touch
+a backup. In-memory test stores skip only the file backup.
+
+Rollback from schema v10: stop `ghost-linkd` gracefully (never leave two pollers), restore the
+verified `<db_path>.pre-v10.bak` over the schema v10 database with service owner and `0600`
+permissions, verify `PRAGMA integrity_check`/`quick_check` = `ok` and schema version 9, restore
+the previous binary/unit/config as needed, and verify with
+`scripts/health-check.py --skip-bridge --db <path> --expected-schema 9`. Health-check defaults to
+expected schema 10 and requires the three v10 tables when expected schema is at least 10. Data
+written after the backup is lost on rollback; no host deployment was performed in Issue #109.
 
 ## 2. "Bot is silent" triage flow
 
@@ -376,7 +411,8 @@ metadata lists and caption text and download at dispatch, so a failed download/p
 a failed run/notice without prompt replay. Discard and expiry never download. Schema v9 is
 unchanged: `attachment_json` on `inbox`, `pending_actions`, and `queued_prompts` stores a v2 JSON
 list (`version:2`, `attachments` array) of safe metadata and also decodes legacy v9 single-image
-objects as one-item lists; no SQL migration is needed. Raw bytes, base64, file IDs, filenames,
+objects as one-item lists; schema v10 preserves these columns (the media model itself needed no
+SQL migration). Raw bytes, base64, file IDs, filenames,
 captions, and tokens are never in logs or `Debug` output (captions remain only in the existing
 prompt text fields). Never paste raw image payloads, file IDs, or captions into chat or issues
 when triaging.
@@ -436,8 +472,8 @@ appended once; NUL/control characters except newline/tab are dropped, text is tr
 empty/whitespace output fails. Extracted text is transient: the prompt text is the caption (or `Please analyze the
 attached PDF document.`) followed by fixed `----- BEGIN EXTRACTED PDF TEXT -----` /
 `----- END EXTRACTED PDF TEXT -----` delimiters. Extracted text, PDF bytes/base64, `file_id`,
-filename, and caption never appear in logs/`Debug`; SQLite schema remains v9 storing only safe
-metadata (v2 `attachment_json` list, kind `pdf`) plus existing caption text columns. Stale PDFs
+filename, and caption never appear in logs/`Debug`; SQLite preserves the metadata-only v9
+`attachment_json` model (v2 list, kind `pdf`) in schema v10 plus existing caption text columns. Stale PDFs
 show the full caption (or `(PDF document)`) and `PDF: application/pdf (<size> bytes)` metadata
 without file_id/filename, with document-before-buttons for long content; Discard/expiry never
 download, Send anyway downloads/extracts once. Busy Queue/Interrupt and queued prompts keep only

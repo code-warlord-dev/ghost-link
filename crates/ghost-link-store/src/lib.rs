@@ -10,8 +10,12 @@
 //! Telegram `outbox` (schema v7), Phase 4.3a adds `runtime_state` (schema v8)
 //! for small non-content runtime markers such as the last successful poll
 //! time, and Issue #33 adds nullable attachment metadata JSON columns to
-//! `inbox`, `pending_actions`, and `queued_prompts` (schema v9), all with
-//! stepwise in-place migrations that preserve existing rows.
+//! `inbox`, `pending_actions`, and `queued_prompts` (schema v9), and Issue
+//! #109 adds chat modes, session aliases, and session-aware bridge cursors
+//! (schema v10), all with stepwise in-place migrations that preserve existing
+//! rows. File-backed migrations to schema v10 require a verified pre-migration
+//! backup at `<db_path>.pre-v10.bak` (mode `0600`); in-memory stores skip that
+//! file backup because they have no persistent file to preserve.
 //! Content in the outbox is stored at rest only while pending/in-flight and is
 //! scrubbed when an item reaches a terminal state. Attachment columns store
 //! only safe metadata (kind, file_id, MIME, size, duration for voice, sanitized
@@ -25,20 +29,24 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ghost_link_core::{
     AcceptedUpdate, ImageAttachment, ImageMime, MAX_ALBUM_BYTES, MAX_ALBUM_IMAGES,
     MAX_IMAGE_REPORTED_FILE_SIZE, MediaAttachment, PDF_MIME, PdfAttachment, RunStatus, VOICE_MIME,
-    VoiceAttachment,
+    VoiceAttachment, is_valid_project_name_arg, is_valid_session_id,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::backup::Backup;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Current SQLite schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
+
+/// Suffix appended to a database path for the verified pre-v10 migration backup.
+pub const PRE_V10_BACKUP_SUFFIX: &str = ".pre-v10.bak";
 
 /// Kind value for pending actions that offer Queue / Interrupt-and-send choice.
 pub const PENDING_ACTION_KIND_BUSY_CHOICE: &str = "busy_choice";
@@ -60,6 +68,16 @@ pub const RUNTIME_STATE_LAST_STARTED_AT: &str = "last_started_at";
 
 /// How long SQLite waits for a competing writer before returning `SQLITE_BUSY`.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+const MAX_ALIAS_BYTES: usize = 32;
+const MAX_CURSOR_MESSAGE_ID_BYTES: usize = 255;
+
+/// Returns the deterministic pre-v10 migration backup path for a database path.
+pub fn pre_v10_backup_path(db_path: &Path) -> PathBuf {
+    let mut path = db_path.as_os_str().to_os_string();
+    path.push(PRE_V10_BACKUP_SUFFIX);
+    PathBuf::from(path)
+}
 
 const SCHEMA_V1: &str = r"
 CREATE TABLE inbox (
@@ -230,6 +248,34 @@ const SCHEMA_V9: &str = r"
 ALTER TABLE inbox ADD COLUMN attachment_json TEXT NULL;
 ALTER TABLE pending_actions ADD COLUMN attachment_json TEXT NULL;
 ALTER TABLE queued_prompts ADD COLUMN attachment_json TEXT NULL;
+";
+
+const SCHEMA_V10: &str = r"
+CREATE TABLE chat_settings (
+    chat_id INTEGER PRIMARY KEY,
+    mode TEXT NOT NULL DEFAULT 'pult' CHECK(mode IN ('pult','bridge')),
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE session_aliases (
+    id INTEGER PRIMARY KEY,
+    chat_id INTEGER NOT NULL,
+    project_name TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(chat_id, alias),
+    UNIQUE(chat_id, session_id)
+);
+
+CREATE TABLE bridge_cursors (
+    chat_id INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    last_message_id TEXT,
+    last_created INTEGER,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(chat_id, session_id)
+);
 ";
 
 const ATTACHMENT_JSON_VERSION: u32 = 2;
@@ -560,6 +606,84 @@ pub enum StoreError {
     /// A pending form with the same form ID already exists.
     #[error("a pending form with this ID already exists")]
     PendingFormExists,
+    /// Creating or verifying the mandatory pre-v10 migration backup failed.
+    #[error("pre-migration backup failed: {0}")]
+    MigrationBackup(&'static str),
+    /// Post-migration verification failed and the migration was rolled back.
+    #[error("schema migration verification failed: {0}")]
+    MigrationVerification(&'static str),
+}
+
+/// Per-chat operating mode for the single-poller architecture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ChatMode {
+    /// Telegram control-panel mode (the default for missing rows and new chats).
+    #[default]
+    Pult,
+    /// Bridge mode that forwards allowlisted chat messages to OpenCode.
+    Bridge,
+}
+
+impl ChatMode {
+    /// SQLite/wire string value for this mode.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pult => "pult",
+            Self::Bridge => "bridge",
+        }
+    }
+
+    /// Parses a stored mode string, rejecting anything other than `pult`/`bridge`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidData`] for an unsupported mode string.
+    pub fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "pult" => Ok(Self::Pult),
+            "bridge" => Ok(Self::Bridge),
+            _ => Err(StoreError::InvalidData("unknown chat mode")),
+        }
+    }
+}
+
+/// A stored per-chat session alias.
+///
+/// Only safe metadata is stored: trusted project name, validated session ID,
+/// validated lowercase alias, and timestamps. Filesystem paths and message
+/// content are never stored in aliases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionAlias {
+    /// Auto-incrementing alias row identifier.
+    pub id: i64,
+    /// Numeric Telegram private-chat identifier.
+    pub chat_id: i64,
+    /// Trusted project configuration key (not a filesystem path).
+    pub project_name: String,
+    /// Validated OpenCode session ID.
+    pub session_id: String,
+    /// Validated lowercase alias (`[a-z0-9][a-z0-9_-]{0,31}`).
+    pub alias: String,
+    /// Unix timestamp (seconds) when the alias row was created.
+    pub created_at: i64,
+}
+
+/// A stored session-aware reverse-mirror cursor for one chat/session pair.
+///
+/// Only safe IDs and timestamps are stored; message content, bytes, base64,
+/// and filesystem paths are never stored in cursors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeCursor {
+    /// Numeric Telegram private-chat identifier.
+    pub chat_id: i64,
+    /// Validated OpenCode session ID.
+    pub session_id: String,
+    /// Optional last mirrored OpenCode message ID (bounded non-whitespace).
+    pub last_message_id: Option<String>,
+    /// Optional last mirrored message creation timestamp (non-negative).
+    pub last_created: Option<i64>,
+    /// Unix timestamp (seconds) when the cursor row was last updated.
+    pub updated_at: i64,
 }
 
 /// Lifecycle status of an inbox row.
@@ -1638,28 +1762,30 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         create_database_file(path)?;
         let conn = Connection::open(path).map_err(StoreError::Open)?;
-        Self::from_connection(conn)
+        Self::from_connection(conn, Some(path))
     }
 
     /// Opens a new in-memory SQLite database with the current schema.
     ///
     /// Intended for tests and short-lived tools; nothing is persisted.
+    /// In-memory databases have no persistent file to back up, so the
+    /// file-backed pre-v10 migration backup requirement does not apply.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] if pragmas or migrations fail.
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory().map_err(StoreError::Open)?;
-        Self::from_connection(conn)
+        Self::from_connection(conn, None)
     }
 
-    fn from_connection(conn: Connection) -> Result<Self, StoreError> {
+    fn from_connection(conn: Connection, path: Option<&Path>) -> Result<Self, StoreError> {
         let mut store = Self { conn };
-        store.initialize()?;
+        store.initialize(path)?;
         Ok(store)
     }
 
-    fn initialize(&mut self) -> Result<(), StoreError> {
+    fn initialize(&mut self, path: Option<&Path>) -> Result<(), StoreError> {
         self.conn
             .busy_timeout(BUSY_TIMEOUT)
             .map_err(StoreError::Initialize)?;
@@ -1684,6 +1810,16 @@ impl Store {
         }
 
         if version < SCHEMA_VERSION {
+            let pre_snapshot = if version > 0 {
+                let snapshot = read_table_snapshot(&self.conn).map_err(StoreError::Initialize)?;
+                if let Some(path) = path {
+                    prepare_pre_v10_backup(path, &self.conn, version, &snapshot)?;
+                }
+                snapshot
+            } else {
+                BTreeMap::new()
+            };
+
             let transaction = self.conn.transaction().map_err(StoreError::Initialize)?;
             if version < 1 {
                 transaction
@@ -1730,6 +1866,12 @@ impl Store {
                     .execute_batch(SCHEMA_V9)
                     .map_err(StoreError::Initialize)?;
             }
+            if version < 10 {
+                transaction
+                    .execute_batch(SCHEMA_V10)
+                    .map_err(StoreError::Initialize)?;
+            }
+            verify_migration_post_checks(&transaction, &pre_snapshot)?;
             transaction
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(StoreError::Initialize)?;
@@ -1780,6 +1922,451 @@ impl Store {
             )
             .map_err(StoreError::Write)?;
         Ok(())
+    }
+
+    /// Returns the per-chat operating mode, defaulting to [`ChatMode::Pult`]
+    /// when no row exists or for new chats.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a non-positive chat ID,
+    /// [`StoreError::InvalidData`] when the stored mode is not `pult`/`bridge`,
+    /// or [`StoreError::Read`] if the query fails.
+    pub fn get_mode(&self, chat_id: i64) -> Result<ChatMode, StoreError> {
+        validate_chat_id(chat_id)?;
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT mode FROM chat_settings WHERE chat_id = ?1",
+                [chat_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::Read)?;
+        match raw {
+            Some(value) => ChatMode::parse(&value),
+            None => Ok(ChatMode::Pult),
+        }
+    }
+
+    /// Stores or replaces the per-chat operating mode with a fresh timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a non-positive chat ID, or
+    /// [`StoreError::Write`] if the upsert fails.
+    pub fn set_mode(&self, chat_id: i64, mode: ChatMode) -> Result<(), StoreError> {
+        validate_chat_id(chat_id)?;
+        let updated_at = unix_now();
+        self.conn
+            .execute(
+                "INSERT INTO chat_settings (chat_id, mode, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(chat_id) DO UPDATE SET
+                     mode = excluded.mode,
+                     updated_at = excluded.updated_at",
+                params![chat_id, mode.as_str(), updated_at],
+            )
+            .map_err(StoreError::Write)?;
+        Ok(())
+    }
+
+    /// Creates or replaces a session alias for `(chat_id, session_id)`.
+    ///
+    /// Semantics are deterministic: the same `(chat_id, project_name,
+    /// session_id, alias)` tuple is idempotent and returns the existing row
+    /// unchanged; replacing an alias for the same session in the same project
+    /// updates the alias while preserving the row ID and `created_at`; an alias
+    /// already assigned to another session in the chat is rejected; moving a
+    /// session to a different project is rejected (no silent cross-project
+    /// moves). Aliases are unique per chat, so another chat may reuse the same
+    /// alias. Projects are validated trusted config keys, not paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a non-positive chat ID,
+    /// invalid project name, invalid session ID, invalid alias, alias
+    /// collision, or cross-project move; [`StoreError::InvalidData`] if an
+    /// existing stored alias row is corrupt; or [`StoreError`] if the
+    /// transaction fails.
+    pub fn upsert_alias(
+        &self,
+        chat_id: i64,
+        project_name: &str,
+        session_id: &str,
+        alias: &str,
+    ) -> Result<SessionAlias, StoreError> {
+        validate_chat_id(chat_id)?;
+        validate_alias_project_name(project_name)?;
+        validate_alias_session_id(session_id)?;
+        validate_alias(alias)?;
+        let transaction = self
+            .conn
+            .unchecked_transaction()
+            .map_err(StoreError::Write)?;
+        let existing = transaction
+            .query_row(
+                "SELECT id, chat_id, project_name, session_id, alias, created_at
+                 FROM session_aliases
+                 WHERE chat_id = ?1 AND session_id = ?2",
+                params![chat_id, session_id],
+                session_alias_from_row,
+            )
+            .optional()
+            .map_err(StoreError::Read)?;
+        if let Some(existing) = existing {
+            validate_stored_alias(&existing)?;
+            if existing.project_name != project_name {
+                return Err(StoreError::InvalidInput(
+                    "alias cannot move a session across projects",
+                ));
+            }
+            let owner: Option<String> = transaction
+                .query_row(
+                    "SELECT session_id FROM session_aliases
+                     WHERE chat_id = ?1 AND alias = ?2",
+                    params![chat_id, alias],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(StoreError::Read)?;
+            if owner.as_deref().is_some_and(|owner| owner != session_id) {
+                return Err(StoreError::InvalidInput(
+                    "alias is already assigned to another session",
+                ));
+            }
+            if existing.alias == alias {
+                transaction.commit().map_err(StoreError::Write)?;
+                return Ok(existing);
+            }
+            let changed = transaction
+                .execute(
+                    "UPDATE session_aliases SET alias = ?3
+                     WHERE chat_id = ?1 AND session_id = ?2",
+                    params![chat_id, session_id, alias],
+                )
+                .map_err(StoreError::Write)?;
+            if changed != 1 {
+                return Err(StoreError::Write(rusqlite::Error::QueryReturnedNoRows));
+            }
+            transaction.commit().map_err(StoreError::Write)?;
+            return Ok(SessionAlias {
+                alias: alias.to_owned(),
+                ..existing
+            });
+        }
+
+        let owner: Option<String> = transaction
+            .query_row(
+                "SELECT session_id FROM session_aliases
+                 WHERE chat_id = ?1 AND alias = ?2",
+                params![chat_id, alias],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::Read)?;
+        if owner.is_some() {
+            return Err(StoreError::InvalidInput(
+                "alias is already assigned to another session",
+            ));
+        }
+        let created_at = unix_now();
+        let inserted = transaction
+            .execute(
+                "INSERT INTO session_aliases
+                     (chat_id, project_name, session_id, alias, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![chat_id, project_name, session_id, alias, created_at],
+            )
+            .map_err(|error| {
+                if is_unique_violation(&error) {
+                    StoreError::InvalidInput("alias is already assigned in this chat")
+                } else {
+                    StoreError::Write(error)
+                }
+            })?;
+        if inserted != 1 {
+            return Err(StoreError::Write(rusqlite::Error::QueryReturnedNoRows));
+        }
+        let id = transaction.last_insert_rowid();
+        transaction.commit().map_err(StoreError::Write)?;
+        Ok(SessionAlias {
+            id,
+            chat_id,
+            project_name: project_name.to_owned(),
+            session_id: session_id.to_owned(),
+            alias: alias.to_owned(),
+            created_at,
+        })
+    }
+
+    /// Sets a session alias with the same semantics as [`Self::upsert_alias`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::upsert_alias`].
+    pub fn set_alias(
+        &self,
+        chat_id: i64,
+        project_name: &str,
+        session_id: &str,
+        alias: &str,
+    ) -> Result<SessionAlias, StoreError> {
+        self.upsert_alias(chat_id, project_name, session_id, alias)
+    }
+
+    /// Resolves an alias scoped to one chat and trusted project to a session ID.
+    ///
+    /// Cross-chat and cross-project lookups fail closed by returning `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for invalid inputs,
+    /// [`StoreError::InvalidData`] if the stored row is corrupt, or
+    /// [`StoreError`] if the query fails.
+    pub fn resolve_alias(
+        &self,
+        chat_id: i64,
+        project_name: &str,
+        alias: &str,
+    ) -> Result<Option<String>, StoreError> {
+        validate_chat_id(chat_id)?;
+        validate_alias_project_name(project_name)?;
+        validate_alias(alias)?;
+        let stored = self
+            .conn
+            .query_row(
+                "SELECT id, chat_id, project_name, session_id, alias, created_at
+                 FROM session_aliases
+                 WHERE chat_id = ?1 AND project_name = ?2 AND alias = ?3",
+                params![chat_id, project_name, alias],
+                session_alias_from_row,
+            )
+            .optional()
+            .map_err(StoreError::Read)?;
+        match stored {
+            Some(alias) => {
+                validate_stored_alias(&alias)?;
+                Ok(Some(alias.session_id))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Lists all session aliases for a chat, sorted by alias then row ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a non-positive chat ID,
+    /// [`StoreError::InvalidData`] if any stored row is corrupt, or
+    /// [`StoreError`] if the query fails.
+    pub fn list_aliases(&self, chat_id: i64) -> Result<Vec<SessionAlias>, StoreError> {
+        validate_chat_id(chat_id)?;
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT id, chat_id, project_name, session_id, alias, created_at
+                 FROM session_aliases
+                 WHERE chat_id = ?1
+                 ORDER BY alias ASC, id ASC",
+            )
+            .map_err(StoreError::Read)?;
+        let mut rows = statement.query([chat_id]).map_err(StoreError::Read)?;
+        let mut aliases = Vec::new();
+        while let Some(row) = rows.next().map_err(StoreError::Read)? {
+            let alias = session_alias_from_row(row).map_err(StoreError::Read)?;
+            validate_stored_alias(&alias)?;
+            aliases.push(alias);
+        }
+        Ok(aliases)
+    }
+
+    /// Deletes one alias for a chat and returns whether a row was removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for invalid inputs, or
+    /// [`StoreError::Write`] if the delete fails.
+    pub fn delete_alias(&self, chat_id: i64, alias: &str) -> Result<bool, StoreError> {
+        validate_chat_id(chat_id)?;
+        validate_alias(alias)?;
+        let changed = self
+            .conn
+            .execute(
+                "DELETE FROM session_aliases WHERE chat_id = ?1 AND alias = ?2",
+                params![chat_id, alias],
+            )
+            .map_err(StoreError::Write)?;
+        Ok(changed > 0)
+    }
+
+    /// Deletes the alias assigned to a chat session and returns whether a row
+    /// was removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for invalid inputs, or
+    /// [`StoreError::Write`] if the delete fails.
+    pub fn delete_alias_for_session(
+        &self,
+        chat_id: i64,
+        session_id: &str,
+    ) -> Result<bool, StoreError> {
+        validate_chat_id(chat_id)?;
+        validate_alias_session_id(session_id)?;
+        let changed = self
+            .conn
+            .execute(
+                "DELETE FROM session_aliases WHERE chat_id = ?1 AND session_id = ?2",
+                params![chat_id, session_id],
+            )
+            .map_err(StoreError::Write)?;
+        Ok(changed > 0)
+    }
+
+    /// Reads the reverse-mirror cursor for one `(chat_id, session_id)` pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for invalid inputs,
+    /// [`StoreError::InvalidData`] if stored cursor values are corrupt, or
+    /// [`StoreError::Read`] if the query fails.
+    pub fn get_cursor(
+        &self,
+        chat_id: i64,
+        session_id: &str,
+    ) -> Result<Option<BridgeCursor>, StoreError> {
+        validate_chat_id(chat_id)?;
+        validate_alias_session_id(session_id)?;
+        let raw = self
+            .conn
+            .query_row(
+                "SELECT chat_id, session_id, last_message_id, last_created, updated_at
+                 FROM bridge_cursors
+                 WHERE chat_id = ?1 AND session_id = ?2",
+                params![chat_id, session_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(StoreError::Read)?;
+        let Some((stored_chat_id, stored_session_id, last_message_id, last_created, updated_at)) =
+            raw
+        else {
+            return Ok(None);
+        };
+        let cursor = BridgeCursor {
+            chat_id: stored_chat_id,
+            session_id: stored_session_id,
+            last_message_id,
+            last_created,
+            updated_at,
+        };
+        validate_stored_cursor(&cursor)?;
+        Ok(Some(cursor))
+    }
+
+    /// Inserts or updates the reverse-mirror cursor for one `(chat_id,
+    /// session_id)` pair with a fresh `updated_at` timestamp.
+    ///
+    /// Cursors are isolated by both chat and session: the same session in
+    /// another chat, and another session in the same chat, have separate rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a non-positive chat ID,
+    /// invalid session ID, invalid message ID, or negative `last_created`, or
+    /// [`StoreError::Write`] if the upsert fails.
+    pub fn upsert_cursor(
+        &self,
+        chat_id: i64,
+        session_id: &str,
+        last_message_id: Option<&str>,
+        last_created: Option<i64>,
+    ) -> Result<BridgeCursor, StoreError> {
+        validate_chat_id(chat_id)?;
+        validate_alias_session_id(session_id)?;
+        if let Some(message_id) = last_message_id {
+            validate_cursor_message_id(message_id)?;
+        }
+        validate_cursor_last_created(last_created)?;
+        let updated_at = unix_now();
+        self.conn
+            .execute(
+                "INSERT INTO bridge_cursors
+                     (chat_id, session_id, last_message_id, last_created, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(chat_id, session_id) DO UPDATE SET
+                     last_message_id = excluded.last_message_id,
+                     last_created = excluded.last_created,
+                     updated_at = excluded.updated_at",
+                params![
+                    chat_id,
+                    session_id,
+                    last_message_id,
+                    last_created,
+                    updated_at
+                ],
+            )
+            .map_err(StoreError::Write)?;
+        Ok(BridgeCursor {
+            chat_id,
+            session_id: session_id.to_owned(),
+            last_message_id: last_message_id.map(str::to_owned),
+            last_created,
+            updated_at,
+        })
+    }
+
+    /// Sets a cursor with the same semantics as [`Self::upsert_cursor`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::upsert_cursor`].
+    pub fn set_cursor(
+        &self,
+        chat_id: i64,
+        session_id: &str,
+        last_message_id: Option<&str>,
+        last_created: Option<i64>,
+    ) -> Result<BridgeCursor, StoreError> {
+        self.upsert_cursor(chat_id, session_id, last_message_id, last_created)
+    }
+
+    /// Deletes the cursor for one `(chat_id, session_id)` pair and returns
+    /// whether a row was removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] for invalid inputs, or
+    /// [`StoreError::Write`] if the delete fails.
+    pub fn delete_cursor(&self, chat_id: i64, session_id: &str) -> Result<bool, StoreError> {
+        validate_chat_id(chat_id)?;
+        validate_alias_session_id(session_id)?;
+        let changed = self
+            .conn
+            .execute(
+                "DELETE FROM bridge_cursors WHERE chat_id = ?1 AND session_id = ?2",
+                params![chat_id, session_id],
+            )
+            .map_err(StoreError::Write)?;
+        Ok(changed > 0)
+    }
+
+    /// Resets (deletes) a cursor for one `(chat_id, session_id)` pair.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::delete_cursor`].
+    pub fn reset_cursor(&self, chat_id: i64, session_id: &str) -> Result<bool, StoreError> {
+        self.delete_cursor(chat_id, session_id)
     }
 
     /// Inserts an accepted update into the inbox if its `update_id` is new.
@@ -5519,6 +6106,261 @@ impl RawOutboxRow {
     }
 }
 
+fn session_alias_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionAlias> {
+    Ok(SessionAlias {
+        id: row.get(0)?,
+        chat_id: row.get(1)?,
+        project_name: row.get(2)?,
+        session_id: row.get(3)?,
+        alias: row.get(4)?,
+        created_at: row.get(5)?,
+    })
+}
+
+fn quote_sqlite_identifier(name: &str) -> String {
+    let mut quoted = String::with_capacity(name.len() + 2);
+    quoted.push('"');
+    for character in name.chars() {
+        if character == '"' {
+            quoted.push('"');
+        }
+        quoted.push(character);
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn read_table_snapshot(conn: &Connection) -> rusqlite::Result<BTreeMap<String, i64>> {
+    let names: Vec<String> = {
+        let mut statement = conn.prepare(
+            "SELECT name FROM sqlite_master
+             WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+             ORDER BY name",
+        )?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<String>>>()?
+    };
+    let mut counts = BTreeMap::new();
+    for name in names {
+        let sql = format!("SELECT COUNT(*) FROM {}", quote_sqlite_identifier(&name));
+        let count: i64 = conn.query_row(&sql, [], |row| row.get(0))?;
+        counts.insert(name, count);
+    }
+    Ok(counts)
+}
+
+fn pragma_check_is_ok(conn: &Connection, pragma: &str) -> rusqlite::Result<bool> {
+    let sql = match pragma {
+        "quick_check" => "PRAGMA quick_check",
+        "integrity_check" => "PRAGMA integrity_check",
+        _ => return Ok(false),
+    };
+    let mut statement = conn.prepare(sql)?;
+    let mut rows = statement.query([])?;
+    let Some(row) = rows.next()? else {
+        return Ok(false);
+    };
+    let result: String = row.get(0)?;
+    if result != "ok" {
+        return Ok(false);
+    }
+    Ok(rows.next()?.is_none())
+}
+
+fn verify_pre_v10_backup(
+    backup_path: &Path,
+    expected_version: i64,
+    expected_snapshot: &BTreeMap<String, i64>,
+) -> Result<(), StoreError> {
+    let conn = Connection::open_with_flags(
+        backup_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| StoreError::MigrationBackup("failed to open pre-v10 backup read-only"))?;
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|_| StoreError::MigrationBackup("failed to read pre-v10 backup schema"))?;
+    if version != expected_version {
+        return Err(StoreError::MigrationBackup(
+            "pre-v10 backup schema version mismatch",
+        ));
+    }
+    if !pragma_check_is_ok(&conn, "quick_check").unwrap_or(false) {
+        return Err(StoreError::MigrationBackup(
+            "pre-v10 backup quick_check failed",
+        ));
+    }
+    if !pragma_check_is_ok(&conn, "integrity_check").unwrap_or(false) {
+        return Err(StoreError::MigrationBackup(
+            "pre-v10 backup integrity_check failed",
+        ));
+    }
+    let snapshot = read_table_snapshot(&conn)
+        .map_err(|_| StoreError::MigrationBackup("failed to inspect pre-v10 backup tables"))?;
+    if &snapshot != expected_snapshot {
+        return Err(StoreError::MigrationBackup(
+            "pre-v10 backup row counts mismatch",
+        ));
+    }
+    Ok(())
+}
+
+fn create_private_file(path: &Path) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    drop(file);
+    Ok(())
+}
+
+fn set_private_permissions(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+fn prepare_pre_v10_backup(
+    db_path: &Path,
+    live: &Connection,
+    version: i64,
+    snapshot: &BTreeMap<String, i64>,
+) -> Result<(), StoreError> {
+    let backup_path = pre_v10_backup_path(db_path);
+    match fs::symlink_metadata(&backup_path) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_file() {
+                return Err(StoreError::MigrationBackup(
+                    "pre-v10 backup path is not a regular file",
+                ));
+            }
+            set_private_permissions(&backup_path).map_err(|_| {
+                StoreError::MigrationBackup("failed to restrict pre-v10 backup permissions")
+            })?;
+            return verify_pre_v10_backup(&backup_path, version, snapshot);
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(StoreError::MigrationBackup(
+                "failed to inspect pre-v10 backup path",
+            ));
+        }
+    }
+
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let mut temp_name = backup_path.as_os_str().to_os_string();
+    temp_name.push(format!(".tmp-{}-{unique}", std::process::id()));
+    let temp_path = PathBuf::from(temp_name);
+
+    let result = (|| -> Result<(), StoreError> {
+        create_private_file(&temp_path)
+            .map_err(|_| StoreError::MigrationBackup("failed to create pre-v10 backup"))?;
+        {
+            let mut destination = Connection::open_with_flags(
+                &temp_path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|_| StoreError::MigrationBackup("failed to open pre-v10 backup"))?;
+            let backup = Backup::new(live, &mut destination)
+                .map_err(|_| StoreError::MigrationBackup("failed to start pre-v10 backup"))?;
+            backup
+                .run_to_completion(100, Duration::from_millis(1), None)
+                .map_err(|_| StoreError::MigrationBackup("failed to copy pre-v10 backup"))?;
+        }
+        set_private_permissions(&temp_path).map_err(|_| {
+            StoreError::MigrationBackup("failed to restrict pre-v10 backup permissions")
+        })?;
+        verify_pre_v10_backup(&temp_path, version, snapshot)
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    if fs::rename(&temp_path, &backup_path).is_err() {
+        let _ = fs::remove_file(&temp_path);
+        return Err(StoreError::MigrationBackup(
+            "failed to finalize pre-v10 backup",
+        ));
+    }
+    set_private_permissions(&backup_path).map_err(|_| {
+        StoreError::MigrationBackup("failed to restrict pre-v10 backup permissions")
+    })?;
+    Ok(())
+}
+
+fn verify_migration_post_checks(
+    conn: &Connection,
+    pre_snapshot: &BTreeMap<String, i64>,
+) -> Result<(), StoreError> {
+    if !pragma_check_is_ok(conn, "quick_check").unwrap_or(false) {
+        return Err(StoreError::MigrationVerification(
+            "post-migration quick_check failed",
+        ));
+    }
+    if !pragma_check_is_ok(conn, "integrity_check").unwrap_or(false) {
+        return Err(StoreError::MigrationVerification(
+            "post-migration integrity_check failed",
+        ));
+    }
+    let post_snapshot = read_table_snapshot(conn)
+        .map_err(|_| StoreError::MigrationVerification("post-migration table inspection failed"))?;
+    for (table, count) in pre_snapshot {
+        if post_snapshot.get(table) != Some(count) {
+            return Err(StoreError::MigrationVerification(
+                "post-migration row counts changed",
+            ));
+        }
+    }
+    for table in ["chat_settings", "session_aliases", "bridge_cursors"] {
+        if !post_snapshot.contains_key(table) {
+            return Err(StoreError::MigrationVerification(
+                "post-migration schema incomplete",
+            ));
+        }
+    }
+    for table in ["inbox", "pending_actions", "queued_prompts"] {
+        let sql = format!("SELECT attachment_json FROM {table} WHERE attachment_json IS NOT NULL");
+        let mut statement = conn.prepare(&sql).map_err(|_| {
+            StoreError::MigrationVerification("post-migration attachment metadata unavailable")
+        })?;
+        let mut rows = statement.query([]).map_err(|_| {
+            StoreError::MigrationVerification("post-migration attachment metadata unreadable")
+        })?;
+        while let Some(row) = rows.next().map_err(|_| {
+            StoreError::MigrationVerification("post-migration attachment metadata unreadable")
+        })? {
+            let raw: Option<String> = row.get(0).map_err(|_| {
+                StoreError::MigrationVerification("post-migration attachment metadata unreadable")
+            })?;
+            decode_attachments(raw).map_err(|_| {
+                StoreError::MigrationVerification(
+                    "post-migration attachment metadata failed validation",
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_outbox_message(message: &NewOutboxMessage) -> Result<(), StoreError> {
     if message.chat_id <= 0 {
         return Err(StoreError::InvalidInput("outbox chat ID must be positive"));
@@ -5720,6 +6562,108 @@ fn validate_session_id(session_id: &str) -> Result<(), StoreError> {
 fn validate_non_blank(message: &'static str, value: &str) -> Result<(), StoreError> {
     if value.trim().is_empty() {
         Err(StoreError::InvalidInput(message))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_chat_id(chat_id: i64) -> Result<(), StoreError> {
+    if chat_id <= 0 {
+        Err(StoreError::InvalidInput("chat ID must be positive"))
+    } else {
+        Ok(())
+    }
+}
+
+fn is_valid_alias_string(alias: &str) -> bool {
+    let bytes = alias.as_bytes();
+    (1..=MAX_ALIAS_BYTES).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..].iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'_' || *byte == b'-'
+        })
+}
+
+fn validate_alias(alias: &str) -> Result<(), StoreError> {
+    if is_valid_alias_string(alias) {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidInput(
+            "alias must match [a-z0-9][a-z0-9_-]{0,31}",
+        ))
+    }
+}
+
+fn validate_alias_project_name(project_name: &str) -> Result<(), StoreError> {
+    if is_valid_project_name_arg(project_name) {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidInput(
+            "project name must be a safe trusted config key",
+        ))
+    }
+}
+
+fn validate_alias_session_id(session_id: &str) -> Result<(), StoreError> {
+    if is_valid_session_id(session_id) {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidInput("session ID is invalid"))
+    }
+}
+
+fn is_valid_cursor_message_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_CURSOR_MESSAGE_ID_BYTES
+        && !value
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+}
+
+fn validate_cursor_message_id(value: &str) -> Result<(), StoreError> {
+    if is_valid_cursor_message_id(value) {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidInput(
+            "bridge cursor message ID must be 1-255 non-whitespace characters",
+        ))
+    }
+}
+
+fn validate_cursor_last_created(last_created: Option<i64>) -> Result<(), StoreError> {
+    if last_created.is_some_and(|value| value < 0) {
+        Err(StoreError::InvalidInput(
+            "bridge cursor timestamp must not be negative",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_stored_alias(alias: &SessionAlias) -> Result<(), StoreError> {
+    if alias.chat_id <= 0
+        || alias.created_at < 0
+        || !is_valid_project_name_arg(&alias.project_name)
+        || !is_valid_session_id(&alias.session_id)
+        || !is_valid_alias_string(&alias.alias)
+    {
+        Err(StoreError::InvalidData("invalid stored session alias"))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_stored_cursor(cursor: &BridgeCursor) -> Result<(), StoreError> {
+    if cursor.chat_id <= 0
+        || cursor.updated_at < 0
+        || !is_valid_session_id(&cursor.session_id)
+        || cursor
+            .last_message_id
+            .as_deref()
+            .is_some_and(|value| !is_valid_cursor_message_id(value))
+        || cursor.last_created.is_some_and(|value| value < 0)
+    {
+        Err(StoreError::InvalidData("invalid stored bridge cursor"))
     } else {
         Ok(())
     }

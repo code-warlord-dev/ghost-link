@@ -50,12 +50,12 @@
         Режим по умолчанию: мост          Ручное окно: ghost-linkd
         ghostlink-telegram-bridge         ghost-linkd.service (user ghostlink)
         (user-сервис владельца)                     |
-             |                                      |  SQLite schema v9:
+             |                                      |  SQLite schema v10 (repo):
              | OpenCode HTTP API                    |  inbox, chat_state, runs,
              | (loopback, Basic auth)               |  pending_actions/forms,
              v                                      |  queued_prompts, outbox,
-   OpenCode (user agent, 127.0.0.1:4096)            |  runtime_state,
-        |                 ^                         |  attachment_json v2
+   OpenCode (user agent, 127.0.0.1:4096)            |  runtime_state, attachment_json v2,
+        |                 ^                         |  chat_settings, session_aliases, bridge_cursors
         |                 |                         v
    TUI-вкладки       TUI->Telegram            OpenCode API (loopback)
    (много сессий)    reverse-пересылка              |
@@ -308,7 +308,7 @@ Telegram-транспорт, доменную логику, OpenCode-адапт�
 | `ghost-link-core` | Доменные типы, состояния запусков, правила входа, разбор команд, порты |
 | `ghost-link-tg` | Telegram Bot API: long polling, allowlist/private-chat допуск, отправка сообщений, клавиатуры, outbox, загрузка медиа |
 | `ghost-link-opencode` | HTTP/SSE-клиент OpenCode API: сессии, промпты, события, permissions/forms, модели |
-| `ghost-link-store` | SQLite schema v9 и миграции, персистентность inbox/runs/actions/forms/queue/outbox/runtime_state |
+| `ghost-link-store` | SQLite schema v10 (репозиторий; хост пока v9) и миграции, персистентность inbox/runs/actions/forms/queue/outbox/runtime_state, chat_settings/session_aliases/bridge_cursors |
 | `ghost-linkd` | Точка сборки, конфигурация, lifecycle/systemd, watchdog, reconciliation, обработчики диалога |
 
 Демон работает как системный systemd-сервис `ghost-linkd.service` под
@@ -346,15 +346,22 @@ TOML. Состояние — `/var/lib/ghostlink/ghost-link.db` (`0600` в ка�
 3. **Inbox до подтверждения offset.** Допущенное обновление сначала пишется в
    `inbox`, и только потом подтверждается Telegram offset; повторные
    `update_id` игнорируются.
-4. **SQLite schema v9.** Таблицы: `inbox`, `chat_state`, `runs`,
-   `pending_actions`, `pending_forms`, `queued_prompts`, `outbox`,
-   `runtime_state`, а также nullable-колонки `attachment_json` в `inbox`,
-   `pending_actions`, `queued_prompts`. `attachment_json` хранит только
-   безопасные метаданные в v2-формате (`version: 2`, `attachments` — список
-   kind `image`/`pdf`/`voice`; legacy одиночное изображение v9 декодируется как
+4. **SQLite schema v10 (код репозитория; на хосте пока schema v9 до деплоя P1.1).**
+   Таблицы: `inbox`, `chat_state`, `runs`, `pending_actions`, `pending_forms`,
+   `queued_prompts`, `outbox`, `runtime_state`, nullable-колонки `attachment_json`
+   в `inbox`, `pending_actions`, `queued_prompts`, а также metadata-only таблицы
+   schema v10 `chat_settings` (`pult` по умолчанию / `bridge`), `session_aliases`
+   и session-aware `bridge_cursors`. `attachment_json` хранит только безопасные
+   метаданные в v2-формате (`version: 2`, `attachments` — список kind
+   `image`/`pdf`/`voice`; legacy одиночное изображение v9 декодируется как
    список из одного элемента). Сырые байты, base64, извлечённый текст PDF и
-   транскрипты голоса в SQLite не пишутся. Тексты промптов/caption остаются в
-   существующих текстовых колонках, как и раньше.
+   транскрипты голоса в SQLite не пишутся; таблицы v10 хранят только chat ID,
+   режим, доверенное имя проекта, session ID, alias, ограниченный message ID и
+   timestamps. Тексты промптов/caption остаются в существующих текстовых
+   колонках, как и раньше. Миграция v9→v10 для файловой БД требует проверенного
+   pre-v10 backup (`<db>.pre-v10.bak`, `0600`), выполняется в транзакции с
+   post-check integrity/quick/row counts/legacy attachment decode; daemon-команды
+   режима/алиасов/зеркала в этом шаге ещё не реализованы.
 5. **Одно отображение на чат.** В `chat_state` хранятся имя выбранного
    доверенного проекта (не путь) и ID привязанной сессии OpenCode (или
    отсутствие сессии). Модель и вариант модели хранятся в состоянии сессии
@@ -552,7 +559,7 @@ Telegram Bot API разрешает только один активный long-
 | `opencode.service` | **enabled + active** | Работает под `agent` на loopback `127.0.0.1:4096` (OpenCode 2.7.0); unauthenticated `GET /api/info` возвращает HTTP 401 JSON; `SuccessExitStatus=143` установлен |
 | `ghost-linkd.service` | **disabled + inactive** | Гибридный manual-режим: запускается только вручную на время окна управления; `Type=notify`, `WatchdogSec=60`; `ProtectHome=read-only` |
 | `ghostlink-telegram-bridge.service` | **active** (user-сервис владельца) | Владеет ботом по умолчанию; `systemctl --user`; скрипт вне репозитория |
-| `ghost-linkd` на хосте | Старый release из main `4b5f4a1` (Issue #33, schema v9, поддержка одиночных изображений) | Новые albums/PDF/voice из main `f5d64a4` в репозитории готовы и протестированы, но **на хост ещё не задеплоены и не live-verified**; `poppler-utils` не устанавливался/не проверялся; production voice выключен |
+| `ghost-linkd` на хосте | Release из main `f5d64a4` (schema v9; albums/PDF live-verified, voice отложен/disabled) | Репозиторий уже содержит schema v10 store/health-check (Issue #109, P1.1: `chat_settings`, `session_aliases`, `bridge_cursors`), но **на хост schema v10 ещё не задеплоена**; `poppler-utils` не устанавливался/не проверялся; production voice выключен |
 | Локальный TUI-мост | Parity albums/PDF/voice выполнена оперативно вне репозитория (Issue #99; без изменений кода в репозитории) | Поддерживает текст, изображения, альбомы, PDF, opt-in голос; обратная пересылка — текст/изображения из привязанной сессии |
 
 Поведение при загрузке: `opencode.service` стартует автоматически (enabled).
@@ -662,7 +669,7 @@ sudo python3 scripts/health-check.py --skip-bridge \
 | `bridge_service` | PASS: user-сервис моста active; не active — WARN; недоступный user-bus — SKIP без падения |
 | `hybrid_pollers` | PASS: мост active + `ghost-linkd` inactive; FAIL: оба поллера active (конфликт токена); WARN: ручное окно демона (демон active, мост inactive) или ни одного поллера (бот молчит) |
 | `opencode_health` | PASS только для unauthenticated loopback `GET /api/info` с HTTP 401, `Content-Type: application/json` и валидным JSON-объектом; HTML/200/не-JSON/другие коды/сеть — FAIL со статической причиной |
-| `--db` проверки | Read-only открытие, `PRAGMA user_version` равен `--expected-schema` (по умолчанию 9), `PRAGMA quick_check = ok`, `runtime_state.clean_shutdown` согласован с состоянием сервиса (1 для inactive, 0 для active; при `--skip-systemd` допустимы оба), активные runs и pending/sending outbox показываются как агрегаты и WARN при ненулевых значениях; количество metadata-строк и FAIL при обнаружении base64/data URL паттернов в attachment metadata |
+| `--db` проверки | Read-only открытие, `PRAGMA user_version` равен `--expected-schema` (по умолчанию 10; `--expected-schema 9` остаётся для rollback/transition на текущем хосте schema v9), при expected schema >= 10 проверяется наличие таблиц v10 `chat_settings`/`session_aliases`/`bridge_cursors` (PASS/FAIL, при 9 — SKIP), `PRAGMA quick_check = ok`, `runtime_state.clean_shutdown` согласован с состоянием сервиса (1 для inactive, 0 для active; при `--skip-systemd` допустимы оба), активные runs и pending/sending outbox показываются как агрегаты и WARN при ненулевых значениях; количество metadata-строк и FAIL при обнаружении base64/data URL паттернов в attachment metadata |
 
 Полезные опции: `--base-url` (только loopback `http/https`, без credentials,
 query и fragment; по умолчанию `http://127.0.0.1:4096`), `--expected-schema`,

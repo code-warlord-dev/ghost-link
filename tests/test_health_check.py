@@ -161,16 +161,46 @@ class HealthCheckTestBase(unittest.TestCase):
         self,
         path,
         *,
-        schema=9,
+        schema=10,
         clean_shutdown=1,
         active_runs=0,
         outbox_pending=0,
         metadata=None,
         with_attachment_columns=True,
         with_runtime_state=True,
+        with_v10_tables=None,
     ):
+        if with_v10_tables is None:
+            with_v10_tables = int(schema) >= 10
         connection = sqlite3.connect(path)
         try:
+            if with_v10_tables:
+                connection.execute(
+                    "CREATE TABLE chat_settings ("
+                    "chat_id INTEGER PRIMARY KEY, "
+                    "mode TEXT NOT NULL DEFAULT 'pult' "
+                    "CHECK(mode IN ('pult','bridge')), "
+                    "updated_at INTEGER NOT NULL)"
+                )
+                connection.execute(
+                    "CREATE TABLE session_aliases ("
+                    "id INTEGER PRIMARY KEY, "
+                    "chat_id INTEGER NOT NULL, "
+                    "project_name TEXT NOT NULL, "
+                    "session_id TEXT NOT NULL, "
+                    "alias TEXT NOT NULL, "
+                    "created_at INTEGER NOT NULL, "
+                    "UNIQUE(chat_id, alias), UNIQUE(chat_id, session_id))"
+                )
+                connection.execute(
+                    "CREATE TABLE bridge_cursors ("
+                    "chat_id INTEGER NOT NULL, "
+                    "session_id TEXT NOT NULL, "
+                    "last_message_id TEXT, "
+                    "last_created INTEGER, "
+                    "updated_at INTEGER NOT NULL, "
+                    "PRIMARY KEY(chat_id, session_id))"
+                )
             connection.execute(
                 "CREATE TABLE runs (id INTEGER PRIMARY KEY AUTOINCREMENT, "
                 "status TEXT NOT NULL)"
@@ -582,7 +612,7 @@ class DatabaseTests(HealthCheckTestBase):
     def test_clean_db_with_metadata_passes_and_is_not_modified(self):
         self.create_db(
             self.db_path,
-            schema=9,
+            schema=10,
             clean_shutdown=1,
             active_runs=0,
             outbox_pending=0,
@@ -600,6 +630,7 @@ class DatabaseTests(HealthCheckTestBase):
         for name in (
             "db_readonly",
             "db_schema",
+            "db_v10_tables",
             "db_quick_check",
             "db_clean_shutdown",
             "db_active_runs",
@@ -607,12 +638,65 @@ class DatabaseTests(HealthCheckTestBase):
             "db_attachment_metadata",
         ):
             self.assertEqual(parsed[name][0], "PASS", name)
-        self.assertIn("schema version 9 matches expected", stdout)
+        self.assertIn("schema version 10 matches expected", stdout)
         self.assertIn(
             "attachment metadata rows: 3; base64/data URL patterns: 0",
             stdout,
         )
         self.assertEqual(self.db_path.read_bytes(), before)
+
+    def test_expected_schema_9_transition_skips_v10_tables_check(self):
+        self.create_db(
+            self.db_path,
+            schema=9,
+            clean_shutdown=1,
+            with_v10_tables=False,
+        )
+        code, stdout, stderr = self.run_with_db(
+            extra_args=["--skip-systemd", "--expected-schema", "9"]
+        )
+        self.assertEqual(code, 0, stderr)
+        parsed = self.statuses(stdout)
+        self.assertEqual(
+            parsed["db_schema"], ("PASS", "schema version 9 matches expected")
+        )
+        self.assertEqual(parsed["db_v10_tables"][0], "SKIP")
+        self.assertEqual(parsed["db_attachment_metadata"][0], "PASS")
+
+    def test_schema_10_missing_v10_tables_fail_without_leaking_path(self):
+        cases = [
+            ("all", list(health_check._V10_TABLES)),
+            ("one", ["session_aliases"]),
+        ]
+        for label, missing_tables in cases:
+            with self.subTest(label=label):
+                self.setUp()
+                self.create_db(self.db_path, schema=10, clean_shutdown=1)
+                connection = sqlite3.connect(self.db_path)
+                try:
+                    for table in missing_tables:
+                        connection.execute(f"DROP TABLE {table}")
+                    connection.commit()
+                finally:
+                    connection.close()
+                code, stdout, stderr = self.run_with_db(
+                    extra_args=["--skip-systemd"]
+                )
+                self.assertEqual(code, 1)
+                parsed = self.statuses(stdout)
+                self.assertEqual(parsed["db_schema"][0], "PASS")
+                self.assertEqual(parsed["db_v10_tables"][0], "FAIL")
+                self.assertIn(
+                    "required v10 tables missing",
+                    parsed["db_v10_tables"][1],
+                )
+                self.assertNotIn("Traceback", stdout + stderr)
+                self.assert_no_unexpected_leak(
+                    stdout + stderr,
+                    str(self.db_path),
+                    "state.db",
+                    "sqlite_master",
+                )
 
     def test_schema_mismatch_and_missing_attachment_columns_fail_gracefully(self):
         self.create_db(
@@ -625,7 +709,7 @@ class DatabaseTests(HealthCheckTestBase):
         self.assertEqual(code, 1)
         parsed = self.statuses(stdout)
         self.assertEqual(parsed["db_schema"][0], "FAIL")
-        self.assertIn("expected 9, found 8", parsed["db_schema"][1])
+        self.assertIn("expected 10, found 8", parsed["db_schema"][1])
         self.assertEqual(parsed["db_attachment_metadata"][0], "FAIL")
         self.assertIn("attachment metadata columns unavailable", stdout)
         self.assertNotIn("Traceback", stdout + stderr)
@@ -641,7 +725,7 @@ class DatabaseTests(HealthCheckTestBase):
                 self.setUp()
                 self.create_db(
                     self.db_path,
-                    schema=9,
+                    schema=10,
                     clean_shutdown=marker,
                     metadata={},
                 )
@@ -654,7 +738,7 @@ class DatabaseTests(HealthCheckTestBase):
                 self.assertIn("clean_shutdown mismatch", stdout)
 
     def test_clean_shutdown_matches_active_daemon(self):
-        self.create_db(self.db_path, schema=9, clean_shutdown=0)
+        self.create_db(self.db_path, schema=10, clean_shutdown=0)
         code, stdout, stderr = self.run_with_db(
             daemon_active="active", bridge_active="inactive"
         )
@@ -668,7 +752,7 @@ class DatabaseTests(HealthCheckTestBase):
             with self.subTest(marker=marker):
                 self.setUp()
                 self.create_db(
-                    self.db_path, schema=9, clean_shutdown=marker
+                    self.db_path, schema=10, clean_shutdown=marker
                 )
                 code, stdout, stderr = self.run_with_db(
                     extra_args=["--skip-systemd"]
@@ -680,7 +764,7 @@ class DatabaseTests(HealthCheckTestBase):
                 )
 
     def test_quick_check_failure_fails_gracefully(self):
-        self.create_db(self.db_path, schema=9, clean_shutdown=1)
+        self.create_db(self.db_path, schema=10, clean_shutdown=1)
         connection = sqlite3.connect(self.db_path)
         try:
             connection.execute(
@@ -690,11 +774,20 @@ class DatabaseTests(HealthCheckTestBase):
                 "INSERT INTO bulk(v) VALUES (?)", [("x" * 100,)] * 200
             )
             connection.commit()
+            page_size = int(
+                connection.execute("PRAGMA page_size").fetchone()[0]
+            )
+            rootpage = int(
+                connection.execute(
+                    "SELECT rootpage FROM sqlite_master WHERE name = 'bulk'"
+                ).fetchone()[0]
+            )
         finally:
             connection.close()
         data = bytearray(self.db_path.read_bytes())
-        self.assertGreater(len(data), 8192 + 42)
-        data[8192 + 10 : 8192 + 42] = b"\xff" * 32
+        offset = (rootpage - 1) * page_size + 10
+        self.assertGreater(len(data), offset + 32)
+        data[offset : offset + 32] = b"\xff" * 32
         self.db_path.write_bytes(bytes(data))
 
         code, stdout, stderr = self.run_with_db(extra_args=["--skip-systemd"])
@@ -747,7 +840,7 @@ class DatabaseTests(HealthCheckTestBase):
 
     @unittest.skipIf(os.geteuid() == 0, "chmod 000 is readable by root")
     def test_chmod_unreadable_db_fails_safely(self):
-        self.create_db(self.db_path, schema=9, clean_shutdown=1)
+        self.create_db(self.db_path, schema=10, clean_shutdown=1)
         os.chmod(self.db_path, 0)
         self.addCleanup(lambda: os.chmod(self.db_path, 0o600))
         code, stdout, stderr = self.run_main(
@@ -775,7 +868,7 @@ class DatabaseTests(HealthCheckTestBase):
                     self.setUp()
                     self.create_db(
                         self.db_path,
-                        schema=9,
+                        schema=10,
                         clean_shutdown=1,
                         metadata={table_name: [leak]},
                     )
@@ -801,7 +894,7 @@ class DatabaseTests(HealthCheckTestBase):
     def test_active_runs_and_pending_outbox_only_warn(self):
         self.create_db(
             self.db_path,
-            schema=9,
+            schema=10,
             clean_shutdown=1,
             active_runs=2,
             outbox_pending=3,
@@ -818,7 +911,7 @@ class DatabaseTests(HealthCheckTestBase):
     def test_missing_runtime_state_marker_fails_gracefully(self):
         self.create_db(
             self.db_path,
-            schema=9,
+            schema=10,
             clean_shutdown=None,
         )
         code, stdout, stderr = self.run_with_db(extra_args=["--skip-systemd"])
@@ -842,6 +935,30 @@ class JsonAndSafetyTests(HealthCheckTestBase):
         try:
             connection.executescript(
                 """
+                CREATE TABLE chat_settings (
+                    chat_id INTEGER PRIMARY KEY,
+                    mode TEXT NOT NULL DEFAULT 'pult'
+                        CHECK(mode IN ('pult','bridge')),
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE session_aliases (
+                    id INTEGER PRIMARY KEY,
+                    chat_id INTEGER NOT NULL,
+                    project_name TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    alias TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    UNIQUE(chat_id, alias),
+                    UNIQUE(chat_id, session_id)
+                );
+                CREATE TABLE bridge_cursors (
+                    chat_id INTEGER NOT NULL,
+                    session_id TEXT NOT NULL,
+                    last_message_id TEXT,
+                    last_created INTEGER,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY(chat_id, session_id)
+                );
                 CREATE TABLE runs (id INTEGER PRIMARY KEY, status TEXT NOT NULL);
                 CREATE TABLE outbox (id INTEGER PRIMARY KEY, status TEXT NOT NULL);
                 CREATE TABLE runtime_state (
@@ -865,7 +982,7 @@ class JsonAndSafetyTests(HealthCheckTestBase):
                 "INSERT INTO inbox(attachment_json) VALUES (?)",
                 (json.dumps({"file_id": FAKE_SECRET}),),
             )
-            connection.execute("PRAGMA user_version = 9")
+            connection.execute("PRAGMA user_version = 10")
             connection.commit()
         finally:
             connection.close()
@@ -973,7 +1090,9 @@ class CliTests(HealthCheckTestBase):
         ):
             self.assertIn(option, help_text)
         self.assertIn("http://127.0.0.1:4096", help_text)
-        self.assertIn("default 9", help_text)
+        self.assertIn("default 10", help_text)
+        self.assertIn("db_v10_tables", help_text)
+        self.assertIn("rollback/transition", help_text)
         self.assertIn("exit codes", help_text)
         self.assertIn("Read-only", help_text)
         self.assertIn("mode=ro", help_text)

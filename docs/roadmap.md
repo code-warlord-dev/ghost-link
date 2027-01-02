@@ -96,8 +96,11 @@
 > remains complete (schema v7 durable outbox with normalized 429 `retry_after`, bounded
 > network/5xx backoff+jitter, startup recovery, HTML/document fallbacks, and final-answer dedupe;
 > interactive UI stays direct/ephemeral) and Phase 4.1 streaming drafts remain as implemented.
-> Schema is v9: Phase 4.3.1, native draft Stop, and Phase 4.4 added no migration, and Issue #33
-> added the v9 attachment metadata columns. The Phase 4
+> Repository schema is now v10 (Issue #109 / ADR-0007 P1.1: metadata-only `chat_settings`,
+> `session_aliases`, and `bridge_cursors` with verified pre-v10 backup and migration checks;
+> health-check default 10, `--expected-schema 9` rollback support; code/tests only, host remains
+> `f5d64a4`/schema v9 until deploy). Schema v9 had added the attachment metadata columns; Phase
+> 4.3.1, native draft Stop, and Phase 4.4 added no migration. The Phase 4
 > live redeploy to main `03df7c2` completed on 2026-12-30: SQLite migrated in place from v6 to v8
 > preserving existing rows, and the startup plus non-interactive Gate G4 technical smoke passed
 > (`Type=notify`/watchdog startup, `kill -9` restart with one content-free outbox crash notice,
