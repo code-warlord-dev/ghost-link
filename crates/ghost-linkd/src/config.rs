@@ -27,6 +27,24 @@ pub const DEFAULT_CONFIRMATION_TTL_SECS: u64 = 300;
 pub const DEFAULT_STALE_MESSAGE_SECS: u64 = 300;
 /// Maximum length of a project name in characters.
 pub const MAX_PROJECT_NAME_CHARS: usize = 64;
+/// Default enabled state for ingress rate limits.
+pub const DEFAULT_RATE_LIMITS_ENABLED: bool = true;
+/// Default capacity of the per-chat message token bucket.
+pub const DEFAULT_RATE_LIMIT_MESSAGE_CAPACITY: u32 = 20;
+/// Default message refill rate per minute.
+pub const DEFAULT_RATE_LIMIT_MESSAGE_REFILL_PER_MIN: u32 = 30;
+/// Default capacity of the per-chat callback token bucket.
+pub const DEFAULT_RATE_LIMIT_CALLBACK_CAPACITY: u32 = 12;
+/// Default callback refill rate per minute.
+pub const DEFAULT_RATE_LIMIT_CALLBACK_REFILL_PER_MIN: u32 = 12;
+/// Default capacity of the per-chat emergency token bucket.
+pub const DEFAULT_RATE_LIMIT_EMERGENCY_CAPACITY: u32 = 5;
+/// Default emergency refill rate per minute.
+pub const DEFAULT_RATE_LIMIT_EMERGENCY_REFILL_PER_MIN: u32 = 5;
+/// Maximum allowed token-bucket capacity.
+pub const MAX_RATE_LIMIT_CAPACITY: u32 = 1000;
+/// Maximum allowed refill rate per minute.
+pub const MAX_RATE_LIMIT_REFILL_PER_MIN: u32 = 10_000;
 
 /// Validated runtime configuration.
 #[derive(Clone, PartialEq, Eq)]
@@ -39,8 +57,43 @@ pub struct Config {
     pub projects: BTreeMap<String, PathBuf>,
     /// Timeout settings with defaults applied.
     pub timeouts: TimeoutsConfig,
+    /// Ingress rate-limit settings (enabled by default).
+    pub rate_limits: RateLimitsConfig,
     /// Voice transcription settings (disabled by default).
     pub voice: VoiceConfig,
+}
+
+/// Validated ingress rate-limit settings (ADR-0007, invariant I15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RateLimitsConfig {
+    /// Whether ingress rate limiting is enforced. `false` bypasses limits for rollback.
+    pub enabled: bool,
+    /// Capacity of the per-chat message token bucket.
+    pub message_capacity: u32,
+    /// Message bucket refill rate per minute.
+    pub message_refill_per_min: u32,
+    /// Capacity of the per-chat callback token bucket.
+    pub callback_capacity: u32,
+    /// Callback bucket refill rate per minute.
+    pub callback_refill_per_min: u32,
+    /// Capacity of the per-chat emergency token bucket.
+    pub emergency_capacity: u32,
+    /// Emergency bucket refill rate per minute.
+    pub emergency_refill_per_min: u32,
+}
+
+impl Default for RateLimitsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: DEFAULT_RATE_LIMITS_ENABLED,
+            message_capacity: DEFAULT_RATE_LIMIT_MESSAGE_CAPACITY,
+            message_refill_per_min: DEFAULT_RATE_LIMIT_MESSAGE_REFILL_PER_MIN,
+            callback_capacity: DEFAULT_RATE_LIMIT_CALLBACK_CAPACITY,
+            callback_refill_per_min: DEFAULT_RATE_LIMIT_CALLBACK_REFILL_PER_MIN,
+            emergency_capacity: DEFAULT_RATE_LIMIT_EMERGENCY_CAPACITY,
+            emergency_refill_per_min: DEFAULT_RATE_LIMIT_EMERGENCY_REFILL_PER_MIN,
+        }
+    }
 }
 
 /// Validated voice transcription settings.
@@ -111,6 +164,7 @@ impl fmt::Debug for Config {
             .field("backend_host", &self.opencode.url.host_str())
             .field("backend_port", &self.opencode.url.port_or_known_default())
             .field("timeouts", &self.timeouts)
+            .field("rate_limits", &self.rate_limits)
             .field("voice_enabled", &self.voice.transcription_model.is_some())
             .finish()
     }
@@ -187,6 +241,7 @@ impl Config {
         let url = validate_url(&raw.opencode.url)?;
         let projects = validate_projects(raw.projects)?;
         let timeouts = validate_timeouts(raw.timeouts)?;
+        let rate_limits = validate_rate_limits(raw.rate_limits)?;
         let voice = validate_voice(raw.voice)?;
 
         Ok(Self {
@@ -194,6 +249,7 @@ impl Config {
             opencode: OpencodeConfig { url },
             projects,
             timeouts,
+            rate_limits,
             voice,
         })
     }
@@ -207,6 +263,8 @@ struct RawConfig {
     projects: BTreeMap<String, PathBuf>,
     #[serde(default)]
     timeouts: RawTimeouts,
+    #[serde(default)]
+    rate_limits: RawRateLimits,
     #[serde(default)]
     voice: RawVoice,
 }
@@ -240,6 +298,82 @@ impl Default for RawTimeouts {
             stale_message_secs: defaults.stale_message_secs,
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct RawRateLimits {
+    enabled: bool,
+    message_capacity: i64,
+    message_refill_per_min: i64,
+    callback_capacity: i64,
+    callback_refill_per_min: i64,
+    emergency_capacity: i64,
+    emergency_refill_per_min: i64,
+}
+
+impl Default for RawRateLimits {
+    fn default() -> Self {
+        let defaults = RateLimitsConfig::default();
+        Self {
+            enabled: defaults.enabled,
+            message_capacity: i64::from(defaults.message_capacity),
+            message_refill_per_min: i64::from(defaults.message_refill_per_min),
+            callback_capacity: i64::from(defaults.callback_capacity),
+            callback_refill_per_min: i64::from(defaults.callback_refill_per_min),
+            emergency_capacity: i64::from(defaults.emergency_capacity),
+            emergency_refill_per_min: i64::from(defaults.emergency_refill_per_min),
+        }
+    }
+}
+
+fn validate_rate_limits(raw: RawRateLimits) -> Result<RateLimitsConfig, ConfigError> {
+    Ok(RateLimitsConfig {
+        enabled: raw.enabled,
+        message_capacity: validate_rate_limit_value(
+            "message_capacity",
+            raw.message_capacity,
+            MAX_RATE_LIMIT_CAPACITY,
+        )?,
+        message_refill_per_min: validate_rate_limit_value(
+            "message_refill_per_min",
+            raw.message_refill_per_min,
+            MAX_RATE_LIMIT_REFILL_PER_MIN,
+        )?,
+        callback_capacity: validate_rate_limit_value(
+            "callback_capacity",
+            raw.callback_capacity,
+            MAX_RATE_LIMIT_CAPACITY,
+        )?,
+        callback_refill_per_min: validate_rate_limit_value(
+            "callback_refill_per_min",
+            raw.callback_refill_per_min,
+            MAX_RATE_LIMIT_REFILL_PER_MIN,
+        )?,
+        emergency_capacity: validate_rate_limit_value(
+            "emergency_capacity",
+            raw.emergency_capacity,
+            MAX_RATE_LIMIT_CAPACITY,
+        )?,
+        emergency_refill_per_min: validate_rate_limit_value(
+            "emergency_refill_per_min",
+            raw.emergency_refill_per_min,
+            MAX_RATE_LIMIT_REFILL_PER_MIN,
+        )?,
+    })
+}
+
+fn validate_rate_limit_value(field: &str, value: i64, maximum: u32) -> Result<u32, ConfigError> {
+    if !(1..=i64::from(maximum)).contains(&value) {
+        return Err(invalid(format!(
+            "`rate_limits.{field}` must be between 1 and {maximum}"
+        )));
+    }
+    u32::try_from(value).map_err(|_| {
+        invalid(format!(
+            "`rate_limits.{field}` must be between 1 and {maximum}"
+        ))
+    })
 }
 
 #[derive(Deserialize, Default)]
@@ -279,8 +413,9 @@ fn invalid(message: impl Into<String>) -> ConfigError {
 /// Keeping only the parser message and position keeps logs free of config
 /// contents.
 fn sanitize_toml_error(input: &str, error: &toml::de::Error) -> String {
+    let message = sanitize_toml_message(error.message());
     let Some(span) = error.span() else {
-        return error.message().to_owned();
+        return message;
     };
 
     let bytes = input.as_bytes();
@@ -295,7 +430,31 @@ fn sanitize_toml_error(input: &str, error: &toml::de::Error) -> String {
         .get(line_start..start)
         .map_or(1, |text| text.chars().count() + 1);
 
-    format!("{} (line {line}, column {column})", error.message())
+    format!("{message} (line {line}, column {column})")
+}
+
+/// Strips raw configuration values/keys from serde/TOML error messages while
+/// keeping the error category and expected type.
+fn sanitize_toml_message(message: &str) -> String {
+    for (prefix, label) in [
+        ("invalid type:", "invalid type"),
+        ("invalid value:", "invalid value"),
+        ("invalid length", "invalid length"),
+    ] {
+        if message.starts_with(prefix) {
+            if let Some((_, expected)) = message.split_once(", expected ") {
+                return format!("{label}, expected {expected}");
+            }
+            return label.to_owned();
+        }
+    }
+    if message.starts_with("unknown field") {
+        return "unknown field".to_owned();
+    }
+    if message.starts_with("duplicate field") {
+        return "duplicate field".to_owned();
+    }
+    message.to_owned()
 }
 
 fn validate_allowed_user_ids(ids: Vec<u64>) -> Result<Vec<u64>, ConfigError> {
@@ -1040,5 +1199,109 @@ url = "http://127.0.0.1:4096"
         let wrong_type = format!("{base}\n[voice]\ntranscription_model = 42\n");
         let error = parse_error(&wrong_type);
         assert!(error.contains("invalid TOML"), "{error}");
+    }
+
+    #[test]
+    fn rate_limits_default_to_enabled_documented_limits() {
+        let dir = tempdir().expect("create tempdir");
+        let config = Config::from_toml_str(&basic_config(dir.path(), "http://127.0.0.1:4096"))
+            .expect("valid minimal config");
+
+        assert_eq!(config.rate_limits, RateLimitsConfig::default());
+        assert!(config.rate_limits.enabled);
+        assert_eq!(config.rate_limits.message_capacity, 20);
+        assert_eq!(config.rate_limits.message_refill_per_min, 30);
+        assert_eq!(config.rate_limits.callback_capacity, 12);
+        assert_eq!(config.rate_limits.callback_refill_per_min, 12);
+        assert_eq!(config.rate_limits.emergency_capacity, 5);
+        assert_eq!(config.rate_limits.emergency_refill_per_min, 5);
+    }
+
+    #[test]
+    fn rate_limits_parse_overrides_and_partial_section_defaults() {
+        let dir = tempdir().expect("create tempdir");
+        let base = basic_config(dir.path(), "http://127.0.0.1:4096");
+        let input = format!(
+            "{base}\n[rate_limits]\nenabled = false\nmessage_capacity = 7\ncallback_refill_per_min = 99\nemergency_capacity = 1000\n"
+        );
+        let config = Config::from_toml_str(&input).expect("valid rate limits");
+
+        assert!(!config.rate_limits.enabled);
+        assert_eq!(config.rate_limits.message_capacity, 7);
+        assert_eq!(config.rate_limits.message_refill_per_min, 30);
+        assert_eq!(config.rate_limits.callback_capacity, 12);
+        assert_eq!(config.rate_limits.callback_refill_per_min, 99);
+        assert_eq!(config.rate_limits.emergency_capacity, 1000);
+        assert_eq!(config.rate_limits.emergency_refill_per_min, 5);
+
+        let empty_section = format!("{base}\n[rate_limits]\n");
+        let config = Config::from_toml_str(&empty_section).expect("empty section defaults");
+        assert_eq!(config.rate_limits, RateLimitsConfig::default());
+
+        let maximums = format!(
+            "{base}\n[rate_limits]\nmessage_capacity = 1000\nmessage_refill_per_min = 10000\ncallback_capacity = 1000\ncallback_refill_per_min = 10000\nemergency_capacity = 1000\nemergency_refill_per_min = 10000\n"
+        );
+        let config = Config::from_toml_str(&maximums).expect("maximum values accepted");
+        assert_eq!(config.rate_limits.message_refill_per_min, 10_000);
+        assert_eq!(config.rate_limits.callback_capacity, 1000);
+        assert_eq!(config.rate_limits.emergency_refill_per_min, 10_000);
+    }
+
+    #[test]
+    fn rate_limits_reject_out_of_range_values_without_echoing_them() {
+        let dir = tempdir().expect("create tempdir");
+        let base = basic_config(dir.path(), "http://127.0.0.1:4096");
+        let fields = [
+            ("message_capacity", MAX_RATE_LIMIT_CAPACITY),
+            ("message_refill_per_min", MAX_RATE_LIMIT_REFILL_PER_MIN),
+            ("callback_capacity", MAX_RATE_LIMIT_CAPACITY),
+            ("callback_refill_per_min", MAX_RATE_LIMIT_REFILL_PER_MIN),
+            ("emergency_capacity", MAX_RATE_LIMIT_CAPACITY),
+            ("emergency_refill_per_min", MAX_RATE_LIMIT_REFILL_PER_MIN),
+        ];
+        for (field, maximum) in fields {
+            for invalid in [0i64, -1, i64::from(maximum) + 1] {
+                let input = format!("{base}\n[rate_limits]\n{field} = {invalid}\n");
+                let error = parse_error(&input);
+                assert!(
+                    error.contains(&format!("`rate_limits.{field}`")),
+                    "{field}={invalid}: {error}"
+                );
+                assert!(
+                    error.contains(&format!("between 1 and {maximum}")),
+                    "{field}={invalid}: {error}"
+                );
+                if invalid > 0 {
+                    let raw = invalid.to_string();
+                    assert!(!error.contains(&raw), "{field}={invalid}: {error}");
+                } else if invalid < 0 {
+                    assert!(!error.contains(&invalid.to_string()), "{error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rate_limits_reject_unknown_fields_and_wrong_types_safely() {
+        let dir = tempdir().expect("create tempdir");
+        let base = basic_config(dir.path(), "http://127.0.0.1:4096");
+
+        let unknown = format!("{base}\n[rate_limits]\nunknown_secret_field = 987654321\n");
+        let error = parse_error(&unknown);
+        assert!(error.contains("unknown field"), "{error}");
+        assert!(!error.contains("unknown_secret_field"), "{error}");
+        assert!(!error.contains("987654321"), "{error}");
+
+        let wrong_type =
+            format!("{base}\n[rate_limits]\nenabled = \"SECRET_RATE_LIMIT_TYPE_VALUE\"\n");
+        let error = parse_error(&wrong_type);
+        assert!(error.contains("invalid TOML"), "{error}");
+        assert!(error.contains("invalid type"), "{error}");
+        assert!(!error.contains("SECRET_RATE_LIMIT_TYPE_VALUE"), "{error}");
+
+        let wrong_number = format!("{base}\n[rate_limits]\nmessage_capacity = 1.5\n");
+        let error = parse_error(&wrong_number);
+        assert!(error.contains("invalid TOML"), "{error}");
+        assert!(!error.contains("1.5"), "{error}");
     }
 }

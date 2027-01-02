@@ -91,11 +91,12 @@
 > store state scaffolding (`chat_settings`, `session_aliases`, `bridge_cursors`), transactional
 > v9→v10 migration with mandatory verified pre-v10 backup and post-migration integrity/row/legacy
 > attachment checks, and health-check default schema 10 with `--expected-schema 9` rollback
-> support; daemon mode/alias/mirror/rate-limit/menu behavior is not implemented yet and the host
-> has not been deployed with schema v10 (host remains release `f5d64a4`/schema v9 until the
-> P1.1 deploy step). Historical sections below that mention schema v9 describe the deployed host
-> or earlier release; the repository schema is v10. No full
-> production-readiness claim. `ghost-link-core`
+> support; ingress rate limits (Issue #117, invariant I15, §5.15) are implemented in repository
+> code/tests with `[rate_limits]` config and in-memory bounded token buckets, while daemon
+> mode/alias/mirror/menu behavior is not implemented yet and the host has not been deployed with
+> schema v10 (host remains release `f5d64a4`/schema v9 until the P1.1 deploy step). Historical
+> sections below that mention schema v9 describe the deployed host or earlier release; the
+> repository schema is v10. No full production-readiness claim. `ghost-link-core`
 > has the pure run state machine and callback/command ingress rules, and the
 > `ghost-link-opencode` HTTP/SSE adapter with session/model read, pending permission/form read,
 > and model-selection methods is fixture/mock-tested. Phase 0 is
@@ -197,23 +198,34 @@ The crates are in place as skeletons since Phase 1.1 (root `Cargo.toml`, edition
 1. `ghost-linkd` calls `getUpdates` over outbound HTTPS; webhooks are disabled at startup because
    long polling and webhooks are mutually exclusive.
 2. Every update is checked against the allowlist by numeric `from.id` and must come from a personal
-   chat. Anything else is dropped before command parsing; logs never contain message text. An
-   admitted message whose `message.date` is older than `timeouts.stale_message_secs` is not parsed
-   or executed: it goes to the stale-message confirmation flow (§5.9) before any command, form,
-   busy, or prompt handling.
-3. The update is written to `inbox` with its unique `update_id`. Only then is the Telegram offset
-   confirmed, and only then is it dispatched. Duplicate `update_id` values are ignored.
-4. `core` resolves the chat's selected trusted project name (or the first sorted default) and
+   chat. Anything else is dropped before command parsing; logs never contain message text. Callback
+   queries pass callback admission after the same owner/private checks and rate limiting before any
+   dialogue handling, pending-action consumption, or answer.
+3. Admitted messages check for an existing `update_id` in `inbox` first: duplicates are
+   acknowledged and ignored without consuming rate-limit tokens. New messages then pass the
+   in-memory ingress rate limiter (I15, §5.15) after admission/duplicate check and before inbox
+   insertion, parsing, backend calls, or Telegram actions. Over-limit messages, album items, and
+   callbacks are acknowledged (offset advances) and dropped without inbox rows or actions; at most
+   one static content-free warning per chat per 60 s is sent best-effort for message/emergency
+   drops, and warning send failures do not fail the poll loop. Album items reserve one Message token
+   per `(chat_id, media_group_id)` on the first item and covered members consume no extra tokens; a
+   denied group is dropped without partial inbox rows. `/cancel` and `/stop` (including optional
+   valid `@bot` suffix) use the independent Emergency bucket before general command parsing.
+4. Allowed messages are written to `inbox` with their unique `update_id`. Only then is the
+   Telegram offset confirmed, and only then is the update dispatched. An admitted message whose
+   `message.date` is older than `timeouts.stale_message_secs` is not parsed or executed: it goes to
+   the stale-message confirmation flow (§5.9) before any command, form, busy, or prompt handling.
+5. `core` resolves the chat's selected trusted project name (or the first sorted default) and
    session from `chat_state`; the selected model and optional variant live in OpenCode session
    state (`/model` and `/variant` update them), and only trusted config paths are handed to
    OpenCode.
-5. If a run is already active for the session, the user is offered **Queue** or **Interrupt and send**
+6. If a run is already active for the session, the user is offered **Queue** or **Interrupt and send**
    buttons; the core never starts a second concurrent run for the session.
-6. Otherwise a run is persisted as `Running` and the prompt is sent to the OpenCode session.
-7. While the run is active, OpenCode streaming text/tool events update a throttled ephemeral
+7. Otherwise a run is persisted as `Running` and the prompt is sent to the OpenCode session.
+8. While the run is active, OpenCode streaming text/tool events update a throttled ephemeral
    Telegram draft preview (Phase 4.1, §5.5). Large diffs, logs, and final answers above the
    document threshold are sent as documents.
-8. On successful completion the final answer is enqueued in the durable outbox as deduplicated
+9. On successful completion the final answer is enqueued in the durable outbox as deduplicated
    rows (safe HTML chunks with plain fallbacks, or a Markdown document for very long answers).
    Pending draft updates are aborted first. The run moves to `Done` only after every final-answer
    row is accepted by Telegram (or its fallback chunks are accepted), then permission/form UI is
@@ -221,7 +233,7 @@ The crates are in place as skeletons since Phase 1.1 (root `Cargo.toml`, edition
    move to `Failed`/`Aborted`; any next queued prompt starts after that notice reaches a terminal
    state.
 
-Phase 2.3c implements steps 1–8 for text commands and prompts (and Issues #33/#93/#94 extend the
+Phase 2.3c implements steps 1–9 for text commands and prompts (and Issues #33/#93/#94 extend the
 same prompt path to single incoming images, multi-image media-group albums, and single PDF
 documents with bounded local extraction and optional captions, §5.12–§5.13, while bypassing
 free-text form routing), including busy-session inline
@@ -1037,6 +1049,44 @@ host mutation; see the [operator runbook](runbook.md#read-only-hybrid-health-che
    remains disabled until the owner configures an audio-capable model and live-verifies synthetic
    audio.
 
+### 5.15 Ingress rate limits (Issue #117)
+
+ADR-0007 §5 / invariant I15 adds memory-only ingress rate limiting in `ghost-linkd` before inbox
+insertion, parsing, backend calls, or actions, and strictly after allowlist/private admission
+(and, for messages, after the duplicate `update_id` check so duplicates never consume tokens):
+
+- Optional `[rate_limits]` TOML settings with `deny_unknown_fields` and fail-fast validation:
+  `enabled = true`, `message_capacity = 20`, `message_refill_per_min = 30`,
+  `callback_capacity = 12`, `callback_refill_per_min = 12`, `emergency_capacity = 5`,
+  `emergency_refill_per_min = 5`; capacities must be in 1–1000 and refills in 1–10,000 per minute.
+  Changes take effect only via config file plus service restart (no live reload); invalid/unknown
+  values fail `--check-config`/startup without raw values in errors or logs. The loaded-config
+  summary logs only the enabled flag and numeric limits, and `enabled = false` bypasses limits for
+  rollback.
+- Bounded in-memory token buckets keyed by `(from_id, chat_id)` for three independent streams:
+  Message (text, media, non-emergency commands), Callback (callback queries), and Emergency
+  (`/cancel` and `/stop`, including the optional valid `@bot` suffix and no extra arguments;
+  matched before general command parsing). Rates are continuously refilled per second from
+  per-minute rates (`tokens += elapsed_seconds * refill_per_min / 60`), capped at capacity.
+- Album media-group items reserve one Message token per `(chat_id, media_group_id)` on the first
+  item. Members covered by the active reservation are admitted without consuming additional tokens
+  even if the bucket is empty. If the first item has no token, the group is marked denied for a
+  15 s reservation TTL (longer than the 3 s album collection maximum) so all remaining items are
+  dropped without consuming tokens or inserting partial inbox rows. Allowed album items still go
+  through the normal inbox/collection path.
+- Over-limit messages, album items, and callbacks advance the offset and are dropped with no inbox
+  row, no command/form parsing, no backend call, no pending-action consumption, no queued-prompt
+  change, and no Telegram action. At most one static content-free best-effort warning per chat per
+  60 s window is sent directly via `sendMessage` for over-limit message/emergency drops (never for
+  callbacks); warning send failures are logged statically and never fail the poll loop. Logs carry
+  only static identifiers, counts, stream kind, warning flag, and error kind, never content,
+  captions, command arguments, callback data, file IDs, or tokens.
+- Bucket, album-reservation, and warning maps are bounded (512 entries each) with idle GC (10 min
+  buckets, 15 s reservations, 60 s warnings) and oldest-entry eviction; a full warning map drops
+  new warnings rather than exceeding the bound. State is memory-only and resets on daemon restart;
+  SQLite schema is unchanged. The poller exposes injected config/clock builders for deterministic
+  tests and reports a `rate_limited` count per poll batch.
+
 ## 6. State and persistence
 
 Run state machine:
@@ -1076,8 +1126,9 @@ database from schema v8 to v9 in place on 2026-12-31 preserving rows (root-only 
 `/var/backups/ghostlink-4/ghost-link.db.pre-v9`), and schema v9 is the current deployed host
 schema; see the
 [image attachments live report](isolation/2026-12-31-image-attachments-live.md). Schema v10
-store scaffolding adds no daemon `/mode`, alias command, reverse-mirror, rate-limit, or menu
-behavior yet (later P1.2–P1.6 issues).
+store scaffolding adds no daemon `/mode`, alias command, reverse-mirror, or menu behavior yet
+(later P1.3–P1.6 issues); ingress rate limits (Issue #117/I15) are implemented in memory in
+`ghost-linkd` with no schema change (§5.15).
 
 | Table | Purpose |
 | --- | --- |
@@ -1179,6 +1230,7 @@ auto-resume after a crash; `--service` auto-resume remains unverified. See
 | Situation | Required behavior |
 | --- | --- |
 | Duplicate Telegram update | Ignored by unique `update_id`; no duplicate prompt. Duplicate callback delivery is rejected by the atomic pending-action take and never executes the action twice. |
+| Ingress rate limit exceeded | Admitted message/callback update is checked after duplicate detection and before inbox/parse/backend/actions; over-limit updates advance the offset and are dropped with no inbox row or action. At most one static content-free warning per chat per 60 s is sent best-effort for message/emergency drops; callback drops are silent; `/cancel`/`/stop` use the independent Emergency bucket; album groups consume one Message token and denied groups are dropped without partial inbox rows. |
 | Replayed, wrong-user, wrong-kind, or expired callback | Rejected silently or answered with a generic "no longer available" message; no prompt/run/store mutation (expired rows are never taken). |
 | Duplicate or redelivered `permission.asked` | Ignored when the request ID was already seen or an active action exists; no duplicate UI or decision. |
 | Long permission content | Sent as a document before buttons; document upload failure shows no approval buttons, denies fail-closed, and notifies the chat. |

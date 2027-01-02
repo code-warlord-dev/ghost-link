@@ -1,42 +1,59 @@
 Обновлено: 2027-01-02
-Текущий этап: Issue #109 (`feat/109-schema-v10`, base main `c5010c3`) — P1.1 schema v10:
-реализованы schema v10 state scaffolding (`chat_settings` с режимами `pult`/`bridge` по
-умолчанию `pult`, `session_aliases` с валидацией alias/project/session и уникальностью на чат,
-session-aware `bridge_cursors`), транзакционная миграция v9→v10 с обязательным проверенным
-pre-v10 backup (`<db>.pre-v10.bak`, mode `0600`, read-only проверка schema 9/quick/integrity/
-row counts), post-migration проверками integrity/quick/row counts/legacy `attachment_json`
-decode с rollback на v9 при ошибке, health-check default schema 10 с `--expected-schema 9` для
-rollback/transition, тесты и документация. PR открывается/ожидает 5 зелёных CI и ревью, merge
-не выполнен. Текущий main `c5010c3` включает P0.3 flaky SSE fix (Issue #107, PR #108) и ранее
-ADR-0007 (Issue #105, PR #106), Issue #103 (PR #104), русскоязычный гайд Issue #100 (PR #101)
-и смерженные media-изменения по ADR-0006: Issue #93 multi-image albums (PR #96, `1a1650f`),
+Текущий этап: Issue #117 (`feat/117-rate-limits`, base main `51a4884`) — P1.2 ingress rate limits
+и инвариант I15 по ADR-0007: добавлены optional `[rate_limits]` (`enabled = true`, message 20/30
+per minute, callback 12/12, emergency 5/5, capacities 1–1000, refills 1–10000/min,
+`deny_unknown_fields`, fail-fast validation, safe `--check-config`/log summary без raw values,
+config file + restart без live reload, `enabled = false` rollback), memory-only `ratelimit.rs`
+(bounded token buckets per `(from_id, chat_id, stream)` с continuous per-second refill и
+injectable clock, bounded maps/GC/eviction, album reservation 1 Message token на `(chat_id,
+media_group_id)` с denied TTL 15s, warning window 60s, reset on restart), интеграция в poller
+после allowlist/private и duplicate `update_id` check до inbox/parse/backend/actions (over-limit
+offset ack/drop без inbox/parse/backend/actions; callback drops silent; `/cancel`/`/stop` с
+optional `@bot` в Emergency; static best-effort warning не чаще 1/chat/60s; warning failure не
+валит poll), тесты и docs/security I15. SQLite schema не менялась. PR открывается/ожидает 5
+зелёных CI и ревью, merge не выполнен. Текущий main `51a4884` включает P1.1 schema v10
+(Issue #109, PR #112, merge `51a4884`) и ранее P0.3 flaky SSE fix (Issue #107, PR #108) и ADR-0007
+(Issue #105, PR #106), Issue #103 (PR #104), русскоязычный гайд Issue #100 (PR #101) и
+смерженные media-изменения по ADR-0006: Issue #93 multi-image albums (PR #96, `1a1650f`),
 Issue #94 single PDF documents (PR #97, `1ef394a`) и Issue #95 opt-in voice messages (PR #98,
 `f5d64a4`), schema v9 без миграции; ранее смержены ADR-0006 (#91), spike #88, health-check #87
-и image attachments #33 (main `4b5f4a1`, schema v9). Локальный TUI bridge parity
-(albums/PDF/voice) выполнен оперативно вне репозитория (Issue #99, без repo code changes).
-P0.1 deploy/live verification media-релиза выполнен на целевом хосте для release `f5d64a4`:
-albums и PDF live-verified (альбом из 2 изображений; PDF 622 байта, извлечено 47 символов;
-outbox delivered), schema v9; voice live gate не завершён и отложен владельцем — конфиг
-возвращён к pre-media без `[voice]`, voice disabled, локальный TUI bridge восстановлен active;
-`opencode.service` enabled+active, `ghost-linkd.service` disabled/inactive (hybrid manual).
-**Хост ещё не задеплоен на schema v10: он остаётся на release `f5d64a4`/schema v9 до
-отдельного deploy-шага; schema v10 присутствует только в коде/тестах/документации репозитория.**
-Детальный отчёт P0.1 ещё предстоит оформить отдельным docs PR (Issue #102 остаётся открытым).
-Следующие шаги — в `NEXT.md`: merge/review P1.1 schema v10 PR (#109), затем P0.1 report (#102)
-и P1.2+/P2 по ADR-0007; optional Phase 5 остаётся optional/not implemented.
+и image attachments #33 (main `4b5f4a1`, schema v9). Локальный TUI bridge parity (albums/PDF/
+voice) выполнен оперативно вне репозитория (Issue #99, без repo code changes). P0.1 deploy/live
+verification media-релиза выполнен на целевом хосте для release `f5d64a4`: albums и PDF
+live-verified (альбом из 2 изображений; PDF 622 байта, извлечено 47 символов; outbox delivered),
+schema v9; voice live gate не завершён и отложен владельцем — конфиг возвращён к pre-media без
+`[voice]`, voice disabled, локальный TUI bridge восстановлен active; `opencode.service`
+enabled+active, `ghost-linkd.service` disabled/inactive (hybrid manual). **Хост ещё не задеплоен
+на schema v10 и rate limits: он остаётся на release `f5d64a4`/schema v9 до отдельного
+deploy-шага; schema v10 и rate limits присутствуют только в коде/тестах/документации
+репозитория.** Детальный отчёт P0.1 ещё предстоит оформить отдельным docs PR (Issue #102
+остаётся открытым). Следующие шаги — в `NEXT.md`: P1.3 command-menu lifecycle, P1.4 bridge
+inbound/`/mode`, P0.1 report #102, затем P1.5+/P2 по ADR-0007; optional Phase 5 остаётся
+optional/not implemented.
 
 ## Сейчас
 
-- Текущий шаг — Issue #109 (`feat/109-schema-v10`, P1.1 schema v10, PR открывается/ожидает 5
-  зелёных CI и ревью, не смержен) — добавлены schema v10 таблицы `chat_settings`,
-  `session_aliases`, `bridge_cursors`, store APIs режимов/алиасов/курсоров с валидацией и
-  защитой от corrupt metadata, обязательный verified pre-v10 backup для файловых миграций,
-  транзакционная v9→v10 миграция с `integrity_check`/`quick_check`/row counts/legacy
-  `attachment_json` decode проверками и rollback, обновлён `scripts/health-check.py` (default
-  expected schema 10, `--expected-schema 9` для rollback/transition, проверка наличия таблиц
-  v10 при expected >= 10), тесты store/health-check и docs/STATE/NEXT/CHANGELOG. daemon
-  команды/режимы/зеркало/rate-limit/menu, config/units/scripts кроме health-check, model
-  настройки и host/deploy не менялись; хост остаётся `f5d64a4`/schema v9 до deploy.
+- Текущий шаг — Issue #117 (`feat/117-rate-limits`, P1.2 ingress rate limits/I15, PR
+  открывается/ожидает 5 зелёных CI и ревью, не смержен) — добавлены optional `[rate_limits]`
+  config и fail-fast validation/safe summary, memory-only `ratelimit.rs` (bounded buckets/
+  reservations/warnings, continuous refill, fake clock injection, disabled bypass, reset on
+  restart), интеграция в poller после admission/duplicate до inbox/parse/backend/actions с
+  silent callback drops, independent Emergency `/cancel`/`/stop` bucket, album one-token
+  reservation и best-effort static warning, тесты и docs/security I15/architecture/configuration/
+  runbook/isolation/README/STATE/NEXT/CHANGELOG. SQLite schema не менялась; bridge/menu/aliases/
+  mirror/cutover, model defaults, host/deploy/config/units не затронуты; хост остаётся
+  `f5d64a4`/schema v9.
+
+- Ранее — Issue #109 (`feat/109-schema-v10`, P1.1 schema v10, PR #112 смержен в main `51a4884`) —
+  добавлены schema v10 таблицы `chat_settings`, `session_aliases`, `bridge_cursors`, store APIs
+  режимов/алиасов/курсоров с валидацией и защитой от corrupt metadata, обязательный verified
+  pre-v10 backup для файловых миграций, транзакционная v9→v10 миграция с `integrity_check`/
+  `quick_check`/row counts/legacy `attachment_json` decode проверками и rollback, обновлён
+  `scripts/health-check.py` (default expected schema 10, `--expected-schema 9` для rollback/
+  transition, проверка наличия таблиц v10 при expected >= 10), тесты store/health-check и
+  docs/STATE/NEXT/CHANGELOG. daemon команды/режимы/зеркало/rate-limit/menu, config/units/scripts
+  кроме health-check, model настройки и host/deploy не менялись; хост остаётся
+  `f5d64a4`/schema v9 до deploy.
 
 - Ранее — Issue #107 (`fix/107-flaky-sse-reconnect`, P0.3, PR #108 смержен в main `c5010c3`) —
   устранена flaky-гонка в SSE reconnect тесте: `wait_for` ждёт `GET /api/session/active`
@@ -1062,8 +1079,10 @@ outbox delivered), schema v9; voice live gate не завершён и отло�
 ## Блокеры
 
 - Блокеров для разработки нет; обязательной незавершённой работы по изображениям нет.
-- P1.1 schema v10 (Issue #109) реализована в коде/тестах/docs репозитория и ожидает ревью/merge;
-  деплой на хост не выполнялся, хост остаётся `f5d64a4`/schema v9 до отдельного deploy-шага.
+- P1.1 schema v10 (Issue #109) смержена в main `51a4884` и реализована в коде/тестах/docs
+  репозитория; P1.2 ingress rate limits (Issue #117, I15) реализованы в коде/тестах/docs и
+  ожидают ревью/merge PR; деплой на хост не выполнялся, хост остаётся `f5d64a4`/schema v9 до
+  отдельного deploy-шага.
 - P0.1 deploy/live verification media-релиза (`f5d64a4`) выполнен: albums/PDF live-verified,
   schema v9; voice live gate не завершён и отложен владельцем (конфиг возвращён к pre-media без
   `[voice]`, production voice disabled). Детальный отчёт P0.1 — отдельным docs PR (Issue #102

@@ -5,7 +5,8 @@ on release `f5d64a4` with SQLite schema v9 (Issue #33 image support was deployed
 SHA256 `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`) and the production
 configuration applied on 2026-12-31. Repository code now includes schema v10 (Issue #109 / P1.1)
 with tests and health-check default schema 10, but the target host has **not** been deployed with
-schema v10 yet and remains release `f5d64a4`/schema v9 until the P1.1 deploy step: `/etc/opencode/opencode.json` uses the built-in
+schema v10 or ingress rate limits (Issue #117/I15) yet and remains release `f5d64a4`/schema v9
+until the P1.1 deploy step: `/etc/opencode/opencode.json` uses the built-in
 OpenCode Go provider model `opencode-go/deepseek-v4.1-flash` with the mock provider removed and
 the 10-rule permission baseline unchanged; the OpenCode Go OAuth credential is imported into the
 agent-owned OpenCode data store; the current bot token was kept without rotation; 8 trusted
@@ -95,7 +96,7 @@ increment `NRestarts`. See
 journalctl -u ghost-linkd.service -u opencode.service --since "1 hour ago" --no-pager
 
 journalctl -u ghost-linkd.service --since "1 hour ago" --no-pager \
-  | grep -E 'daemon ready|polling iteration failed|waiting to reconnect OpenCode event stream|restart notice|outbox|sleep inhibitor|stale message|image attachment|image getFile|image download|pdf attachment|pdf getFile|pdf download|pdf text extraction|pdf prompt|voice attachment|voice getFile|voice download|voice message transcribed|voice prompt|queued voice|offline gap|clean shutdown'
+  | grep -E 'daemon ready|polling iteration failed|waiting to reconnect OpenCode event stream|restart notice|outbox|sleep inhibitor|stale message|rate limit|rate_limited|image attachment|image getFile|image download|pdf attachment|pdf getFile|pdf download|pdf text extraction|pdf prompt|voice attachment|voice getFile|voice download|voice message transcribed|voice prompt|queued voice|offline gap|clean shutdown'
 ```
 
 If journal access is denied, run locally as root/admin. Logs follow the redacted logging policy, but
@@ -213,8 +214,9 @@ and do not treat them as permission to mutate host state or weaken hardening.
 
 Schema v10 store code (Issue #109 / ADR-0007) adds metadata-only `chat_settings` (`pult` default /
 `bridge`), `session_aliases`, and session-aware `bridge_cursors` tables while preserving all
-existing tables/rows. No daemon `/mode`, alias command, reverse-mirror, rate-limit, menu, config,
-unit, or model behavior is included yet.
+existing tables/rows. No daemon `/mode`, alias command, reverse-mirror, menu, config, unit, or
+model behavior is included in that schema step; ingress rate limits are implemented separately in
+Issue #117/I15 (see below).
 
 For a file-backed v9 database, opening the schema v10 store requires a verified pre-migration
 backup at `<db_path>.pre-v10.bak` (for the default state directory,
@@ -374,6 +376,86 @@ Both are expected recovery behaviors, not bugs:
   `last_poll_at`; first start, gaps of 24 hours or less, and repeated polls/restarts for the same
   incident do not duplicate it. This is expected, not a crash or missed-message error. Stale messages
   that still arrive are confirmed normally.
+
+### Ingress rate limits: drops, static warning, triage, and tuning
+
+ADR-0007 §5 / invariant I15 adds memory-only ingress rate limiting in `ghost-linkd` with an
+optional `[rate_limits]` configuration section (defaults: `enabled = true`,
+`message_capacity = 20`, `message_refill_per_min = 30`, `callback_capacity = 12`,
+`callback_refill_per_min = 12`, `emergency_capacity = 5`, `emergency_refill_per_min = 5`).
+Capacities are bounded to 1–1000 and refill rates to 1–10,000 per minute. Configuration is loaded
+only at startup: edit the config file and restart `ghost-linkd` (there is no live reload);
+restarting also resets all in-memory buckets, album reservations, and warning windows.
+`enabled = false` bypasses limiting for rollback. Invalid/unknown values fail `--check-config` and
+startup fast without logging raw values.
+
+Behavior and drop semantics:
+
+- Rate limiting applies only to allowlisted owners in private chats, after allowlist/private
+  admission and, for messages, after the duplicate `update_id` check (duplicates consume no
+  tokens), and before inbox insertion, parsing, backend calls, pending-action consumption, queued
+  changes, or Telegram actions. Strangers and group/channel updates remain silent and never reach
+  the limiter.
+- Buckets are per `(from_id, chat_id)` for three independent streams: Message (all text, media,
+  and non-emergency commands), Callback (callback queries), and Emergency (`/cancel` and `/stop`,
+  including an optional valid `@bot` suffix and no extra arguments, matched before general command
+  parsing). Refill is continuous per second from the per-minute rate.
+- Album media groups reserve one Message token per `(chat_id, media_group_id)` on the first item;
+  covered members do not consume additional tokens even if the Message bucket is depleted. If the
+  first item is over limit, the group is marked denied for a 15 s TTL (longer than the 3 s album
+  collection maximum) so all of its items are dropped without consuming tokens or inserting
+  partial inbox rows.
+- Over-limit updates advance the Telegram offset (so they are not redelivered) and are dropped
+  with no inbox row, parse, backend call, pending-action consumption, or Telegram action. At most
+  one static content-free warning (`Rate limit exceeded. Some updates were dropped; please wait
+  and try again.`) per chat per 60 s window is sent directly best-effort for over-limit
+  message/emergency drops. Callback drops are silent (no callback answer or warning). Warning
+  send failures log statically and never fail the poll loop.
+- Bucket, album-reservation, and warning maps are bounded in memory (512 entries each) with idle
+  GC/eviction and are reset on restart. No SQLite schema change or persisted rate-limit state
+  exists; dropped updates are intentionally not persisted and never replayed.
+- Logs contain only static metrics/identifiers: `poll batch processed` includes `rate_limited`,
+  drops log `Telegram update dropped by ingress rate limit` / `Telegram callback dropped by
+  ingress rate limit` with `update_id`, `chat_id`, `stream`, and `warning` (no message text,
+  caption, command arguments, callback data, file IDs, or tokens); warning send failure logs
+  `failed to send rate limit warning; continuing poll loop` with `error_kind` only.
+
+Triage:
+
+- A burst of drops with one static warning is expected during an accidental flood or a tight
+  client loop; confirm the owner client is not retrying/resending automatically and wait for the
+  refill rate (or check the caller's loop). Check the sanitized journal for
+  `Telegram update dropped by ingress rate limit` and `rate_limited=` count; `stream=emergency`
+  means `/cancel`/`/stop` hit their independent bucket. A callback spam burst logs
+  `Telegram callback dropped by ingress rate limit` and produces no answer/action. If no inbox row
+  exists for a dropped update, that is expected; do not manually insert rows or replay prompts.
+- If the bot stops replying to normal messages, check whether Message capacity is exhausted by a
+  flood and whether `/cancel` and `/stop` still work via their independent Emergency bucket
+  (unless Emergency is also exhausted). `/cancel` and `/stop` are the emergency escape path; if
+  those are dropped too, wait for emergency refill or restart the daemon after identifying the
+  source.
+- A warning send failure (`failed to send rate limit warning; continuing poll loop`) is non-fatal
+  and does not retry that warning; subsequent drops are still rate-limited and the 60 s warning
+  window still suppresses flooding. Check Telegram connectivity separately if warnings are being
+  lost.
+- State is memory-only: restarting `ghost-linkd` clears all buckets/reservations/warnings and
+  temporarily restores full capacity. This is a deliberate operational trade-off, not a way to
+  bypass limits under sustained flooding.
+
+Tuning and rollback (local admin console + config file/restart only):
+
+- Edit `[rate_limits]` in the config file; keep `enabled = true` unless performing a temporary
+  rollback. Values must be positive and bounded (capacities 1–1000, refills 1–10,000 per minute);
+  changes require a standard daemon restart and are not live-reloaded.
+- Validate with `ghost-linkd --config <path> --check-config` (safe summary logs
+  `rate_limits_enabled` and the numeric limits only; invalid/unknown values fail without echoing
+  raw contents). Then restart `ghost-linkd` in a planned window using the single-poller handoff
+  procedure; confirm the new summary in the journal and that normal traffic is no longer hitting
+  limits.
+- For an emergency rollback, set `enabled = false` in the config file, validate with
+  `--check-config`, and restart. Re-enable and restart once the flood/loop source is fixed.
+  Warning, bucket, and album-reservation state resets on every restart; there is no schema
+  migration or persistent state to clean up.
 
 ### Incoming image attachments and albums and polite refusals
 

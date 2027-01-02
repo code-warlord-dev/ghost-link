@@ -54,6 +54,13 @@ pub fn log_loaded_config(config: &Config) {
         http_request_secs = config.timeouts.http_request_secs,
         confirmation_ttl_secs = config.timeouts.confirmation_ttl_secs,
         stale_message_secs = config.timeouts.stale_message_secs,
+        rate_limits_enabled = config.rate_limits.enabled,
+        rate_limit_message_capacity = config.rate_limits.message_capacity,
+        rate_limit_message_refill_per_min = config.rate_limits.message_refill_per_min,
+        rate_limit_callback_capacity = config.rate_limits.callback_capacity,
+        rate_limit_callback_refill_per_min = config.rate_limits.callback_refill_per_min,
+        rate_limit_emergency_capacity = config.rate_limits.emergency_capacity,
+        rate_limit_emergency_refill_per_min = config.rate_limits.emergency_refill_per_min,
         voice_enabled = config.voice.transcription_model.is_some(),
         "configuration loaded"
     );
@@ -148,6 +155,31 @@ stale_message_secs = 180
         assert!(output.contains("http_request_secs=12"), "{output}");
         assert!(output.contains("confirmation_ttl_secs=240"), "{output}");
         assert!(output.contains("stale_message_secs=180"), "{output}");
+        assert!(output.contains("rate_limits_enabled=true"), "{output}");
+        assert!(
+            output.contains("rate_limit_message_capacity=20"),
+            "{output}"
+        );
+        assert!(
+            output.contains("rate_limit_message_refill_per_min=30"),
+            "{output}"
+        );
+        assert!(
+            output.contains("rate_limit_callback_capacity=12"),
+            "{output}"
+        );
+        assert!(
+            output.contains("rate_limit_callback_refill_per_min=12"),
+            "{output}"
+        );
+        assert!(
+            output.contains("rate_limit_emergency_capacity=5"),
+            "{output}"
+        );
+        assert!(
+            output.contains("rate_limit_emergency_refill_per_min=5"),
+            "{output}"
+        );
 
         assert!(!output.contains(&project_path), "{output}");
         assert!(!output.contains("ghostlink"), "{output}");
@@ -180,6 +212,59 @@ transcription_model = "opencode-go/example-voice-model"
         assert!(output.contains("voice_enabled=true"), "{output}");
         assert!(!output.contains("example-voice-model"), "{output}");
         assert!(!output.contains("opencode-go"), "{output}");
+    }
+
+    #[test]
+    fn loaded_config_summary_logs_custom_rate_limits_and_disabled_flag() {
+        let dir = tempdir().expect("create tempdir");
+        let project_path = dir.path().display().to_string();
+        let input = format!(
+            r#"
+[telegram]
+allowed_user_ids = [987654321]
+
+[opencode]
+url = "http://127.0.0.1:4096"
+
+[projects]
+ghostlink = "{project_path}"
+
+[rate_limits]
+enabled = false
+message_capacity = 7
+message_refill_per_min = 8
+callback_capacity = 9
+callback_refill_per_min = 10
+emergency_capacity = 11
+emergency_refill_per_min = 12
+"#
+        );
+        let config = Config::from_toml_str(&input).expect("valid config");
+        let output = capture_logs(|| log_loaded_config(&config));
+        assert!(output.contains("rate_limits_enabled=false"), "{output}");
+        assert!(output.contains("rate_limit_message_capacity=7"), "{output}");
+        assert!(
+            output.contains("rate_limit_message_refill_per_min=8"),
+            "{output}"
+        );
+        assert!(
+            output.contains("rate_limit_callback_capacity=9"),
+            "{output}"
+        );
+        assert!(
+            output.contains("rate_limit_callback_refill_per_min=10"),
+            "{output}"
+        );
+        assert!(
+            output.contains("rate_limit_emergency_capacity=11"),
+            "{output}"
+        );
+        assert!(
+            output.contains("rate_limit_emergency_refill_per_min=12"),
+            "{output}"
+        );
+        assert!(!output.contains(&project_path), "{output}");
+        assert!(!output.contains("987654321"), "{output}");
     }
 
     #[test]

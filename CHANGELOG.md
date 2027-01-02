@@ -9,6 +9,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Ingress rate limits and invariant I15 (2027-01-02, Issue #117): implemented ADR-0007 P1.2 in
+  `ghost-linkd` with optional strict `[rate_limits]` configuration (`enabled = true`, message
+  capacity 20 / refill 30 per minute, callback 12/12, emergency 5/5; capacities 1–1000 and refills
+  1–10,000/min; `deny_unknown_fields`, fail-fast validation, and safe `--check-config`/startup
+  summary without raw invalid values; config file + service restart only, no live reload;
+  `enabled = false` bypass for rollback). Added memory-only `ratelimit.rs` with bounded token
+  buckets per `(from_id, chat_id)` for independent Message/Callback/Emergency streams, continuous
+  per-second refill from per-minute rates, injectable clock, 512-entry bounded maps with idle GC/
+  oldest eviction, album media-group one-token reservations per `(chat_id, media_group_id)` with
+  covered members consuming no extra tokens and denied groups marked for a 15 s TTL so all items
+  drop without tokens or partial inbox, at most one static content-free best-effort warning per
+  chat per 60 s (callback drops silent), and pure emergency classification for `/cancel`/`/stop`
+  including optional valid `@bot` suffix and no extra arguments, consistent with the command
+  parser. Poller applies limits after allowlist/private admission and duplicate `update_id` check
+  and before inbox insertion/parsing/backend/actions: over-limit updates advance the offset and
+  are dropped with no inbox row, parse, pending-action consumption, queued change, or Telegram
+  action; warning send failures log statically and never fail the poll loop; poll batches log
+  `rate_limited` and drops log only identifiers/stream/warning flag with no content logs; SQLite
+  schema is unchanged. Added config/CLI, rate-limit unit, and poller integration tests (bursts,
+  continuous refill, stream/key isolation, emergency classifier parity, album one-token and
+  denied-group TTL/expiry, bounded maps/eviction, disabled bypass, warning window, admission/private
+  ordering, normal prompt pass, burst drops without inbox/backend, warning once per chat/60 s and
+  failure, callback spam without answers/action consumption, 10-item album one token, denied album
+  without partial inbox, duplicate no token consumption, `/cancel` and `/stop@bot` while Message
+  is depleted, command bypass on drops, injected clock, and no content/base64/file ID/token leaks
+  in logs/SQLite), and updated security I15/threats, architecture §5.15, configuration, runbook,
+  isolation/README, STATE/NEXT. Main now includes P1.1 schema v10 merged in `51a4884`
+  (Issue #109/PR #112). No bridge/menu/alias/mirror/cutover, model, host, deploy, unit, or
+  production config changes; target host remains `f5d64a4`/schema v9.
+
 - Schema v10 state scaffolding and migration safety (2027-01-02, Issue #109): implemented
   ADR-0007 P1.1 in `ghost-link-store` with schema version 10 and a transactional v9→v10 migration
   adding metadata-only `chat_settings` (`chat_id` primary key, `mode` default `pult` with

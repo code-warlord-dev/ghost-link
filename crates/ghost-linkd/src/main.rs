@@ -33,6 +33,7 @@ mod outbox;
 mod outbox_tests;
 mod pdf;
 mod poller;
+mod ratelimit;
 mod state_dir;
 mod streaming;
 #[cfg(test)]
@@ -216,7 +217,8 @@ async fn run_daemon(cli: &Cli, config: &Config) -> Result<(), DaemonError> {
         Arc::clone(&telegram),
         Arc::clone(&dialogue),
         config.telegram.allowed_user_ids.clone(),
-    );
+    )
+    .with_rate_limits(config.rate_limits);
     let dialogue_for_shutdown = Arc::clone(&dialogue);
     let event_runtime = EventRuntime::new(dialogue);
 
@@ -297,6 +299,7 @@ async fn poll_loop(mut poller: poller::Poller, mut shutdown: lifecycle::Shutdown
                         inserted = report.inserted,
                         dispatched = report.dispatched,
                         rejected = report.rejected,
+                        rate_limited = report.rate_limited,
                         stopped = report.stopped,
                         unsupported = report.unsupported,
                         "poll batch processed"
