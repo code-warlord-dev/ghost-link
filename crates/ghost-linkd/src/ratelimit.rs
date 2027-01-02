@@ -486,6 +486,10 @@ mod tests {
             "/cancelled",
             "cancel",
             "plain /cancel",
+            "/mode",
+            "/mode pult",
+            "/mode bridge",
+            "/mode@ghost_link_bot bridge",
             "",
         ];
         for text in cases {
@@ -497,6 +501,21 @@ mod tests {
                 is_emergency_command_text(text),
                 parser_says_cancel,
                 "classifier diverged for {text:?}"
+            );
+        }
+        for text in [
+            "/mode",
+            "/mode pult",
+            "/mode bridge",
+            "/mode@ghost_link_bot bridge",
+        ] {
+            assert!(matches!(
+                parse_command_input(text),
+                CommandParse::Command(Command::Mode(_))
+            ));
+            assert!(
+                !is_emergency_command_text(text),
+                "/mode must use the Message stream in both modes: {text:?}"
             );
         }
 

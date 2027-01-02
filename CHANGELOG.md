@@ -9,6 +9,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Pult/bridge chat modes and Telegram prompt marker (2027-01-02, Issue #121): implemented ADR-0007
+  P1.4 inside `ghost-linkd` without reverse mirror (P1.5), aliases/switch markers (P1.6),
+  cutover/fallback (P1.7), schema changes, or model changes. `ghost-link-core` adds strict `/mode`
+  parsing (`/mode` shows current; `/mode pult`/`/mode bridge` accept only exact lowercase
+  arguments; invalid/extra/uppercase/malformed slash forms become static invalid/usage replies)
+  with `ModeArg` and updated help text. `BotCommand::default_commands()` adds `/mode`
+  ("Show or switch pult or bridge mode"); the scoped menu helper/lifecycle is unchanged and both
+  modes advertise the same working command list. Per-chat mode uses existing schema v10
+  `chat_settings` APIs (`get_mode`/`set_mode`, missing rows and new chats default to `pult`);
+  `/mode` is handled in both modes on the Message rate-limit stream (never Emergency), replies
+  statically (`Mode: pult.`/`Mode: bridge.`), does not switch projects/sessions or replay history,
+  is allowed during an active run, and emits no switch marker yet. Commands are parsed and handled
+  by the daemon in both modes; unknown/malformed slash commands get static replies and are never
+  forwarded as prompts; captions/attachments still never execute commands/forms. `pult` mode
+  preserves existing behavior/tests (auto-create session when none, no Telegram prompt marker).
+  In `bridge` mode without a bound session, ordinary non-command text/media gets a static
+  instruction to use `/resume` or `/new` before metadata refusal, media download/preparation,
+  OpenCode calls, session creation, runs, or queueing; stale messages still follow the normal
+  Send anyway / Discard confirmation and confirming without a bound session yields the same static
+  instruction after the one-time action is consumed with no prompt/run. With a bound session,
+  bridge input uses the existing daemon pipeline (allowlist, rate limits, inbox, stale, busy
+  Queue/Interrupt, queued dispatch, one active run per session, permissions/forms, media limits,
+  durable outbox) targeting the exact trusted session and never auto-creates a session. Every
+  Telegram-originated bridge prompt gets the plain-text final line `└─ Отправлено из Telegram`
+  appended transiently at request build/dispatch exactly once: text `text\nmarker`;
+  image/album caption/fallback + marker; PDF caption/fallback + delimiters/extracted text +
+  marker at end; voice transcript + marker at end; pult prompts get no marker. Marker is never
+  persisted in SQLite inbox/`prompt_text`/pending/queued rows, never logged with content, and
+  never executes commands/forms; queued/busy/stale dispatch computes the marker from the current
+  chat mode at dispatch (stored prompt text remains original) and tests cover both switch
+  directions. Final answers, run notices, static replies, permissions, forms, busy UI, stale
+  confirmation, and outbox semantics match pult mode (durable outbox final answers for
+  Telegram-originated runs as the explicit UX improvement over the old local bridge).
+  `/status` and `/help` show `Mode:`, trusted `Project:`, bound `Session:` (or `none`), and a
+  mirror state line without paths; until P1.5 wires live mirror workers, structured
+  `MirrorState::placeholder` reports honest static `Mirror: disabled` (pult/unbound) or
+  `Mirror: not started` (bound bridge session), documented as P1.5 wiring. `/status` keeps model/
+  active-run/pending lines unchanged. Added core parser tests, tg menu/parser parity tests,
+  daemon dialogue/loopback tests (bridge no-session text/media and stale confirm without download/
+  backend/session/run, pult regressions, marker exact-final-line/once/no-DB-or-log-leak for text/
+  image/album/PDF/voice with no files for PDF/voice, commands/unknown slash/caption handling in
+  bridge, busy/queue/interrupt, stale Send/Discard, permissions/forms/outbox, mode switching +
+  status/help + active-run, mode-at-dispatch both directions, `/status`/`/help`/mirror helper,
+  menu includes `/mode`), and poller/rate-limit integration tests (original inbox text without
+  marker, no-session media no-download guidance, `/mode` Message-stream bucket in both modes,
+  no content/bytes/secret leaks). Updated architecture §5.16/§5.17, security additional limits/
+  threat notes (I1–I15 preserved, no new invariant/schema, marker plain text, exact bound trusted
+  session), configuration/runbook (`/mode` usage, default pult, bridge no-session guidance,
+  outbox final answers, reverse mirror not yet implemented), isolation, roadmap, README,
+  STATE/NEXT. Main includes P1.3 command-menu lifecycle merged in `60c92a1` (Issue #119/PR #120);
+  target host remains `f5d64a4`/schema v9 with no host/deploy/config/unit/model changes. ADR-0007
+  untouched.
+
 - Scoped Telegram command-menu lifecycle (2027-01-02, Issue #119): implemented ADR-0007 P1.3 in
   `ghost-link-tg` and `ghost-linkd`. Added `TelegramClient::set_my_commands_for_chat` sending
   `setMyCommands` with `{commands:[...], scope:{type:"chat", chat_id:<positive>}}` and

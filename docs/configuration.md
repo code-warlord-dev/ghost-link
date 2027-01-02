@@ -112,8 +112,9 @@ session ID, and lowercase alias with uniqueness per chat for alias and session),
 and non-negative timestamp). All three tables store metadata only: no message content, prompt
 text, file bytes, base64, extracted text, transcripts, or filesystem paths. No daemon `/mode`,
 alias command, reverse-mirror, cutover, config, unit, or model change is part of this schema step;
-ingress rate limits are implemented separately in Issue #117/I15 (`[rate_limits]` below) and the
-scoped command-menu lifecycle in Issue #119 (see below).
+ingress rate limits are implemented separately in Issue #117/I15 (`[rate_limits]` below), the
+scoped command-menu lifecycle in Issue #119, and pult/bridge `/mode` inbound routing in Issue #121
+(no schema change; see below).
 
 For file-backed databases older than schema v10, the store first creates (or reuses) a
 deterministic verified pre-migration backup at `<db_path>.pre-v10.bak` with mode `0600`. The
@@ -198,9 +199,9 @@ instead of being silently ignored.
   without echoing raw values or unknown field names. The safe loaded-config summary logs only
   `rate_limits_enabled` and the seven numeric limits.
 - Buckets are per `(from_id, chat_id)` and independent for Message (text, media, non-emergency
-  commands), Callback (callback queries), and Emergency (`/cancel` and `/stop`, including an
-  optional valid `@bot` suffix and no extra arguments). Refill is continuous per second from the
-  per-minute rate. Album media groups reserve one Message token per `(chat_id, media_group_id)`
+  commands including `/mode` in both modes), Callback (callback queries), and Emergency (`/cancel`
+  and `/stop`, including an optional valid `@bot` suffix and no extra arguments). Refill is
+  continuous per second from the per-minute rate. Album media groups reserve one Message token per `(chat_id, media_group_id)`
   on the first item; covered members consume no extra tokens and denied groups drop all remaining
   items for the 15 s reservation TTL. Over-limit updates are dropped after allowlist/private
   admission and duplicate `update_id` check and before inbox/parse/backend/actions; at most one
@@ -216,8 +217,8 @@ Issue #119 implements ADR-0007 §6 with no new TOML fields. At startup, after `d
 `ghost-linkd` synchronizes a scoped `setMyCommands` menu only for positive allowlisted owner
 private chats derived from `telegram.allowed_user_ids` (non-positive, duplicate, or out-of-range
 IDs are ignored). The menu contains only implemented, Telegram-validated commands
-(`BotCommand::default_commands()`); it is not set globally and strangers never receive a menu
-request. Synchronization is best-effort under a bounded 5 s total budget across owner chats:
+(`BotCommand::default_commands()`, including `/mode` since Issue #121; the same list is used in
+both pult and bridge modes); it is not set globally and strangers never receive a menu request. Synchronization is best-effort under a bounded 5 s total budget across owner chats:
 failures/timeouts log only static operation/error-kind/HTTP-status fields and counts, never chat
 IDs, tokens, command content, or Telegram error descriptions, and startup/`READY=1` continues.
 
@@ -229,6 +230,40 @@ is idempotent. Crash edge: a crash, SIGKILL, or power loss can leave the scoped 
 the next daemon startup resynchronizes it or the P1.7 emergency fallback script clears it; normal
 startup/shutdown never advertises non-working commands. The fallback clear remains P1.7
 operational work. Logs carry static status/counts only (see Logging policy below).
+
+### Pult and bridge chat modes (no config fields)
+
+ADR-0007 §1–§2 / Issue #121 adds per-chat `pult` (default for missing `chat_settings` rows and
+new chats) and `bridge` modes with no new TOML fields, schema changes, or config edits:
+
+- `/mode` shows the current mode; `/mode pult` and `/mode bridge` switch it (exact lowercase
+  arguments only, handler runs in both modes on the Message rate-limit stream; invalid/extra
+  arguments get static usage/invalid replies). Success replies statically (`Mode: pult.` /
+  `Mode: bridge.`), updates the store and `/status`, and does not switch projects/sessions or
+  replay history; switching during an active run is allowed. No switch marker is emitted yet
+  (P1.6).
+- Commands are parsed by the daemon in both modes (unknown/malformed slash input gets static
+  replies, never a prompt). Pult keeps the existing auto-create/marker-free prompt behavior.
+  In bridge mode without a bound session, ordinary text/media gets a static instruction to bind
+  with `/resume <session-id>` or `/new` before any media download/preparation, OpenCode call,
+  session creation, run, or queue; stale input still confirms through the normal Send anyway /
+  Discard flow and then shows the same instruction. Bridge mode never auto-creates a session.
+- With a bound session, bridge input uses the same daemon pipeline (allowlist, rate limits, inbox,
+  stale confirmation, busy Queue/Interrupt, queue, permissions/forms, media, durable outbox) and
+  appends the plain-text final line `└─ Отправлено из Telegram` transiently at dispatch (text,
+  image/album caption/fallback, PDF delimiters, voice transcript) exactly once; it is never stored
+  in SQLite inbox/`prompt_text`/pending/queued rows or logged with content. Queued/busy/stale
+  dispatch uses the current chat mode at dispatch; pult prompts have no marker. Final answers and
+  notices for Telegram-originated runs use the durable outbox exactly like pult mode (an explicit
+  improvement over the old local bridge).
+- `/status` and `/help` show `Mode:`, current trusted `Project:`, bound `Session:` (or `none`),
+  and a mirror state line without paths. Until P1.5 wires reverse mirroring, the honest static
+  placeholder is `Mirror: disabled` in pult/unbound state and `Mirror: not started` for a bound
+  bridge session (P1.5 replaces the structured helper with live `active`/`paused` state). Reverse
+  mirror, aliases/switch markers, and cutover are not implemented yet. The scoped command menu
+  includes `/mode` and stays identical in both modes; menu lifecycle/config semantics are
+  unchanged. Apply/deploy of these repository features remains a separate host step (target host
+  stays `f5d64a4`/schema v9).
 
 ### `voice.transcription_model`
 

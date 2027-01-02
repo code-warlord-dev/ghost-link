@@ -928,14 +928,47 @@ pub enum Command {
     Variant(String),
     /// `/cancel` (with `/stop` as an alias)
     Cancel,
+    /// `/mode` (show current mode) or `/mode <pult|bridge>` (switch mode).
+    Mode(Option<ModeArg>),
+}
+
+/// Validated `/mode` argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeArg {
+    /// Telegram control-panel mode (the default).
+    Pult,
+    /// Bridge mode that forwards chat input to a bound OpenCode session.
+    Bridge,
+}
+
+impl ModeArg {
+    /// Returns the canonical lowercase wire value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pult => "pult",
+            Self::Bridge => "bridge",
+        }
+    }
+
+    /// Parses an exact lowercase `pult` or `bridge` argument.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "pult" => Some(Self::Pult),
+            "bridge" => Some(Self::Bridge),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Debug for Command {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.argument().is_some() {
-            write!(f, "{}([REDACTED])", self.kind().as_str())
-        } else {
-            f.write_str(self.kind().as_str())
+        match self {
+            Self::Mode(None) => f.write_str("/mode"),
+            Self::Mode(Some(mode)) => write!(f, "/mode({})", mode.as_str()),
+            _ if self.argument().is_some() => {
+                write!(f, "{}([REDACTED])", self.kind().as_str())
+            }
+            _ => f.write_str(self.kind().as_str()),
         }
     }
 }
@@ -952,6 +985,7 @@ impl Command {
             Self::Project(name) | Self::Resume(name) | Self::Model(name) | Self::Variant(name) => {
                 Some(name)
             }
+            Self::Mode(mode) => mode.map(ModeArg::as_str),
             _ => None,
         }
     }
@@ -971,6 +1005,7 @@ impl Command {
             Self::Model(_) => CommandKind::Model,
             Self::Variant(_) => CommandKind::Variant,
             Self::Cancel => CommandKind::Cancel,
+            Self::Mode(_) => CommandKind::Mode,
         }
     }
 }
@@ -1002,6 +1037,8 @@ pub enum CommandKind {
     Variant,
     /// `/cancel` / `/stop`
     Cancel,
+    /// `/mode`
+    Mode,
 }
 
 impl CommandKind {
@@ -1020,6 +1057,7 @@ impl CommandKind {
             Self::Model => "/model",
             Self::Variant => "/variant",
             Self::Cancel => "/cancel",
+            Self::Mode => "/mode",
         }
     }
 }
@@ -1217,8 +1255,9 @@ pub fn is_valid_model_arg(value: &str) -> bool {
 ///
 /// `/stop` is accepted as an alias for `/cancel` and parses to
 /// [`Command::Cancel`]. `/project`, `/resume`, `/model`, and `/variant` require
-/// exactly one validated argument; all other supported commands are
-/// no-argument commands.
+/// exactly one validated argument. `/mode` accepts no argument (show current
+/// mode) or exactly one lowercase `pult`/`bridge` argument; all other supported
+/// commands are no-argument commands.
 ///
 /// The parser is deliberately strict:
 ///
@@ -1229,7 +1268,8 @@ pub fn is_valid_model_arg(value: &str) -> bool {
 ///   alphanumeric or underscore characters.
 /// - Trailing arguments make no-argument commands invalid; `/project`,
 ///   `/resume`, `/model`, and `/variant` accept exactly one syntactically
-///   validated token.
+///   validated token; `/mode` accepts at most one exact lowercase `pult` or
+///   `bridge` token.
 /// - Unknown commands, plain text, empty input, and prefixes such as
 ///   `/startle` return `None`.
 ///
@@ -1293,7 +1333,21 @@ pub fn parse_command_input(text: &str) -> CommandParse {
             Command::Variant,
             is_valid_model_variant,
         ),
+        "mode" => mode_command(&mut tokens),
         _ => CommandParse::Invalid(CommandError::UnknownCommand),
+    }
+}
+
+fn mode_command(tokens: &mut std::str::SplitWhitespace<'_>) -> CommandParse {
+    let Some(argument) = tokens.next() else {
+        return CommandParse::Command(Command::Mode(None));
+    };
+    if tokens.next().is_some() {
+        return CommandParse::Invalid(CommandError::UnexpectedArguments(CommandKind::Mode));
+    }
+    match ModeArg::parse(argument) {
+        Some(mode) => CommandParse::Command(Command::Mode(Some(mode))),
+        None => CommandParse::Invalid(CommandError::InvalidArgument(CommandKind::Mode)),
     }
 }
 
@@ -1504,6 +1558,104 @@ mod tests {
         }
         assert_eq!(parse_command("/stop"), Some(Command::Cancel));
         assert_eq!(Command::Cancel.as_str(), "/cancel");
+    }
+
+    #[test]
+    fn parse_mode_command_accepts_show_set_bot_suffix_and_whitespace() {
+        for (text, expected) in [
+            ("/mode", Command::Mode(None)),
+            ("  /mode  ", Command::Mode(None)),
+            ("/mode@ghost_link_bot", Command::Mode(None)),
+            ("/mode pult", Command::Mode(Some(ModeArg::Pult))),
+            ("/mode bridge", Command::Mode(Some(ModeArg::Bridge))),
+            (
+                "  /mode@ghost_link_bot  bridge \n",
+                Command::Mode(Some(ModeArg::Bridge)),
+            ),
+        ] {
+            assert_eq!(parse_command(text), Some(expected.clone()), "{text:?}");
+            assert_eq!(
+                parse_command_input(text),
+                CommandParse::Command(expected.clone()),
+                "{text:?}"
+            );
+            let update = message(Some(ALLOWED_USER), ChatKind::Private, Some(text));
+            let accepted = expect_accepted(admit_update(&update, ALLOWED));
+            assert_eq!(accepted.command(), Some(expected.clone()));
+            let command = accepted.command().expect("command");
+            assert_eq!(command.as_str(), "/mode");
+            assert_eq!(command.kind(), CommandKind::Mode);
+            assert_eq!(CommandKind::Mode.as_str(), "/mode");
+        }
+        assert_eq!(
+            Command::Mode(None).argument(),
+            None,
+            "show-mode form has no argument"
+        );
+        assert_eq!(Command::Mode(Some(ModeArg::Pult)).argument(), Some("pult"));
+        assert_eq!(
+            Command::Mode(Some(ModeArg::Bridge)).argument(),
+            Some("bridge")
+        );
+        assert_eq!(format!("{:?}", Command::Mode(None)), "/mode");
+        assert_eq!(
+            format!("{:?}", Command::Mode(Some(ModeArg::Bridge))),
+            "/mode(bridge)"
+        );
+        assert_eq!(ModeArg::Pult.as_str(), "pult");
+        assert_eq!(ModeArg::Bridge.as_str(), "bridge");
+        assert_eq!(ModeArg::parse("pult"), Some(ModeArg::Pult));
+        assert_eq!(ModeArg::parse("bridge"), Some(ModeArg::Bridge));
+    }
+
+    #[test]
+    fn parse_mode_command_rejects_invalid_case_extra_tokens_and_slash_forms() {
+        for (text, expected_error) in [
+            (
+                "/mode PULT",
+                CommandError::InvalidArgument(CommandKind::Mode),
+            ),
+            (
+                "/mode Bridge",
+                CommandError::InvalidArgument(CommandKind::Mode),
+            ),
+            (
+                "/mode telegram",
+                CommandError::InvalidArgument(CommandKind::Mode),
+            ),
+            (
+                "/mode /bridge",
+                CommandError::InvalidArgument(CommandKind::Mode),
+            ),
+            (
+                "/mode pult extra",
+                CommandError::UnexpectedArguments(CommandKind::Mode),
+            ),
+            (
+                "/mode bridge now",
+                CommandError::UnexpectedArguments(CommandKind::Mode),
+            ),
+            (
+                "/mode@ghost_link_bot pult extra",
+                CommandError::UnexpectedArguments(CommandKind::Mode),
+            ),
+            ("/mode@bad-name bridge", CommandError::UnknownCommand),
+            ("/mode@", CommandError::UnknownCommand),
+            ("/MODE bridge", CommandError::UnknownCommand),
+            ("/mode/", CommandError::UnknownCommand),
+            ("/mode?bridge", CommandError::UnknownCommand),
+            ("//mode bridge", CommandError::UnknownCommand),
+        ] {
+            assert_eq!(parse_command(text), None, "{text:?}");
+            let parsed = parse_command_input(text);
+            assert_eq!(parsed, CommandParse::Invalid(expected_error), "{text:?}");
+        }
+        // Meta-commands are never command arguments or aliases.
+        assert_eq!(
+            parse_command("/alias bridge"),
+            None,
+            "aliases are not implemented yet"
+        );
     }
 
     #[test]

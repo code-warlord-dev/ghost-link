@@ -164,6 +164,19 @@ defense-in-depth layer and a usability contract, not the boundary.
 > model changes; the target host remains release `f5d64a4`/schema v9 until the P1.1 deploy step. No
 > full production-readiness claim is made.
 >
+> **Issue #121 pult/bridge modes (2027-01-02, repository code/tests; not yet deployed):**
+> per-chat `pult` (default) / `bridge` via strict `/mode` in both modes on the Message rate-limit
+> stream; commands parsed by daemon in both modes with static unknown-slash replies; bridge
+> without a bound session gives static `/resume`/`/new` guidance before media/backend/session/run/
+> queue actions; bound bridge input uses the existing daemon pipeline for the exact trusted session
+> with the plain-text final-line marker `└─ Отправлено из Telegram` appended transiently at dispatch
+> (never stored in SQLite/logs with content); durable outbox final answers/notices; `/status`/
+> `/help` mode/project/session/mirror-placeholder fields (no paths); menu includes `/mode` in both
+> modes. Reverse mirror (P1.5), aliases/switch markers (P1.6), and cutover (P1.7) are not
+> implemented. No OS permissions, ACLs, systemd hardening, paths, schema, model, config, unit, or
+> host changes; target host remains `f5d64a4`/schema v9. No full production-readiness claim is
+> made.
+>
 > The production
 > templates and the root-free bubblewrap development sandbox remain in place
 > ([bubblewrap sandbox report](isolation/2026-12-29-bubblewrap-sandbox.md)). See

@@ -4,10 +4,11 @@ Operational guide for the laptop/systemd deployment of GhostLink. The verified t
 on release `f5d64a4` with SQLite schema v9 (Issue #33 image support was deployed from `4b5f4a1`;
 SHA256 `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`) and the production
 configuration applied on 2026-12-31. Repository code now includes schema v10 (Issue #109 / P1.1)
-with tests and health-check default schema 10, and the scoped command-menu lifecycle (Issue #119)
-plus ingress rate limits (Issue #117/I15) are implemented in repository code/tests, but the target
-host has **not** been deployed with schema v10, rate limits, or the menu lifecycle yet and remains
-release `f5d64a4`/schema v9 until the P1.1 deploy step: `/etc/opencode/opencode.json` uses the built-in
+with tests and health-check default schema 10, and the scoped command-menu lifecycle (Issue #119),
+pult/bridge chat modes (Issue #121/P1.4), plus ingress rate limits (Issue #117/I15) are implemented
+in repository code/tests, but the target host has **not** been deployed with schema v10, rate
+limits, menu lifecycle, or bridge modes yet and remains release `f5d64a4`/schema v9 until the P1.1
+deploy step: `/etc/opencode/opencode.json` uses the built-in
 OpenCode Go provider model `opencode-go/deepseek-v4.1-flash` with the mock provider removed and
 the 10-rule permission baseline unchanged; the OpenCode Go OAuth credential is imported into the
 agent-owned OpenCode data store; the current bot token was kept without rotation; 8 trusted
@@ -361,8 +362,9 @@ after a graceful stop.
 ADR-0007 §6 / Issue #119 scopes the Telegram command menu to positive allowlisted owner private
 chats. Normal startup calls `setMyCommands` with `{commands, scope:{type:"chat", chat_id}}` for each
 allowlisted owner chat (never globally and never for strangers), advertising only validated
-implemented commands (`start`, `help`, `projects`, `project`, `new`, `sessions`, `resume`, `models`,
-`model`, `variant`, `status`, `cancel`). The journal logs
+implemented commands (`start`, `help`, `mode`, `projects`, `project`, `new`, `sessions`, `resume`,
+`models`, `model`, `variant`, `status`, `cancel`; the same list is used in both modes). The journal
+logs
 `Telegram bot commands registered` with static `targets`/`registered`/`failed`/`timed_out`/`commands`
 counts. Sync is best-effort under a 5 s total budget: a Telegram error or timeout logs only static
 `operation`, `error_kind`, numeric `status` (for API errors), and counts—never chat IDs, tokens,
@@ -380,6 +382,34 @@ startup and graceful stop never leave non-working command hints. If the menu loo
 clean stop/start, inspect the sanitized journal for `Telegram command menu` warnings/error kinds
 and Telegram connectivity; do not clear other chats' menus or send commands manually. Fallback
 menu clearing is P1.7 operational work and is not yet implemented in this repository.
+
+### Pult and bridge modes (`/mode`)
+
+ADR-0007 §1–§2 / Issue #121 implements per-chat modes in repository code/tests (not yet deployed;
+target host remains `f5d64a4`/schema v9 and hybrid manual). Every chat defaults to `pult` when no
+`chat_settings` row exists or the chat is new; `pult` preserves existing behavior (auto-create a
+session when none is bound, no Telegram prompt marker). `bridge` is entered only by explicit
+`/mode bridge` from the allowlisted owner in a private chat; `/mode pult` returns to default, and
+`/mode` without arguments shows the current mode. Invalid or extra arguments receive static
+usage/invalid replies. Mode switches are allowed during an active run and never switch
+projects/sessions, replay history, or emit a switch marker yet (P1.6); `/mode` uses the normal
+Message rate-limit stream. In bridge mode without a bound session, ordinary text/media gets the
+static instruction to use `/resume <session-id>` or `/new` with no download/preparation, OpenCode
+call, session creation, run, or queue; commands still work and stale input still confirms before
+the same no-session check. With a bound session, bridge input uses the existing daemon pipeline
+(allowlist, rate limits, inbox, stale/busy Queue/Interrupt, queue, permissions/forms, media limits)
+targeting the exact bound session; it never auto-creates a session. Every Telegram-originated
+prompt carries the plain-text final line `└─ Отправлено из Telegram` appended transiently at
+dispatch (text, image/album caption/fallback, PDF extracted-text block, voice transcript), never
+persisted in SQLite inbox/`prompt_text`/pending/queued rows and never logged with content; queued
+or stale-confirmed dispatch uses the chat's current mode then. Final answers and notices use the
+durable outbox exactly like pult mode (retries/429/FIFO/dedupe), which is an explicit improvement
+over the old local bridge's direct reply path. `/status` and `/help` show `Mode:`, trusted
+`Project:`, bound `Session:` (or `none`), and `Mirror: disabled` (pult/unbound) or
+`Mirror: not started` (bound bridge session placeholder until P1.5 wires live mirror state), never
+paths. The scoped menu includes `/mode` and stays identical in both modes. Reverse mirroring
+(P1.5), aliases/switch markers (P1.6), and cutover/fallback (P1.7) are not implemented yet; no
+config, unit, schema, model, or host changes are part of this step.
 
 ### Stale-message confirmation and >24-hour offline-gap notice
 

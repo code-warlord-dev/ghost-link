@@ -16,20 +16,21 @@ use ghost_link_core::{
 };
 use ghost_link_opencode::{OpencodeClient, ServerEvent};
 use ghost_link_store::{
-    FormStatus, NewPendingAction, NewPendingForm, NewQueuedPrompt, PENDING_ACTION_KIND_BUSY_CHOICE,
-    PENDING_ACTION_KIND_FORM_CHOICE, PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM,
-    PENDING_ACTION_KIND_PERMISSION_CHOICE, PENDING_ACTION_KIND_STALE_MESSAGE, PendingAction,
-    PendingForm, PendingFormField, PendingFormOption, PendingPermission, RunRecord, Store,
+    ChatMode, FormStatus, NewPendingAction, NewPendingForm, NewQueuedPrompt,
+    PENDING_ACTION_KIND_BUSY_CHOICE, PENDING_ACTION_KIND_FORM_CHOICE,
+    PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM, PENDING_ACTION_KIND_PERMISSION_CHOICE,
+    PENDING_ACTION_KIND_STALE_MESSAGE, PendingAction, PendingForm, PendingFormField,
+    PendingFormOption, PendingPermission, RunRecord, Store,
 };
 use ghost_link_tg::Url;
 use serde_json::{Value, json};
 
 use crate::dialogue::{
     ALBUM_PROMPT_FALLBACK_TEXT, ALBUM_TOO_LARGE_REPLY, ALBUM_TOO_MANY_IMAGES_REPLY,
-    BUSY_SESSION_REPLY, CALLBACK_FORM_ALREADY_SETTLED_REPLY, CALLBACK_FORM_CANCEL_FAILED_REPLY,
-    CALLBACK_FORM_CANCELLED_REPLY, CALLBACK_FORM_NEXT_FIELD_FAILED_REPLY,
-    CALLBACK_FORM_OPTION_RECORDED_REPLY, CALLBACK_FORM_SUBMIT_FAILED_REPLY,
-    CALLBACK_FORM_SUBMITTED_REPLY, CALLBACK_INTERRUPTING_REPLY,
+    BRIDGE_NO_SESSION_REPLY, BUSY_SESSION_REPLY, CALLBACK_FORM_ALREADY_SETTLED_REPLY,
+    CALLBACK_FORM_CANCEL_FAILED_REPLY, CALLBACK_FORM_CANCELLED_REPLY,
+    CALLBACK_FORM_NEXT_FIELD_FAILED_REPLY, CALLBACK_FORM_OPTION_RECORDED_REPLY,
+    CALLBACK_FORM_SUBMIT_FAILED_REPLY, CALLBACK_FORM_SUBMITTED_REPLY, CALLBACK_INTERRUPTING_REPLY,
     CALLBACK_PERMISSION_ALWAYS_ALLOWED_REPLY, CALLBACK_PERMISSION_ALWAYS_CONFIRM_REPLY,
     CALLBACK_PERMISSION_DENIED_REPLY, CALLBACK_PERMISSION_DOCUMENT_FAILED_REPLY,
     CALLBACK_PERMISSION_FAILED_REPLY, CALLBACK_PERMISSION_ONCE_ALLOWED_REPLY,
@@ -43,15 +44,16 @@ use crate::dialogue::{
     FORM_REQUEST_DOCUMENT_FAILED_CANCELLED_NOTICE, FORM_REQUEST_DOCUMENT_PREFIX,
     FORM_SUBMIT_FAILED_NOTICE, FORM_SUBMITTING_RECONCILE_NOTICE, FORMATTED_PARSE_MODE, HELP_REPLY,
     IMAGE_DOWNLOAD_FAILED_REPLY, IMAGE_INVALID_REPLY, IMAGE_PROMPT_FALLBACK_TEXT,
-    IMAGE_TOO_LARGE_REPLY, INTERRUPT_BUTTON_TEXT, MODEL_BLOCKED_ACTIVE_RUN_REPLY,
-    MODEL_INVALID_ARGUMENT_REPLY, MODEL_LIST_LIMIT, MODEL_NAME_MAX_CHARS, MODEL_NO_SESSION_REPLY,
-    MODEL_SELECTED_PREFIX, MODEL_SESSION_FAILED_REPLY, MODEL_SESSION_NOT_FOUND_REPLY,
-    MODEL_SET_FAILED_REPLY, MODEL_UNKNOWN_REPLY, MODEL_USAGE_REPLY, MODEL_VARIANT_LIST_LIMIT,
-    MODEL_WRONG_PROJECT_REPLY, MODELS_ERROR_REPLY, MODELS_HEADER_PREFIX,
-    NEW_BLOCKED_ACTIVE_RUN_REPLY, NEW_SESSION_FAILED_REPLY, NEW_SESSION_REPLY, NO_MODELS_PREFIX,
-    NO_PROJECTS_REPLY, NO_SESSIONS_PREFIX, ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY,
-    ONLY_TEXT_SUPPORTED_REPLY, PDF_DOWNLOAD_FAILED_REPLY, PDF_EXTRACTION_FAILED_REPLY,
-    PDF_INVALID_REPLY, PDF_PROMPT_FALLBACK_TEXT, PDF_TEXT_BEGIN_DELIMITER, PDF_TEXT_END_DELIMITER,
+    IMAGE_TOO_LARGE_REPLY, INTERRUPT_BUTTON_TEXT, MODE_INVALID_ARGUMENT_REPLY, MODE_USAGE_REPLY,
+    MODEL_BLOCKED_ACTIVE_RUN_REPLY, MODEL_INVALID_ARGUMENT_REPLY, MODEL_LIST_LIMIT,
+    MODEL_NAME_MAX_CHARS, MODEL_NO_SESSION_REPLY, MODEL_SELECTED_PREFIX,
+    MODEL_SESSION_FAILED_REPLY, MODEL_SESSION_NOT_FOUND_REPLY, MODEL_SET_FAILED_REPLY,
+    MODEL_UNKNOWN_REPLY, MODEL_USAGE_REPLY, MODEL_VARIANT_LIST_LIMIT, MODEL_WRONG_PROJECT_REPLY,
+    MODELS_ERROR_REPLY, MODELS_HEADER_PREFIX, MirrorState, NEW_BLOCKED_ACTIVE_RUN_REPLY,
+    NEW_SESSION_FAILED_REPLY, NEW_SESSION_REPLY, NO_MODELS_PREFIX, NO_PROJECTS_REPLY,
+    NO_SESSIONS_PREFIX, ONLY_TEXT_AND_IMAGES_SUPPORTED_REPLY, ONLY_TEXT_SUPPORTED_REPLY,
+    PDF_DOWNLOAD_FAILED_REPLY, PDF_EXTRACTION_FAILED_REPLY, PDF_INVALID_REPLY,
+    PDF_PROMPT_FALLBACK_TEXT, PDF_TEXT_BEGIN_DELIMITER, PDF_TEXT_END_DELIMITER,
     PDF_TOO_LARGE_REPLY, PERMISSION_ALWAYS_BUTTON_TEXT, PERMISSION_CONFIRM_ALWAYS_BUTTON_TEXT,
     PERMISSION_CONFIRM_DENY_BUTTON_TEXT, PERMISSION_DENY_BUTTON_TEXT, PERMISSION_EXPIRED_NOTICE,
     PERMISSION_ONCE_BUTTON_TEXT, PERMISSION_REQUEST_DELIVERY_FAILED_DENIED_NOTICE,
@@ -74,12 +76,13 @@ use crate::dialogue::{
     STALE_MESSAGE_DOCUMENT_PREFIX, STALE_MESSAGE_DOCUMENT_PROMPT, STALE_MESSAGE_EXPIRED_NOTICE,
     STALE_MESSAGE_SEND_BUTTON_TEXT, STALE_PDF_METADATA_PREFIX, STALE_PDF_PLACEHOLDER,
     STALE_VOICE_METADATA_PREFIX, STALE_VOICE_PLACEHOLDER, START_REPLY, STOP_FAILED_NOTICE,
-    UNEXPECTED_ARGUMENTS_REPLY, UNKNOWN_COMMAND_REPLY, VARIANT_INVALID_ARGUMENT_REPLY,
-    VARIANT_MODEL_UNAVAILABLE_REPLY, VARIANT_NO_MODEL_REPLY, VARIANT_NONE_AVAILABLE_REPLY,
-    VARIANT_SELECTED_PREFIX, VARIANT_SET_FAILED_REPLY, VARIANT_UNKNOWN_PREFIX,
-    VARIANT_UNKNOWN_SUFFIX, VARIANT_USAGE_REPLY, VOICE_DOWNLOAD_FAILED_REPLY, VOICE_INVALID_REPLY,
-    VOICE_NOT_AVAILABLE_REPLY, VOICE_NOT_ENABLED_REPLY, VOICE_TOO_LARGE_REPLY,
-    VOICE_TRANSCRIPTION_FAILED_REPLY, classify_turn, lock_store, split_message,
+    TELEGRAM_ORIGIN_MARKER, UNEXPECTED_ARGUMENTS_REPLY, UNKNOWN_COMMAND_REPLY,
+    VARIANT_INVALID_ARGUMENT_REPLY, VARIANT_MODEL_UNAVAILABLE_REPLY, VARIANT_NO_MODEL_REPLY,
+    VARIANT_NONE_AVAILABLE_REPLY, VARIANT_SELECTED_PREFIX, VARIANT_SET_FAILED_REPLY,
+    VARIANT_UNKNOWN_PREFIX, VARIANT_UNKNOWN_SUFFIX, VARIANT_USAGE_REPLY,
+    VOICE_DOWNLOAD_FAILED_REPLY, VOICE_INVALID_REPLY, VOICE_NOT_AVAILABLE_REPLY,
+    VOICE_NOT_ENABLED_REPLY, VOICE_TOO_LARGE_REPLY, VOICE_TRANSCRIPTION_FAILED_REPLY,
+    classify_turn, lock_store, split_message,
 };
 use crate::format::{DOCUMENT_THRESHOLD_UTF16_UNITS, TELEGRAM_SAFE_MESSAGE_UTF16_UNITS, utf16_len};
 use crate::pdf::{FakePdfExtractor, PdfExtractError, PdfExtractor};
@@ -123,9 +126,38 @@ fn status_text(
     confirmations: usize,
     forms: usize,
 ) -> String {
-    format!(
-        "GhostLink is running.\n{backend}\nProject: {project}\nSession: {session}\nModel: {model}\nActive run: {run}\nPending confirmations: {confirmations}\nPending forms: {forms}"
+    status_text_for_mode(
+        "pult",
+        "disabled",
+        backend,
+        project,
+        session,
+        model,
+        run,
+        confirmations,
+        forms,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn status_text_for_mode(
+    mode: &str,
+    mirror: &str,
+    backend: &str,
+    project: &str,
+    session: &str,
+    model: &str,
+    run: &str,
+    confirmations: usize,
+    forms: usize,
+) -> String {
+    format!(
+        "GhostLink is running.\n{backend}\nMode: {mode}\nProject: {project}\nSession: {session}\nModel: {model}\nActive run: {run}\nPending confirmations: {confirmations}\nPending forms: {forms}\nMirror: {mirror}"
+    )
+}
+
+fn help_text(mode: &str, project: &str, session: &str, mirror: &str) -> String {
+    format!("{HELP_REPLY}\nMode: {mode}\nProject: {project}\nSession: {session}\nMirror: {mirror}")
 }
 
 fn two_projects() -> BTreeMap<String, PathBuf> {
@@ -337,6 +369,18 @@ impl DialogueRig {
             .expect("get session")
     }
 
+    fn set_mode(&self, mode: ChatMode) {
+        lock_store(&self.store)
+            .set_mode(CHAT_ID, mode)
+            .expect("set chat mode");
+    }
+
+    fn bind_session(&self, session_id: &str) {
+        lock_store(&self.store)
+            .set_session(CHAT_ID, session_id)
+            .expect("bind session");
+    }
+
     fn run(&self, run_id: i64) -> RunRecord {
         lock_store(&self.store)
             .get_run(run_id)
@@ -502,11 +546,15 @@ async fn start_and_help_replies_are_static_and_do_not_touch_opencode() {
 
     assert_eq!(
         rig.telegram.sent_texts(),
-        vec![START_REPLY.to_owned(), HELP_REPLY.to_owned()]
+        vec![
+            START_REPLY.to_owned(),
+            help_text("pult", PROJECT_NAME, "none", "disabled")
+        ]
     );
     for command in [
         "/start",
         "/help",
+        "/mode",
         "/projects",
         "/project",
         "/new",
@@ -522,10 +570,32 @@ async fn start_and_help_replies_are_static_and_do_not_touch_opencode() {
         assert!(HELP_REPLY.contains(command), "{HELP_REPLY}");
     }
     assert!(HELP_REPLY.contains("prompt"));
+    assert!(HELP_REPLY.contains("/mode [pult|bridge]"));
+    assert!(HELP_REPLY.contains("durable outbox"));
     assert!(HELP_REPLY.contains("/model <provider/model[#variant]>"));
     assert!(HELP_REPLY.contains("/variant <name>"));
     assert!(rig.opencode.requests().is_empty());
     assert!(rig.active_runs().is_empty());
+}
+
+#[test]
+fn mirror_state_placeholder_is_honest_for_pult_and_bridge_bindings() {
+    assert_eq!(
+        MirrorState::placeholder(ChatMode::Pult, false).status_line(),
+        "Mirror: disabled"
+    );
+    assert_eq!(
+        MirrorState::placeholder(ChatMode::Pult, true).status_line(),
+        "Mirror: disabled"
+    );
+    assert_eq!(
+        MirrorState::placeholder(ChatMode::Bridge, false).status_line(),
+        "Mirror: disabled"
+    );
+    assert_eq!(
+        MirrorState::placeholder(ChatMode::Bridge, true).status_line(),
+        "Mirror: not started"
+    );
 }
 
 #[tokio::test]
@@ -8473,7 +8543,10 @@ async fn stale_threshold_boundary_fresh_and_stale_commands_require_confirmation_
     rig.drain_outbox().await;
     assert_eq!(
         rig.telegram.sent_texts(),
-        vec![START_REPLY.to_owned(), HELP_REPLY.to_owned()]
+        vec![
+            START_REPLY.to_owned(),
+            help_text("pult", PROJECT_NAME, "none", "disabled")
+        ]
     );
 
     // One second beyond the threshold is stale: /new must not execute.
@@ -15437,4 +15510,1135 @@ async fn queued_voice_disabled_or_unavailable_model_fails_with_static_notice_wit
             .expect("queued")
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn mode_command_switches_modes_updates_status_help_and_allows_active_run() {
+    let rig = DialogueRig::new().await;
+    assert_eq!(
+        lock_store(&rig.store)
+            .get_mode(CHAT_ID)
+            .expect("default mode"),
+        ChatMode::Pult
+    );
+
+    rig.handle(1, Some("/mode")).await;
+    assert_eq!(rig.telegram.sent_texts(), vec!["Mode: pult.".to_owned()]);
+
+    rig.handle(2, Some("/mode bridge")).await;
+    assert_eq!(rig.telegram.sent_texts()[1], "Mode: bridge.");
+    assert_eq!(
+        lock_store(&rig.store)
+            .get_mode(CHAT_ID)
+            .expect("bridge mode"),
+        ChatMode::Bridge
+    );
+    assert_eq!(rig.session(), None);
+    assert!(
+        rig.opencode.requests().is_empty(),
+        "/mode must not call OpenCode or create/switch sessions"
+    );
+
+    rig.handle(3, Some("/status")).await;
+    assert_eq!(
+        rig.telegram.sent_texts()[2],
+        status_text_for_mode(
+            "bridge",
+            "disabled",
+            "OpenCode: connected (version 2.7.0)",
+            PROJECT_NAME,
+            "none",
+            "none",
+            "none",
+            0,
+            0
+        )
+    );
+
+    rig.handle(4, Some("/help")).await;
+    let help = rig.telegram.sent_texts()[3].clone();
+    assert_eq!(help, help_text("bridge", PROJECT_NAME, "none", "disabled"));
+    assert!(help.contains("/mode [pult|bridge]"), "{help}");
+    assert!(help.contains("durable outbox"), "{help}");
+    assert!(help.contains("/resume"), "{help}");
+    assert!(help.contains("/new"), "{help}");
+    assert!(!help.contains(PROJECT_DIR), "{help}");
+
+    // Commands still work in bridge mode: /new explicitly binds a session.
+    rig.handle(5, Some("/new")).await;
+    let session_id = rig.session().expect("session created in bridge mode");
+    assert_eq!(rig.telegram.sent_texts()[4], NEW_SESSION_REPLY);
+    assert_eq!(rig.opencode.session_create_requests().len(), 1);
+
+    rig.handle(6, Some("/status")).await;
+    let status = rig.telegram.sent_texts()[5].clone();
+    assert!(status.contains("Mode: bridge\n"), "{status}");
+    assert!(
+        status.contains(&format!("Session: {session_id}\n")),
+        "{status}"
+    );
+    assert!(status.ends_with("Mirror: not started"), "{status}");
+    assert!(!status.contains(PROJECT_DIR), "{status}");
+
+    rig.handle(7, Some("/help")).await;
+    assert_eq!(
+        rig.telegram.sent_texts()[6],
+        help_text("bridge", PROJECT_NAME, &session_id, "not started")
+    );
+
+    // Mode switching is allowed during an active run and keeps binding/history.
+    rig.handle(8, Some("active bridge input")).await;
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(
+        prompts[0].json()["text"],
+        json!(format!("active bridge input\n{TELEGRAM_ORIGIN_MARKER}"))
+    );
+    let active_runs = rig.active_runs();
+    assert_eq!(active_runs.len(), 1);
+    assert_eq!(active_runs[0].session_id, session_id);
+    let prompt_count = rig.opencode.prompt_requests().len();
+    let create_count = rig.opencode.session_create_requests().len();
+
+    rig.handle(9, Some("/mode pult")).await;
+    assert_eq!(rig.telegram.sent_texts()[7], "Mode: pult.");
+    assert_eq!(
+        lock_store(&rig.store).get_mode(CHAT_ID).expect("pult mode"),
+        ChatMode::Pult
+    );
+    assert_eq!(rig.session().as_deref(), Some(session_id.as_str()));
+    assert_eq!(rig.active_runs().len(), 1);
+    assert_eq!(rig.run(1).status, RunStatus::Running);
+    assert_eq!(rig.opencode.prompt_requests().len(), prompt_count);
+    assert_eq!(rig.opencode.session_create_requests().len(), create_count);
+
+    rig.handle(10, Some("/status")).await;
+    let status = rig.telegram.sent_texts()[8].clone();
+    assert!(status.contains("Mode: pult\n"), "{status}");
+    assert!(
+        status.contains(&format!("Session: {session_id}\n")),
+        "{status}"
+    );
+    assert!(status.contains("Active run: running\n"), "{status}");
+    assert!(status.ends_with("Mirror: disabled"), "{status}");
+
+    // Existing active run final answer is unchanged by the mode switch.
+    rig.complete_with_answer(&session_id, FINAL_ANSWER).await;
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    assert_eq!(
+        rig.telegram.sent_texts().last(),
+        Some(&FINAL_ANSWER.to_owned())
+    );
+    assert!(!FINAL_ANSWER.contains(TELEGRAM_ORIGIN_MARKER));
+
+    // Invalid/usage forms are static and never modify state or call backend.
+    let prompt_count = rig.opencode.prompt_requests().len();
+    for (index, (text, expected)) in [
+        ("/mode PULT", MODE_INVALID_ARGUMENT_REPLY),
+        ("/mode Bridge", MODE_INVALID_ARGUMENT_REPLY),
+        ("/mode /bridge", MODE_INVALID_ARGUMENT_REPLY),
+        ("/mode telegram", MODE_INVALID_ARGUMENT_REPLY),
+        ("/mode pult extra", MODE_USAGE_REPLY),
+        ("/mode bridge pult", MODE_USAGE_REPLY),
+        ("/mode@bad-name bridge", UNKNOWN_COMMAND_REPLY),
+        ("/mode/", UNKNOWN_COMMAND_REPLY),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rig.handle(20 + index as i64, Some(text)).await;
+        let reply = rig.telegram.sent_texts().last().cloned().expect("reply");
+        assert_eq!(reply, expected, "unexpected reply for {text:?}");
+        for raw in ["PULT", "Bridge", "/bridge", "telegram", "extra"] {
+            assert!(!reply.contains(raw), "raw mode argument leaked: {reply}");
+        }
+    }
+    assert_eq!(rig.opencode.prompt_requests().len(), prompt_count);
+    assert_eq!(
+        lock_store(&rig.store)
+            .get_mode(CHAT_ID)
+            .expect("mode unchanged"),
+        ChatMode::Pult
+    );
+    assert_eq!(rig.session().as_deref(), Some(session_id.as_str()));
+}
+
+#[tokio::test]
+async fn bridge_without_session_refuses_text_and_media_without_side_effects() {
+    let rig = DialogueRig::with_voice_model(Some(VOICE_MODEL_REF)).await;
+    rig.set_mode(ChatMode::Bridge);
+
+    rig.handle(1, Some("bridge text without binding")).await;
+
+    let png = png_bytes();
+    let image = image_attachment_for("bridge-no-session-image", ImageMime::Png, &png, None);
+    rig.telegram.set_image_file(
+        "bridge-no-session-image",
+        "photos/no-session.png",
+        png.clone(),
+    );
+    dispatch_accepted(&rig, &accepted_image(2, Some("caption"), &image)).await;
+
+    let jpeg = jpeg_bytes();
+    let album_first = image_attachment_for("bridge-no-session-a1", ImageMime::Png, &png, None);
+    let album_second = image_attachment_for("bridge-no-session-a2", ImageMime::Jpeg, &jpeg, None);
+    rig.telegram.set_image_file(
+        "bridge-no-session-a1",
+        "photos/no-session-a1.png",
+        png.clone(),
+    );
+    rig.telegram.set_image_file(
+        "bridge-no-session-a2",
+        "photos/no-session-a2.jpg",
+        jpeg.clone(),
+    );
+    dispatch_accepted(
+        &rig,
+        &accepted_album(3, Some("album caption"), &[album_first, album_second]),
+    )
+    .await;
+
+    let pdf_bytes = pdf_bytes();
+    let pdf = pdf_attachment_for(
+        "bridge-no-session-pdf",
+        Some(pdf_bytes.len() as u64),
+        Some("no-session.pdf"),
+    );
+    rig.telegram.set_image_file(
+        "bridge-no-session-pdf",
+        "documents/no-session.pdf",
+        pdf_bytes,
+    );
+    dispatch_accepted(&rig, &accepted_pdf(4, Some("pdf caption"), &pdf)).await;
+
+    let audio = voice_bytes();
+    let voice = voice_attachment_for("bridge-no-session-voice", Some(audio.len() as u64), 7);
+    rig.telegram
+        .set_image_file("bridge-no-session-voice", "voice/no-session.ogg", audio);
+    dispatch_accepted(&rig, &accepted_voice(5, Some("voice caption"), &voice)).await;
+
+    dispatch_accepted(
+        &rig,
+        &accepted_unsupported_dated(6, Some("/new ignored caption"), unix_now_secs()),
+    )
+    .await;
+
+    let replies = rig.telegram.sent_texts();
+    assert_eq!(replies.len(), 6, "{replies:?}");
+    assert!(
+        replies.iter().all(|reply| reply == BRIDGE_NO_SESSION_REPLY),
+        "{replies:?}"
+    );
+    assert!(
+        replies
+            .iter()
+            .all(|reply| !reply.contains("bridge text without binding")),
+        "{replies:?}"
+    );
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.telegram.keyboard_messages().is_empty());
+    assert!(rig.opencode.requests().is_empty());
+    assert!(rig.opencode.session_create_requests().is_empty());
+    assert!(rig.opencode.prompt_requests().is_empty());
+    assert_eq!(rig.session(), None);
+    assert!(rig.active_runs().is_empty());
+    assert!(lock_store(&rig.store).list_all().expect("inbox").is_empty());
+    assert!(
+        lock_store(&rig.store)
+            .list_unconsumed_stale_message_actions()
+            .expect("stale actions")
+            .is_empty()
+    );
+
+    // Switching back to pult restores auto-create and omits the bridge marker.
+    rig.set_mode(ChatMode::Pult);
+    rig.handle(7, Some("pult auto create")).await;
+    assert!(rig.session().is_some());
+    assert_eq!(rig.opencode.session_create_requests().len(), 1);
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].json()["text"], json!("pult auto create"));
+}
+
+#[tokio::test]
+async fn bridge_without_session_stale_confirm_then_shows_guidance_without_download_or_run() {
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let rig = DialogueRig::with_stale_clock(300, 300, clock).await;
+    rig.set_mode(ChatMode::Bridge);
+    let bytes = png_bytes();
+    let attachment = image_attachment_for("stale-bridge-image", ImageMime::Png, &bytes, None);
+    rig.telegram.set_image_file(
+        "stale-bridge-image",
+        "photos/stale-bridge.png",
+        bytes.clone(),
+    );
+
+    dispatch_accepted(
+        &rig,
+        &accepted_image_dated(
+            1,
+            Some("stale bridge without binding"),
+            &attachment,
+            base - 1_000,
+        ),
+    )
+    .await;
+    rig.drain_outbox().await;
+
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.requests().is_empty());
+    assert_eq!(rig.session(), None);
+    let keyboard = rig.telegram.last_reply_markup().expect("stale keyboard");
+    let key = stale_key(&keyboard);
+    assert_eq!(
+        permission_pending(&rig, &key).prompt_text,
+        "stale bridge without binding"
+    );
+
+    let confirm = accepted_callback(CallbackAction::StaleMessageConfirm, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm stale bridge message");
+    rig.drain_outbox().await;
+
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some(BRIDGE_NO_SESSION_REPLY)
+    );
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.requests().is_empty());
+    assert!(rig.opencode.session_create_requests().is_empty());
+    assert!(rig.opencode.prompt_requests().is_empty());
+    assert_eq!(rig.session(), None);
+    assert!(rig.active_runs().is_empty());
+    assert!(
+        lock_store(&rig.store)
+            .queued_prompt_count("ses_unbound")
+            .expect("queued count")
+            == 0
+    );
+    assert_eq!(permission_pending(&rig, &key).consumed_at, Some(base));
+}
+
+#[tokio::test]
+async fn bridge_bound_session_text_prompt_appends_marker_transiently_and_pult_omits_it() {
+    let capture = LogCapture::start();
+    let rig = DialogueRig::new().await;
+    rig.set_mode(ChatMode::Bridge);
+    rig.bind_session("ses_bound_bridge");
+    let secret = "SECRET_BRIDGE_TEXT_CONTENT";
+
+    rig.handle(1, Some(secret)).await;
+
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].target, "/api/session/ses_bound_bridge/prompt");
+    let body = prompts[0].json();
+    let expected = format!("{secret}\n{TELEGRAM_ORIGIN_MARKER}");
+    assert_eq!(body["text"], json!(expected));
+    let text = body["text"].as_str().expect("prompt text");
+    assert_eq!(text.matches(TELEGRAM_ORIGIN_MARKER).count(), 1);
+    assert_eq!(text.lines().last(), Some(TELEGRAM_ORIGIN_MARKER));
+    assert_eq!(body["delivery"], json!("queue"));
+    assert_eq!(body["resume"], json!(true));
+    assert!(rig.opencode.session_create_requests().is_empty());
+    assert_eq!(
+        rig.active_runs()[0].session_id,
+        "ses_bound_bridge".to_owned()
+    );
+    assert!(lock_store(&rig.store).list_all().expect("inbox").is_empty());
+    assert!(
+        lock_store(&rig.store)
+            .list_unconsumed_stale_message_actions()
+            .expect("stale actions")
+            .is_empty()
+    );
+
+    let logs = capture.contents();
+    for secret_value in [
+        secret,
+        TELEGRAM_ORIGIN_MARKER,
+        TEST_TELEGRAM_TOKEN,
+        TEST_OPENCODE_PASSWORD,
+    ] {
+        assert!(
+            !logs.contains(secret_value),
+            "log leaked {secret_value}: {logs}"
+        );
+    }
+
+    let pult = DialogueRig::new().await;
+    pult.bind_session("ses_bound_pult");
+    pult.handle(2, Some("pult text")).await;
+    let prompts = pult.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].json()["text"], json!("pult text"));
+    assert!(
+        !prompts[0].json()["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(TELEGRAM_ORIGIN_MARKER)
+    );
+}
+
+#[tokio::test]
+async fn bridge_bound_session_image_and_album_append_marker_exactly_once() {
+    let rig = DialogueRig::new().await;
+    rig.set_mode(ChatMode::Bridge);
+    rig.bind_session("ses_media_bridge");
+    let png = png_bytes();
+    let jpeg = jpeg_bytes();
+
+    let single = image_attachment_for("bridge-image", ImageMime::Jpeg, &jpeg, None);
+    rig.telegram
+        .set_image_file("bridge-image", "photos/bridge.jpg", jpeg.clone());
+    dispatch_accepted(
+        &rig,
+        &accepted_image(1, Some("bridge image caption"), &single),
+    )
+    .await;
+    let session_id = "ses_media_bridge";
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    let expected = format!("bridge image caption\n{TELEGRAM_ORIGIN_MARKER}");
+    assert_eq!(prompts[0].json()["text"], json!(expected));
+    assert_eq!(
+        prompts[0].json()["text"]
+            .as_str()
+            .expect("text")
+            .matches(TELEGRAM_ORIGIN_MARKER)
+            .count(),
+        1
+    );
+    assert_eq!(
+        prompts[0].json()["text"]
+            .as_str()
+            .expect("text")
+            .lines()
+            .last(),
+        Some(TELEGRAM_ORIGIN_MARKER)
+    );
+    assert_eq!(
+        prompts[0].target,
+        format!("/api/session/{session_id}/prompt")
+    );
+    assert!(prompts[0].json()["files"].is_array());
+    assert!(rig.opencode.session_create_requests().is_empty());
+    assert!(
+        lock_store(&rig.store)
+            .transition_run(1, RunStatus::Done, unix_now_secs() + 1_000)
+            .expect("finish image run")
+    );
+
+    let captionless = image_attachment_for("bridge-image-2", ImageMime::Png, &png, None);
+    rig.telegram
+        .set_image_file("bridge-image-2", "photos/bridge-2.png", png.clone());
+    dispatch_accepted(&rig, &accepted_image(2, None, &captionless)).await;
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 2);
+    let expected = format!("{IMAGE_PROMPT_FALLBACK_TEXT}\n{TELEGRAM_ORIGIN_MARKER}");
+    assert_eq!(prompts[1].json()["text"], json!(expected));
+    assert_eq!(
+        prompts[1].json()["text"]
+            .as_str()
+            .expect("text")
+            .matches(TELEGRAM_ORIGIN_MARKER)
+            .count(),
+        1
+    );
+    assert!(
+        lock_store(&rig.store)
+            .transition_run(2, RunStatus::Done, unix_now_secs() + 1_000)
+            .expect("finish captionless image run")
+    );
+
+    let first = image_attachment_for("bridge-album-1", ImageMime::Png, &png, None);
+    let second = image_attachment_for("bridge-album-2", ImageMime::Jpeg, &jpeg, None);
+    rig.telegram
+        .set_image_file("bridge-album-1", "photos/bridge-album-1.png", png.clone());
+    rig.telegram
+        .set_image_file("bridge-album-2", "photos/bridge-album-2.jpg", jpeg.clone());
+    dispatch_accepted(
+        &rig,
+        &accepted_album(3, Some("bridge album caption"), &[first, second]),
+    )
+    .await;
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 3);
+    let expected = format!("bridge album caption\n{TELEGRAM_ORIGIN_MARKER}");
+    assert_eq!(prompts[2].json()["text"], json!(expected));
+    assert_eq!(prompts[2].json()["files"].as_array().map(Vec::len), Some(2));
+    assert!(
+        lock_store(&rig.store)
+            .transition_run(3, RunStatus::Done, unix_now_secs() + 1_000)
+            .expect("finish album run")
+    );
+
+    let first = image_attachment_for("bridge-album-3", ImageMime::Png, &png, None);
+    let second = image_attachment_for("bridge-album-4", ImageMime::Jpeg, &jpeg, None);
+    rig.telegram
+        .set_image_file("bridge-album-3", "photos/bridge-album-3.png", png.clone());
+    rig.telegram
+        .set_image_file("bridge-album-4", "photos/bridge-album-4.jpg", jpeg);
+    dispatch_accepted(&rig, &accepted_album(4, None, &[first, second])).await;
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 4);
+    let expected = format!("{ALBUM_PROMPT_FALLBACK_TEXT}\n{TELEGRAM_ORIGIN_MARKER}");
+    assert_eq!(prompts[3].json()["text"], json!(expected));
+    assert_eq!(prompts[3].json()["files"].as_array().map(Vec::len), Some(2));
+    for request in prompts {
+        assert_eq!(request.target, format!("/api/session/{session_id}/prompt"));
+        let text = request.json()["text"]
+            .as_str()
+            .expect("prompt text")
+            .to_owned();
+        assert_eq!(text.matches(TELEGRAM_ORIGIN_MARKER).count(), 1);
+        assert_eq!(text.lines().last(), Some(TELEGRAM_ORIGIN_MARKER));
+    }
+    assert!(rig.opencode.session_create_requests().is_empty());
+    assert!(
+        lock_store(&rig.store)
+            .list_queued_prompts(session_id)
+            .expect("queued")
+            .is_empty()
+    );
+    assert!(
+        lock_store(&rig.store)
+            .list_unconsumed_permission_actions()
+            .expect("pending")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn bridge_bound_session_pdf_and_voice_append_marker_at_end_without_files_or_db_text() {
+    let extracted = "Extracted bridge PDF body";
+    let rig = DialogueRig::with_pdf_extractor(Arc::new(FakePdfExtractor::success(extracted))).await;
+    rig.set_mode(ChatMode::Bridge);
+    rig.bind_session("ses_doc_bridge");
+    let bytes = pdf_bytes();
+    let attachment = pdf_attachment_for("bridge-pdf", Some(bytes.len() as u64), None);
+    rig.telegram
+        .set_image_file("bridge-pdf", "documents/bridge.pdf", bytes.clone());
+
+    dispatch_accepted(
+        &rig,
+        &accepted_pdf(1, Some("/new bridge pdf caption"), &attachment),
+    )
+    .await;
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    let expected = format!(
+        "/new bridge pdf caption\n\n{PDF_TEXT_BEGIN_DELIMITER}\n{extracted}\n{PDF_TEXT_END_DELIMITER}\n{TELEGRAM_ORIGIN_MARKER}"
+    );
+    assert_eq!(prompts[0].json()["text"], json!(expected));
+    assert!(prompts[0].json().get("files").is_none());
+    let text = prompts[0].json()["text"].as_str().expect("text").to_owned();
+    assert_eq!(text.matches(TELEGRAM_ORIGIN_MARKER).count(), 1);
+    assert_eq!(text.lines().last(), Some(TELEGRAM_ORIGIN_MARKER));
+    assert_eq!(prompts[0].target, "/api/session/ses_doc_bridge/prompt");
+    assert!(rig.opencode.session_create_requests().is_empty());
+    assert!(
+        lock_store(&rig.store)
+            .transition_run(1, RunStatus::Done, unix_now_secs() + 1_000)
+            .expect("finish pdf run")
+    );
+
+    let bytes = pdf_bytes();
+    let attachment = pdf_attachment_for("bridge-pdf-2", Some(bytes.len() as u64), None);
+    rig.telegram
+        .set_image_file("bridge-pdf-2", "documents/bridge-2.pdf", bytes);
+    dispatch_accepted(&rig, &accepted_pdf(2, None, &attachment)).await;
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 2);
+    let expected = format!(
+        "{PDF_PROMPT_FALLBACK_TEXT}\n\n{PDF_TEXT_BEGIN_DELIMITER}\n{extracted}\n{PDF_TEXT_END_DELIMITER}\n{TELEGRAM_ORIGIN_MARKER}"
+    );
+    assert_eq!(prompts[1].json()["text"], json!(expected));
+    assert!(prompts[1].json().get("files").is_none());
+    assert_eq!(
+        prompts[1].json()["text"]
+            .as_str()
+            .expect("text")
+            .matches(TELEGRAM_ORIGIN_MARKER)
+            .count(),
+        1
+    );
+
+    let voice_rig = DialogueRig::with_voice_model(Some(VOICE_MODEL_REF)).await;
+    voice_rig.opencode.set_models(&[voice_model_value()]);
+    voice_rig.set_mode(ChatMode::Bridge);
+    voice_rig.bind_session("ses_voice_bridge");
+    let audio = voice_bytes();
+    let voice = voice_attachment_for(VOICE_SECRET_FILE_ID, Some(audio.len() as u64), 7);
+    voice_rig
+        .telegram
+        .set_image_file(VOICE_SECRET_FILE_ID, "voice/bridge.ogg", audio);
+    let transcript = format!("{VOICE_SECRET_TRANSCRIPT} /mode pult not a command");
+    voice_rig.opencode.set_transcription_response(json!({
+        "data": { "text": format!("  {transcript} \n") }
+    }));
+    dispatch_accepted(
+        &voice_rig,
+        &accepted_voice(3, Some("ignored voice caption"), &voice),
+    )
+    .await;
+    let prompts = voice_rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    let expected = format!("{transcript}\n{TELEGRAM_ORIGIN_MARKER}");
+    assert_eq!(prompts[0].json()["text"], json!(expected));
+    assert!(prompts[0].json().get("files").is_none());
+    let text = prompts[0].json()["text"].as_str().expect("text").to_owned();
+    assert_eq!(text.matches(TELEGRAM_ORIGIN_MARKER).count(), 1);
+    assert_eq!(text.lines().last(), Some(TELEGRAM_ORIGIN_MARKER));
+    assert!(!text.contains("ignored voice caption"), "{text}");
+    assert_eq!(prompts[0].target, "/api/session/ses_voice_bridge/prompt");
+    assert!(voice_rig.opencode.session_create_requests().is_empty());
+    assert_eq!(voice_rig.session().as_deref(), Some("ses_voice_bridge"));
+    assert!(
+        lock_store(&voice_rig.store)
+            .list_queued_prompts("ses_voice_bridge")
+            .expect("queued")
+            .is_empty()
+    );
+    assert!(
+        lock_store(&voice_rig.store)
+            .list_unconsumed_permission_actions()
+            .expect("pending")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn bridge_commands_and_unknown_slashes_stay_daemon_static_and_captions_are_prompts() {
+    let rig = DialogueRig::new().await;
+    rig.set_mode(ChatMode::Bridge);
+    rig.bind_session("ses_cmd_bridge");
+
+    rig.handle(1, Some("/projects")).await;
+    assert_eq!(
+        rig.telegram.sent_texts()[0],
+        format!("{PROJECTS_HEADER}\n- {PROJECT_NAME} (current)")
+    );
+    rig.handle(2, Some("/status")).await;
+    assert!(rig.telegram.sent_texts()[1].contains("Mode: bridge\n"));
+    rig.handle(3, Some("/mode")).await;
+    assert_eq!(rig.telegram.sent_texts()[2], "Mode: bridge.");
+    rig.handle(4, Some("/unknown")).await;
+    assert_eq!(rig.telegram.sent_texts()[3], UNKNOWN_COMMAND_REPLY);
+    rig.handle(5, Some("/START")).await;
+    assert_eq!(rig.telegram.sent_texts()[4], UNKNOWN_COMMAND_REPLY);
+    rig.handle(6, Some("/mode bridge extra")).await;
+    assert_eq!(rig.telegram.sent_texts()[5], MODE_USAGE_REPLY);
+    rig.handle(7, Some("/mode telegram")).await;
+    assert_eq!(rig.telegram.sent_texts()[6], MODE_INVALID_ARGUMENT_REPLY);
+
+    assert!(rig.opencode.prompt_requests().is_empty());
+    assert!(rig.opencode.session_create_requests().is_empty());
+    assert_eq!(rig.session().as_deref(), Some("ses_cmd_bridge"));
+    let replies_before = rig.telegram.sent_texts().len();
+
+    let bytes = jpeg_bytes();
+    let attachment = image_attachment_for("bridge-caption-image", ImageMime::Jpeg, &bytes, None);
+    rig.telegram
+        .set_image_file("bridge-caption-image", "photos/caption.jpg", bytes);
+    dispatch_accepted(
+        &rig,
+        &accepted_image(8, Some("/new /mode pult caption"), &attachment),
+    )
+    .await;
+
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(
+        prompts[0].json()["text"],
+        json!(format!("/new /mode pult caption\n{TELEGRAM_ORIGIN_MARKER}"))
+    );
+    assert!(rig.opencode.session_create_requests().is_empty());
+    assert_eq!(rig.session().as_deref(), Some("ses_cmd_bridge"));
+    assert_eq!(
+        rig.telegram.sent_texts().len(),
+        replies_before,
+        "caption must not produce another command reply"
+    );
+    assert_eq!(
+        lock_store(&rig.store)
+            .get_mode(CHAT_ID)
+            .expect("mode unchanged"),
+        ChatMode::Bridge
+    );
+}
+
+#[tokio::test]
+async fn bridge_busy_queue_and_interrupt_preserve_bound_session_and_apply_marker_at_dispatch() {
+    let rig = DialogueRig::new().await;
+    rig.set_mode(ChatMode::Bridge);
+    rig.bind_session("ses_busy_bridge");
+    rig.handle(1, Some("first bridge")).await;
+    let first_prompt_id = rig.run(1).prompt_message_id.expect("first prompt id");
+    rig.handle(2, Some("second bridge")).await;
+    assert_eq!(rig.telegram.sent_texts()[0], BUSY_SESSION_REPLY);
+    let keyboard = rig.telegram.last_reply_markup().expect("busy keyboard");
+    let key = button_data(&keyboard, QUEUE_BUTTON_TEXT)
+        .strip_prefix("q:")
+        .expect("queue prefix")
+        .to_owned();
+    let pending = permission_pending(&rig, &key);
+    assert_eq!(pending.prompt_text, "second bridge");
+    assert_eq!(pending.session_id.as_deref(), Some("ses_busy_bridge"));
+
+    let queue = accepted_callback(CallbackAction::Queue, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&queue)
+        .await
+        .expect("queue bridge prompt");
+    rig.drain_outbox().await;
+    let queued = lock_store(&rig.store)
+        .list_queued_prompts("ses_busy_bridge")
+        .expect("queued");
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].prompt_text, "second bridge");
+    assert!(!queued[0].prompt_text.contains(TELEGRAM_ORIGIN_MARKER));
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+
+    rig.opencode.set_messages(
+        "ses_busy_bridge",
+        success_messages_for_prompt(&first_prompt_id),
+    );
+    rig.dialogue
+        .handle_server_event(&execution_event(
+            "session.execution.succeeded",
+            "ses_busy_bridge",
+        ))
+        .await
+        .expect("success event");
+    rig.drain_outbox().await;
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[1].target, "/api/session/ses_busy_bridge/prompt");
+    assert_eq!(
+        prompts[1].json()["text"],
+        json!(format!("second bridge\n{TELEGRAM_ORIGIN_MARKER}"))
+    );
+    assert_eq!(rig.active_runs()[0].id, 2);
+    assert_eq!(
+        lock_store(&rig.store)
+            .queued_prompt_count("ses_busy_bridge")
+            .expect("count"),
+        0
+    );
+
+    // Interrupt-and-send in bridge mode targets the same bound session.
+    let rig = DialogueRig::new().await;
+    rig.set_mode(ChatMode::Bridge);
+    rig.bind_session("ses_interrupt_bridge");
+    rig.handle(1, Some("slow bridge")).await;
+    rig.handle(2, Some("urgent bridge")).await;
+    let keyboard = rig.telegram.last_reply_markup().expect("busy keyboard");
+    let key = button_data(&keyboard, INTERRUPT_BUTTON_TEXT)
+        .strip_prefix("x:")
+        .expect("interrupt prefix")
+        .to_owned();
+    let interrupt = accepted_callback(CallbackAction::InterruptAndSend, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&interrupt)
+        .await
+        .expect("interrupt bridge prompt");
+    rig.drain_outbox().await;
+    let interrupts = rig.opencode.interrupt_requests();
+    assert_eq!(interrupts.len(), 1);
+    assert_eq!(
+        interrupts[0].target,
+        "/api/session/ses_interrupt_bridge/interrupt?resume=false"
+    );
+    let queued = lock_store(&rig.store)
+        .list_queued_prompts("ses_interrupt_bridge")
+        .expect("queued");
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].prompt_text, "urgent bridge");
+    assert!(!queued[0].prompt_text.contains(TELEGRAM_ORIGIN_MARKER));
+
+    rig.dialogue
+        .handle_server_event(&execution_event(
+            "session.execution.interrupted",
+            "ses_interrupt_bridge",
+        ))
+        .await
+        .expect("interrupted event");
+    rig.drain_outbox().await;
+    assert_eq!(rig.run(1).status, RunStatus::Aborted);
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(
+        prompts[1].json()["text"],
+        json!(format!("urgent bridge\n{TELEGRAM_ORIGIN_MARKER}"))
+    );
+    assert_eq!(rig.active_runs()[0].id, 2);
+    assert!(rig.opencode.session_create_requests().is_empty());
+}
+
+#[tokio::test]
+async fn queued_prompt_marker_uses_mode_at_dispatch_for_both_directions() {
+    // Queued while bridge, dispatched after switching to pult: no marker.
+    let rig = DialogueRig::new().await;
+    rig.set_mode(ChatMode::Bridge);
+    rig.bind_session("ses_queue_mode");
+    rig.handle(1, Some("first bridge")).await;
+    rig.handle(2, Some("queued while bridge")).await;
+    let keyboard = rig.telegram.last_reply_markup().expect("busy keyboard");
+    let key = button_data(&keyboard, QUEUE_BUTTON_TEXT)
+        .strip_prefix("q:")
+        .expect("queue prefix")
+        .to_owned();
+    let queue = accepted_callback(CallbackAction::Queue, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue.handle_callback(&queue).await.expect("queue");
+    rig.drain_outbox().await;
+    assert_eq!(
+        lock_store(&rig.store)
+            .list_queued_prompts("ses_queue_mode")
+            .expect("queued")[0]
+            .prompt_text,
+        "queued while bridge"
+    );
+    rig.handle(3, Some("/mode pult")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some("Mode: pult.")
+    );
+    let first_prompt_id = rig.run(1).prompt_message_id.expect("first prompt id");
+    rig.opencode.set_messages(
+        "ses_queue_mode",
+        success_messages_for_prompt(&first_prompt_id),
+    );
+    rig.dialogue
+        .handle_server_event(&execution_event(
+            "session.execution.succeeded",
+            "ses_queue_mode",
+        ))
+        .await
+        .expect("success");
+    rig.drain_outbox().await;
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[1].json()["text"], json!("queued while bridge"));
+    assert!(
+        !prompts[1].json()["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(TELEGRAM_ORIGIN_MARKER)
+    );
+
+    // Queued while pult, dispatched after switching to bridge: marker is added.
+    let rig = DialogueRig::new().await;
+    rig.bind_session("ses_queue_pult");
+    rig.handle(1, Some("first pult")).await;
+    assert_eq!(
+        rig.opencode.prompt_requests()[0].json()["text"],
+        json!("first pult")
+    );
+    rig.handle(2, Some("queued while pult")).await;
+    let keyboard = rig.telegram.last_reply_markup().expect("busy keyboard");
+    let key = button_data(&keyboard, QUEUE_BUTTON_TEXT)
+        .strip_prefix("q:")
+        .expect("queue prefix")
+        .to_owned();
+    let queue = accepted_callback(CallbackAction::Queue, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue.handle_callback(&queue).await.expect("queue");
+    rig.drain_outbox().await;
+    assert_eq!(
+        lock_store(&rig.store)
+            .list_queued_prompts("ses_queue_pult")
+            .expect("queued")[0]
+            .prompt_text,
+        "queued while pult"
+    );
+    rig.handle(3, Some("/mode bridge")).await;
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some("Mode: bridge.")
+    );
+    let first_prompt_id = rig.run(1).prompt_message_id.expect("first prompt id");
+    rig.opencode.set_messages(
+        "ses_queue_pult",
+        success_messages_for_prompt(&first_prompt_id),
+    );
+    rig.dialogue
+        .handle_server_event(&execution_event(
+            "session.execution.succeeded",
+            "ses_queue_pult",
+        ))
+        .await
+        .expect("success");
+    rig.drain_outbox().await;
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(
+        prompts[1].json()["text"],
+        json!(format!("queued while pult\n{TELEGRAM_ORIGIN_MARKER}"))
+    );
+}
+
+#[tokio::test]
+async fn bridge_bound_session_stale_send_adds_marker_and_discard_does_not_prompt() {
+    let base = unix_now_secs();
+    let clock = TestClock::new(base);
+    let rig = DialogueRig::with_stale_clock(300, 300, clock).await;
+    rig.set_mode(ChatMode::Bridge);
+    rig.bind_session("ses_stale_bridge");
+
+    dispatch_accepted(
+        &rig,
+        &accepted_update_dated(
+            1,
+            OWNER_ID,
+            CHAT_ID,
+            Some("stale bridge send"),
+            base - 1_000,
+        ),
+    )
+    .await;
+    rig.drain_outbox().await;
+    assert!(rig.opencode.prompt_requests().is_empty());
+    let keyboard = rig.telegram.last_reply_markup().expect("stale keyboard");
+    let key = stale_key(&keyboard);
+    let confirm = accepted_callback(CallbackAction::StaleMessageConfirm, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&confirm)
+        .await
+        .expect("confirm stale send");
+    rig.drain_outbox().await;
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(
+        prompts[0].json()["text"],
+        json!(format!("stale bridge send\n{TELEGRAM_ORIGIN_MARKER}"))
+    );
+    assert_eq!(prompts[0].target, "/api/session/ses_stale_bridge/prompt");
+    assert!(rig.opencode.session_create_requests().is_empty());
+    assert_eq!(rig.active_runs()[0].status, RunStatus::Running);
+    assert!(
+        lock_store(&rig.store)
+            .transition_run(1, RunStatus::Done, base + 1_000)
+            .expect("finish stale run")
+    );
+
+    dispatch_accepted(
+        &rig,
+        &accepted_update_dated(
+            2,
+            OWNER_ID,
+            CHAT_ID,
+            Some("stale bridge discard"),
+            base - 1_000,
+        ),
+    )
+    .await;
+    rig.drain_outbox().await;
+    let keyboard = rig.telegram.last_reply_markup().expect("discard keyboard");
+    let key = stale_key(&keyboard);
+    let discard = accepted_callback(CallbackAction::StaleMessageDiscard, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&discard)
+        .await
+        .expect("discard stale message");
+    rig.drain_outbox().await;
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert!(rig.active_runs().is_empty());
+    assert_eq!(permission_pending(&rig, &key).consumed_at, Some(base));
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_STALE_DISCARDED_REPLY)
+    );
+}
+
+#[tokio::test]
+async fn bridge_permissions_and_outbox_final_answer_match_pult_semantics() {
+    let rig = DialogueRig::new().await;
+    rig.set_mode(ChatMode::Bridge);
+    rig.bind_session("ses_perm_bridge");
+    rig.handle(1, Some("bridge permission run")).await;
+    let prompt_id = rig.run(1).prompt_message_id.expect("prompt id");
+
+    let event = permission_asked_event(
+        "per_bridge",
+        "ses_perm_bridge",
+        "shell",
+        &["echo bridge-permission"],
+        &["echo *"],
+    );
+    rig.dialogue
+        .handle_server_event(&event)
+        .await
+        .expect("permission asked");
+    let keyboard = rig
+        .telegram
+        .last_reply_markup()
+        .expect("permission keyboard");
+    let key = button_data(&keyboard, PERMISSION_ONCE_BUTTON_TEXT)
+        .strip_prefix("po:")
+        .expect("po prefix")
+        .to_owned();
+    let pending = permission_pending(&rig, &key);
+    assert_eq!(pending.session_id.as_deref(), Some("ses_perm_bridge"));
+    assert_eq!(pending.kind, PENDING_ACTION_KIND_PERMISSION_CHOICE);
+
+    let callback = accepted_callback(CallbackAction::PermissionOnce, &key, OWNER_ID, CHAT_ID);
+    rig.dialogue
+        .handle_callback(&callback)
+        .await
+        .expect("permission once");
+    rig.drain_outbox().await;
+    let replies = rig.opencode.permission_reply_requests();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        rig.telegram
+            .answer_callback_requests()
+            .last()
+            .expect("answer")["text"],
+        json!(CALLBACK_PERMISSION_ONCE_ALLOWED_REPLY)
+    );
+    assert!(permission_pending(&rig, &key).consumed_at.is_some());
+
+    rig.opencode
+        .set_messages("ses_perm_bridge", success_messages_for_prompt(&prompt_id));
+    rig.dialogue
+        .handle_server_event(&execution_event(
+            "session.execution.succeeded",
+            "ses_perm_bridge",
+        ))
+        .await
+        .expect("success event");
+    rig.drain_outbox().await;
+    assert_eq!(rig.run(1).status, RunStatus::Done);
+    assert!(rig.active_runs().is_empty());
+    let sent = rig.telegram.sent_texts();
+    assert!(
+        sent.iter().any(|text| text == FINAL_ANSWER),
+        "outbox must deliver final answer: {sent:?}"
+    );
+    assert!(
+        sent.iter()
+            .all(|text| !text.contains(TELEGRAM_ORIGIN_MARKER)),
+        "outbox replies must not include prompt marker: {sent:?}"
+    );
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(
+        prompts[0].json()["text"],
+        json!(format!("bridge permission run\n{TELEGRAM_ORIGIN_MARKER}"))
+    );
+    let counts = lock_store(&rig.store)
+        .outbox_counts()
+        .expect("outbox counts");
+    assert_eq!(counts.pending, 0);
+    assert_eq!(counts.sending, 0);
+    for item in lock_store(&rig.store).list_outbox().expect("outbox") {
+        assert!(item.payload.is_none());
+        assert!(item.fallback_payload.is_none());
+        assert!(item.caption.is_none());
+    }
+}
+
+#[tokio::test]
+async fn bridge_forms_receive_text_answers_without_prompt_marker_or_media_routing() {
+    let rig = DialogueRig::new().await;
+    rig.set_mode(ChatMode::Bridge);
+    rig.bind_session("ses_form_bridge");
+    rig.handle(1, Some("bridge form run")).await;
+    let session_id = "ses_form_bridge";
+
+    rig.dialogue
+        .handle_server_event(&form_created_event(
+            "frm_bridge",
+            session_id,
+            "Bridge question",
+            json!([form_field("q0", "Answer", None, json!([]), true)]),
+        ))
+        .await
+        .expect("form created");
+    let keyboard = rig.telegram.last_reply_markup().expect("form keyboard");
+    let key = form_cancel_key(&keyboard);
+    let action = form_action_for(&rig, &key);
+    assert_eq!(action.kind, PENDING_ACTION_KIND_FORM_CHOICE);
+    assert_eq!(action.session_id.as_deref(), Some(session_id));
+
+    rig.handle(2, Some("form answer via bridge")).await;
+    let replies = rig.opencode.form_reply_requests();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].json(),
+        json!({ "answer": { "q0": "form answer via bridge" } })
+    );
+    assert_eq!(form_pending(&rig, "frm_bridge").status, FormStatus::Settled);
+    assert!(
+        rig.telegram
+            .sent_texts()
+            .iter()
+            .any(|text| text == FORM_ANSWER_SUBMITTED_NOTICE)
+    );
+    assert_eq!(rig.opencode.prompt_requests().len(), 1);
+    assert!(
+        !rig.opencode.prompt_requests()[0].json()["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("form answer via bridge")
+    );
+
+    // Media captions bypass form routing and remain prompt text with a marker.
+    rig.dialogue
+        .handle_server_event(&form_created_event(
+            "frm_bridge_media",
+            session_id,
+            "Second question",
+            json!([form_field("q0", "Answer", None, json!([]), true)]),
+        ))
+        .await
+        .expect("second form created");
+    assert_eq!(
+        form_pending(&rig, "frm_bridge_media").status,
+        FormStatus::Active
+    );
+    let bytes = jpeg_bytes();
+    let attachment = image_attachment_for("bridge-form-image", ImageMime::Jpeg, &bytes, None);
+    rig.telegram
+        .set_image_file("bridge-form-image", "photos/form.jpg", bytes);
+    dispatch_accepted(
+        &rig,
+        &accepted_image(3, Some("/status not a form answer"), &attachment),
+    )
+    .await;
+    rig.drain_outbox().await;
+    let prompts = rig.opencode.prompt_requests();
+    assert_eq!(
+        prompts.len(),
+        1,
+        "media caption is busy/prompt input, not a form answer or command"
+    );
+    assert_eq!(
+        rig.telegram.sent_texts().last().map(String::as_str),
+        Some(BUSY_SESSION_REPLY)
+    );
+    let keyboard = rig.telegram.last_reply_markup().expect("busy keyboard");
+    let key = button_data(&keyboard, QUEUE_BUTTON_TEXT)
+        .strip_prefix("q:")
+        .expect("queue key")
+        .to_owned();
+    let pending = permission_pending(&rig, &key);
+    assert_eq!(pending.prompt_text, "/status not a form answer");
+    assert!(!pending.prompt_text.contains(TELEGRAM_ORIGIN_MARKER));
+    assert_eq!(
+        form_pending(&rig, "frm_bridge_media").status,
+        FormStatus::Active
+    );
+    assert!(rig.telegram.get_file_requests().is_empty());
+    assert!(rig.telegram.file_download_requests().is_empty());
+    assert!(rig.opencode.session_create_requests().is_empty());
 }

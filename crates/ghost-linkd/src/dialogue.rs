@@ -26,8 +26,8 @@ use ghost_link_core::{
     Command, CommandError, CommandKind, CommandParse, DEFAULT_MODEL_VARIANT, ImageAttachment,
     ImageMime, MAX_ALBUM_BYTES, MAX_ALBUM_IMAGES, MAX_IMAGE_ATTACHMENT_BYTES,
     MAX_PDF_ATTACHMENT_BYTES, MAX_TRANSCRIPT_CHARS, MAX_VOICE_ATTACHMENT_BYTES, MediaAttachment,
-    MessageAttachment, MessageUpdate, PDF_MIME, PdfAttachment, PermissionDecisionChoice, RunStatus,
-    VOICE_MIME, VoiceAttachment, admit_update, is_message_stale, is_valid_model_id,
+    MessageAttachment, MessageUpdate, ModeArg, PDF_MIME, PdfAttachment, PermissionDecisionChoice,
+    RunStatus, VOICE_MIME, VoiceAttachment, admit_update, is_message_stale, is_valid_model_id,
     is_valid_model_provider_id, is_valid_model_variant, is_valid_session_id, split_model_arg,
     split_model_reference, validate_album_images,
 };
@@ -41,7 +41,7 @@ use ghost_link_opencode::{
     decode_session_tool_event,
 };
 use ghost_link_store::{
-    ClaimedForm, FormCancelOutcome, FormInvalidation, FormOptionOutcome, FormTextOutcome,
+    ChatMode, ClaimedForm, FormCancelOutcome, FormInvalidation, FormOptionOutcome, FormTextOutcome,
     NewOutboxMessage, NewPendingAction, NewPendingForm, NewQueuedPrompt,
     PENDING_ACTION_KIND_BUSY_CHOICE, PENDING_ACTION_KIND_FORM_CHOICE,
     PENDING_ACTION_KIND_PERMISSION_ALWAYS_CONFIRM, PENDING_ACTION_KIND_PERMISSION_CHOICE,
@@ -356,11 +356,60 @@ pub const UNKNOWN_COMMAND_REPLY: &str = "Unknown command. Use /help to see avail
 /// Reply when a no-argument command receives extra tokens.
 pub const UNEXPECTED_ARGUMENTS_REPLY: &str =
     "This command does not take arguments. Use /help to see available commands.";
+/// Usage reply for `/mode` with extra tokens.
+pub const MODE_USAGE_REPLY: &str =
+    "Usage: /mode [pult|bridge]. Use /mode to show the current mode.";
+/// Reply when `/mode` receives an unsupported argument.
+pub const MODE_INVALID_ARGUMENT_REPLY: &str = "Invalid mode. Use /mode pult or /mode bridge.";
+/// Static guidance when bridge-mode input arrives without a bound session.
+pub const BRIDGE_NO_SESSION_REPLY: &str =
+    "No session is bound in bridge mode. Use /resume <session-id> or /new to bind a session first.";
+/// Separate final line appended transiently to Telegram-originated bridge prompts.
+///
+/// The marker is plain text (no Markdown or ANSI) and is never persisted in
+/// SQLite, never parsed as a command, and never logged with prompt content.
+pub const TELEGRAM_ORIGIN_MARKER: &str = "└─ Отправлено из Telegram";
+
+/// Honest static mirror state shown by `/status` and `/help` until P1.5 wires
+/// the live reverse-mirror worker.
+///
+/// P1.5 replaces this placeholder with live `active` / `paused: session
+/// unavailable` states; the structured helper keeps the status/help contract
+/// stable while no reverse mirror is running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirrorState {
+    /// Reverse mirroring is disabled (pult mode or bridge without a bound session).
+    Disabled,
+    /// Bridge mode has a bound session, but P1.5 reverse mirroring is not started yet.
+    NotStarted,
+}
+
+impl MirrorState {
+    /// Computes the placeholder mirror state for the current mode/binding.
+    ///
+    /// This is intentionally not live worker state: P1.5 replaces the
+    /// placeholder with active/paused reporting.
+    pub const fn placeholder(mode: ChatMode, has_bound_session: bool) -> Self {
+        match mode {
+            ChatMode::Pult => Self::Disabled,
+            ChatMode::Bridge if has_bound_session => Self::NotStarted,
+            ChatMode::Bridge => Self::Disabled,
+        }
+    }
+
+    /// Complete `/status` and `/help` line.
+    pub const fn status_line(self) -> &'static str {
+        match self {
+            Self::Disabled => "Mirror: disabled",
+            Self::NotStarted => "Mirror: not started",
+        }
+    }
+}
 
 /// Static greeting for `/start`.
 pub const START_REPLY: &str = "GhostLink is running. Use /help to see available commands.";
-/// Static help text for `/help`.
-pub const HELP_REPLY: &str = "/start — show greeting\n/help — show this help\n/projects — list trusted projects\n/project <name> — select a trusted project\n/new — start a new OpenCode session in the current project\n/sessions — list sessions in the current project\n/resume <session-id> — resume a session from the current project\n/models — list available chat models for the current project\n/model <provider/model[#variant]> — set the model and optional variant for the current session\n/variant <name> — select a variant for the current model (default resets)\n/status — show GhostLink status\n/cancel — interrupt the active run (/stop alias)\nSend any text, a JPEG/PNG/WebP image or bounded image album (up to 10 MiB per image, 30 MiB total), a single PDF document (up to 10 MiB; caption becomes the prompt), or a voice message (Ogg/Opus, up to 10 MiB, 1-300 seconds; requires opt-in transcription) to prompt the current session. Media messages do not answer form questions; send text for free-text form answers or use option buttons or Cancel on form questions.";
+/// Static help text for `/help` (mode/bound context is appended per chat).
+pub const HELP_REPLY: &str = "/start — show greeting\n/help — show this help\n/mode [pult|bridge] — show or switch the chat mode (default pult)\n/projects — list trusted projects\n/project <name> — select a trusted project\n/new — start a new OpenCode session in the current project\n/sessions — list sessions in the current project\n/resume <session-id> — resume a session from the current project\n/models — list available chat models for the current project\n/model <provider/model[#variant]> — set the model and optional variant for the current session\n/variant <name> — select a variant for the current model (default resets)\n/status — show GhostLink status\n/cancel — interrupt the active run (/stop alias)\nSend any text, a JPEG/PNG/WebP image or bounded image album (up to 10 MiB per image, 30 MiB total), a single PDF document (up to 10 MiB; caption becomes the prompt), or a voice message (Ogg/Opus, up to 10 MiB, 1-300 seconds; requires opt-in transcription) to prompt the current session. Media messages do not answer forms; send text for free-text form answers or use option buttons or Cancel on form questions. In pult mode a missing session is created automatically; in bridge mode bind a session with /resume or /new before sending messages. Final answers and notices for Telegram-originated runs are delivered through the durable outbox.";
 /// Confirmation after `/new` creates and stores a session.
 pub const NEW_SESSION_REPLY: &str = "New OpenCode session created.";
 /// Reply when `/new` is requested while the current session has an active run.
@@ -603,6 +652,9 @@ enum StaleMedia {
     Voice(VoiceAttachment),
 }
 
+/// Snapshot read atomically from the store for `/status`.
+type StatusSnapshot = (ChatMode, Option<String>, Option<RunStatus>, usize, usize);
+
 /// Shared dialogue state used by the Telegram poller and event loop.
 pub struct Dialogue {
     telegram: Arc<TelegramClient>,
@@ -789,7 +841,8 @@ impl Dialogue {
         let chat_id = accepted.chat_id();
         match accepted.command_parse() {
             CommandParse::Command(Command::Start) => self.reply(chat_id, START_REPLY).await,
-            CommandParse::Command(Command::Help) => self.reply(chat_id, HELP_REPLY).await,
+            CommandParse::Command(Command::Help) => self.handle_help(chat_id).await,
+            CommandParse::Command(Command::Mode(mode)) => self.handle_mode(chat_id, mode).await,
             CommandParse::Command(Command::New) => self.handle_new(chat_id).await,
             CommandParse::Command(Command::Projects) => self.handle_projects(chat_id).await,
             CommandParse::Command(Command::Project(name)) => {
@@ -1145,6 +1198,83 @@ impl Dialogue {
     async fn reply(&self, chat_id: i64, text: &str) -> Result<(), RuntimeError> {
         self.send_text(chat_id, text).await?;
         Ok(())
+    }
+
+    fn chat_mode(&self, chat_id: i64) -> Result<ChatMode, StoreError> {
+        lock_store(&self.store).get_mode(chat_id)
+    }
+
+    fn bridge_without_session(&self, chat_id: i64) -> Result<bool, StoreError> {
+        let store = lock_store(&self.store);
+        Ok(store.get_mode(chat_id)? == ChatMode::Bridge && store.get_session(chat_id)?.is_none())
+    }
+
+    async fn handle_help(&self, chat_id: i64) -> Result<(), RuntimeError> {
+        let project_line = match self.current_project(chat_id) {
+            Ok(Some((name, _))) => format!("Project: {name}"),
+            Ok(None) => "Project: none".to_owned(),
+            Err(_) => {
+                tracing::warn!(chat_id, "help project lookup failed");
+                "Project: unavailable".to_owned()
+            }
+        };
+        let snapshot = {
+            let store = lock_store(&self.store);
+            (|| -> Result<(ChatMode, Option<String>), StoreError> {
+                Ok((store.get_mode(chat_id)?, store.get_session(chat_id)?))
+            })()
+        };
+        let (mode_line, session_line, mirror_line) = match snapshot {
+            Ok((mode, session)) => {
+                let mirror = MirrorState::placeholder(mode, session.is_some());
+                (
+                    format!("Mode: {}", mode.as_str()),
+                    match session {
+                        Some(session_id) => format!("Session: {session_id}"),
+                        None => "Session: none".to_owned(),
+                    },
+                    mirror.status_line().to_owned(),
+                )
+            }
+            Err(_) => {
+                tracing::warn!(chat_id, "help store lookup failed");
+                (
+                    "Mode: unavailable".to_owned(),
+                    "Session: unavailable".to_owned(),
+                    "Mirror: unavailable".to_owned(),
+                )
+            }
+        };
+        let text =
+            format!("{HELP_REPLY}\n{mode_line}\n{project_line}\n{session_line}\n{mirror_line}");
+        self.reply(chat_id, &text).await
+    }
+
+    async fn handle_mode(
+        &self,
+        chat_id: i64,
+        requested: Option<ModeArg>,
+    ) -> Result<(), RuntimeError> {
+        let mode = match requested {
+            Some(argument) => {
+                let mode = match argument {
+                    ModeArg::Pult => ChatMode::Pult,
+                    ModeArg::Bridge => ChatMode::Bridge,
+                };
+                {
+                    lock_store(&self.store).set_mode(chat_id, mode)?;
+                }
+                tracing::info!(
+                    chat_id,
+                    mode = mode.as_str(),
+                    "chat mode updated; binding unchanged"
+                );
+                mode
+            }
+            None => self.chat_mode(chat_id)?,
+        };
+        let reply = format!("Mode: {}.", mode.as_str());
+        self.reply(chat_id, &reply).await
     }
 
     async fn handle_new(&self, chat_id: i64) -> Result<(), RuntimeError> {
@@ -1691,7 +1821,8 @@ impl Dialogue {
         };
         let snapshot = {
             let store = lock_store(&self.store);
-            (|| -> Result<(Option<String>, Option<RunStatus>, usize, usize), StoreError> {
+            (|| -> Result<StatusSnapshot, StoreError> {
+                let mode = store.get_mode(chat_id)?;
                 let session = store.get_session(chat_id)?;
                 let active = match session.as_deref() {
                     Some(session_id) => store.active_run(session_id)?.map(|run| run.status),
@@ -1707,18 +1838,21 @@ impl Dialogue {
                     .into_iter()
                     .filter(|form| form.chat_id == chat_id)
                     .count();
-                Ok((session, active, permissions, forms))
+                Ok((mode, session, active, permissions, forms))
             })()
         };
         let (
+            mode_line,
             session_line,
             run_line,
             confirmations_line,
             forms_line,
+            mirror_line,
             current_session_id,
             snapshot_ok,
         ) = match snapshot {
-            Ok((session, active, permissions, forms)) => {
+            Ok((mode, session, active, permissions, forms)) => {
+                let mode_line = format!("Mode: {}", mode.as_str());
                 let session_line = match &session {
                     Some(session_id) => format!("Session: {session_id}"),
                     None => "Session: none".to_owned(),
@@ -1727,11 +1861,16 @@ impl Dialogue {
                     Some(status) => format!("Active run: {}", status_label(status)),
                     None => "Active run: none".to_owned(),
                 };
+                let mirror_line = MirrorState::placeholder(mode, session.is_some())
+                    .status_line()
+                    .to_owned();
                 (
+                    mode_line,
                     session_line,
                     run_line,
                     format!("Pending confirmations: {permissions}"),
                     format!("Pending forms: {forms}"),
+                    mirror_line,
                     session,
                     true,
                 )
@@ -1739,10 +1878,12 @@ impl Dialogue {
             Err(_) => {
                 tracing::warn!(chat_id, "status store lookup failed");
                 (
+                    "Mode: unavailable".to_owned(),
                     "Session: unavailable".to_owned(),
                     "Active run: unavailable".to_owned(),
                     "Pending confirmations: unavailable".to_owned(),
                     "Pending forms: unavailable".to_owned(),
+                    "Mirror: unavailable".to_owned(),
                     None,
                     false,
                 )
@@ -1787,7 +1928,7 @@ impl Dialogue {
             }
         };
         let text = format!(
-            "GhostLink is running.\n{backend_line}\n{project_line}\n{session_line}\n{model_line}\n{run_line}\n{confirmations_line}\n{forms_line}"
+            "GhostLink is running.\n{backend_line}\n{mode_line}\n{project_line}\n{session_line}\n{model_line}\n{run_line}\n{confirmations_line}\n{forms_line}\n{mirror_line}"
         );
         self.reply(chat_id, &text).await
     }
@@ -1797,6 +1938,13 @@ impl Dialogue {
         accepted: &AcceptedUpdate,
     ) -> Result<(), RuntimeError> {
         let chat_id = accepted.chat_id();
+        if self.bridge_without_session(chat_id)? {
+            tracing::info!(
+                chat_id,
+                "bridge input refused: no bound session; no download, session, run, or queue"
+            );
+            return self.reply(chat_id, BRIDGE_NO_SESSION_REPLY).await;
+        }
         match accepted.attachment() {
             Some(MessageAttachment::Unsupported) => {
                 tracing::info!(chat_id, "unsupported media attachment refused");
@@ -1894,10 +2042,15 @@ impl Dialogue {
 
         let session = match existing_session {
             Some(session) => session,
-            None => match self.ensure_new_session(chat_id).await? {
-                Some(session) => session,
-                None => return self.reply(chat_id, PROMPT_SESSION_FAILED_REPLY).await,
-            },
+            None => {
+                if self.chat_mode(chat_id)? == ChatMode::Bridge {
+                    return self.reply(chat_id, BRIDGE_NO_SESSION_REPLY).await;
+                }
+                match self.ensure_new_session(chat_id).await? {
+                    Some(session) => session,
+                    None => return self.reply(chat_id, PROMPT_SESSION_FAILED_REPLY).await,
+                }
+            }
         };
 
         let prompt_id = format!("msg_{}", Uuid::new_v4().simple());
@@ -1930,9 +2083,10 @@ impl Dialogue {
                 .await;
         };
 
+        let mode = self.chat_mode(chat_id)?;
         let request = PromptRequest {
             id: Some(prompt_id),
-            text: text.to_owned(),
+            text: append_telegram_marker(text.to_owned(), mode),
             delivery: Delivery::Queue,
             resume: Some(true),
             files: Vec::new(),
@@ -2013,10 +2167,15 @@ impl Dialogue {
         };
         let session = match existing_session {
             Some(session) => session,
-            None => match self.ensure_new_session(chat_id).await? {
-                Some(session) => session,
-                None => return self.reply(chat_id, PROMPT_SESSION_FAILED_REPLY).await,
-            },
+            None => {
+                if self.chat_mode(chat_id)? == ChatMode::Bridge {
+                    return self.reply(chat_id, BRIDGE_NO_SESSION_REPLY).await;
+                }
+                match self.ensure_new_session(chat_id).await? {
+                    Some(session) => session,
+                    None => return self.reply(chat_id, PROMPT_SESSION_FAILED_REPLY).await,
+                }
+            }
         };
 
         let prompt_id = format!("msg_{}", Uuid::new_v4().simple());
@@ -2059,7 +2218,8 @@ impl Dialogue {
         let prepared_count = prepared.images.len();
         let prepared_bytes: usize = prepared.images.iter().map(|image| image.bytes.len()).sum();
         let single_mime = (!is_album).then(|| images[0].mime);
-        let request = build_media_prompt_request(prompt_id, caption, &prepared);
+        let mode = self.chat_mode(chat_id)?;
+        let request = build_media_prompt_request(prompt_id, caption, &prepared, mode);
         drop(prepared);
         let result = self.opencode.prompt(&session, &request).await;
         match result {
@@ -2143,10 +2303,15 @@ impl Dialogue {
         };
         let session = match existing_session {
             Some(session) => session,
-            None => match self.ensure_new_session(chat_id).await? {
-                Some(session) => session,
-                None => return self.reply(chat_id, PROMPT_SESSION_FAILED_REPLY).await,
-            },
+            None => {
+                if self.chat_mode(chat_id)? == ChatMode::Bridge {
+                    return self.reply(chat_id, BRIDGE_NO_SESSION_REPLY).await;
+                }
+                match self.ensure_new_session(chat_id).await? {
+                    Some(session) => session,
+                    None => return self.reply(chat_id, PROMPT_SESSION_FAILED_REPLY).await,
+                }
+            }
         };
 
         let prompt_id = format!("msg_{}", Uuid::new_v4().simple());
@@ -2189,7 +2354,8 @@ impl Dialogue {
         let prompt_bytes = prepared.bytes;
         let prompt_chars = prepared.chars;
         let prompt_truncated = prepared.truncated;
-        let request = build_pdf_prompt_request(prompt_id, caption, &prepared);
+        let mode = self.chat_mode(chat_id)?;
+        let request = build_pdf_prompt_request(prompt_id, caption, &prepared, mode);
         drop(prepared);
         let result = self.opencode.prompt(&session, &request).await;
         match result {
@@ -2302,10 +2468,15 @@ impl Dialogue {
 
         let session = match existing_session {
             Some(session) => session,
-            None => match self.ensure_new_session(chat_id).await? {
-                Some(session) => session,
-                None => return self.reply(chat_id, PROMPT_SESSION_FAILED_REPLY).await,
-            },
+            None => {
+                if self.chat_mode(chat_id)? == ChatMode::Bridge {
+                    return self.reply(chat_id, BRIDGE_NO_SESSION_REPLY).await;
+                }
+                match self.ensure_new_session(chat_id).await? {
+                    Some(session) => session,
+                    None => return self.reply(chat_id, PROMPT_SESSION_FAILED_REPLY).await,
+                }
+            }
         };
 
         let prompt_id = format!("msg_{}", Uuid::new_v4().simple());
@@ -2348,7 +2519,8 @@ impl Dialogue {
         let prompt_bytes = prepared.bytes;
         let prompt_chars = prepared.chars;
         let prompt_duration_secs = prepared.duration_secs;
-        let request = build_voice_prompt_request(prompt_id, prepared.transcript);
+        let mode = self.chat_mode(chat_id)?;
+        let request = build_voice_prompt_request(prompt_id, prepared.transcript, mode);
         let result = self.opencode.prompt(&session, &request).await;
         match result {
             Ok(_) => {
@@ -5545,13 +5717,17 @@ impl Dialogue {
             attachments,
             ..
         } = *queued;
+        // The marker is transient and computed from the chat's current mode
+        // when the queued prompt actually starts dispatch; stored rows keep
+        // the original untagged caption/text.
+        let mode = self.chat_mode(chat_id)?;
         let is_image = is_image_attachment_list(&attachments);
         let media = classify_queued_media(&attachments);
         let (request, pdf_info, voice_info) = match media {
             QueuedMedia::Plain => (
                 PromptRequest {
                     id: Some(prompt_message_id),
-                    text: prompt_text,
+                    text: append_telegram_marker(prompt_text, mode),
                     delivery: Delivery::Queue,
                     resume: Some(true),
                     files: Vec::new(),
@@ -5579,7 +5755,7 @@ impl Dialogue {
                     }
                 };
                 (
-                    build_media_prompt_request(prompt_message_id, &prompt_text, &prepared),
+                    build_media_prompt_request(prompt_message_id, &prompt_text, &prepared, mode),
                     None,
                     None,
                 )
@@ -5606,7 +5782,7 @@ impl Dialogue {
                     truncated: prepared.truncated,
                 };
                 (
-                    build_pdf_prompt_request(prompt_message_id, &prompt_text, &prepared),
+                    build_pdf_prompt_request(prompt_message_id, &prompt_text, &prepared, mode),
                     Some(info),
                     None,
                 )
@@ -5718,7 +5894,7 @@ impl Dialogue {
                     chars: prepared.chars,
                 };
                 (
-                    build_voice_prompt_request(prompt_message_id, prepared.transcript),
+                    build_voice_prompt_request(prompt_message_id, prepared.transcript, mode),
                     None,
                     Some(info),
                 )
@@ -6862,10 +7038,19 @@ fn render_album_metadata_summary(images: &[ImageAttachment]) -> String {
         .join("\n")
 }
 
+fn append_telegram_marker(text: String, mode: ChatMode) -> String {
+    if mode == ChatMode::Bridge {
+        format!("{text}\n{TELEGRAM_ORIGIN_MARKER}")
+    } else {
+        text
+    }
+}
+
 fn build_pdf_prompt_request(
     prompt_id: String,
     caption: &str,
     prepared: &PreparedPdf,
+    mode: ChatMode,
 ) -> PromptRequest {
     let base = if caption.trim().is_empty() {
         PDF_PROMPT_FALLBACK_TEXT
@@ -6878,17 +7063,21 @@ fn build_pdf_prompt_request(
     );
     PromptRequest {
         id: Some(prompt_id),
-        text,
+        text: append_telegram_marker(text, mode),
         delivery: Delivery::Queue,
         resume: Some(true),
         files: Vec::new(),
     }
 }
 
-fn build_voice_prompt_request(prompt_id: String, transcript: String) -> PromptRequest {
+fn build_voice_prompt_request(
+    prompt_id: String,
+    transcript: String,
+    mode: ChatMode,
+) -> PromptRequest {
     PromptRequest {
         id: Some(prompt_id),
-        text: transcript,
+        text: append_telegram_marker(transcript, mode),
         delivery: Delivery::Queue,
         resume: Some(true),
         files: Vec::new(),
@@ -6899,6 +7088,7 @@ fn build_media_prompt_request(
     prompt_id: String,
     caption: &str,
     prepared: &PreparedMedia,
+    mode: ChatMode,
 ) -> PromptRequest {
     let fallback = if prepared.is_album {
         ALBUM_PROMPT_FALLBACK_TEXT
@@ -6924,7 +7114,7 @@ fn build_media_prompt_request(
         .collect();
     PromptRequest {
         id: Some(prompt_id),
-        text,
+        text: append_telegram_marker(text, mode),
         delivery: Delivery::Queue,
         resume: Some(true),
         files,
@@ -7615,6 +7805,9 @@ fn command_error_reply(error: CommandError) -> &'static str {
         CommandError::UnexpectedArguments(CommandKind::Variant)
         | CommandError::MissingArgument(CommandKind::Variant) => VARIANT_USAGE_REPLY,
         CommandError::InvalidArgument(CommandKind::Variant) => VARIANT_INVALID_ARGUMENT_REPLY,
+        CommandError::UnexpectedArguments(CommandKind::Mode)
+        | CommandError::MissingArgument(CommandKind::Mode) => MODE_USAGE_REPLY,
+        CommandError::InvalidArgument(CommandKind::Mode) => MODE_INVALID_ARGUMENT_REPLY,
         CommandError::UnexpectedArguments(_) => UNEXPECTED_ARGUMENTS_REPLY,
         CommandError::MissingArgument(_) | CommandError::InvalidArgument(_) => {
             UNKNOWN_COMMAND_REPLY
