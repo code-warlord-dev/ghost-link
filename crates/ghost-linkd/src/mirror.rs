@@ -1,15 +1,19 @@
-//! Bounded reverse TUI→Telegram mirror worker (ADR-0007 §3 / P1.5).
+//! Bounded full-session TUI/GUI↔Telegram mirror worker (ADR-0008).
 //!
-//! The worker polls bound bridge sessions for new `type=user` messages and
-//! mirrors only their text and bounded inline `user` images (JPEG/PNG/WebP,
-//! maximum 4 images, maximum 10 MiB decoded each, MIME plus magic validated)
-//! to the allowlisted private chat via direct best-effort Telegram calls.
-//! Assistant messages and Telegram-originated echo messages are never mirrored.
-//! Delivery is not durable: only safe cursor metadata is persisted, and retries
-//! happen only in memory with bounded backoff. Logs carry static identifiers,
-//! counts, reasons, error kinds, and HTTP statuses only; message text, captions,
-//! filenames, base64 payloads, bytes, paths, and full signatures are never
-//! logged or stored.
+//! The worker polls bound trusted sessions in both `pult` and `bridge` modes
+//! for new `type=user` and finalized `type=assistant` messages. User messages
+//! mirror text and bounded inline images (JPEG/PNG/WebP, maximum 4 images,
+//! maximum 10 MiB decoded each, MIME plus magic validated); assistant messages
+//! mirror only finalized visible text (never streaming partials, reasoning,
+//! or tool parts) with a distinct assistant signature. Telegram-originated
+//! user echoes and the assistant entries belonging to their runs are skipped
+//! so final answers are delivered once through the durable outbox. Delivery is
+//! direct best-effort and not durable: only safe cursor metadata is persisted,
+//! and retries happen only in memory with bounded backoff. Message pagination
+//! and origin lookup are bounded per polling cycle. Logs carry static
+//! identifiers, counts, reasons, error kinds, and HTTP statuses only; message
+//! text, captions, filenames, base64 payloads, bytes, paths, and full
+//! signatures are never logged or stored.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,7 +23,10 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ghost_link_core::{ImageMime, MAX_IMAGE_ATTACHMENT_BYTES, is_valid_session_id};
-use ghost_link_opencode::{OpencodeClient, OpencodeError, Session, SessionFile, SessionMessage};
+use ghost_link_opencode::{
+    MAX_SESSION_MESSAGE_LIMIT, OpencodeClient, OpencodeError, Session, SessionFile, SessionMessage,
+    SessionMessageKind, SessionMessageOrder,
+};
 use ghost_link_store::{BridgeCursor, ChatMode, Store, StoreError};
 use ghost_link_tg::{TelegramClient, TelegramError};
 use tokio::sync::{Notify, Semaphore};
@@ -40,6 +47,12 @@ pub const MIRROR_MAX_IMAGES: usize = 4;
 pub const MIRROR_MAX_IMAGE_BASE64_BYTES: usize = 13_981_016;
 /// Maximum number of allowlisted chats tracked in mirror runtime state.
 pub const MAX_MIRROR_TRACKED_CHATS: usize = 256;
+/// Maximum page size requested from OpenCode message pagination (API max 200).
+pub const MIRROR_MESSAGE_PAGE_LIMIT: u32 = MAX_SESSION_MESSAGE_LIMIT;
+/// Maximum newest→older message pages fetched in one polling cycle.
+pub const MIRROR_MAX_MESSAGE_PAGES: usize = 4;
+/// Maximum older user-only pages fetched in one cycle to resolve origin.
+pub const MIRROR_MAX_ORIGIN_LOOKUP_PAGES: usize = 4;
 /// Static content-free notice sent once when a bound session becomes unavailable.
 pub const MIRROR_PAUSED_NOTICE: &str = "Reverse mirror paused: bound session unavailable. Use /resume, /new, or /mode to resume mirroring.";
 /// Legacy bridge Telegram-origin prefix checked at the start of trimmed text.
@@ -52,10 +65,18 @@ pub fn mirror_backoff(attempt: u32) -> Duration {
     Duration::from_secs(MIRROR_BACKOFF_SECS[usize::try_from(attempt).unwrap_or(usize::MAX).min(4)])
 }
 
-/// Builds the HTML italic reverse-mirror signature for the configured label.
+/// Builds the HTML italic user reverse-mirror signature for the configured label.
 pub fn signature_html(instance_label: &str) -> String {
     format!(
         "<i>└─ Отправлено с {}.OpenCode.TUI</i>",
+        escape_html_text(instance_label)
+    )
+}
+
+/// Builds the HTML italic assistant mirror signature for the configured label.
+pub fn assistant_signature_html(instance_label: &str) -> String {
+    format!(
+        "<i>└─ Ответ из {}.OpenCode.TUI</i>",
         escape_html_text(instance_label)
     )
 }
@@ -88,17 +109,10 @@ fn split_raw_text_by_escaped_budget(text: &str, max_utf16: usize) -> Vec<String>
     chunks
 }
 
-/// Builds HTML text chunks for a mirrored user message, with the signature
-/// appended only to the final chunk and no chunk exceeding 4000 UTF-16 units.
-///
-/// The text is HTML-escaped per chunk so entities are never split; splitting
-/// happens at Rust `char` boundaries, so UTF-16 surrogate pairs are never cut.
-/// Whitespace-only text produces no chunks.
-pub fn build_text_chunks(text: &str, instance_label: &str) -> Vec<String> {
+fn build_text_chunks_with_signature(text: &str, signature: &str) -> Vec<String> {
     if text.trim().is_empty() {
         return Vec::new();
     }
-    let signature = signature_html(instance_label);
     let suffix = format!("\n{signature}");
     let suffix_units = utf16_len(&suffix);
     let mut raw_chunks = split_raw_text_by_escaped_budget(text, MIRROR_MAX_TEXT_UTF16_UNITS);
@@ -123,6 +137,23 @@ pub fn build_text_chunks(text: &str, instance_label: &str) -> Vec<String> {
         last.push_str(&suffix);
     }
     out
+}
+
+/// Builds HTML text chunks for a mirrored user message, with the user
+/// signature appended only to the final chunk and no chunk exceeding 4000
+/// UTF-16 units.
+///
+/// The text is HTML-escaped per chunk so entities are never split; splitting
+/// happens at Rust `char` boundaries, so UTF-16 surrogate pairs are never cut.
+/// Whitespace-only text produces no chunks.
+pub fn build_text_chunks(text: &str, instance_label: &str) -> Vec<String> {
+    build_text_chunks_with_signature(text, &signature_html(instance_label))
+}
+
+/// Builds HTML text chunks for a mirrored finalized assistant message, with
+/// the distinct assistant signature appended only to the final chunk.
+pub fn build_assistant_text_chunks(text: &str, instance_label: &str) -> Vec<String> {
+    build_text_chunks_with_signature(text, &assistant_signature_html(instance_label))
 }
 
 /// Deterministic skip reason for an inline image candidate.
@@ -312,15 +343,26 @@ fn is_valid_cursor_message_id(value: &str) -> bool {
             .any(|character| character.is_whitespace() || character.is_control())
 }
 
-/// Sorts all `type=user` messages oldest→newest deterministically.
+fn is_mirrorable_message(message: &SessionMessage) -> bool {
+    matches!(message.kind.as_str(), "user" | "assistant")
+}
+
+/// Sorts all mirrorable `user`/`assistant` messages oldest→newest
+/// deterministically.
 ///
 /// OpenCode returns messages newest-first. Messages with equal or missing
 /// timestamps preserve that reversed input order so older entries come first.
+#[allow(dead_code)]
 pub(crate) fn sorted_user_messages(messages: &[SessionMessage]) -> Vec<&SessionMessage> {
+    sorted_mirror_messages(messages)
+}
+
+/// Sorts all mirrorable `user`/`assistant` messages oldest→newest.
+pub(crate) fn sorted_mirror_messages(messages: &[SessionMessage]) -> Vec<&SessionMessage> {
     let mut indexed: Vec<(usize, &SessionMessage)> = messages
         .iter()
         .enumerate()
-        .filter(|(_, message)| message.kind == "user")
+        .filter(|(_, message)| is_mirrorable_message(message))
         .collect();
     indexed.sort_by(|(index_a, a), (index_b, b)| {
         message_created(a)
@@ -330,19 +372,19 @@ pub(crate) fn sorted_user_messages(messages: &[SessionMessage]) -> Vec<&SessionM
     indexed.into_iter().map(|(_, message)| message).collect()
 }
 
-/// Selects pending user messages strictly after the stored cursor.
+/// Selects pending mirrorable messages strictly after the stored cursor.
 ///
 /// If `last_message_id` is present in the current list, only messages after it
 /// are returned. Otherwise a stored `last_created` is used as a strict
 /// `created > last_created` fallback when present. An empty marker (both
-/// fields absent) selects all sorted user messages. When an ID is absent from
-/// the list and no timestamp is available, no message is selected rather than
-/// replaying history.
-pub(crate) fn select_pending_user_messages<'a>(
+/// fields absent) selects all sorted mirrorable messages. When an ID is absent
+/// from the list and no timestamp is available, no message is selected rather
+/// than replaying history.
+pub(crate) fn select_pending_mirror_messages<'a>(
     messages: &'a [SessionMessage],
     cursor: &BridgeCursor,
 ) -> Vec<&'a SessionMessage> {
-    let sorted = sorted_user_messages(messages);
+    let sorted = sorted_mirror_messages(messages);
     if let Some(last_id) = cursor.last_message_id.as_deref() {
         if let Some(position) = sorted.iter().position(|message| message.id == last_id) {
             return sorted.into_iter().skip(position + 1).collect();
@@ -368,13 +410,21 @@ pub(crate) fn select_pending_user_messages<'a>(
     sorted
 }
 
-/// Computes the cursor to store for a fresh bootstrap (newest user message or
-/// empty marker). Returns `None` when user messages exist but the newest one
-/// has no safely storable ID or timestamp.
+#[allow(dead_code)]
+pub(crate) fn select_pending_user_messages<'a>(
+    messages: &'a [SessionMessage],
+    cursor: &BridgeCursor,
+) -> Vec<&'a SessionMessage> {
+    select_pending_mirror_messages(messages, cursor)
+}
+
+/// Computes the cursor to store for a fresh bootstrap (newest mirrorable
+/// user/assistant message or empty marker). Returns `None` when mirrorable
+/// messages exist but the newest one has no safely storable ID or timestamp.
 pub(crate) fn bootstrap_cursor(
     messages: &[SessionMessage],
 ) -> Option<(Option<String>, Option<i64>)> {
-    let sorted = sorted_user_messages(messages);
+    let sorted = sorted_mirror_messages(messages);
     let Some(newest) = sorted.last() else {
         return Some((None, None));
     };
@@ -385,6 +435,78 @@ pub(crate) fn bootstrap_cursor(
     } else {
         Some((id, created))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AssistantOrigin {
+    Tui,
+    Telegram(&'static str),
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OriginResolution {
+    Origin(AssistantOrigin),
+    Unknown,
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum OriginNodeKind {
+    User(Option<&'static str>),
+    Assistant,
+}
+
+#[derive(Debug)]
+struct OriginNode {
+    id: String,
+    kind: OriginNodeKind,
+    created: Option<i64>,
+}
+
+fn origin_node(message: &SessionMessage) -> OriginNode {
+    let kind = if message.kind == "assistant" {
+        OriginNodeKind::Assistant
+    } else {
+        OriginNodeKind::User(telegram_origin_skip_reason(message))
+    };
+    OriginNode {
+        id: message.id.clone(),
+        kind,
+        created: message_created(message),
+    }
+}
+
+fn collect_origin_nodes(messages: &[SessionMessage]) -> Vec<OriginNode> {
+    messages
+        .iter()
+        .filter(|message| is_mirrorable_message(message))
+        .map(origin_node)
+        .collect()
+}
+
+/// Resolves the nearest preceding user origin for `assistant_id` from the
+/// currently loaded ordered context. Returns `None` only when the assistant is
+/// present but no preceding user is loaded (caller may page older history).
+fn resolve_origin_in_nodes(nodes: &[OriginNode], assistant_id: &str) -> Option<AssistantOrigin> {
+    let mut indexed: Vec<(usize, &OriginNode)> = nodes.iter().enumerate().collect();
+    indexed.sort_by(|(index_a, a), (index_b, b)| {
+        a.created.cmp(&b.created).then_with(|| index_b.cmp(index_a))
+    });
+    let Some(position) = indexed.iter().position(|(_, node)| {
+        node.id == assistant_id && matches!(node.kind, OriginNodeKind::Assistant)
+    }) else {
+        return Some(AssistantOrigin::Unknown);
+    };
+    for (_, node) in indexed[..position].iter().rev() {
+        if let OriginNodeKind::User(reason) = node.kind {
+            return Some(match reason {
+                Some(reason) => AssistantOrigin::Telegram(reason),
+                None => AssistantOrigin::Tui,
+            });
+        }
+    }
+    None
 }
 
 fn can_advance_cursor(message: &SessionMessage) -> bool {
@@ -419,7 +541,7 @@ struct MirrorControlState {
 }
 
 impl MirrorControl {
-    /// Creates empty shared mirror state (disabled/pult until bound bridge).
+    /// Creates empty shared mirror state (disabled until a session is bound).
     pub fn new() -> Self {
         Self::default()
     }
@@ -490,10 +612,15 @@ impl MirrorControl {
     }
 
     /// Live mirror state for `/status` and `/help`.
-    pub fn state_for(&self, chat_id: i64, mode: ChatMode, session_id: Option<&str>) -> MirrorState {
-        if mode != ChatMode::Bridge {
-            return MirrorState::Disabled;
-        }
+    ///
+    /// Mirroring is active for any bound session in both `pult` and `bridge`
+    /// modes; only an unbound chat is disabled.
+    pub fn state_for(
+        &self,
+        chat_id: i64,
+        _mode: ChatMode,
+        session_id: Option<&str>,
+    ) -> MirrorState {
         let Some(session_id) = session_id else {
             return MirrorState::Disabled;
         };
@@ -731,7 +858,7 @@ impl MirrorWorker {
                     Ok((store.get_mode(chat_id)?, store.get_session(chat_id)?))
                 })()
             };
-            let (mode, session) = match snapshot {
+            let (_mode, session) = match snapshot {
                 Ok(snapshot) => snapshot,
                 Err(_) => {
                     tracing::warn!(
@@ -768,7 +895,7 @@ impl MirrorWorker {
                     state.next_attempt = now;
                     session_changed_to = Some(new_session.clone());
                 }
-                if mode != ChatMode::Bridge || session.is_none() {
+                if session.is_none() {
                     state.backoff_attempt = 0;
                     state.next_attempt = now;
                 } else if let Some(session_id) = session.as_deref() {
@@ -849,7 +976,7 @@ impl MirrorWorker {
                 Ok((store.get_mode(chat_id)?, store.get_session(chat_id)?))
             })()
         };
-        let (mode, current_session) = match snapshot {
+        let (_mode, current_session) = match snapshot {
             Ok(snapshot) => snapshot,
             Err(_) => {
                 tracing::warn!(
@@ -860,8 +987,7 @@ impl MirrorWorker {
                 return Err(());
             }
         };
-        if mode != ChatMode::Bridge
-            || current_session.as_deref() != Some(session_id.as_str())
+        if current_session.as_deref() != Some(session_id.as_str())
             || inner.control.is_paused(chat_id, &session_id)
         {
             return Ok(());
@@ -910,18 +1036,6 @@ impl MirrorWorker {
                 return Err(());
             }
         }
-        let messages = match inner.opencode.session_messages(&session_id).await {
-            Ok(messages) => messages,
-            Err(OpencodeError::Api { status: 404, .. }) => {
-                self.pause_unavailable(chat_id, &session_id, "session_not_found")
-                    .await;
-                return Ok(());
-            }
-            Err(error) => {
-                log_opencode_failure(chat_id, &session_id, "messages_fetch_failed", &error);
-                return Err(());
-            }
-        };
         let cursor = {
             let store = lock_store(&inner.store);
             match store.get_cursor(chat_id, &session_id) {
@@ -936,16 +1050,74 @@ impl MirrorWorker {
                 }
             }
         };
+        let mut messages: Vec<SessionMessage> = Vec::new();
+        let mut next_cursor: Option<String> = None;
+        let mut request_cursor: Option<String> = None;
+        let mut pages_fetched = 0usize;
+        loop {
+            if pages_fetched >= MIRROR_MAX_MESSAGE_PAGES {
+                break;
+            }
+            let page = match inner
+                .opencode
+                .session_messages_page(
+                    &session_id,
+                    MIRROR_MESSAGE_PAGE_LIMIT,
+                    SessionMessageOrder::Desc,
+                    None,
+                    request_cursor.as_deref(),
+                )
+                .await
+            {
+                Ok(page) => page,
+                Err(OpencodeError::Api { status: 404, .. }) => {
+                    self.pause_unavailable(chat_id, &session_id, "session_not_found")
+                        .await;
+                    return Ok(());
+                }
+                Err(error) => {
+                    log_opencode_failure(chat_id, &session_id, "messages_fetch_failed", &error);
+                    return Err(());
+                }
+            };
+            pages_fetched += 1;
+            next_cursor = page.cursor.next;
+            messages.extend(page.messages);
+            if cursor.is_none() {
+                if messages.iter().any(is_mirrorable_message) {
+                    break;
+                }
+            } else if let Some(last_id) = cursor
+                .as_ref()
+                .and_then(|stored| stored.last_message_id.as_deref())
+                && messages.iter().any(|message| message.id == last_id)
+            {
+                break;
+            }
+            if next_cursor.is_none() {
+                break;
+            }
+            request_cursor = next_cursor.clone();
+        }
         let Some(cursor) = cursor else {
             let Some((last_id, last_created)) = bootstrap_cursor(&messages) else {
                 tracing::warn!(
                     chat_id,
                     session_id = %session_id,
-                    "reverse mirror bootstrap skipped: unusable newest user cursor metadata"
+                    "reverse mirror bootstrap skipped: unusable newest mirror cursor metadata"
                 );
                 return Ok(());
             };
-            let user_messages = sorted_user_messages(&messages).len();
+            let mirror_messages = sorted_mirror_messages(&messages).len();
+            if mirror_messages == 0 && next_cursor.is_some() {
+                tracing::warn!(
+                    chat_id,
+                    session_id = %session_id,
+                    reason = "bounded_window_without_mirrorable",
+                    "reverse mirror bootstrap skipped: no mirrorable message in bounded window"
+                );
+                return Ok(());
+            }
             let upsert = {
                 let store = lock_store(&inner.store);
                 store.upsert_cursor(chat_id, &session_id, last_id.as_deref(), last_created)
@@ -962,18 +1134,21 @@ impl MirrorWorker {
             tracing::info!(
                 chat_id,
                 session_id = %session_id,
-                user_messages,
+                mirror_messages,
                 "reverse mirror cursor bootstrapped without forwarding history"
             );
             return Ok(());
         };
-        let pending = select_pending_user_messages(&messages, &cursor);
+        let pending = select_pending_mirror_messages(&messages, &cursor);
         tracing::debug!(
             chat_id,
             session_id = %session_id,
             pending = pending.len(),
-            "reverse mirror selected pending user messages"
+            "reverse mirror selected pending mirror messages"
         );
+        let mut origin_nodes = collect_origin_nodes(&messages);
+        let mut origin_next_cursor = next_cursor;
+        let mut origin_pages_fetched = 0usize;
         let mut previous_created = cursor.last_created;
         for message in pending {
             if !can_advance_cursor(message) {
@@ -981,22 +1156,37 @@ impl MirrorWorker {
                     chat_id,
                     session_id = %session_id,
                     reason = "malformed_cursor_metadata",
-                    "reverse mirror skipped malformed user message without usable cursor metadata"
+                    "reverse mirror skipped malformed message without usable cursor metadata"
                 );
                 return Ok(());
             }
-            let message_id_log = message.id.as_str();
-            if let Some(reason) = telegram_origin_skip_reason(message) {
+            let message_id = message.id.as_str();
+            let advance = if message.kind == "assistant" {
+                self.process_assistant_message(
+                    chat_id,
+                    &session_id,
+                    message,
+                    &mut origin_nodes,
+                    &mut origin_next_cursor,
+                    &mut origin_pages_fetched,
+                )
+                .await?
+            } else if let Some(reason) = telegram_origin_skip_reason(message) {
                 tracing::info!(
                     chat_id,
                     session_id = %session_id,
-                    message_id = message_id_log,
+                    message_id,
                     reason,
                     "reverse mirror skipped Telegram-originated message"
                 );
+                true
             } else {
                 self.mirror_one_message(chat_id, &session_id, message)
                     .await?;
+                true
+            };
+            if !advance {
+                return Ok(());
             }
             let (next_id, next_created) = advanced_cursor(message, previous_created);
             let upsert = {
@@ -1015,6 +1205,176 @@ impl MirrorWorker {
             previous_created = next_created;
         }
         Ok(())
+    }
+
+    /// Mirrors one finalized assistant message when its nearest preceding user
+    /// message is TUI-originated. Returns `Ok(true)` when the cursor may
+    /// advance, `Ok(false)` when an unfinished partial assistant must retain
+    /// the cursor and stop this polling cycle.
+    #[allow(clippy::too_many_arguments)]
+    async fn process_assistant_message(
+        &self,
+        chat_id: i64,
+        session_id: &str,
+        message: &SessionMessage,
+        origin_nodes: &mut Vec<OriginNode>,
+        origin_next_cursor: &mut Option<String>,
+        origin_pages_fetched: &mut usize,
+    ) -> Result<bool, ()> {
+        let message_id = message.id.as_str();
+        if message.finish.is_none() {
+            tracing::debug!(
+                chat_id,
+                session_id,
+                message_id,
+                reason = "assistant_incomplete",
+                "reverse mirror waiting for assistant completion"
+            );
+            return Ok(false);
+        }
+        let Some(text) = message.assistant_text() else {
+            tracing::info!(
+                chat_id,
+                session_id,
+                message_id,
+                reason = "empty_assistant_text",
+                "reverse mirror skipped empty assistant message"
+            );
+            return Ok(true);
+        };
+        if text.trim().is_empty() {
+            tracing::info!(
+                chat_id,
+                session_id,
+                message_id,
+                reason = "empty_assistant_text",
+                "reverse mirror skipped empty assistant message"
+            );
+            return Ok(true);
+        }
+        match self
+            .resolve_assistant_origin(
+                chat_id,
+                session_id,
+                &message.id,
+                origin_nodes,
+                origin_next_cursor,
+                origin_pages_fetched,
+            )
+            .await?
+        {
+            OriginResolution::Paused => return Ok(false),
+            OriginResolution::Unknown => {
+                tracing::warn!(
+                    chat_id,
+                    session_id,
+                    message_id,
+                    reason = "assistant_origin_unknown",
+                    "reverse mirror skipped assistant message with unknown origin"
+                );
+                return Ok(true);
+            }
+            OriginResolution::Origin(AssistantOrigin::Telegram(reason)) => {
+                tracing::info!(
+                    chat_id,
+                    session_id,
+                    message_id,
+                    reason = "assistant_telegram_origin",
+                    origin_reason = reason,
+                    "reverse mirror skipped Telegram-originated assistant message"
+                );
+                return Ok(true);
+            }
+            OriginResolution::Origin(AssistantOrigin::Tui) => {}
+            OriginResolution::Origin(AssistantOrigin::Unknown) => {
+                tracing::warn!(
+                    chat_id,
+                    session_id,
+                    message_id,
+                    reason = "assistant_origin_unknown",
+                    "reverse mirror skipped assistant message with unknown origin"
+                );
+                return Ok(true);
+            }
+        }
+        let chunks = build_assistant_text_chunks(&text, self.label());
+        if chunks.is_empty() {
+            return Ok(true);
+        }
+        let chunks_count = chunks.len();
+        for chunk in chunks {
+            if let Err(error) = self
+                .inner
+                .telegram
+                .send_formatted_message(chat_id, &chunk, "HTML")
+                .await
+            {
+                log_telegram_failure(chat_id, session_id, message_id, "text_send_failed", &error);
+                return Err(());
+            }
+        }
+        tracing::info!(
+            chat_id,
+            session_id,
+            message_id,
+            role = "assistant",
+            images = 0usize,
+            text_chunks = chunks_count,
+            "reverse mirror message delivered"
+        );
+        Ok(true)
+    }
+
+    async fn resolve_assistant_origin(
+        &self,
+        chat_id: i64,
+        session_id: &str,
+        assistant_id: &str,
+        origin_nodes: &mut Vec<OriginNode>,
+        origin_next_cursor: &mut Option<String>,
+        origin_pages_fetched: &mut usize,
+    ) -> Result<OriginResolution, ()> {
+        loop {
+            if let Some(origin) = resolve_origin_in_nodes(origin_nodes, assistant_id) {
+                return Ok(OriginResolution::Origin(origin));
+            }
+            if *origin_pages_fetched >= MIRROR_MAX_ORIGIN_LOOKUP_PAGES {
+                return Ok(OriginResolution::Unknown);
+            }
+            let Some(cursor) = origin_next_cursor.clone() else {
+                return Ok(OriginResolution::Unknown);
+            };
+            let page = match self
+                .inner
+                .opencode
+                .session_messages_page(
+                    session_id,
+                    MIRROR_MESSAGE_PAGE_LIMIT,
+                    SessionMessageOrder::Desc,
+                    Some(SessionMessageKind::User),
+                    Some(&cursor),
+                )
+                .await
+            {
+                Ok(page) => page,
+                Err(OpencodeError::Api { status: 404, .. }) => {
+                    self.pause_unavailable(chat_id, session_id, "session_not_found")
+                        .await;
+                    return Ok(OriginResolution::Paused);
+                }
+                Err(error) => {
+                    log_opencode_failure(chat_id, session_id, "origin_lookup_failed", &error);
+                    return Err(());
+                }
+            };
+            *origin_pages_fetched += 1;
+            *origin_next_cursor = page.cursor.next;
+            for message in page.messages {
+                if message.kind == "user" {
+                    origin_nodes.push(origin_node(&message));
+                }
+            }
+        }
     }
 
     fn project_path(&self, chat_id: i64) -> Result<Option<PathBuf>, StoreError> {
@@ -1152,6 +1512,7 @@ impl MirrorWorker {
             chat_id,
             session_id,
             message_id,
+            role = "user",
             images = image_count,
             text_chunks = text_chunks_count,
             "reverse mirror message delivered"

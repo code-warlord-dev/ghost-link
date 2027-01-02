@@ -24,9 +24,11 @@ use crate::error::OpencodeError;
 use crate::sse::EventStream;
 use crate::types::{
     CreateSessionRequest, FormInfo, InterruptResult, MAX_PROMPT_FILE_URI_BYTES, MAX_PROMPT_FILES,
-    MAX_PROMPT_IMAGE_BYTES, ModelInfo, ModelRef, PINNED_OPENCODE_VERSION, PermissionDecision,
-    PermissionRequest, PromptInboxItem, PromptInputFile, PromptRequest, SavedPermission,
-    ServerInfo, Session, SessionInfo, SessionMessage,
+    MAX_PROMPT_IMAGE_BYTES, MAX_SESSION_MESSAGE_CURSOR_BYTES, MAX_SESSION_MESSAGE_LIMIT, ModelInfo,
+    ModelRef, PINNED_OPENCODE_VERSION, PermissionDecision, PermissionRequest, PromptInboxItem,
+    PromptInputFile, PromptRequest, SavedPermission, ServerInfo, Session, SessionInfo,
+    SessionMessage, SessionMessageCursor, SessionMessageKind, SessionMessageOrder,
+    SessionMessagePage,
 };
 
 const USERNAME: &str = "opencode";
@@ -410,16 +412,61 @@ impl OpencodeClient {
         let url = self.endpoint_url(&["api", "session", session_id, "message"], &[])?;
         let envelope: SessionMessagesEnvelope =
             self.send_json(self.auth(self.http.get(url))).await?;
-        if envelope
-            .data
-            .iter()
-            .any(|message| message.id.trim().is_empty())
+        validate_session_message_ids(&envelope.data)?;
+        Ok(envelope.data)
+    }
+
+    /// Lists one bounded page of session messages with
+    /// `GET /api/session/{id}/message?limit=...&order=...` and optional
+    /// `type=user|assistant` and opaque `cursor`.
+    ///
+    /// `limit` must be between 1 and [`MAX_SESSION_MESSAGE_LIMIT`] (200). The
+    /// cursor is an opaque non-whitespace value up to
+    /// [`MAX_SESSION_MESSAGE_CURSOR_BYTES`] bytes; returned cursors are
+    /// validated the same way before being exposed. Every message must have a
+    /// non-empty ID. This performs exactly one HTTP request and never retries.
+    pub async fn session_messages_page(
+        &self,
+        session_id: &str,
+        limit: u32,
+        order: SessionMessageOrder,
+        kind: Option<SessionMessageKind>,
+        cursor: Option<&str>,
+    ) -> Result<SessionMessagePage, OpencodeError> {
+        ensure_safe_session_id(session_id)?;
+        if limit == 0 || limit > MAX_SESSION_MESSAGE_LIMIT {
+            return Err(OpencodeError::InvalidRequest(format!(
+                "message limit must be between 1 and {MAX_SESSION_MESSAGE_LIMIT}"
+            )));
+        }
+        if let Some(cursor) = cursor
+            && !is_valid_message_cursor(cursor)
         {
-            return Err(OpencodeError::InvalidResponse(
-                "GET /api/session/{id}/message returned a message with an empty id".to_owned(),
+            return Err(OpencodeError::InvalidRequest(
+                "message cursor is invalid".to_owned(),
             ));
         }
-        Ok(envelope.data)
+        let limit_text = limit.to_string();
+        let mut query: Vec<(&str, &str)> = Vec::with_capacity(4);
+        query.push(("limit", limit_text.as_str()));
+        query.push(("order", order.as_str()));
+        if let Some(kind) = kind {
+            query.push(("type", kind.as_str()));
+        }
+        if let Some(cursor) = cursor {
+            query.push(("cursor", cursor));
+        }
+        let url = self.endpoint_url(&["api", "session", session_id, "message"], &query)?;
+        let envelope: SessionMessagePageEnvelope =
+            self.send_json(self.auth(self.http.get(url))).await?;
+        validate_session_message_ids(&envelope.data)?;
+        let raw_cursor = envelope.cursor.unwrap_or_default();
+        let previous = normalize_server_cursor(raw_cursor.previous)?;
+        let next = normalize_server_cursor(raw_cursor.next)?;
+        Ok(SessionMessagePage {
+            messages: envelope.data,
+            cursor: SessionMessageCursor { previous, next },
+        })
     }
 
     /// Lists pending permission requests for a session with
@@ -933,6 +980,41 @@ struct ModelListEnvelope {
 #[derive(Debug, Deserialize)]
 struct SessionMessagesEnvelope {
     data: Vec<SessionMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionMessagePageEnvelope {
+    data: Vec<SessionMessage>,
+    #[serde(default)]
+    cursor: Option<SessionMessageCursor>,
+}
+
+fn validate_session_message_ids(messages: &[SessionMessage]) -> Result<(), OpencodeError> {
+    if messages.iter().any(|message| message.id.trim().is_empty()) {
+        return Err(OpencodeError::InvalidResponse(
+            "GET /api/session/{id}/message returned a message with an empty id".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn is_valid_message_cursor(cursor: &str) -> bool {
+    !cursor.is_empty()
+        && cursor.len() <= MAX_SESSION_MESSAGE_CURSOR_BYTES
+        && !cursor
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+}
+
+fn normalize_server_cursor(cursor: Option<String>) -> Result<Option<String>, OpencodeError> {
+    match cursor {
+        None => Ok(None),
+        Some(cursor) if cursor.is_empty() => Ok(None),
+        Some(cursor) if is_valid_message_cursor(&cursor) => Ok(Some(cursor)),
+        Some(_) => Err(OpencodeError::InvalidResponse(
+            "GET /api/session/{id}/message returned an invalid cursor".to_owned(),
+        )),
+    }
 }
 
 #[derive(Debug, Deserialize)]

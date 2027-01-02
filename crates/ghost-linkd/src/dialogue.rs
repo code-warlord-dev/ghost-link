@@ -428,21 +428,21 @@ pub const MODE_USAGE_REPLY: &str =
 pub const MODE_INVALID_ARGUMENT_REPLY: &str = "Invalid mode. Use /mode pult or /mode bridge.";
 /// Static guidance when bridge-mode input arrives without a bound session.
 pub const BRIDGE_NO_SESSION_REPLY: &str = "No session is bound in bridge mode. Use /resume <alias|session-id> or /new to bind a session first.";
-/// Separate final line appended transiently to Telegram-originated bridge prompts.
+/// Separate final line appended transiently to Telegram-originated prompts in both modes.
 ///
 /// The marker is plain text (no Markdown or ANSI) and is never persisted in
 /// SQLite, never parsed as a command, and never logged with prompt content.
 pub const TELEGRAM_ORIGIN_MARKER: &str = "└─ Отправлено из Telegram";
 
-/// Live reverse-mirror state shown by `/status` and `/help`.
+/// Live session-mirror state shown by `/status` and `/help`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MirrorState {
-    /// Reverse mirroring is disabled (pult mode or bridge without a bound session).
+    /// Mirroring is disabled because no session is bound.
     Disabled,
-    /// Bridge mode has a bound session available for reverse mirroring.
+    /// A bound session is available for mirroring in pult or bridge mode.
     Active,
-    /// Bridge mode's bound session is unavailable; mirroring is paused until an
-    /// explicit successful `/resume`, `/new`, or `/mode` change.
+    /// The bound session is unavailable; mirroring is paused until an explicit
+    /// successful `/resume`, `/new`, or `/mode` change.
     Paused,
 }
 
@@ -460,7 +460,7 @@ impl MirrorState {
 /// Static greeting for `/start`.
 pub const START_REPLY: &str = "GhostLink is running. Use /help to see available commands.";
 /// Static help text for `/help` (mode/bound context is appended per chat).
-pub const HELP_REPLY: &str = "/start — show greeting\n/help — show this help\n/mode [pult|bridge] — show or switch the chat mode (default pult)\n/projects — list trusted projects\n/project <name> — select a trusted project\n/new — start a new OpenCode session in the current project\n/sessions — list sessions in the current project\n/resume <alias|session-id> — resume a session from the current project\n/alias <name> — assign an alias to the current session\n/alias <name> <session-id> — assign an alias to a session in the current project\n/aliases — list session aliases for this chat\n/unalias <name> — remove a session alias\n/models — list available chat models for the current project\n/model <provider/model[#variant]> — set the model and optional variant for the current session\n/variant <name> — select a variant for the current model (default resets)\n/status — show GhostLink status\n/cancel — interrupt the active run (/stop alias)\nSend any text, a JPEG/PNG/WebP image or bounded image album (up to 10 MiB per image, 30 MiB total), a single PDF document (up to 10 MiB; caption becomes the prompt), or a voice message (Ogg/Opus, up to 10 MiB, 1-300 seconds; requires opt-in transcription) to prompt the current session. Media messages do not answer forms; send text for free-text form answers or use option buttons or Cancel on form questions. In pult mode a missing session is created automatically; in bridge mode bind a session with /resume or /new before sending messages. In bridge mode, new user text/images from the bound session are mirrored to Telegram with a signature; assistant messages and Telegram-originated messages are not mirrored. Final answers and notices for Telegram-originated runs are delivered through the durable outbox.";
+pub const HELP_REPLY: &str = "/start — show greeting\n/help — show this help\n/mode [pult|bridge] — show or switch the chat mode (default pult)\n/projects — list trusted projects\n/project <name> — select a trusted project\n/new — start a new OpenCode session in the current project\n/sessions — list sessions in the current project\n/resume <alias|session-id> — resume a session from the current project\n/alias <name> — assign an alias to the current session\n/alias <name> <session-id> — assign an alias to a session in the current project\n/aliases — list session aliases for this chat\n/unalias <name> — remove a session alias\n/models — list available chat models for the current project\n/model <provider/model[#variant]> — set the model and optional variant for the current session\n/variant <name> — select a variant for the current model (default resets)\n/status — show GhostLink status\n/cancel — interrupt the active run (/stop alias)\nSend any text, a JPEG/PNG/WebP image or bounded image album (up to 10 MiB per image, 30 MiB total), a single PDF document (up to 10 MiB; caption becomes the prompt), or a voice message (Ogg/Opus, up to 10 MiB, 1-300 seconds; requires opt-in transcription) to prompt the current session. Media messages do not answer forms; send text for free-text form answers or use option buttons or Cancel on form questions. Every Telegram-originated prompt in both pult and bridge modes ends with the plain-text marker └─ Отправлено из Telegram. In pult mode a missing session is created automatically; in bridge mode bind a session with /resume or /new before sending messages. For any bound session in both modes, new user text/images (signed └─ Отправлено с <label>.OpenCode.TUI) and finalized TUI-originated assistant text (signed └─ Ответ из <label>.OpenCode.TUI) from the session are mirrored to Telegram directly; Telegram-originated prompts and their assistant replies are not echoed, streaming partial assistant messages wait for completion, and final answers/notices for Telegram-originated runs are delivered once through the durable outbox.";
 /// Confirmation after `/new` creates and stores a session.
 pub const NEW_SESSION_REPLY: &str = "New OpenCode session created.";
 /// Reply when `/new` is requested while the current session has an active run.
@@ -2572,10 +2572,9 @@ impl Dialogue {
                 .await;
         };
 
-        let mode = self.chat_mode(chat_id)?;
         let request = PromptRequest {
             id: Some(prompt_id),
-            text: append_telegram_marker(text.to_owned(), mode),
+            text: append_telegram_marker(text.to_owned()),
             delivery: Delivery::Queue,
             resume: Some(true),
             files: Vec::new(),
@@ -2707,8 +2706,7 @@ impl Dialogue {
         let prepared_count = prepared.images.len();
         let prepared_bytes: usize = prepared.images.iter().map(|image| image.bytes.len()).sum();
         let single_mime = (!is_album).then(|| images[0].mime);
-        let mode = self.chat_mode(chat_id)?;
-        let request = build_media_prompt_request(prompt_id, caption, &prepared, mode);
+        let request = build_media_prompt_request(prompt_id, caption, &prepared);
         drop(prepared);
         let result = self.opencode.prompt(&session, &request).await;
         match result {
@@ -2843,8 +2841,7 @@ impl Dialogue {
         let prompt_bytes = prepared.bytes;
         let prompt_chars = prepared.chars;
         let prompt_truncated = prepared.truncated;
-        let mode = self.chat_mode(chat_id)?;
-        let request = build_pdf_prompt_request(prompt_id, caption, &prepared, mode);
+        let request = build_pdf_prompt_request(prompt_id, caption, &prepared);
         drop(prepared);
         let result = self.opencode.prompt(&session, &request).await;
         match result {
@@ -3008,8 +3005,7 @@ impl Dialogue {
         let prompt_bytes = prepared.bytes;
         let prompt_chars = prepared.chars;
         let prompt_duration_secs = prepared.duration_secs;
-        let mode = self.chat_mode(chat_id)?;
-        let request = build_voice_prompt_request(prompt_id, prepared.transcript, mode);
+        let request = build_voice_prompt_request(prompt_id, prepared.transcript);
         let result = self.opencode.prompt(&session, &request).await;
         match result {
             Ok(_) => {
@@ -6206,17 +6202,16 @@ impl Dialogue {
             attachments,
             ..
         } = *queued;
-        // The marker is transient and computed from the chat's current mode
-        // when the queued prompt actually starts dispatch; stored rows keep
-        // the original untagged caption/text.
-        let mode = self.chat_mode(chat_id)?;
+        // The marker is transient and computed when the queued prompt
+        // actually starts dispatch; stored rows keep the original untagged
+        // caption/text.
         let is_image = is_image_attachment_list(&attachments);
         let media = classify_queued_media(&attachments);
         let (request, pdf_info, voice_info) = match media {
             QueuedMedia::Plain => (
                 PromptRequest {
                     id: Some(prompt_message_id),
-                    text: append_telegram_marker(prompt_text, mode),
+                    text: append_telegram_marker(prompt_text),
                     delivery: Delivery::Queue,
                     resume: Some(true),
                     files: Vec::new(),
@@ -6244,7 +6239,7 @@ impl Dialogue {
                     }
                 };
                 (
-                    build_media_prompt_request(prompt_message_id, &prompt_text, &prepared, mode),
+                    build_media_prompt_request(prompt_message_id, &prompt_text, &prepared),
                     None,
                     None,
                 )
@@ -6271,7 +6266,7 @@ impl Dialogue {
                     truncated: prepared.truncated,
                 };
                 (
-                    build_pdf_prompt_request(prompt_message_id, &prompt_text, &prepared, mode),
+                    build_pdf_prompt_request(prompt_message_id, &prompt_text, &prepared),
                     Some(info),
                     None,
                 )
@@ -6383,7 +6378,7 @@ impl Dialogue {
                     chars: prepared.chars,
                 };
                 (
-                    build_voice_prompt_request(prompt_message_id, prepared.transcript, mode),
+                    build_voice_prompt_request(prompt_message_id, prepared.transcript),
                     None,
                     Some(info),
                 )
@@ -7527,19 +7522,14 @@ fn render_album_metadata_summary(images: &[ImageAttachment]) -> String {
         .join("\n")
 }
 
-fn append_telegram_marker(text: String, mode: ChatMode) -> String {
-    if mode == ChatMode::Bridge {
-        format!("{text}\n{TELEGRAM_ORIGIN_MARKER}")
-    } else {
-        text
-    }
+fn append_telegram_marker(text: String) -> String {
+    format!("{text}\n{TELEGRAM_ORIGIN_MARKER}")
 }
 
 fn build_pdf_prompt_request(
     prompt_id: String,
     caption: &str,
     prepared: &PreparedPdf,
-    mode: ChatMode,
 ) -> PromptRequest {
     let base = if caption.trim().is_empty() {
         PDF_PROMPT_FALLBACK_TEXT
@@ -7552,21 +7542,17 @@ fn build_pdf_prompt_request(
     );
     PromptRequest {
         id: Some(prompt_id),
-        text: append_telegram_marker(text, mode),
+        text: append_telegram_marker(text),
         delivery: Delivery::Queue,
         resume: Some(true),
         files: Vec::new(),
     }
 }
 
-fn build_voice_prompt_request(
-    prompt_id: String,
-    transcript: String,
-    mode: ChatMode,
-) -> PromptRequest {
+fn build_voice_prompt_request(prompt_id: String, transcript: String) -> PromptRequest {
     PromptRequest {
         id: Some(prompt_id),
-        text: append_telegram_marker(transcript, mode),
+        text: append_telegram_marker(transcript),
         delivery: Delivery::Queue,
         resume: Some(true),
         files: Vec::new(),
@@ -7577,7 +7563,6 @@ fn build_media_prompt_request(
     prompt_id: String,
     caption: &str,
     prepared: &PreparedMedia,
-    mode: ChatMode,
 ) -> PromptRequest {
     let fallback = if prepared.is_album {
         ALBUM_PROMPT_FALLBACK_TEXT
@@ -7603,7 +7588,7 @@ fn build_media_prompt_request(
         .collect();
     PromptRequest {
         id: Some(prompt_id),
-        text: append_telegram_marker(text, mode),
+        text: append_telegram_marker(text),
         delivery: Delivery::Queue,
         resume: Some(true),
         files,

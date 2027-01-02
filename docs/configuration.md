@@ -266,30 +266,35 @@ polling/label settings live in the separate optional `[bridge]` section below:
   durable outbox switch marker (§ “Session aliases and switch markers” below); a same-mode
   `/mode pult|bridge` reply emits no marker while still performing the P1.5 mirror recheck.
 - Commands are parsed by the daemon in both modes (unknown/malformed slash input gets static
-  replies, never a prompt). Pult keeps the existing auto-create/marker-free prompt behavior.
-  In bridge mode without a bound session, ordinary text/media gets a static instruction to bind
-  with `/resume <session-id>` or `/new` before any media download/preparation, OpenCode call,
-  session creation, run, or queue; stale input still confirms through the normal Send anyway /
-  Discard flow and then shows the same instruction. Bridge mode never auto-creates a session.
-- With a bound session, bridge input uses the same daemon pipeline (allowlist, rate limits, inbox,
+  replies, never a prompt). Pult keeps the existing auto-create prompt behavior (the Telegram
+  prompt marker is appended in both modes per ADR-0008). In bridge mode without a bound session,
+  ordinary text/media gets a static instruction to bind with `/resume <session-id>` or `/new`
+  before any media download/preparation, OpenCode call, session creation, run, or queue; stale
+  input still confirms through the normal Send anyway / Discard flow and then shows the same
+  instruction. Bridge mode never auto-creates a session.
+- With a bound session, both modes use the same daemon pipeline (allowlist, rate limits, inbox,
   stale confirmation, busy Queue/Interrupt, queue, permissions/forms, media, durable outbox) and
-  appends the plain-text final line `└─ Отправлено из Telegram` transiently at dispatch (text,
-  image/album caption/fallback, PDF delimiters, voice transcript) exactly once; it is never stored
-  in SQLite inbox/`prompt_text`/pending/queued rows or logged with content. Queued/busy/stale
-  dispatch uses the current chat mode at dispatch; pult prompts have no marker. Final answers and
-  notices for Telegram-originated runs use the durable outbox exactly like pult mode (an explicit
-  improvement over the old local bridge).
+  every Telegram-originated prompt appends the plain-text final line
+  `└─ Отправлено из Telegram` transiently at dispatch (text, image/album caption/fallback, PDF
+  delimiters, voice transcript) exactly once; it is never stored in SQLite
+  inbox/`prompt_text`/pending/queued/outbox rows or logged with content. Queued/busy/stale
+  dispatch keeps the original stored text and appends the marker unconditionally when the
+  prompt request is built (regardless of mode switches). Final answers and notices for
+  Telegram-originated runs use the durable outbox in both modes.
 - `/status` and `/help` show `Mode:`, current trusted `Project:`, bound `Session:` (alias plus
   safe ID when a chat/project alias exists, else ID or `none`), and the live mirror state line
-  without paths: `Mirror: disabled` in pult/unbound state, `Mirror: active` for a bound bridge
-  session, and `Mirror: paused: session unavailable` when the bound session is unavailable.
-  Reverse mirroring (P1.5, Issue #123) uses `[bridge]`; aliases/switch markers (P1.6, Issue #125)
-  add no configuration fields. Both were deployed on the target host in P1.7 (2027-01-02, release
-  from main `d1f1e43`/schema v10) and their manual smoke/pilot checks completed in the P1.7 pilot;
-  host deploy/cutover/fallback/reboot evidence is in the
-  [P1.7 report](isolation/2027-01-02-p17-cutover-reboot.md). P1.8 security gate and P2.1–P2.3
-  remain pending. The scoped command menu includes `/mode`, `/alias`, `/aliases`, and `/unalias`
-  and stays identical in both modes; menu lifecycle semantics are unchanged.
+  without paths: `Mirror: disabled` only when no session is bound, `Mirror: active` for any
+  bound session in `pult` or `bridge`, and `Mirror: paused: session unavailable` when the bound
+  session is unavailable. Full-session reverse mirroring (Issues #123/#136, ADR-0008) uses
+  `[bridge]` settings and works in both modes; aliases/switch markers (P1.6, Issue #125) add no
+  configuration fields. P1.5/P1.6 were deployed on the target host in P1.7 (2027-01-02, release
+  from main `d1f1e43`/schema v10) and their manual smoke/pilot checks completed in the P1.7
+  pilot; host deploy/cutover/fallback/reboot evidence is in the
+  [P1.7 report](isolation/2027-01-02-p17-cutover-reboot.md). Issue #136 full-session mirror and
+  unconditional marker are repository-side with host deployment pending an owner local-admin
+  window; P1.8 security gate (including expanded mirror review) and P2.1–P2.3 remain pending.
+  The scoped command menu includes `/mode`, `/alias`, `/aliases`, and `/unalias` and stays
+  identical in both modes; menu lifecycle semantics are unchanged.
 
 ### Session aliases and switch markers (no new config fields)
 
@@ -336,32 +341,44 @@ adding any TOML keys or schema changes (uses existing schema v10 `session_aliase
 
 ### Reverse mirror bridge settings (`[bridge]`)
 
-ADR-0007 §3 / Issue #123 adds the optional strict `[bridge]` section (`deny_unknown_fields`;
+ADR-0007 §3 + ADR-0008 / Issues #123/#136 use the optional strict `[bridge]` section (`deny_unknown_fields`;
 defaults apply when the section or any field is omitted). Configuration is read only at startup:
 edit the file and restart `ghost-linkd`; there is no live reload.
 
 | Field | Default | Validation |
 | --- | --- | --- |
-| `mirror_poll_ms` | `1000` | Integer `750..=5000` (poll interval for bound bridge sessions); errors name only the field/range, never the raw value. |
+| `mirror_poll_ms` | `1000` | Integer `750..=5000` (poll interval for bound sessions in both modes); errors name only the field/range, never the raw value. |
 | `max_concurrent_mirrors` | `4` | Integer `1..=32` (global cap on concurrent mirror tasks/requests across chats). |
-| `instance_label` | `"GhostLink"` | 1–32 ASCII characters from `[A-Za-z0-9._-]`; rejects empty/whitespace/control/other/Unicode/long values with a static error that never echoes the raw label; never auto-detected from the hostname. Rendered HTML-escaped in the italic signature `└─ Отправлено с <instance_label>.OpenCode.TUI`. |
+| `instance_label` | `"GhostLink"` | 1–32 ASCII characters from `[A-Za-z0-9._-]`; rejects empty/whitespace/control/other/Unicode/long values with a static error that never echoes the raw label; never auto-detected from the hostname. Rendered HTML-escaped in the user signature `└─ Отправлено с <instance_label>.OpenCode.TUI` and assistant signature `└─ Ответ из <instance_label>.OpenCode.TUI`. |
 
 Unknown `[bridge]` fields and wrong types fail `--check-config`/startup with sanitized errors
 (`unknown field`/`invalid TOML`, no raw value). The safe loaded-config log summary records
 `mirror_poll_ms`, `max_concurrent_mirrors`, and the validated `instance_label` (never secrets,
 allowlist IDs, or paths); `Config::Debug` remains redacted for allowlist/project paths and includes
-the safe bridge fields. Runtime behavior: only allowlisted positive private chats in `bridge` mode
-with a bound safe session are polled every `mirror_poll_ms`; only new `type=user` text/images are
-mirrored (JPEG/PNG/WebP, at most 4 valid images per message, each decoded ≤10 MiB, MIME+magic
-validated); assistant/Telegram-origin messages are skipped; cursor metadata is stored per
-`(chat_id, session_id)` in `bridge_cursors` and bootstrap/session-switch never forwards history;
-errors back off `1, 2, 4, 8, 15` s capped at 15 s and reset on success; unavailable/archived/deleted
-or wrong-location sessions pause the chat with one static notice and resume only after a
-successful `/resume`, `/new`, or `/mode` change. Delivery is direct best-effort (not the durable
-outbox): a crash or ambiguous send may duplicate at-least-once or lose a message; no mirror text,
-caption, bytes, base64, or signature is stored in SQLite or logged. The P1.5 manual mirror smoke
-completed in the 2027-01-02 P1.7 pilot (bounded reverse mirror with signature; no echo/assistant
-mirror); see the [P1.7 report](isolation/2027-01-02-p17-cutover-reboot.md).
+the safe bridge fields. Runtime behavior (ADR-0008 / Issue #136): allowlisted positive private chats with a bound
+safe session are polled every `mirror_poll_ms` in **both `pult` and `bridge` modes**; unbound
+chats never mirror. Selection includes new `type=user` and finalized `type=assistant` messages
+(other types ignored). User text/images keep existing bounds (JPEG/PNG/WebP, at most 4 valid
+images per message, each decoded ≤10 MiB, MIME+magic validated) and the user signature;
+Telegram-origin user echoes are skipped. Assistant messages mirror only completed visible text
+via `assistant_text()`; absent `finish` (partial/streaming) stops the cycle without advancing the
+cursor and retries, finalized empty/whitespace/tool-only text is skipped and cursor advanced,
+and finalized text is HTML-escaped/chunked ≤4000 UTF-16 with the assistant signature on the last
+chunk only (no assistant images). Nearest-preceding-user origin dedupe skips all assistant entries
+after a Telegram-originated user prompt so outbox final answers are delivered once; TUI-origin
+assistant text mirrors once. Origin lookup uses bounded OpenCode message pagination (`limit` ≤200,
+`order=asc|desc`, optional `type=user|assistant`, opaque `cursor`): at most 4 message pages and 4
+user-only origin lookup pages per cycle; unknown origin is fail-safe skipped with a static reason
+and cursor advance. Cursor metadata stays per `(chat_id, session_id)` in existing schema v10
+`bridge_cursors` (no migration); bootstrap picks the newest mirrorable user/assistant message
+without forwarding history, session-switch resets, restart resumes. Errors back off
+`1, 2, 4, 8, 15` s capped at 15 s and reset on success; unavailable/archived/deleted or
+wrong-location sessions pause the chat with one static notice and resume only after a successful
+`/resume`, `/new`, or `/mode` change. Delivery is direct best-effort (not the durable outbox): a
+crash or ambiguous send may duplicate at-least-once or lose a message; no mirror text, caption,
+bytes, base64, signature, or Telegram marker is stored in SQLite or logged. Historical P1.5/P1.7
+pilot smoke was user-only/no-assistant; Issue #136 host deploy is pending an owner local-admin
+window. See the [P1.7 report](isolation/2027-01-02-p17-cutover-reboot.md).
 
 ### `voice.transcription_model`
 
@@ -564,7 +581,10 @@ bind lines are used.
 
 Repository schema is v10 (store code, tests, and health-check default 10; Issue #109), and
 ADR-0007 P1.2–P1.6 (rate limits/I15, menu lifecycle, pult/bridge modes, reverse mirror,
-aliases/switch markers) are implemented and deployed on the target host. The target host now runs
+aliases/switch markers) are implemented and deployed on the target host; Issue #136 /
+ADR-0008 expands the mirror to full-session user/assistant mirroring in both modes and
+unconditional Telegram-origin marker (repository-side, host deploy pending owner local-admin
+window) without new config or schema changes. The target host now runs
 the 2027-01-02 P1.7 release `ghost-linkd` built from main `d1f1e43` with SQLite schema v10
 (migrated from v9 with verified pre-v10 backup `/var/lib/ghostlink/ghost-link.db.pre-v10.bak`;
 root-only backups `/var/backups/ghostlink-4/` `pre-p17-20270102-1600`),

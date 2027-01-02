@@ -56,10 +56,10 @@ gate** completes. The ideas intentionally reuse that work instead of creating pa
 | P1.2 | `[rate_limits]` and invariant I15 protect new commands, status refreshes, buttons, and callbacks from floods; interactive selection callbacks count in the callback bucket and ForceReply answers count as messages. |
 | P1.3 | Scoped `setMyCommands` lifecycle ensures only working commands are advertised to the owner; bare interactive commands are advertised only once their selector/ForceReply UX works. |
 | P1.4 | Per-chat `pult`/`bridge` mode, `/mode`, unified daemon pipeline, and `/status`/`/help` fields provide mode and bridge context. |
-| P1.5 | Session-aware reverse-mirror cursors and pause/unavailable state provide the mirror state reported by status and `/where`. |
+| P1.5 | Session-aware reverse-mirror cursors and pause/unavailable state provide the mirror state reported by status and `/where`; ADR-0008 / Issue #136 expands this to full-session user/assistant mirroring in both pult and bridge modes with bounded origin dedupe (no schema change). |
 | P1.6 | Chat-scoped session aliases, `/sessions` labels, `/resume` by alias or session ID, and switch markers via the durable outbox are the base for interactive `/resume`/`/alias` selection and for workspaces, pins, and recent history. |
 | P1.7 | Cutover/fallback safeguards (executed on the target host 2027-01-02: `ghost-linkd` sole poller, owner bridge inactive+disabled, legacy port `49374` retired, P1.5/P1.6 pilot smoke completed; fallback safeguards/smoke recorded with legacy-target follow-up) remove the manual handoff window before health/idle semantics are defined. |
-| P1.8 | Final I1–I15 security review, log/SQLite scans, and sanitized evidence remain pending and are required before any new feature work, including new callback/waiting-state handlers. |
+| P1.8 | Final I1–I15 security review, log/SQLite scans, and sanitized evidence remain pending and must include the expanded full-session mirror security review (assistant mirror, pult active semantics, origin/pagination, marker/echo edges; ADR-0008 / Issue #136), and are required before any new feature work, including new callback/waiting-state handlers. |
 
 Additional reuse notes:
 
@@ -104,6 +104,8 @@ explicit-argument command working.
 
 **Current baseline (for accuracy):** `/project`, `/resume`, `/model`, and `/variant` exist today
 and require exactly one validated argument; bare forms currently return static usage replies.
+The session mirror baseline is full-session per ADR-0008 / Issue #136 (finalized user and
+assistant messages in both `pult` and `bridge` modes when a session is bound; not user-only).
 `/alias` arrives with ADR-0007 P1.6; `/ws`, `/pins`, and `/recent` belong to backlog items 1, 3,
 and 9. Existing `pending_actions` (currently schema v10) already backs one-time TTL callbacks for
 busy choice, permissions, forms, and stale-message confirmation with `chat_id`/`from.id` binding,

@@ -1,10 +1,11 @@
 # ADR-0007: Single-poller architecture and TUI bridge absorption
 
-- **Status:** Accepted
+- **Status:** Accepted (partially amended by ADR-0008 for full-session mirror and unconditional Telegram-origin marker)
 - **Date:** 2027-01-02
 - **Deciders:** Yuriy Tretyakov (`@code-warlord-dev`)
 - **Related:** [#105](https://github.com/code-warlord-dev/ghost-link/issues/105),
   [ADR-0006](0006-media-attachments-albums-pdf-voice.md),
+  [ADR-0008](0008-full-session-telegram-mirror.md),
   [owner guide](../../Мост_и_ghost-linkd.md),
   [Architecture](../architecture.md), [Security model](../security.md),
   [Runbook](../runbook.md)
@@ -64,9 +65,11 @@ Audit notes carried into this decision:
   without relaxing hardening.
 - The bridge's reverse cursor is currently a single `tui_seen.json` file without session
   identity; the new mirror must be session-aware and must bootstrap without forwarding history.
-- The bridge mirrors only new `type=user` text/images from its bound session, not assistant
-  messages, and skips Telegram-originated markers to avoid echo. It uses the local hostname in
-  its signature, which must be replaced by an explicit configured `instance_label`.
+- The legacy bridge mirrored only new `type=user` text/images from its bound session, not
+  assistant messages, and skipped Telegram-originated markers to avoid echo (P1.5 initially kept
+  this restriction; ADR-0008 extends the daemon mirror to full-session user/assistant mirroring
+  in both modes). It uses the local hostname in its signature, which must be replaced by an
+  explicit configured `instance_label`.
 - `systemd-inhibit` sleep locking remains honestly denied under the hardened service account
   (`exit_code=Some(1)`, no sleep lock, runs unaffected); this is accepted policy, with no broad
   polkit exception.
@@ -112,7 +115,8 @@ the local bridge script only as a guarded emergency fallback outside the reposit
   (albums, single PDF, opt-in voice per ADR-0006; voice remains disabled until separately
   opted-in and live-verified). No bridge-only shortcut bypasses daemon validation.
 - Non-command text/media forwarded to the bound session carries the separate line marker
-  `└─ Отправлено из Telegram`. Slash commands are parsed and handled by the unified daemon in both
+  `└─ Отправлено из Telegram` (amended by ADR-0008: the marker is appended in both `pult` and
+  `bridge` modes). Slash commands are parsed and handled by the unified daemon in both
   modes and are not forwarded to the model; unknown commands get static replies. Captions/media
   markers never make a prompt execute commands or forms.
 - Telegram-originated runs in `bridge` mode deliver their final answers through the **durable
@@ -126,6 +130,12 @@ the local bridge script only as a guarded emergency fallback outside the reposit
 - Command menu lifecycle follows section 6 so the user never sees commands that do not work.
 
 ### 3. Reverse TUI→Telegram mirror
+
+> **Amended by [ADR-0008](0008-full-session-telegram-mirror.md):** mirroring is active in both
+> `pult` and `bridge` modes whenever a safe session is bound, includes finalized
+> `type=assistant` text with a distinct signature and bounded origin/pagination dedupe, and
+> the Telegram-origin marker is appended in both modes. The bounds, cursor, pause/resume,
+> no-payload-persistence, and direct best-effort delivery rules below remain in force.
 
 - In `bridge` mode, the daemon mirrors only **new `type=user` messages** from the chat's bound
   session. Text and images are supported: JPEG/PNG/WebP only, at most **4 images** per message,
@@ -339,7 +349,8 @@ The initial `[rate_limits]` keys are `message_capacity = 20`,
 - Outbound reverse mirror is limited to the owner's bound session user messages: bounded images
   only (JPEG/PNG/WebP, max 4, ≤10 MiB each, magic-validated), escaped/chunked text, configured
   `instance_label` signature, no assistant/PDF/voice/audio, snapshot of cursor and echo
-  suppression as above.
+  suppression as above. (Amended by ADR-0008: both modes and finalized assistant text are
+  included with bounded origin dedupe and a distinct assistant signature.)
 
 ### 10. Phased delivery, migration, cutover, and rollback
 
@@ -461,8 +472,9 @@ exception; and live config reload (rate-limit/bridge config uses file + restart)
 - `ghost-linkd` becomes the single critical Telegram path: daemon outages affect both `pult` and
   `bridge` modes until the guarded fallback is deliberately started.
 - Reverse mirroring is best-effort direct delivery, not durable: a crash/ambiguous send can
-  duplicate or lose mirror messages; assistant messages in TUI are not mirrored (only final
-  answers of Telegram-originated runs via outbox).
+  duplicate or lose mirror messages; P1.5 did not mirror assistant messages (amended by
+  ADR-0008: finalized TUI-origin assistant text is mirrored with bounded origin dedupe, while
+  Telegram-originated final answers remain outbox-only).
 - Rate limiting intentionally drops over-limit updates with at most one static warning; bridge
   mode adds per-session polling load bounded by `max_concurrent_mirrors`/poll interval.
 - The emergency fallback script remains an out-of-repository operational dependency until

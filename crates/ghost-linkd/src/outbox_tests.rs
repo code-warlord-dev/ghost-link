@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::dialogue::{
     Dialogue, FORMATTED_PARSE_MODE, RESPONSE_DOCUMENT_CAPTION, RESPONSE_DOCUMENT_FILENAME,
-    START_REPLY, lock_store,
+    START_REPLY, TELEGRAM_ORIGIN_MARKER, lock_store,
 };
 use crate::format::DOCUMENT_THRESHOLD_UTF16_UNITS;
 use crate::outbox::{OutboxBackoff, OutboxProcessReport, OutboxWorker, unix_ms_now};
@@ -486,7 +486,10 @@ async fn final_answer_outbox_gates_done_and_queued_next_prompt_and_reconcile_doe
     );
     let prompts = rig.opencode.prompt_requests();
     assert_eq!(prompts.len(), 2);
-    assert_eq!(prompts[1].json()["text"], json!("queued after final"));
+    assert_eq!(
+        prompts[1].json()["text"],
+        json!(format!("queued after final\n{TELEGRAM_ORIGIN_MARKER}"))
+    );
     assert_eq!(prompts[1].json()["id"], json!("msg_queued_after_final"));
     assert_eq!(
         lock_store(&rig.store)
@@ -1199,11 +1202,15 @@ async fn switch_marker_retry_is_durable_and_never_leaks_into_prompt_or_other_row
 
     let prompts = rig.opencode.prompt_requests();
     assert_eq!(prompts.len(), 1);
-    assert_eq!(prompts[0].json()["text"], json!("hello marker retry"));
+    assert_eq!(
+        prompts[0].json()["text"],
+        json!(format!("hello marker retry\n{TELEGRAM_ORIGIN_MARKER}"))
+    );
     let prompt_json = prompts[0].json().to_string();
     assert!(!prompt_json.contains("переключено"));
     assert!(!prompt_json.contains(&marker));
-    assert!(!prompt_json.contains("└─"));
+    assert!(!prompt_json.contains("───"));
+    assert_eq!(prompt_json.matches("└─").count(), 1);
     assert!(!prompt_json.contains(&session_id));
     {
         let store = lock_store(&rig.store);

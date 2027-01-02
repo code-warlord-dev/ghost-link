@@ -1,41 +1,42 @@
 # NEXT — GhostLink
 
 Обновлено: 2027-01-02
-Текущий этап: Issue #134 — docs-only PR с отчётом
-`docs/isolation/2027-01-02-p17-cutover-reboot.md` и синхронизацией статус-документов после P1.7
-host execution на целевом хосте (release из main `d1f1e43`, SQLite schema v10,
-cutover/fallback/reboot smoke); PR закрывает Issue #134 и operational Issue #132/#133. Следующий
-этап — P1.8 security gate (I1–I15), затем P2.1–P2.3. Хост сейчас: `ghost-linkd.service` enabled+active sole poller,
+Текущий этап: Issue #136 — full-session conversation mirror в Telegram для любой bound-сессии в
+обоих режимах `pult` и `bridge` (ADR-0008) и безусловный transient Telegram-origin marker
+`└─ Отправлено из Telegram` в обоих режимах. Реализация, тесты и документация (ADR-0008,
+security/architecture/configuration/runbook/README/roadmap/isolation/backlog) выполняются в
+ветке `feat/136-full-session-mirror` от main `2c0db43`; без изменений schema v10, config,
+model/voice/hardening. Host deploy ожидает owner local-admin window. Целевой хост остаётся на
+P1.7 release `d1f1e43`/schema v10: `ghost-linkd.service` enabled+active sole poller,
 `opencode.service` enabled+active на loopback `127.0.0.1:4096`, owner local
-`ghostlink-telegram-bridge.service` inactive+disabled, legacy user-local OpenCode на `49374`
-остановлен/decommissioned, owner TUI wrapper вне репозитория направлен на `4096`. P1.5/P1.6
-manual smoke завершены в P1.7 pilot; voice disabled/отложен (без `[voice]`), модель
-`opencode-go/deepseek-v4.1-flash`, `--auto`/10-rule baseline и hardening не менялись. Полная
-production readiness не заявлена. Priority 0 interactive command input UX остаётся backlog
-после security gate, если не будет отдельного пере-scoping; multi-backend — backlog only,
-без реализации и без принятого ADR. Optional Phase 5 Cloudflare heartbeat — optional/not
-implemented.
+`ghostlink-telegram-bridge.service` inactive+disabled, legacy user-local OpenCode на порту
+`49374` остановлен/decommissioned, owner TUI wrapper вне репозитория направлен на `4096`.
+P1.5/P1.6 manual smoke завершены в P1.7 pilot (историческое user-only mirror до ADR-0008).
+Voice disabled/отложен (без `[voice]`), модель `opencode-go/deepseek-v4.1-flash`, `--auto` и
+10-rule baseline/hardening не менялись. Полная production readiness не заявлена. Priority 0
+interactive command input UX остаётся backlog после security gate, если не будет отдельного
+пере-scoping; multi-backend — backlog only, без реализации и без принятого ADR. Optional Phase 5
+Cloudflare heartbeat — optional/not implemented.
 
 Ближайшие шаги (1–3):
 
-1. **[Issue #134 / P1.7 report PR] Провести ревью и merge docs-only PR с отчётом P1.7 и
-   синхронизацией статус-документов; PR закрывает Issue #134, а также operational Issue #132
-   (fallback safeguards) и #133 (owner TUI wrapper routing на 4096).** Отчёт
-   `docs/isolation/2027-01-02-p17-cutover-reboot.md` фиксирует deploy `d1f1e43`/schema v10,
-   pilot/cutover/fallback/reboot evidence и caveats; код/config/units/scripts/host в PR не
-   меняются.
-   Готово, когда: PR проверен и смержен в `main`, Issue #134 и #132/#133 закрыты со ссылкой на
-   merge/отчёт, рабочее дерево чистое, обязательные проверки зелёные.
+1. **[Issue #136 / full-session mirror PR] Провести ревью и merge PR ветки
+   `feat/136-full-session-mirror` с полным mirror, marker в обоих режимах, тестами и
+   docs/ADR-0008; затем в owner local-admin window выполнить host deploy (без изменений
+   schema/config/model/voice/hardening) и обновить sanitized evidence.**
+   Готово, когда: PR проверен/смержен, все обязательные проверки зелёные, рабочее дерево чистое,
+   host deploy выполнен в local-admin window и зафиксирован sanitized evidence.
 
-2. **[P1.8 security gate] Пройти финальный security gate I1–I15 по ADR-0007 с обновлёнными
-   repo/host evidence по aliases/switch markers (chat/project scoping, exact path validation,
-   static errors, marker isolation, log/SQLite scans), cutover/fallback safeguards, health-check
-   и остальным P1-изменениям.** Зафиксировать sanitized evidence в отчёте/доках; не менять
-   hardening, модель, `--auto`/10-rule OpenCode baseline и не включать voice; любые находки —
-   отдельными Issue/PR без scope creep.
+2. **[P1.8 security gate] Пройти финальный security gate I1–I15 по ADR-0007 с обязательным
+   расширенным review Issue #136/ADR-0008 (assistant mirror, pult active semantics, partial
+   assistant wait, origin/pagination bounds, dedupe/echo edges, marker в обоих режимах, log/
+   SQLite scans) и repo/host evidence по aliases/switch markers, cutover/fallback safeguards,
+   health-check и остальным P1-изменениям.** Зафиксировать sanitized evidence в отчёте/доках; не
+   менять hardening, модель, `--auto`/10-rule OpenCode baseline и не включать voice; любые
+   находки — отдельными Issue/PR без scope creep.
    Готово, когда: I1–I15 подтверждены актуальными доказательствами без FAIL и без ослабления
-   hardening, отчёт/документы синхронизированы, и только после этого можно считать P1 cutover
-   security gate завершённым.
+   hardening, расширенный mirror review завершён, отчёт/документы синхронизированы, и только
+   после этого можно считать P1 cutover security gate завершённым.
 
 3. **[P2.1–P2.3] После cutover выполнить P2.1 ProtectHome symlink edge-case verification,
    P2.2 подтверждение политики `systemd-inhibit` honest-denial и P2.3 docs/health-check
