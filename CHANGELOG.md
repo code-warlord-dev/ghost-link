@@ -1010,6 +1010,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Forbidden unapproved model switching and recorded P0.1 media-release status (2027-01-02, Issue
+  #103): added a prominent Russian section to `AGENTS.md` strictly forbidding any model switch
+  without explicit prior owner approval across OpenCode TUI/config, GhostLink (`/model`,
+  `/variant`, `[voice] transcription_model`), configs, CLI, API, local TUI bridge,
+  tests/probes, and defaults/automatic fallbacks, requiring the agent to ask first with
+  rationale, proposed provider/model, expected requests/tokens/cost and risks, treating the
+  owner-selected model as fixed, and stopping/reverting/reporting on violation. Updated
+  `STATE.md`/`NEXT.md` to record P0.1 deployment/live verification on release `f5d64a4` (schema
+  v9; albums and PDF live-verified — album of 2 images, PDF 622 bytes extracted to 47 chars,
+  outbox delivered; voice live gate not completed and postponed by owner — config reverted to
+  pre-media without `[voice]`, voice disabled, local TUI bridge active; `opencode.service`
+  enabled+active, `ghost-linkd.service` disabled/inactive) and next steps (ADR-0007
+  single-poller plan, P0.3 flaky SSE, P1.1 schema v10 after ADR), noting the detailed P0.1
+  report remains for a follow-up docs PR (#102). Docs-only; no code/script/config/unit/host
+  changes.
+
 - Verified target-host `SuccessExitStatus=143` apply and clean stop/start (2026-12-31, Issue #82):
   the installed `/etc/systemd/system/opencode.service` was updated with `SuccessExitStatus=143`
   (root-only backup `/var/backups/ghostlink-4/opencode.service.pre-success-exit`);
