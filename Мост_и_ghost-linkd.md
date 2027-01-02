@@ -1,44 +1,56 @@
 # Мост, ghost-linkd и выбор сессий OpenCode
 
 > **Дата:** 2027-01-02. **Кому:** владельцу GhostLink. **Статус:** внутренний
-> справочник по фактическому состоянию репозитория и целевого хоста на эту дату.
+> справочник по фактическому состоянию репозитория и целевого хоста на эту дату
+> (после P1.7 cutover: release `d1f1e43`/schema v10, `ghost-linkd.service`
+> enabled+active sole poller, `opencode.service` enabled+active на `127.0.0.1:4096`,
+> owner local bridge inactive+disabled как guarded fallback, legacy `49374`
+> остановлен/decommissioned, owner TUI wrapper направлен на `4096`; P1.8 и
+> P2.1–P2.3 pending).
 > Публичные технические детали — в [architecture](docs/architecture.md),
 > [runbook](docs/runbook.md), [configuration](docs/configuration.md),
-> [security](docs/security.md) и
-> [ADR-0006](docs/adr/0006-media-attachments-albums-pdf-voice.md).
+> [security](docs/security.md),
+> [ADR-0007](docs/adr/0007-single-poller-and-bridge-absorption.md) и
+> [ADR-0006](docs/adr/0006-media-attachments-albums-pdf-voice.md);
+> отчёт P1.7 — [P1.7 host cutover/reboot](docs/isolation/2027-01-02-p17-cutover-reboot.md).
 
 Этот документ объясняет три вещи, которые легко перепутать:
 
 1. **Локальный TUI-мост** (`ghostlink-telegram-bridge.py`) — отдельный скрипт вне
    репозитория, который пересылает сообщения Telegram в одну заранее выбранную
    сессию OpenCode TUI и обратно. У него нет команд управления проектами и
-   сессиями.
+   сессиями. После P1.7 cutover он **не является активным поллером**: сервис
+   inactive+disabled и оставлен только как guarded emergency fallback.
 2. **`ghost-linkd`** — полноценный Rust-демон с командами `/projects`,
-   `/sessions`, `/resume`, `/new`, `/models`, подтверждениями, формами, очередью
-   и надёжной доставкой.
-3. **Гибридный режим** — на одном бот-токене в каждый момент может работать
-   только один long-polling-получатель: либо мост, либо `ghost-linkd`. По
-   умолчанию ботом владеет мост; демон запускается вручную на время окна
-   управления.
+   `/sessions`, `/resume`, `/new`, `/models`, `/mode`, alias-командами,
+   подтверждениями, формами, очередью, durable outbox и bounded reverse mirror.
+   С 2027-01-02 это **единственный активный Telegram-поллер** (`enabled+active`).
+3. **Гибридный режим** — историческая схема ручной передачи владения, когда на
+   одном бот-токене в каждый момент мог работать только один long-polling-
+   получатель: либо мост, либо `ghost-linkd`. После P1.7 cutover она заменена
+   single-poller схемой: ботом владеет `ghost-linkd`, а мост — только аварийный
+   fallback.
 
-Главный практический вывод: если вы отправляете `/projects` в Telegram, пока
-ботом владеет мост, команда **не попадёт в `ghost-linkd`** — она уйдёт обычным
-текстовым промптом в привязанную TUI-сессию с пометкой
-`└─ Отправлено из Telegram`. Это не команда бота, а сообщение модели. Для
-команд управления проектами и сессиями нужно временно передать бота
-`ghost-linkd` (см. разделы 3 и 4).
+Главный практический вывод: при штатной работе команды Telegram
+(`/projects`, `/sessions`, `/resume`, `/new`, `/models`, `/status`, `/mode`,
+alias-команды и т.д.) обрабатывает `ghost-linkd`. Если когда-либо запущен
+guarded fallback-мост, он, как и раньше, локально обрабатывает только `/start`
+и `/help`, а остальной слэш-текст уходит промптом в TUI; в этом случае
+`/projects` **не попадёт в `ghost-linkd`**, пока fallback активен.
 
 ## 0. Краткая карта выбора
 
 | Что нужно сделать | Кто должен владеть ботом | Как это работает сейчас |
 | --- | --- | --- |
-| Поговорить с одной выбранной TUI-сессией из Telegram, переслать текст или медиа в неё | Локальный TUI-мост (режим по умолчанию) | Сообщение попадает в одну сессию по явному session ID из файла привязки; ответы TUI пересылаются обратно |
-| Посмотреть `/projects`, переключить проект, получить `/sessions`, сделать `/resume` или `/new`, выбрать модель/вариант, использовать `/status`, `/cancel`, подтверждения и формы | `ghost-linkd` (ручное окно) | Остановить мост, запустить `ghost-linkd.service`, работать командами, затем остановить демон и вернуть мост |
+| Посмотреть `/projects`, переключить проект, получить `/sessions`, сделать `/resume` или `/new`, выбрать модель/вариант, использовать `/status`, `/cancel`, подтверждения и формы | `ghost-linkd` (штатный sole poller, enabled+active) | Работает напрямую в Telegram; owner TUI-сессия мигрирована на system server `4096`, `/resume` привязал чат к той же сессии, режим по умолчанию `pult` |
+| Поговорить с одной выбранной TUI-сессией из Telegram, переслать текст или медиа в неё | `ghost-linkd` в режиме `bridge` (`/mode bridge`) | Сообщение идёт через daemon pipeline в привязанную сессию; обратные user text/images зеркалируются bounded mirror (с signature); assistant/echo не зеркалируются |
+| Аварийный доступ, если основной daemon недоступен | Guarded owner-local fallback (disabled, no autostart) | Запускать только по процедуре ADR-0007 §8 после остановки daemon; сейчас его собственный OpenCode target ещё нужно перенаправить на `4096` или вывести из эксплуатации — до этого держать основной `ghost-linkd` active |
 | Управлять сразу четырьмя вкладками/проектами параллельно из одного Telegram-чата | Сейчас **невозможно** | Один Telegram-чат сопоставлен с одной выбранной парой «проект + сессия»; переключение последовательное, во время активного запуска смена заблокирована |
-| Пользоваться командами, пока ботом владеет мост | Сейчас **невозможно** | Мост локально обрабатывает только `/start` и `/help`; всё остальное, включая слэш-текст, пересылает в TUI как промпт |
+| Пользоваться командами, пока активен fallback-мост | Невозможно (только аварийный режим) | Fallback локально обрабатывает только `/start` и `/help`; всё остальное, включая слэш-текст, пересылает в TUI как промпт |
 | Ни один поллер не запущен | Бот молчит | Это ожидаемое состояние, а не автоматический переход; проверяйте health-check и запускайте ровно один поллер |
 
-Схема компонентов и двух альтернативных владельцев бота:
+Историческая схема компонентов и двух альтернативных владельцев бота (до P1.7
+cutover; сейчас активен `ghost-linkd`, мост disabled fallback):
 
 ```text
                          Telegram (личный чат владельца)
@@ -346,7 +358,7 @@ TOML. Состояние — `/var/lib/ghostlink/ghost-link.db` (`0600` в ка�
 3. **Inbox до подтверждения offset.** Допущенное обновление сначала пишется в
    `inbox`, и только потом подтверждается Telegram offset; повторные
    `update_id` игнорируются.
-4. **SQLite schema v10 (код репозитория; на хосте пока schema v9 до деплоя P1.1).**
+4. **SQLite schema v10 (задеплоено на хосте в P1.7 2027-01-02, release `d1f1e43`; миграция v9→v10 с verified pre-v10 backup).**
    Таблицы: `inbox`, `chat_state`, `runs`, `pending_actions`, `pending_forms`,
    `queued_prompts`, `outbox`, `runtime_state`, nullable-колонки `attachment_json`
    в `inbox`, `pending_actions`, `queued_prompts`, а также metadata-only таблицы
@@ -546,35 +558,42 @@ Telegram Bot API разрешает только один активный long-
 - offset-файлы/состояние у моста и демона разные, поэтому результат
   непредсказуем.
 
-Поэтому гибридный режим — это **ручная передача владения**, а не параллельная
-работа. Один токен — один поллер; перед стартом одного обязательно остановите
-другого. Кроме того, `ghost-linkd` при старте вызывает `setMyCommands` и
-`deleteWebhook`, а мост меню команд не сбрасывает: подсказки Telegram могут
-показывать команды демона, даже когда ботом владеет мост.
+Поэтому single-poller правило действует всегда: один токен — один активный
+поллер; перед стартом одного обязательно остановите другого. Кроме того,
+`ghost-linkd` при старте вызывает `setMyCommands` и `deleteWebhook`, а мост
+меню команд не сбрасывает; guarded fallback при старте очищает scoped-меню.
+После P1.7 cutover штатный владелец бота — `ghost-linkd`; локальный мост
+остаётся только guarded emergency fallback (inactive+disabled, no autostart).
 
-### 3.2 Текущее состояние на 2027-01-02
+### 3.2 Текущее состояние на 2027-01-02 (после P1.7 cutover)
 
 | Компонент / сервис | Состояние | Комментарий |
 | --- | --- | --- |
 | `opencode.service` | **enabled + active** | Работает под `agent` на loopback `127.0.0.1:4096` (OpenCode 2.7.0); unauthenticated `GET /api/info` возвращает HTTP 401 JSON; `SuccessExitStatus=143` установлен |
-| `ghost-linkd.service` | **disabled + inactive** | Гибридный manual-режим: запускается только вручную на время окна управления; `Type=notify`, `WatchdogSec=60`; `ProtectHome=read-only` |
-| `ghostlink-telegram-bridge.service` | **active** (user-сервис владельца) | Владеет ботом по умолчанию; `systemctl --user`; скрипт вне репозитория |
-| `ghost-linkd` на хосте | Release из main `f5d64a4` (schema v9; P0.1: albums/PDF live-verified, voice отложен/disabled и не live-verified) | Репозиторий уже содержит schema v10 store/health-check (Issue #109, P1.1: `chat_settings`, `session_aliases`, `bridge_cursors`) и P1.2–P1.6 (rate limits/I15, menu lifecycle, pult/bridge modes, reverse mirror, aliases/switch markers), но **на хост они ещё не задеплоены**; `pdftotext` 26.12.0 проверен под hardening как `ghostlink`; конфиг возвращён к pre-media без `[voice]` (`640 root:ghostlink`, `voice_enabled=false`), production voice выключен. Отчёт: [P0.1](docs/isolation/2027-01-02-media-albums-pdf-live.md) |
-| Локальный TUI-мост | Parity albums/PDF/voice выполнена оперативно вне репозитория (Issue #99; без изменений кода в репозитории) | Поддерживает текст, изображения, альбомы, PDF, opt-in голос; обратная пересылка — текст/изображения из привязанной сессии |
+| `ghost-linkd.service` | **enabled + active sole poller** | Штатный владелец бота; `Type=notify`, `WatchdogSec=60`; `ProtectHome=read-only`; `--check-config` как `ghostlink` прошёл |
+| `ghostlink-telegram-bridge.service` | **inactive + disabled** | Guarded emergency-only fallback, no autostart; `systemctl --user`; скрипт вне репозитория; обновлён/проверен в P1.7 (Issue #132), но его OpenCode target ещё указывает на остановленный legacy port и требует перенаправления на `4096` или retirement до использования |
+| `ghost-linkd` на хосте | Release из main `d1f1e43` (SHA256 `a71f5246eaba2f9755a88e7e38e7bf041484ae2dd0ffa125cf30d60972b9e273`); SQLite schema v10 (v9→v10, verified pre-v10 backup `/var/lib/ghostlink/ghost-link.db.pre-v10.bak`; root-only backups `/var/backups/ghostlink-4/` `pre-p17-20270102-1600`) | P1.1–P1.6 задеплоены; P1.5/P1.6 manual smoke завершены в P1.7 pilot; logs `clean_shutdown`/`restart_notices=0`, reboot health checks PASS; voice disabled/отложен (без `[voice]`), модель `opencode-go/deepseek-v4.1-flash`, `--auto`/10-rule baseline/hardening не менялись. Отчёт: [P1.7](docs/isolation/2027-01-02-p17-cutover-reboot.md) и [P0.1](docs/isolation/2027-01-02-media-albums-pdf-live.md) |
+| Owner TUI routing и сессия | Owner local wrapper вне репозитория направляет `opencode` TUI на system server `4096` (owner-only credential `0600`; 28 mock routing checks, session-list verification) | Legacy user-local OpenCode на порту `49374` остановлен/decommissioned; owner TUI-сессия мигрирована (export/import) на system server, Telegram `/resume` привязал приватный чат к той же сессии (switch marker + Resumed), режим по умолчанию `pult` (Issue #133) |
+| Локальный TUI-мост (fallback) | Parity albums/PDF/voice выполнена оперативно вне репозитория (Issue #99; без изменений кода в репозитории) | В P1.7 обновлены safeguards по ADR-0007 §8 и backup вне репозитория, 16 loopback mock tests, active-daemon refusal exit 3 с неизменным состоянием daemon, inactive path lock/menu clear/static warning/start; lock check best-effort; fallback сейчас не поллер |
 
-Поведение при загрузке: `opencode.service` стартует автоматически (enabled).
-`ghost-linkd.service` не стартует (disabled). Бот остаётся у локального
-моста, когда активна пользовательская сессия владельца и её user-сервис; если
-ни один поллер не активен, бот молчит. Это не ошибка конфигурации, а ожидаемое
-следствие single-poller правила.
+Поведение при загрузке: `opencode.service` и `ghost-linkd.service` стартуют
+автоматически (enabled), owner local bridge не стартует (disabled). P1.7 reboot
+smoke: оба системных сервиса enabled+active, bridge inactive+disabled, health
+checks PASS; первый boot start в 16:45:05 завершился ошибкой Telegram request
+send до готовности сети, systemd перезапустил сервис через 5 с (`NRestarts=1`),
+второй старт чистый (16 команд, `restart_notices=0`, без crash notice,
+`rejected=0`/`rate_limited=0`). Если ни один поллер не активен, бот молчит —
+это ожидаемое следствие single-poller правила.
 
-### 3.3 Передача управления (handoff)
+### 3.3 Передача управления (handoff; историческая процедура и guarded fallback)
 
-Выполняйте передачу в спокойное окно, с локальной консоли владельца; не
-запускайте оба поллера «просто проверить». Команды с `sudo` — только локально,
-не через Telegram.
+Раньше handoff был штатной процедурой гибридного режима; после P1.7 cutover
+**штатный handoff не нужен** — `ghost-linkd.service` постоянно enabled+active.
+Команды ниже оставлены для guarded fallback/повторных drill-окон; передачу
+выполняйте только с локальной консоли владельца и никогда не запускайте оба
+поллера одновременно. Команды с `sudo` — только локально, не через Telegram.
 
-**Передать бота от моста к `ghost-linkd` (ручное окно управления):**
+**Передать бота от моста к `ghost-linkd` (аварийное восстановление из fallback):**
 
 ```bash
 # 1. Как пользователь-владелец: остановить локальный мост
@@ -593,7 +612,10 @@ systemctl is-active ghost-linkd.service
 journalctl -u ghost-linkd.service --since "2 minutes ago" --no-pager
 ```
 
-**Вернуть бота от `ghost-linkd` к мосту:**
+**Аварийно передать бота от `ghost-linkd` к guarded fallback-мосту** (только
+после устранения fallback legacy-target caveat — перенаправить его OpenCode
+конфиг на `4096` или вывести fallback из эксплуатации; до этого держать
+основной `ghost-linkd` active):
 
 ```bash
 # 1. Штатно остановить демон (SIGTERM, не kill -9)
@@ -646,30 +668,42 @@ systemctl --user is-active ghostlink-telegram-bridge.service    # ожидает
 метки и агрегированные счётчики — без токенов, паролей, ID, содержимого
 сообщений, строк БД, путей и сырых ошибок.
 
-Запуски:
+Запуски для текущего post-cutover состояния:
 
 ```bash
-# Owner-контекст: systemd-состояния, user-bridge, single-poller, OpenCode health
-python3 scripts/health-check.py
+# Owner-контекст: current cutover mode (systemd-состояния, bridge, single-poller, OpenCode health)
+python3 scripts/health-check.py --mode cutover --skip-db
 
 # Машиночитаемый статический вывод
-python3 scripts/health-check.py --json
+python3 scripts/health-check.py --mode cutover --json
 
 # Опциональная проверка БД из локальной admin-консоли (без user-bus моста)
-sudo python3 scripts/health-check.py --skip-bridge \
+sudo python3 scripts/health-check.py --mode cutover --skip-bridge \
   --db /var/lib/ghostlink/ghost-link.db
 ```
 
+`--mode hybrid` (default) остаётся для pre-cutover/rollback и transition-
+проверок. На 2027-01-02 после P1.7 reboot owner run (`--mode cutover --skip-db`)
+прошёл все 5 PASS, privileged run (`--mode cutover --skip-bridge --db`) прошёл
+все проверки (schema 10, v10 tables, `quick_check` ok, `clean_shutdown`
+consistent, active runs 0, outbox pending/sending 0, metadata rows 7 /
+base64-data-URL 0).
+
 Что проверяется:
 
-| Проверка | Ожидание в гибридном режиме |
+| Проверка | Ожидание в cutover-режиме (текущий хост) |
 | --- | --- |
 | `opencode_service` | PASS: `opencode.service` active и enabled; иначе FAIL |
-| `ghost_linkd_enabled` | PASS: `ghost-linkd.service` disabled; enabled/неожиданное состояние — FAIL |
-| `bridge_service` | PASS: user-сервис моста active; не active — WARN; недоступный user-bus — SKIP без падения |
-| `hybrid_pollers` | PASS: мост active + `ghost-linkd` inactive; FAIL: оба поллера active (конфликт токена); WARN: ручное окно демона (демон active, мост inactive) или ни одного поллера (бот молчит) |
+| `ghost_linkd_service` | PASS: `ghost-linkd.service` active и enabled; иначе FAIL (статическая деталь) |
+| `bridge_service` | PASS: user-сервис моста inactive и disabled; active/enabled — FAIL; недоступный user-bus — SKIP без падения |
+| `single_poller` | PASS: `ghost-linkd.service active; bridge inactive (sole poller)`; FAIL: оба поллера active (конфликт токена); WARN: fallback bridge active без daemon или ни одного поллера; SKIP при недоступном/пропущенном bridge |
 | `opencode_health` | PASS только для unauthenticated loopback `GET /api/info` с HTTP 401, `Content-Type: application/json` и валидным JSON-объектом; HTML/200/не-JSON/другие коды/сеть — FAIL со статической причиной |
-| `--db` проверки | Read-only открытие, `PRAGMA user_version` равен `--expected-schema` (по умолчанию 10; `--expected-schema 9` остаётся для rollback/transition на текущем хосте schema v9), при expected schema >= 10 проверяется наличие таблиц v10 `chat_settings`/`session_aliases`/`bridge_cursors` (PASS/FAIL, при 9 — SKIP), `PRAGMA quick_check = ok`, `runtime_state.clean_shutdown` согласован с состоянием сервиса (1 для inactive, 0 для active; при `--skip-systemd` допустимы оба), активные runs и pending/sending outbox показываются как агрегаты и WARN при ненулевых значениях; количество metadata-строк и FAIL при обнаружении base64/data URL паттернов в attachment metadata |
+| `--db` проверки | Read-only открытие, `PRAGMA user_version` равен `--expected-schema` (по умолчанию 10; `--expected-schema 9` остаётся для rollback/transition), при expected schema >= 10 проверяется наличие таблиц v10 `chat_settings`/`session_aliases`/`bridge_cursors` (PASS/FAIL, при 9 — SKIP), `PRAGMA quick_check = ok`, `runtime_state.clean_shutdown` согласован с состоянием сервиса (1 для inactive, 0 для active; при `--skip-systemd` допустимы оба), активные runs и pending/sending outbox показываются как агрегаты и WARN при ненулевых значениях; количество metadata-строк и FAIL при обнаружении base64/data URL паттернов в attachment metadata |
+
+Для `--mode hybrid` (pre-cutover/rollback baseline) проверки те же, но
+`ghost_linkd_enabled` ожидает disabled, `bridge_service` — active, а
+`hybrid_pollers` — bridge active + daemon inactive (WARN для ручного окна или
+отсутствия поллеров).
 
 Полезные опции: `--base-url` (только loopback `http/https`, без credentials,
 query и fragment; по умолчанию `http://127.0.0.1:4096`), `--expected-schema`,
@@ -685,16 +719,17 @@ query и fragment; по умолчанию `http://127.0.0.1:4096`), `--expected
 если их возраст превысил порог. Запустите ровно одного владельца бота по
 процедуре выше.
 
-### 3.5 Почему `/projects` по умолчанию попадает в TUI
+### 3.5 Почему `/projects` раньше попадал в TUI (историческое поведение fallback)
 
-По умолчанию в гибридном режиме активен локальный мост, а `ghost-linkd`
-выключен. Мост не содержит обработчика `/projects`; он обрабатывает только
-`/start` и `/help`, а остальной слэш-текст пересылает как обычный промпт в
-привязанную сессию OpenCode. Поэтому `/projects` из Telegram по умолчанию
-оказывается пользовательским сообщением в TUI с маркером
-`└─ Отправлено из Telegram` (подробный разбор — в §1.6). Это не баг
-привязки сессии, а отсутствие маршрутизации команд у моста и single-poller
-правило гибридного режима.
+В гибридном режиме до P1.7 по умолчанию был активен локальный мост, а
+`ghost-linkd` выключен. Мост не содержит обработчика `/projects`; он
+обрабатывает только `/start` и `/help`, а остальной слэш-текст пересылает как
+обычный промпт в привязанную сессию OpenCode. Поэтому `/projects` из Telegram
+оказывался пользовательским сообщением в TUI с маркером
+`└─ Отправлено из Telegram` (подробный разбор — в §1.6). Это не баг привязки
+сессии, а отсутствие маршрутизации команд у моста. После P1.7 cutover
+штатным поллером является `ghost-linkd`; данное поведение возможно только
+при вручную запущенном guarded fallback-мосте.
 
 ## 4. Проекты, сессии и вкладки OpenCode из Telegram
 
@@ -797,100 +832,110 @@ query и fragment; по умолчанию `http://127.0.0.1:4096`), `--expected
   той же сессии невозможен (будет Queue/Interrupt); запуски в других сессиях
   не становятся частью этого чата. Мост и демон одновременно на одном токене
   работать не могут.
-- **Модели/варианты** меняются только в окне `ghost-linkd` через `/models`,
-  `/model`, `/variant` для текущей сессии; в режиме моста это просто промпты
-  (или не поддерживается). Модель/вариант хранятся в OpenCode-сессии, поэтому
-  привязаны к конкретной сессии, а не к Telegram-чату.
+- **Модели/варианты** меняются через `/models`, `/model`, `/variant` в
+  `ghost-linkd` для текущей сессии (команды обрабатываются демоном в обоих
+  режимах `pult`/`bridge`). Модель/вариант хранятся в OpenCode-сессии, поэтому
+  привязаны к конкретной сессии, а не к Telegram-чату; без явного разрешения
+  владельца модель не меняется.
 
-### 4.5 Варианты для владельца
+### 4.5 Варианты для владельца (после P1.7)
 
-**(a) Ручное окно `ghost-linkd` для управления проектами/сессиями и задачами.**
-Остановить мост, запустить `ghost-linkd.service`, использовать `/projects`,
-`/project`, `/sessions`, `/resume`, `/new`, `/status`, `/models`, `/model`,
-`/variant`, `/cancel`, permissions/forms/queue/outbox. Удобно, когда нужно
-переключаться между проектами/сессиями, выбирать модели и контролировать
-подтверждения. По окончании — штатно остановить демон и вернуть мост.
+**(a) Штатный `ghost-linkd` (текущее состояние).** `ghost-linkd.service`
+enabled+active sole poller; доступны `/projects`, `/project`, `/sessions`,
+`/resume <alias|session-id>`, `/alias`/`/aliases`/`/unalias`, `/new`, `/mode`,
+`/status`, `/models`, `/model`, `/variant`, `/cancel`,
+permissions/forms/queue/outbox и bounded reverse mirror в режиме `bridge`.
+Переключаться между проектами/сессиями и выбирать модели можно без остановки
+моста и без ручного handoff. Owner TUI wrapper вне репозитория направлен на
+system server `4096`; owner TUI-сессия мигрирована и привязана через `/resume`.
 
-**(b) Привязать локальный мост к одной нужной TUI-сессии для разговорного
-потока.** Оставить мост владельцем бота по умолчанию, указать в
-`~/.secrets/ghostlink_bridge_session_id` ID нужной сессии (например,
-`<session-id-b1>`) и перезапустить user-сервис моста. После этого Telegram
-текст/медиа идут в выбранную сессию, а её новые пользовательские
-текст/изображения возвращаются в Telegram. Удобно для диалога в одной вкладке,
-но нет команд управления проектами/сессиями и нет Telegram-подтверждений
-демона.
+**(b) Разговорный поток через `bridge` mode демона.** В привязанном чате
+выполнить `/resume <alias|session-id>` или `/new`, затем `/mode bridge`:
+Telegram-текст/медиа идут через daemon pipeline в выбранную сессию с
+transient-маркером, а новые пользовательские текст/изображения из неё
+зеркалируются обратно bounded mirror с signature (assistant/echo не
+зеркалируются). `/status` показывает `Mirror: active`/`paused`.
 
-**(c) Будущие архитектурные улучшения — НЕ реализованы.** Ни один из пунктов
-ниже сейчас не существует; каждый требует отдельного Issue, ADR и security
-review (и, где нужно, live-проверки), а не ручного хака:
+**(c) Guarded fallback-мост (аварийно).** Локальный скрипт вне репозитория
+оставлен только как emergency fallback (inactive+disabled, no autostart).
+Перед его использованием нужно устранить caveat: его OpenCode target всё ещё
+указывает на остановленный legacy port и должен быть перенаправлен на `4096`
+или выведен из эксплуатации. Fallback не даёт команд управления
+проектами/сессиями и не имеет Telegram-подтверждений демона.
+
+**(d) Будущие архитектурные улучшения.** Пункты ниже требуют отдельного
+Issue, ADR и security review (и live-проверки), а не ручного хака:
 
 - **Маршрутизатор команд в мосте:** локальная обработка `/projects`,
-  `/sessions`, `/use`/`/resume`, `/status` в мосту. Потребует безопасного
-  источника доверенных проектов для моста (сейчас у него нет `[projects]`
-  конфига), защиты от подделки/инъекций и явного решения по правам.
-  **Не реализовано.**
-- **Единый поллер и интеграция с локальным TUI:** один процесс (например,
-  `ghost-linkd`) владеет токеном и одновременно поддерживает интеграцию с
-  TUI/IPC/API, устраняя два конкурирующих поллера, отдельные offset-ы и
-  handoff. Требует ADR/security review и дизайна IPC. **Не реализовано.**
+  `/sessions`, `/resume`, `/status` в самом fallback-скрипте. **Не
+  реализовано**; вместо этого ADR-0007 поглотил команды в `ghost-linkd`
+  (`pult`/`bridge` режимы работают через daemon, P1.4/P1.7).
+- **Единый поллер и интеграция с локальным TUI:** один `ghost-linkd` владеет
+  токеном; TUI wrapper владельца вне репозитория направлен на system server
+  `4096` (P1.7, Issue #133). Полноценный IPC/управление вкладками из
+  `ghost-linkd` **не реализованы**.
 - **Обнаружение активной вкладки/сессии TUI:** получение сфокусированной
   сессии/вкладки из OpenCode/TUI и явная маршрутизация в неё. Сейчас такого
-  автоматического канала нет; это потребовало бы проверки возможностей
-  OpenCode, приватности и защиты от случайной отправки не в ту сессию.
+  автоматического канала нет; ADR-0007 явно исключает auto-tab routing.
   **Не реализовано.**
 - **Несколько ботов:** по одному токену/поллеру на бота (один токен — один
   поллер; несколько ботов могли бы обслуживать разные чаты/проекты). **Не
   рекомендуется** для текущего сценария: больше секретов, состояний,
   путаницы и операционной нагрузки; в текущем коде это не реализовано.
-- **Псевдонимы сессий:** человекочитаемые имена/алиасы для длинных session ID
-  с безопасным хранением и проверкой принадлежности проекту. **Не
-  реализовано.**
+- **Псевдонимы сессий:** реализованы в P1.6 (Issue #125, задеплоено в P1.7):
+  `/alias`/`/aliases`/`/unalias`, `/resume <alias|session-id>`, безопасные
+  метки в `/sessions`/`/status`/`/help`, switch markers через durable outbox.
 
-### 4.6 Практическая рекомендация для четырёх вкладок
+### 4.6 Практическая рекомендация для четырёх вкладок (после P1.7)
 
-1. Определите, какая одна вкладка/сессия должна быть «телеграмной» прямо
-   сейчас. Если это диалог в TUI — привяжите к ней мост (вариант b) и не
-   ждите от моста команд.
-2. Если нужно переключаться между `project-a`, `project-b`, `project-c` или
-   возобновлять разные сессии — в спокойное окно остановите мост, запустите
-   `ghost-linkd.service`, выполните `/projects` → `/project <имя>` →
-   `/sessions` → `/resume <session-id>` (или `/new`), проверьте `/status`.
+1. Штатно работает `ghost-linkd.service` (sole poller); локальный fallback
+   не запускайте без необходимости. Для обычного диалога с одной TUI-сессией
+   используйте `/resume <alias|session-id>` и при желании `/mode bridge`.
+2. Для переключения между `project-a`, `project-b`, `project-c` или разными
+   сессиями используйте `/projects` → `/project <имя>` → `/sessions` →
+   `/resume <alias|session-id>` (или `/new`), затем проверьте `/status`.
 3. Выполняйте задачи в выбранной сессии. Помните: один чат = одна выбранная
    сессия; один активный run на сессию; во время активного run переключение
    проекта/сессии и смена модели заблокированы (дождитесь завершения или
    `/cancel`).
-4. Когда управление проектами/сессиями больше не нужно — штатно остановите
-   `ghost-linkd.service` и верните мост. Не запускайте оба поллера.
-5. Если нужна другая вкладка в режиме моста — смените session ID в файле
-   привязки и перезапустите user-сервис моста (в спокойное окно).
+4. Не запускайте fallback-мост одновременно с `ghost-linkd`: это конфликт
+   одного bot-токена. При аварийном использовании fallback сначала
+   остановите daemon штатно и следуйте ADR-0007 §8 / `docs/runbook.md`.
+5. Если используется guarded fallback — его OpenCode service/session config
+   должен быть сначала перенаправлен на `4096` (или fallback выведен из
+   эксплуатации); файл привязки и user-сервис остаются операционной зоной
+   владельца.
 6. Не отправляйте `/projects`, `/sessions`, `/resume`, `/new`, `/cancel`,
-   `/model`, `/variant`, `/status` в мост: они станут промптами модели.
+   `/model`, `/variant`, `/status` в активный fallback-мост: они станут
+   промптами модели. В штатном `ghost-linkd` эти команды обрабатываются
+   демоном.
 
-### 4.7 Матрица поведения команд: мост vs `ghost-linkd`
+### 4.7 Матрица поведения команд: guarded fallback-мост vs `ghost-linkd`
 
-| Команда / действие | Режим моста (по умолчанию, active) | Режим `ghost-linkd` (ручное окно) |
+| Команда / действие | Guarded fallback-мост (только аварийно, сейчас inactive+disabled) | `ghost-linkd` (штатный sole poller, enabled+active) |
 | --- | --- | --- |
 | `/start`, `/help` | Локальный ответ моста (краткая справка моста; русский HTML) | Ответ `ghost-linkd`: приветствие и полный список команд/возможностей |
 | `/projects` | **Не команда бота:** текст `/projects` + маркер уходит промптом в привязанную TUI-сессию | Команда: список доверенных проектов из конфига, отметка текущего; в модель не уходит |
-| `/project <name>` | Промпт в сессию | Выбор доверенного проекта по имени, очистка привязки сессии; блок при активном run; без создания сессии |
-| `/new` | Промпт в сессию | Новая сессия OpenCode в текущем проекте; блок при активном run |
-| `/sessions` | Промпт в сессию | Список до 10 недавних корневых сессий текущего проекта с ID/заголовками; project-scoped |
-| `/resume <session-id>` | Промпт в сессию | Проверка точного location/idle и привязка сессии; блок при активном run; без промпта/повтора |
-| `/status` | Промпт в сессию | Статус backend/проекта/сессии/модели/run/подтверждений |
+| `/project <name>` | Промпт в сессию | Выбор доверенного проекта по имени, очистка привязки сессии; блок при активном run; без создания сессии; switch marker |
+| `/new` | Промпт в сессию | Новая сессия OpenCode в текущем проекте; блок при активном run; switch marker |
+| `/sessions` | Промпт в сессию | Список до 10 недавних корневых сессий текущего проекта с ID/заголовками и alias/short labels; project-scoped |
+| `/resume <alias\|session-id>` | Промпт в сессию | Разрешение alias/ID, проверка точного location/idle и привязка сессии; блок при активном run; switch marker |
+| `/status` | Промпт в сессию | Статус backend/режима/проекта/сессии/модели/run/подтверждений/mirror |
 | `/models` | Промпт в сессию | Включённые chat-модели текущего проекта (до 30 строк, отметка текущей) |
 | `/model <provider/model[#variant]>` | Промпт в сессию | Смена модели/варианта текущей сессии по каталогу проекта; блок при активном run; без повтора |
 | `/variant <name>` | Промпт в сессию | Смена варианта текущей модели (`default` сбрасывает); блок при активном run |
+| `/mode [pult\|bridge]`, `/alias`, `/aliases`, `/unalias` | Промпт в сессию | Штатные команды `ghost-linkd` (режим по умолчанию `pult`, alias-scoped metadata, switch markers) |
 | `/cancel`, `/stop` | **Промпт в сессию** (не прерывает run GhostLink, т.к. его здесь нет; модель может понять иначе) | Прерывает активный run и очищает очередь при успехе; без активного run — статический ответ |
 | Неизвестная слэш-команда | Промпт в сессию | Статический ответ `Unknown command...`, в модель не уходит |
-| Обычный текст | Промпт в привязанную сессию + маркер `└─ Отправлено из Telegram`; проверка busy по OpenCode | Промпт в выбранную сессию (или создание сессии в текущем проекте); busy Queue/Interrupt; stale Send anyway/Discard; форма может принять free-text |
-| Изображение / альбом / PDF / голос | Поддерживаются мостом (см. §1.3); голос только при наличии файла voice model; маркер в промпте | Поддерживаются демоном (см. §2.5); голос только при opt-in `[voice]`; metadata-only SQLite; stale/busy/queued |
+| Обычный текст | Промпт в привязанную сессию + маркер `└─ Отправлено из Telegram`; проверка busy по OpenCode | Промпт в выбранную сессию (или создание сессии в `pult`); busy Queue/Interrupt; stale Send anyway/Discard; форма может принять free-text |
+| Изображение / альбом / PDF / голос | Поддерживаются мостом (см. §1.3); голос только при наличии файла voice model; маркер в промпте | Поддерживаются демоном (см. §2.5); голос только при opt-in `[voice]` (сейчас disabled); metadata-only SQLite; stale/busy/queued |
 | Permission / форма / busy / stale-кнопки | Нет Telegram-кнопок GhostLink; подтверждения/вопросы агента обрабатываются в TUI/OpenCode | Одноразовые TTL-клавиатуры Once/Always/Deny, формы, Queue/Interrupt, Send anyway/Discard |
-| Обратная пересылка TUI→Telegram | Да: новые пользовательские текст/изображения из bound-сессии с подписью `.OpenCode.TUI`; без эха | Нет такой пересылки: демон работает с выбранной сессией/событиями своих запусков и не следит за вводом в TUI |
+| Обратная пересылка TUI→Telegram | Да: новые пользовательские текст/изображения из bound-сессии с подписью `.OpenCode.TUI`; без эха | Да, bounded reverse mirror в режиме `bridge` для bound-сессии (user text/images, signature, echo/assistant skip); в `pult` mirror disabled |
 
 ### 4.8 Примеры с плейсхолдерами
 
 ```text
-# В окне ghost-linkd (после остановки моста и запуска сервиса)
+# В штатном ghost-linkd (enabled+active sole poller)
 /projects
 /project project-b
 /sessions
@@ -905,7 +950,7 @@ review (и, где нужно, live-проверки), а не ручного х
 ```
 
 ```text
-# В режиме моста (ботом владеет ghostlink-telegram-bridge.service)
+# Только при вручную запущенном guarded fallback-мосте (сейчас inactive+disabled)
 /help                     -> локальная справка моста
 Обычный текст сообщения   -> промпт в сессию <session-id> + маркер
 /projects                 -> НЕ список проектов, а промпт "/projects" в сессию
@@ -913,27 +958,36 @@ review (и, где нужно, live-проверки), а не ручного х
 
 ## 5. Текущее состояние и что дальше (на 2027-01-02)
 
-### 5.1 Что уже сделано в репозитории
+### 5.1 Что уже сделано
 
-- Текущий `main` — `c957b0c`: смержены ADR-0007 P1.6 session aliases/durable
-  switch markers (Issue #125/PR #126), ранее P1.5 bounded reverse mirror
-  (Issue #123/PR #124), P1.4 pult/bridge modes (Issue #121/PR #122), P1.3
-  scoped command-menu lifecycle (Issue #119/PR #120), P1.2 ingress rate
-  limits/I15 (Issue #117/PR #118) и P1.1 schema v10 (Issue #109/PR #112).
-  Всё это — код/тесты/документация репозитория, **на хост ещё не
-  задеплоено**.
-- Media-изменения по ADR-0006 смержены в `f5d64a4`: albums (Issue #93/PR
-  #96, `1a1650f`), PDF (Issue #94/PR #97, `1ef394a`), opt-in voice (Issue
-  #95/PR #98, `f5d64a4`).
-- P0.1 deploy/live verification выполнен на целевом хосте 2027-01-02 на
-  release из main `f5d64a4` (schema v9 без миграции): albums и PDF
-  live-verified на синтетических входах через durable outbox (альбом из 2
-  изображений; PDF 622 байта, извлечено 47 символов), `pdftotext` 26.12.0
-  проверен как `ghostlink` под service hardening. Voice live-гейт **не
-  пройден**: временная проба завершилась ошибкой (HTTP 404, затем
-  пустой/transient timeout), владелец отложил voice, конфиг возвращён к
-  pre-media без `[voice]` (`640 root:ghostlink`, `voice_enabled=false`),
-  production voice disabled/not live-verified. Отчёт:
+- Текущий `main` — `d1f1e43` (включает multi-backend backlog Issue #129/PR
+  #131). Смержены ADR-0007 P1.1–P1.7 (P1.6 Issue #125/PR #126, P1.5 Issue
+  #123/PR #124, P1.4 Issue #121/PR #122, P1.3 Issue #119/PR #120, P1.2 Issue
+  #117/PR #118, P1.1 Issue #109/PR #112, P1.7 readiness Issue #128/PR #130).
+- P1.7 host execution завершён 2027-01-02: на хост задеплоен release из main
+  `d1f1e43` (binary SHA256
+  `a71f5246eaba2f9755a88e7e38e7bf041484ae2dd0ffa125cf30d60972b9e273`),
+  SQLite мигрирована v9→v10 с verified pre-v10 backup
+  `/var/lib/ghostlink/ghost-link.db.pre-v10.bak`; root-only backups
+  `/var/backups/ghostlink-4/` (`pre-p17-20270102-1600`); `--check-config` как
+  `ghostlink` прошёл. P1.5/P1.6 manual smoke завершены в P1.7 pilot; выполнены
+  pilot/cutover/fallback/reboot smoke и rollback readiness (destructive
+  rollback rehearsal в production не выполнялся). Отчёт:
+  [P1.7 host cutover/reboot](docs/isolation/2027-01-02-p17-cutover-reboot.md).
+- Финальное состояние: `ghost-linkd.service` enabled+active sole poller;
+  `opencode.service` enabled+active на loopback `127.0.0.1:4096`; owner local
+  `ghostlink-telegram-bridge.service` inactive+disabled; legacy user-local
+  OpenCode на `49374` stopped/decommissioned; owner local wrapper вне
+  репозитория направляет `opencode` TUI на `4096` (owner-only credential
+  `0600`; 28 mock routing checks, session-list verification; Issue #133);
+  owner TUI-сессия мигрирована, Telegram `/resume` привязал чат к той же
+  сессии (switch marker + Resumed), режим `pult`. Fallback safeguards
+  обновлены/проверены (Issue #132; 16 loopback mock tests, active refusal
+  exit 3, inactive path, clean stop/restart, 16 commands, no crash notice).
+- Media-изменения по ADR-0006 смержены в `f5d64a4` (albums Issue #93/PR #96,
+  `1a1650f`; PDF Issue #94/PR #97, `1ef394a`; opt-in voice Issue #95/PR #98,
+  `f5d64a4`) и live-verified под P0.1 на `f5d64a4`/schema v9; voice остаётся
+  disabled/отложен (без `[voice]`), не live-verified. Отчёт:
   [P0.1 media albums/PDF live report](docs/isolation/2027-01-02-media-albums-pdf-live.md).
 - Локальный TUI-мост parity (albums/PDF/voice) выполнен **оперативно вне
   репозитория** (Issue #99); код/скрипты/тесты репозитория при этом не
@@ -945,59 +999,62 @@ review (и, где нужно, live-проверки), а не ручного х
 
 ### 5.2 Что ещё не сделано (важные оговорки)
 
-- **Хост и репозиторий различаются:** хост остаётся на release
-  `ghost-linkd` из main `f5d64a4`/schema v9; P0.1 albums/PDF live-verified,
-  voice disabled/отложен/not live-verified. В репозитории main `c957b0c`
-  содержит ADR-0007 P1.1–P1.6 (schema v10 store/health-check, rate
-  limits/I15, menu lifecycle, pult/bridge modes, reverse mirror, aliases/
-  switch markers), но на хост это ещё не задеплоено.
-- **После deploy обязательны** P1.5 manual mirror smoke и P1.6 pilot checklist
-  до cutover; P1.7 cutover/deploy, P1.8 security gate и P2.1–P2.3 ещё
-  впереди. Полная production readiness не заявлена сверх проверенного.
-- `opencode.service` — enabled+active на loopback 4096 (health 401 JSON);
-  `ghost-linkd.service` — disabled+inactive (hybrid manual); локальный мост
-  active и владеет ботом по умолчанию. P0.1 не оставил изменений хоста сверх
-  восстановленного pre-media конфига; hardening/permissions/схема/10-rule
-  baseline не менялись, model остаётся `opencode-go/deepseek-v4.1-flash`.
+- **P1.8 security gate (I1–I15) и P2.1–P2.3 ещё впереди.** Cutover не
+  объявлять security-complete до P1.8; полная production readiness не заявлена
+  сверх проверенного.
+- **Fallback caveat:** owner-local fallback script обновлён и проверен (Issue
+  #132), но его собственный OpenCode service/session config всё ещё указывает
+  на остановленный legacy local port; перед использованием fallback его нужно
+  перенаправить на `4096` либо вывести из эксплуатации. Lock-file check
+  best-effort под OS isolation (service/process detection покрывает живой
+  daemon). Пока fallback не исправлен — держать основной `ghost-linkd` active.
+- **Destructive rollback не репетировался:** verified pre-v10 backup существует
+  read-only (schema 9, integrity/quick_check ok), процедура и
+  `--expected-schema 9` проверены, но восстановление backup в production
+  отбросило бы данные после backup и не выполнялось.
+- Hardening/permissions/10-rule baseline/модель не менялись
+  (`opencode-go/deepseek-v4.1-flash`, no `--auto`); voice disabled/отложен
+  (без `[voice]`, `voice_enabled=false`), отдельный opt-in и live-гейт
+  обязательны.
 - Локальный мост parity выполнен вне репозитория; его собственные live-тесты и
   состояние сервиса — операционная зона владельца (в репозитории их нет).
 - Будущие идеи из §4.5 (команды в мосте, единый поллер/TUI IPC,
   active-tab discovery, несколько ботов) **не реализованы** и требуют
   отдельных Issue/ADR/security review. Optional Phase 5 Cloudflare heartbeat
-  остаётся optional/not implemented. Полная production readiness не заявлена
-  сверх проверенного.
+  остаётся optional/not implemented.
 
 ### 5.3 Следующие шаги
 
-1. **P1.7 cutover/deploy и manual smoke:** отдельный local-admin deploy
-   schema v10/rate limits/menu/bridge modes/reverse mirror/aliases+switch
-   markers с backup/rollback по ADR-0007, затем обязательный P1.5 manual
-   mirror smoke и P1.6 pilot checklist по `docs/runbook.md`. До этого хост
-   остаётся `f5d64a4`/schema v9. Voice не включать без отдельного явного
-   opt-in и live-гейта; модель не менять; hardening не ослаблять.
-2. **P1.8 security gate и P2.1–P2.3:** финальный security gate I1–I15 по
-   ADR-0007, затем ProtectHome symlink edge cases, systemd-inhibit
-   honest-denial policy confirmation и docs/health-check cleanup после
-   cutover.
-3. **Дальнейшие улучшения — только через отдельные Issue/ADR/security
-   review** без scope creep; optional Phase 5 Cloudflare heartbeat остаётся
+1. **P1.7 report PR и operational follow-ups:** провести ревью/merge docs-only
+   PR с отчётом P1.7 и синхронизацией статус-доков; закрыть Issue #132 и #133
+   после merge (при необходимости — отдельные фиксы их operational зоны).
+2. **P1.8 security gate:** финальный security gate I1–I15 по ADR-0007 с
+   repo/host evidence; без ослабления hardening, без смены модели/`--auto` и
+   без включения voice.
+3. **P2.1–P2.3:** ProtectHome symlink edge cases, systemd-inhibit honest-denial
+   policy confirmation, docs/health-check cleanup и устранение fallback
+   caveat (перенаправить fallback target на `4096` или вывести fallback из
+   эксплуатации). Новые улучшения — только через отдельные
+   Issue/ADR/security review без scope creep; optional Phase 5 остаётся
    optional/not implemented.
 
 ## 6. Короткий чек-лист владельца
 
-- [ ] Перед командами `/projects`, `/project`, `/sessions`, `/resume`, `/new`,
-      `/status`, `/models`, `/model`, `/variant`, `/cancel` убедиться, что
-      ботом владеет `ghost-linkd`, а мост остановлен.
-- [ ] Перед обычным разговором с одной TUI-сессией убедиться, что активен
-      мост, а `ghost-linkd` остановлен, и что файл привязки указывает на нужную
-      сессию.
+- [ ] Убедиться, что штатный sole poller — `ghost-linkd.service`
+      (enabled+active), а `ghostlink-telegram-bridge.service` inactive+disabled;
+      для health-check использовать `scripts/health-check.py --mode cutover`.
+- [ ] Для обычного разговора с одной TUI-сессией использовать `/resume
+      <alias|session-id>` и при желании `/mode bridge`, а не запускать
+      fallback-мост.
 - [ ] Никогда не запускать оба поллера одновременно; проверять
       `systemctl --user is-active ghostlink-telegram-bridge.service` и
       `systemctl is-active ghost-linkd.service`.
-- [ ] Останавливать `ghost-linkd` штатно (`systemctl stop`), в спокойное окно,
-      без `kill -9`; после окна возвращать мост.
+- [ ] Останавливать `ghost-linkd` только штатно (`systemctl stop`) в спокойное
+      окно, без `kill -9`; перед использованием fallback перенаправить его
+      OpenCode target на `4096` или вывести fallback из эксплуатации.
 - [ ] Не отправлять в Telegram токены, пароли, сырые логи, реальные ID,
       имена хостов, приватные пути и содержимое переписки; `sudo`/credentials —
       только с локальной консоли.
 - [ ] Не ослаблять hardening, не добавлять `--auto`, не одобрять permissions
-      вне TTL-кнопок, не включать production voice без live-гейта.
+      вне TTL-кнопок, не включать production voice без live-гейта, не менять
+      модель без явного разрешения владельца.

@@ -9,6 +9,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- P1.7 host cutover, fallback, and reboot operational report (2027-01-02): added sanitized
+  docs-only report `docs/isolation/2027-01-02-p17-cutover-reboot.md` recording the target-host
+  deploy of the release built from main `d1f1e43` (binary SHA256
+  `a71f5246eaba2f9755a88e7e38e7bf041484ae2dd0ffa125cf30d60972b9e273`), SQLite migration v9→v10
+  with verified pre-v10 backup `/var/lib/ghostlink/ghost-link.db.pre-v10.bak` and root-only
+  backups under `/var/backups/ghostlink-4/` (`pre-p17-20270102-1600`), successful `--check-config`
+  as `ghostlink`, and the P1.5/P1.6 manual smoke completed in the P1.7 pilot (default `pult`,
+  `/new`, aliases, `/resume`, `/mode`, synthetic `PILOT_OK` delivery through the durable outbox,
+  bounded reverse mirror with signature and no echo/assistant mirror, switch markers, schema 10
+  and legacy attachment decode checks, attachment metadata rows 7 / base64-data-URL patterns 0,
+  active runs 0, outbox pending/sending 0). Records final state (`ghost-linkd.service`
+  enabled+active sole poller, `opencode.service` enabled+active on loopback `127.0.0.1:4096`,
+  owner local bridge inactive+disabled, legacy user-local OpenCode port `49374`
+  stopped/decommissioned, owner TUI session migrated to the system server and `/resume` bound to
+  the same session, owner wrapper routing to `4096` completed with 28 mock routing checks —
+  operational issue #133), fallback safeguards/smoke (issue #132: updated per ADR-0007 §8 with
+  backup outside repo, 16 loopback mock tests, active-daemon refusal exit 3 with daemon state
+  unchanged, inactive path lock/menu-clear/static warning/start, clean stop/restart with 16
+  commands and no crash notice; best-effort lock-check caveat and fallback script legacy-target
+  config follow-up), reboot smoke (owner `--mode cutover --skip-db` 5/5 PASS and privileged
+  `--mode cutover --skip-bridge --db` all PASS; first boot start at 16:45:05 failed before
+  network ready and systemd restarted 5 s later with `NRestarts=1`, second start clean with
+  `restart_notices=0`, no crash notice, no WARN/ERROR/leaks, poll batches `rejected=0`/
+  `rate_limited=0`), and rollback readiness (verified schema-9 pre-v10 backup read-only,
+  procedure and `--expected-schema 9` documented/tested; destructive rollback rehearsal not
+  executed in production). Updated current-state documentation in `README.md`, `docs/runbook.md`,
+  `docs/architecture.md`, `docs/configuration.md`, `docs/security.md`, `docs/isolation.md`,
+  `docs/roadmap.md`, `docs/README.md`, `docs/adr/0007-single-poller-and-bridge-absorption.md`,
+  `docs/backlog.md`, `Мост_и_ghost-linkd.md`, `STATE.md`, `NEXT.md`, and this changelog. Note
+  P1.8 security gate remains pending and P2.1–P2.3 remain pending; no model change
+  (`opencode-go/deepseek-v4.1-flash`), no `--auto`, 10-rule OpenCode baseline and hardening
+  unchanged, voice disabled/postponed with no `[voice]`, no full production-readiness claim.
+  Docs-only report/status PR; no code/config/unit/script/test changes.
+
 - Multi-backend agent support added to future backlog (2027-01-02, Issue #129): added Section 16
   "Multi-backend agent support (`AgentBackend` port + adapters)" to `docs/backlog.md` with
   explicit Backlog / not implemented / not accepted scope / not scheduled status and planning

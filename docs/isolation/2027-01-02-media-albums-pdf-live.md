@@ -116,6 +116,12 @@ Voice live verification was **not** completed or passed; the owner postponed voi
   remains disabled/postponed; optional Phase 5 is not implemented.
 - **Report issue:** this docs-only PR is the P0.1 report deliverable for Issue #102 and closes
   it. No code/config/unit/script/host changes are included.
+- **Later update (2027-01-02):** P1.7 subsequently deployed release from main `d1f1e43`/schema
+  v10, migrated v9→v10 with verified pre-v10 backup, completed the P1.5/P1.6 manual smoke in the
+  P1.7 pilot, cut over to `ghost-linkd` as sole poller (owner bridge inactive+disabled, legacy
+  port `49374` retired, owner TUI routed to `4096`), and passed fallback/reboot checks; voice
+  remains disabled/postponed with no `[voice]`. See the
+  [P1.7 host cutover/reboot report](2027-01-02-p17-cutover-reboot.md).
 
 ## Related documents
 

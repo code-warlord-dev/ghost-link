@@ -4,109 +4,40 @@ GhostLink treats the OpenCode agent as an untrusted workload. The real security 
 user, filesystem permissions/ACLs, and systemd sandboxing; OpenCode permission rules are a
 defense-in-depth layer and a usability contract, not the boundary.
 
-> **Status (2026-12-31):** target-host verification is complete and **Gate G1 isolation is closed
-> (2026-12-29)**; evidence is in
+> **Status (2027-01-02, after P1.7):** target-host verification is complete and **Gate G1
+> isolation is closed (2026-12-29)**; evidence is in
 > [the target-host verification report](isolation/2026-12-29-target-host-verification.md). **Phase 1.3
 > live bot run passed (2026-12-29)** with a real test bot token and a mock OpenCode provider, and
-> **Phase 1 is complete.** **Phase 3.4 live redeploy completed (2026-12-29)** (main `33445d4`,
-> schema v6; [report](isolation/2026-12-29-live-redeploy-3.4.md)). **Phase 4 live redeploy and Gate
-> G4 technical smoke completed (2026-12-30):** binary and units updated to main `03df7c2` (Phase
-> 4.4), schema migrated v6→v8, and `Type=notify`/watchdog, crash-restart notice, OpenCode reconnect,
-> and graceful-stop checks passed; see the
-> [Phase 4 live redeploy report](isolation/2026-12-30-live-redeploy-4.md). **Gate G4 live
-> verification completed (2026-12-31):** interactive owner-driven Telegram smoke, laptop sleep/wake
-> recovery, and a live `systemd-inhibit` probe passed; the inhibitor request was honestly denied
-> under the hardened service user (exit code 1, no sleep lock held, hardening unchanged) and this
-> honest-denial policy is accepted; see the
-> [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md). **Production configuration
-> applied (2026-12-31):** `/etc/opencode/opencode.json` uses the built-in OpenCode Go provider model
-> `opencode-go/deepseek-v4.1-flash` with the mock provider removed and the 10-rule permission
-> baseline unchanged; the OpenCode Go OAuth credential is stored in the agent-owned OpenCode data
-> store (`0600` agent-owned, not readable by other OS users); the current bot token was kept without
-> rotation; 8 trusted projects (7 from the owner's projects root plus the existing test project)
-> are configured with parent traversal, recursive/default `agent` ACLs, `ghostlink` traversal, and
-> scoped git `safe.directory` entries; `--check-config` passed as `ghostlink`. Enablement is hybrid:
-> `opencode.service` is **enabled at boot and active** on loopback `4096` (OpenCode 2.7.0 health
-> OK), while `ghost-linkd.service` remains **disabled and inactive** for manual starts with the
-> local Telegram TUI bridge active and owning the bot by default. **Final production validation
-> completed earlier on 2026-12-31 (historical; later updated to `4b5f4a1`/schema v9, see Issue #33
-> below):** the target host then ran `ghost-linkd` built from main `53d9304`
-> (SHA256 `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`; previous binary
-> backup root-only `/var/backups/ghostlink-4/ghost-linkd.pre-53d9304`). Startup validation
-> initially failed with `ProtectHome=true` because trusted project paths under `/home` were hidden;
-> the installed unit was switched to `ProtectHome=read-only` (no bind lines, all other hardening
-> lines unchanged, previous unit backup
-> `/var/backups/ghostlink-4/ghost-linkd.service.pre-projects-bind`), keeping `/home` non-writable
-> and relying on OS permissions/ACLs for the owner home, SSH, and non-trusted files. With the local
-> bridge handed off, real OpenCode Go validation passed: `/help` lists `/variant`, `/projects`
-> lists 8 trusted projects, `/models` returned 42 models including `opencode-go/deepseek-v4.1-flash`,
-> `/variant max`/`default` and `/model ...#high` updated `/status`, a synthetic prompt returned
-> `GHOSTLINK_REAL_OK` via the outbox, and a real permission card for
-> `printf 'ghostlink-real-permission-ok\n'` was approved Once and its answer delivered via the
-> outbox; `systemd-inhibit` remained honestly denied (`exit_code=Some(1)`, no sleep lock). After a
-> clean stop (`clean_shutdown=1`, schema v8 at that step, `quick_check=ok`) `opencode.service` is
-> enabled and active, `ghost-linkd.service` is disabled and inactive, and the local bridge is
-> active. See the
-> [final production validation report](isolation/2026-12-31-production-validation.md). Issue #80
-> added `SuccessExitStatus=143` to the `deploy/systemd/opencode.service` template, and the target
-> host's installed unit was updated and verified on 2026-12-31 (Issue #82; root-only backup
-> `/var/backups/ghostlink-4/opencode.service.pre-success-exit`): `systemd-analyze verify` passed,
-> a requested `systemctl stop opencode.service` ended `inactive`/`Result=success`/
-> `ExecMainStatus=143` without `failed`/`reset-failed`, `systemctl start opencode.service`
-> returned `active`/`Result=success` and remained `enabled`, and unauthenticated
-> `http://127.0.0.1:4096/api/info` returned HTTP 401 (health/auth intact); all other unit lines
-> and hardening are unchanged. Final state is `opencode.service` active+enabled,
-> `ghost-linkd.service` inactive+disabled, and the local bridge active. The `systemd-inhibit`
-> honest-denial policy is accepted (no broad polkit exception; any future narrow polkit exception
-> would need security review and live verification). Issue #80 follow-ups are closed;
-> `ghost-linkd.service` stays disabled/manual by hybrid design. **Issue #33 image attachments
-> completed and live-verified (2026-12-31):** daemon support merged in main `4b5f4a1` (PR #84;
-> schema v9 metadata-only columns) and release `ghost-linkd` built from `4b5f4a1` (SHA256
-> `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`) was deployed to the target
-> host with root-only backups `/var/backups/ghostlink-4/ghost-linkd.pre-4b5f4a1` and
-> `/var/backups/ghostlink-4/ghost-link.db.pre-v9`; SQLite migrated v8→v9 preserving rows (pre
-> counts inbox 62, chat_state 1, runs 22, pending_actions 10, pending_forms 3, queued_prompts 0,
-> outbox 50, runtime_state 3; active runs 0; `quick_check` ok before/after). The owner's local
-> Telegram TUI bridge outside the repository was updated for images both directions and
-> live-verified (Telegram→TUI photo/image document ≤10 MiB; TUI→Telegram `sendPhoto` up to 4
-> images per message; no echo; 31 loopback bridge tests), and the GhostLink bot live-verified a
-> real synthetic-caption JPEG photo with the real OpenCode Go provider through the durable outbox
-> plus a real `shell` permission Once flow; SQLite keeps metadata only and journal scans found 0
-> base64/data URLs. Final state: `opencode.service` enabled+active (health 401),
-> `ghost-linkd.service` disabled+inactive (hybrid manual), local bridge active, schema v9. Limits:
-> one image per Telegram message, ≤10 MiB, JPEG/PNG/WebP only; no albums, voice/PDF/other docs,
-> or outbound bot images. Issue #33 is complete; no mandatory image work is pending, and optional
-> Phase 5 Cloudflare heartbeat remains optional/not implemented. See the
-> [image attachments live report](isolation/2026-12-31-image-attachments-live.md).
->
-> **P0.1 media deploy and live verification completed (2027-01-02):** release `ghost-linkd` built
-> from main `f5d64a4` (albums, PDF, opt-in voice; later docs-only guide `361124c` did not alter
-> code; SHA256 `cfe04ce9fd766d6b3b3cc6b9864f81ca2330171c550c0ddb7153a583491bffba`) was deployed to
-> the target host with root-only backups
-> `/var/backups/ghostlink-4/ghost-linkd.pre-f5d64a4`,
-> `/var/backups/ghostlink-4/ghost-link.toml.pre-media`, and
-> `/var/backups/ghostlink-4/ghost-link.db.pre-media`; schema remained v9 with no migration,
-> hardening/config/unit/OpenCode 10-rule permission baseline were unchanged (no `--auto`), and the
-> production provider model remains `opencode-go/deepseek-v4.1-flash`. `pdftotext` 26.12.0 was
-> verified executable/working as `ghostlink` under service hardening. Synthetic live verification
-> passed for a two-image album accepted as one ordered prompt and a 622-byte synthetic PDF with 47
-> extracted characters, both delivered through the durable outbox; cleanup recorded
-> `clean_shutdown=1`, active runs 0, outbox 56 rows all done, schema v9, attachment metadata rows 7
-> (`image:3`, `pdf:2`, `voice:2`), bad payload/base64/data-URL counts `[0,0,0]`, 0 journal payload
-> findings, and passing privileged/owner read-only health checks. Voice live verification was
-> **not** completed: the temporary probe failed (HTTP 404 then empty/transient timeout), the owner
-> postponed voice, and config was reverted to pre-media without `[voice]` (`640 root:ghostlink`,
-> `voice_enabled=false`); voice remains disabled by default/not live-verified and requires explicit
-> opt-in plus a separate live gate before enabling. Final state: `opencode.service` enabled+active
-> (unauth loopback health 401), `ghost-linkd.service` disabled+inactive (hybrid manual), owner local
-> bridge active. The host remains `f5d64a4`/schema v9 while repository main `4eec820` includes the
-> P0.1 report and ADR-0007 P1.1–P1.6 code/tests plus P1.7 repository-side readiness (Issue #128:
-> `--mode cutover` health-check and cutover/reboot/fallback/rollback runbook), pending deploy;
-> P1.5 manual mirror smoke/P1.6 pilot checklist, actual P1.7 host deploy/cutover/fallback script
-> update/reboot/rollback smoke, P1.8 security gate, and P2.1–P2.3 remain pending the owner's
-> local-admin window; optional Phase 5 is optional/not implemented. Bounded synthetic verification
-> only, not full production readiness. See the
-> [P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md).
+> **Phase 1 is complete.** Phase 3.4 live redeploy completed 2026-12-29 (main `33445d4`,
+> schema v6); Phase 4 live redeploy and Gate G4 technical smoke completed 2026-12-30 (main
+> `03df7c2`, schema v6→v8); Gate G4 live verification completed 2026-12-31 (interactive
+> owner-driven Telegram smoke, sleep/wake recovery, accepted honest `systemd-inhibit` denial);
+> production configuration (OpenCode Go `opencode-go/deepseek-v4.1-flash`, 10-rule baseline, OAuth
+> credential in the agent-owned store, 8 trusted projects with ACLs) and final production
+> validation (`53d9304`/schema v8, `ProtectHome=read-only` unit fix) completed 2026-12-31; Issue
+> #33 image attachments deployed `4b5f4a1`/schema v9 on 2026-12-31 and live-verified; P0.1 media
+> deploy/live verification executed 2027-01-02 on `f5d64a4`/schema v9 (albums and single PDF
+> live-verified; `pdftotext` 26.12.0 verified as `ghostlink`; voice probe failed, owner postponed
+> voice, config without `[voice]`, voice disabled/not live-verified). **P1.7 host execution
+> completed 2027-01-02:** release `ghost-linkd` built from main `d1f1e43` (binary SHA256
+> `a71f5246eaba2f9755a88e7e38e7bf041484ae2dd0ffa125cf30d60972b9e273`), SQLite schema v9→v10 with
+> verified pre-v10 backup `/var/lib/ghostlink/ghost-link.db.pre-v10.bak` and root-only backups
+> `/var/backups/ghostlink-4/` (`pre-p17-20270102-1600`); `--check-config` as `ghostlink` passed;
+> P1.5/P1.6 pilot smoke completed. Final state: `ghost-linkd.service` **enabled and active sole
+> poller**, `opencode.service` **enabled and active** on loopback `127.0.0.1:4096`, owner local
+> `ghostlink-telegram-bridge.service` **inactive and disabled** (guarded emergency-only fallback,
+> no autostart), legacy user-local OpenCode port `49374` stopped/decommissioned, owner TUI wrapper
+> outside this repository routed to `4096` with an owner-only credential (`0600`), owner TUI
+> session migrated and `/resume` bound to the same session (switch marker + `Resumed`, mode
+> `pult`). Model `opencode-go/deepseek-v4.1-flash`, no `--auto`, 10-rule OpenCode baseline, and
+> all systemd hardening remain unchanged; voice remains disabled/postponed. P1.8 security gate
+> (I1–I15) and P2.1–P2.3 remain pending; no full production-readiness claim. See the
+> [P1.7 host cutover/reboot report](isolation/2027-01-02-p17-cutover-reboot.md), the
+> [P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md), the
+> [image attachments live report](isolation/2026-12-31-image-attachments-live.md), the
+> [Gate G4 live smoke report](isolation/2026-12-31-gate-g4-smoke.md), the
+> [production configuration report](isolation/2026-12-31-production-configuration.md), and the
+> [final production validation report](isolation/2026-12-31-production-validation.md).
 >
 > **Issue #93 multi-image albums (2026-12-31, repository code/tests; deployed and live-verified in P0.1 on 2027-01-02):**
 > allowlisted private-chat Telegram media groups (`media_group_id`, 1–10 photos or
@@ -157,8 +88,8 @@ defense-in-depth layer and a usability contract, not the boundary.
 > verification passed, and explicit opt-in plus a separate live gate remain required. No full
 > production-readiness claim is made.
 >
-> **Issue #109 schema v10 state scaffolding (2027-01-02, repository code/tests; host not yet
-> deployed):** schema v10 adds metadata-only `chat_settings` (`pult` default / `bridge`),
+> **Issue #109 schema v10 state scaffolding (2027-01-02, repository code/tests; deployed on host
+> in P1.7 on 2027-01-02):** schema v10 adds metadata-only `chat_settings` (`pult` default / `bridge`),
 > `session_aliases`, and session-aware `bridge_cursors` tables via a transactional v9→v10 migration
 > gated by a mandatory verified pre-migration backup at `<db_path>.pre-v10.bak` (mode `0600`,
 > read-only schema/integrity/quick/row-count verification) with post-migration
@@ -167,11 +98,12 @@ defense-in-depth layer and a usability contract, not the boundary.
 > `--expected-schema 9` supported for rollback/transition. That schema step itself added no
 > daemon behavior; later repository issues use the tables without schema changes: rate limits
 > (#117), menu lifecycle (#119), pult/bridge `/mode` (#121), reverse-mirror cursor metadata
-> (#123/P1.5), and chat-scoped session aliases/switch markers (#125/P1.6). No host/deploy/config/
-> unit/model operation was performed and the target host remains release `f5d64a4`/schema v9
-> until the separate deploy step.
+> (#123/P1.5), and chat-scoped session aliases/switch markers (#125/P1.6). The schema step added
+> no host/config/unit/model change; P1.7 later deployed it on 2027-01-02 (release from main
+> `d1f1e43`/schema v10) with verified pre-v10 backup
+> `/var/lib/ghostlink/ghost-link.db.pre-v10.bak`.
 >
-> **Issue #117 ingress rate limits (2027-01-02, repository code/tests; not yet deployed):**
+> **Issue #117 ingress rate limits (2027-01-02, repository code/tests; deployed in P1.7 on 2027-01-02):**
 > optional strict `[rate_limits]` configuration with defaults `enabled = true`,
 > message 20/30 per minute, callback 12/12, emergency 5/5, capacities 1–1000, refills
 > 1–10,000/min, fail-fast validation and safe summary (no raw invalid values), config file +
@@ -182,22 +114,22 @@ defense-in-depth layer and a usability contract, not the boundary.
 > one static content-free warning per chat per 60 s (silent callback drops). Limits run after
 > allowlist/private admission and duplicate `update_id` check and before inbox/parse/backend/
 > actions; over-limit updates advance offsets and are dropped without content logs or schema
-> change; `/cancel`/`/stop` (optional `@bot`) use Emergency. No host/deploy/config/unit/model
-> changes; the target host remains release `f5d64a4`/schema v9 until the P1.1 deploy step. No
-> full production-readiness claim is made.
+> change; `/cancel`/`/stop` (optional `@bot`) use Emergency. No additional config/unit/model
+> changes; deployed on the target host in P1.7 (release from main `d1f1e43`/schema v10, 2027-01-02).
+> No full production-readiness claim is made.
 >
-> **Issue #119 scoped command-menu lifecycle (2027-01-02, repository code/tests; not yet
-> deployed):** `ghost-link-tg` adds chat-scoped `setMyCommands`/`deleteMyCommands` with positive
+> **Issue #119 scoped command-menu lifecycle (2027-01-02, repository code/tests; deployed in P1.7
+> on 2027-01-02):** `ghost-link-tg` adds chat-scoped `setMyCommands`/`deleteMyCommands` with positive
 > chat ID and command/description validation before network; `ghost-linkd::menu` syncs/clears the
 > menu only for positive allowlisted owner private chats with a 5 s total best-effort budget,
 > static error-kind/status logging (no chat IDs/tokens/descriptions), startup never fails on menu
 > errors, and graceful shutdown clears the menu before `clean_shutdown=1`/exit 0. Crash/SIGKILL can
-> leave the scoped menu until next daemon start or the P1.7 fallback clear (fallback script update
-> and smoke pending the owner's local-admin window). No host/deploy/config/unit/model changes; the
-> target host remains release `f5d64a4`/schema v9 until the P1.1 deploy step. No full
-> production-readiness claim is made.
+> leave the scoped menu until next daemon start or the guarded P1.7 fallback clear (fallback
+> script updated/smoked 2027-01-02, Issue #132). No additional config/unit/model changes; deployed
+> on the target host in P1.7 (release from main `d1f1e43`/schema v10). No full production-readiness
+> claim is made.
 >
-> **Issue #121 pult/bridge modes (2027-01-02, repository code/tests; not yet deployed):**
+> **Issue #121 pult/bridge modes (2027-01-02, repository code/tests; deployed in P1.7 on 2027-01-02):**
 > per-chat `pult` (default) / `bridge` via strict `/mode` in both modes on the Message rate-limit
 > stream; commands parsed by daemon in both modes with static unknown-slash replies; bridge
 > without a bound session gives static `/resume`/`/new` guidance before media/backend/session/run/
@@ -206,14 +138,13 @@ defense-in-depth layer and a usability contract, not the boundary.
 > (never stored in SQLite/logs with content); durable outbox final answers/notices; `/status`/
 > `/help` live mode/project/session/mirror fields (no paths); menu includes `/mode` in both
 > modes. Bounded reverse TUI→Telegram mirror (P1.5, Issue #123) and aliases/switch markers
-> (P1.6, Issue #125) are implemented separately below; P1.7 repository-side readiness (Issue #128:
-> `--mode cutover` health-check and cutover/reboot/fallback/rollback runbook) is implemented, while
-> actual host cutover/fallback script update/reboot/rollback smoke remain pending the owner's
-> local-admin window. No OS permissions, ACLs, systemd hardening, paths, schema, model, unit, or
-> host changes; target host remains `f5d64a4`/schema v9. No full production-readiness claim is
-> made.
+> (P1.6, Issue #125) are implemented separately below; P1.7 host execution completed 2027-01-02
+> (release from main `d1f1e43`/schema v10, cutover/fallback/reboot smoke PASS) with evidence in the
+> [P1.7 report](isolation/2027-01-02-p17-cutover-reboot.md). No OS permissions, ACLs, systemd
+> hardening, paths, schema, model, or unit changes; P1.8 security gate and P2.1–P2.3 remain
+> pending. No full production-readiness claim is made.
 >
-> **Issue #123 bounded reverse mirror (2027-01-02, repository code/tests; not yet deployed):**
+> **Issue #123 bounded reverse mirror (2027-01-02, repository code/tests; deployed in P1.7 on 2027-01-02):**
 > optional strict `[bridge]` config (`mirror_poll_ms` 750–5000 default 1000,
 > `max_concurrent_mirrors` 1–32 default 4, `instance_label` 1–32 safe ASCII default `GhostLink`)
 > with fail-fast validation/no raw-value echo/safe summary and redacted allowlist/paths Debug;
@@ -227,13 +158,13 @@ defense-in-depth layer and a usability contract, not the boundary.
 > availability check, one static pause notice with explicit `/resume`/`/new`/`/mode` resume,
 > bounded backoff/concurrency/shutdown, direct best-effort sends with no mirror payload in
 > SQLite/outbox/logs/`Debug`. `/status` and `/help` report live `Mirror: disabled|active|paused:
-> session unavailable` without paths. No OS permissions, ACLs, systemd hardening, paths, schema,
-> model, unit, host/deploy, voice, or hardening changes; target host remains `f5d64a4`/schema v9
-> and the mandatory manual mirror smoke remains pending P1.7/deploy. No full production-readiness
-> claim is made.
+> session unavailable` without paths. No additional OS permissions, ACLs, systemd hardening,
+> paths, schema, model, unit, or voice changes; deployed on the target host in P1.7 (release from
+> main `d1f1e43`/schema v10) and the bounded manual mirror smoke completed in the P1.7 pilot. No
+> full production-readiness claim is made.
 >
-> **Issue #125 session aliases and switch markers (2027-01-02, repository code/tests; not yet
-> deployed):** chat-scoped aliases use existing schema v10 `session_aliases` metadata only
+> **Issue #125 session aliases and switch markers (2027-01-02, repository code/tests; deployed in
+> P1.7 on 2027-01-02):** chat-scoped aliases use existing schema v10 `session_aliases` metadata only
 > (trusted project config key, validated safe session ID, alias `[a-z0-9][a-z0-9_-]{0,31}`,
 > timestamps; no content/paths/titles/base64); strict `/alias <name> [session-id]`, `/aliases`,
 > `/unalias <name>` parsing with static errors and `/resume <alias|session-id>` alias-first
@@ -249,9 +180,10 @@ defense-in-depth layer and a usability contract, not the boundary.
 > through the durable outbox FIFO before the reply; failed/blocked/no-op/same-mode commands and
 > alias CRUD/list emit none. Markers never enter OpenCode prompts/captions/queued/pending/inbox;
 > logs contain only static events without marker text/project/alias/session labels; terminal
-> outbox payloads are scrubbed. No OS permissions, ACLs, systemd hardening, paths, schema, config,
-> model, unit, host/deploy, voice, or hardening changes; target host remains `f5d64a4`/schema v9
-> and P1.5/P1.6 manual smoke remains pending P1.7/deploy. No production-readiness claim is made.
+> outbox payloads are scrubbed. No additional OS permissions, ACLs, systemd hardening, paths,
+> schema, config, model, unit, or voice changes; deployed on the target host in P1.7 (release from
+> main `d1f1e43`/schema v10) with the alias/marker pilot checks completed. No production-readiness
+> claim is made.
 >
 > The production
 > templates and the root-free bubblewrap development sandbox remain in place
@@ -471,10 +403,10 @@ Templates live under [`deploy/systemd/`](../deploy/systemd/):
 ## Read-only hybrid health check
 
 [`scripts/health-check.py`](../scripts/health-check.py) provides repeatable read-only checks for
-both deployment modes: `--mode hybrid` (default; current host) verifies `opencode.service`
+both deployment modes: `--mode hybrid` (default; pre-cutover/rollback) verifies `opencode.service`
 active+enabled, `ghost-linkd.service` disabled/manual, and single-poller state with the owner's
 local Telegram TUI bridge (both active fails; manual window and no-poller states warn). `--mode
-cutover` (post-cutover/reboot) verifies `opencode.service` and `ghost-linkd.service` both
+cutover` (current host; post-cutover/reboot) verifies `opencode.service` and `ghost-linkd.service` both
 active+enabled, the owner bridge inactive+disabled (unavailable user bus SKIPs safely), and
 `ghost-linkd.service` as sole poller (both active fails as token polling conflict; fallback bridge
 or no poller warns). Both modes check unauthenticated loopback `/api/info` requiring HTTP 401
@@ -487,9 +419,12 @@ text. On 2026-12-31 the owner-level read-only checks passed on the target host, 
 local-admin privileged read-only DB check (`--skip-bridge --db`, SQLite `mode=ro`) also passed:
 schema 9, `PRAGMA quick_check` ok, `clean_shutdown` consistent with the inactive/disabled daemon,
 active runs 0, outbox pending/sending 0, and attachment metadata rows 1 with 0 base64/data URL
-patterns (exit 0; no DB writes, service/config/unit changes, or secrets). Cutover-mode support and
-the P1.7 runbook section are repository-side readiness only (Issue #128); actual host
-cutover/reboot/fallback smoke remains pending the owner's local-admin window. Optional DB
+patterns (exit 0; no DB writes, service/config/unit changes, or secrets). On 2027-01-02 after the
+P1.7 reboot, owner `--mode cutover --skip-db` passed all 5 checks and privileged `--mode cutover
+--skip-bridge --db` passed all checks (schema 10, v10 tables, quick_check ok, clean_shutdown
+consistent, active runs 0, outbox pending/sending 0, attachment metadata rows 7 /
+base64-data-URL 0); see the
+[P1.7 host cutover/reboot report](isolation/2027-01-02-p17-cutover-reboot.md). Optional DB
 failure/leak cases remain covered by unit tests with temporary SQLite databases. See the
 [hybrid health check report](isolation/2026-12-31-hybrid-health-check.md) and the
 [operator runbook](runbook.md#read-only-hybrid-health-check).
@@ -553,16 +488,16 @@ OpenCode's credential mechanism or a separate service credential and document th
 Go provider model `opencode-go/deepseek-v4.1-flash` with no custom `providers` block and the mock
 provider removed; the OpenCode Go OAuth credential is stored in the agent-owned OpenCode data store
 (`/var/lib/opencode/data/opencode/opencode.db`, `0600`), imported with
-`opencode auth import --standalone` as described in [`secrets.md`](secrets.md). Enablement is
-hybrid: `opencode.service` is enabled at boot and active, while `ghost-linkd.service` remains
-disabled and inactive for manual starts with the local Telegram TUI bridge active and owning the
-bot by default; see the
-[production configuration report](isolation/2026-12-31-production-configuration.md). The
-2026-12-31 final validation then deployed main `53d9304` and switched the installed
-`ghost-linkd.service` to `ProtectHome=read-only` (historical); later on 2026-12-31 the host was
-updated to main `4b5f4a1` (schema v9) with live image attachment verification; see the
-[final production validation report](isolation/2026-12-31-production-validation.md) and the
-[image attachments live report](isolation/2026-12-31-image-attachments-live.md).
+`opencode auth import --standalone` as described in [`secrets.md`](secrets.md). Current P1.7
+state (2027-01-02): release from main `d1f1e43`/schema v10, `ghost-linkd.service` enabled+active
+sole poller, `opencode.service` enabled+active on loopback `4096`, owner local bridge
+inactive+disabled, legacy port `49374` retired, owner TUI wrapper routed to `4096`; see the
+[P1.7 host cutover/reboot report](isolation/2027-01-02-p17-cutover-reboot.md). Earlier
+2026-12-31 milestones (historical): production configuration applied
+([report](isolation/2026-12-31-production-configuration.md)), final validation deployed
+`53d9304` and switched `ghost-linkd.service` to `ProtectHome=read-only`
+([report](isolation/2026-12-31-production-validation.md)), and `4b5f4a1`/schema v9 image
+attachments ([report](isolation/2026-12-31-image-attachments-live.md)).
 
 ### 4. Create credential files
 
@@ -622,24 +557,24 @@ secrets that must be hidden from the agent inside allowed projects.
 ### 6. Start and inspect services
 
 ```bash
-# Current hybrid configuration on the target host (2026-12-31):
-sudo systemctl enable --now opencode.service
-# ghost-linkd remains disabled; start manually only after stopping the local TUI bridge:
-# sudo systemctl start ghost-linkd.service
+# Current P1.7 cutover configuration on the target host (2027-01-02):
+sudo systemctl enable --now opencode.service ghost-linkd.service
+# The owner-local telegram bridge is inactive+disabled (emergency-only fallback):
+systemctl --user disable --now ghostlink-telegram-bridge.service
 sudo systemctl status opencode.service ghost-linkd.service
 ```
 
 `ghost-linkd --config ...` prepares `/var/lib/ghostlink`, acquires the single-instance lock, opens
-and migrates the SQLite store (repository schema v10; deployed host schema v9), loads its Telegram
+and migrates the SQLite store (schema v10 on repository and target host), loads its Telegram
 token and OpenCode password, registers
 commands, records the lifecycle marker, starts the background outbox worker and best-effort sleep
 inhibitor monitor, signals `READY=1`/watchdog pings under systemd, and runs Telegram long polling
 alongside an OpenCode SSE subscription with reconciliation.
 The current daemon supports `/projects`, `/project <name>`, `/new`, `/sessions`,
-`/resume <session-id>`, `/models`, `/model <provider/model[#variant]>`, `/variant <name>`,
-text and image prompts (photos and JPEG/PNG/WebP documents up to 10 MiB, one per message, with
-optional caption), `/status`, `/cancel` (`/stop`), busy-session Queue / Interrupt buttons,
-permission confirmations, and forms/questions; ephemeral throttled streaming drafts (Phase 4.1),
+`/resume <alias|session-id>`, `/alias`/`/aliases`/`/unalias`, `/mode`, `/models`,
+`/model <provider/model[#variant]>`, `/variant <name>`, text and image/album/PDF/opt-in-voice
+prompts with optional caption, `/status`, `/cancel` (`/stop`), busy-session Queue / Interrupt
+buttons, permission confirmations, and forms/questions; ephemeral throttled streaming drafts (Phase 4.1),
 durable outbox delivery
 (Phase 4.2: `retry_after` on 429, bounded network/5xx retries, startup recovery, terminal payload
 scrubbing; schema v7), and recovery part 1 (Phase 4.3a: stale-message Send anyway / Discard
@@ -663,9 +598,12 @@ provider model `opencode-go/deepseek-v4.1-flash` with the mock provider removed 
 permission baseline unchanged; the provider OAuth credential was imported into the agent-owned
 OpenCode data store; the current bot token was kept without rotation; 8 trusted projects are
 configured with ACLs and scoped git `safe.directory` entries; `--check-config` passed as
-`ghostlink`; and `opencode.service` is enabled at boot and active while `ghost-linkd.service`
-remains disabled and inactive for manual starts with the local Telegram TUI bridge active and
-owning the bot by default (see the
+`ghostlink`; and enablement at that time was hybrid (historical; superseded by the P1.7 cutover
+on 2027-01-02: `opencode.service` enabled+active, `ghost-linkd.service` enabled+active sole poller,
+owner local bridge inactive+disabled; see the
+[P1.7 report](isolation/2027-01-02-p17-cutover-reboot.md)) — `opencode.service` enabled at boot
+and active while `ghost-linkd.service` remained disabled and inactive for manual starts with the
+local Telegram TUI bridge active and owning the bot by default (see the
 [production configuration report](isolation/2026-12-31-production-configuration.md)). On
 2026-12-31 the final production validation completed on main `53d9304` (`ghost-linkd` SHA256
 `9ef42f2a71142a71661610e49086073af5aa0dc13335756d3aba4d60c99ba615`): startup validation with
@@ -687,7 +625,8 @@ stop `inactive`/`Result=success`/`ExecMainStatus=143` without `reset-failed`; st
 `active`/`Result=success`+`enabled`; health HTTP 401), closing the Issue #80 follow-ups. The
 `systemd-inhibit` honest-denial policy is accepted (no broad polkit exception; optional future
 narrow polkit change requires security review and live verification) and hybrid manual
-`ghost-linkd` is kept. Issue #33 incoming image attachments then completed and were live-verified
+`ghost-linkd` was kept at that time (superseded by the 2027-01-02 P1.7 cutover). Issue #33
+incoming image attachments then completed and were live-verified
 on 2026-12-31: release `ghost-linkd` from main `4b5f4a1` (SHA256
 `32387deef52fbe5baf430e6a43220858265736c455569d37d2b5bb160a20ec1d`; root-only backups
 `/var/backups/ghostlink-4/ghost-linkd.pre-4b5f4a1` and
@@ -697,14 +636,14 @@ and live-verified for images both directions (Telegram→TUI up to 10 MiB; TUI�
 up to 4 images per message; 31 loopback bridge tests, no echo), and the GhostLink bot passed a
 real synthetic-caption JPEG photo through the real OpenCode Go provider with durable outbox
 delivery and a real `shell` permission approved Once; SQLite holds metadata only and journal
-scans found 0 base64/data URLs. Final state: schema v9, `opencode.service` enabled+active
-(health 401), `ghost-linkd.service` disabled+inactive (hybrid manual), local bridge active.
-Limits at that deployed step: one image per Telegram message, ≤10 MiB, JPEG/PNG/WebP only; no
-albums/grouping, voice/PDF/other docs, or outbound bot images. Issue #33 is complete; no mandatory image work is
-pending, and optional Phase 5 Cloudflare heartbeat remains optional/not implemented. See the
-[image attachments live report](isolation/2026-12-31-image-attachments-live.md). No full
-production-readiness claim is made. `opencode.service` can run independently for isolation
-checks.
+scans found 0 base64/data URLs. Final state at that step: schema v9, `opencode.service`
+enabled+active (health 401), `ghost-linkd.service` disabled+inactive (historical hybrid manual),
+local bridge active. Limits at that deployed step: one image per Telegram message, ≤10 MiB,
+JPEG/PNG/WebP only; no albums/grouping, voice/PDF/other docs, or outbound bot images. Issue #33 is
+complete; later P0.1 and P1.7 deployments followed (see the
+[P1.7 report](isolation/2027-01-02-p17-cutover-reboot.md)). Optional Phase 5 Cloudflare heartbeat
+remains optional/not implemented. No full production-readiness claim is made. `opencode.service`
+can run independently for isolation checks.
 
 The systemd templates and daemon source add no new configuration fields in `ghost-link.toml`:
 notify and watchdog are driven only by systemd's standard `NOTIFY_SOCKET`, `WATCHDOG_USEC`, and
@@ -1022,8 +961,8 @@ synthetic-caption JPEG photo with the real OpenCode Go provider (download/valida
 `attempts=1`) and a real `shell` permission approved Once (`decision="once"`); 0 base64/data URLs
 in journal; SQLite metadata only (inbox metadata rows 1, pending/queued 0). Cleanup:
 `clean_shutdown=1`, active runs 0, outbox 51 rows all done, schema v9; `opencode.service`
-enabled+active (health 401), `ghost-linkd.service` disabled+inactive (hybrid manual), local
-bridge active. Limits: one image per Telegram message, ≤10 MiB, JPEG/PNG/WebP only; no
+enabled+active (health 401), `ghost-linkd.service` disabled+inactive (historical hybrid manual),
+local bridge active. Limits: one image per Telegram message, ≤10 MiB, JPEG/PNG/WebP only; no
 albums/grouping, voice/PDF/other docs, or outbound bot images; bridge TUI→Telegram supports up to
 4 images per message while the daemon stays single-attachment. See the
 [image attachments live report](isolation/2026-12-31-image-attachments-live.md).
@@ -1044,14 +983,41 @@ attachment metadata rows 7 (`image:3`, `pdf:2`, `voice:2`), bad payload/base64/d
 verification was not completed: the temporary probe failed, the owner postponed voice, and config
 was reverted to pre-media without `[voice]` (`640 root:ghostlink`, `voice_enabled=false`); voice
 remains disabled/not live-verified. Final state: `opencode.service` enabled+active (unauth loopback
-health 401), `ghost-linkd.service` disabled+inactive (hybrid manual), owner local bridge active.
-The host remains `f5d64a4`/schema v9 while repository main `4eec820` includes the P0.1 report,
-ADR-0007 P1.1–P1.6 code/tests, and P1.7 repository-side readiness (Issue #128: `--mode cutover`
-health-check and cutover/reboot/fallback/rollback runbook) pending deploy; P1.5 manual mirror
-smoke/P1.6 pilot checklist, actual P1.7 host deploy/cutover/fallback script update/reboot/rollback
-smoke, P1.8 security gate, and P2.1–P2.3 remain pending the owner's local-admin window; optional
-Phase 5 is not implemented. See the
+health 401), `ghost-linkd.service` disabled+inactive (historical hybrid manual), owner local
+bridge active. Later on 2027-01-02 P1.7 deployed release from main `d1f1e43`/schema v10 and cut
+over (see the [P1.7 host cutover/reboot report](isolation/2027-01-02-p17-cutover-reboot.md)); P1.8
+security gate and P2.1–P2.3 remain pending; optional Phase 5 is not implemented. See the
 [P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md).
+
+P1.7 host cutover, fallback, and reboot (executed 2027-01-02): release `ghost-linkd` built from
+main `d1f1e43` (SHA256 `a71f5246eaba2f9755a88e7e38e7bf041484ae2dd0ffa125cf30d60972b9e273`)
+deployed with SQLite schema v9→v10 migration and verified pre-v10 backup
+`/var/lib/ghostlink/ghost-link.db.pre-v10.bak`; root-only backups under
+`/var/backups/ghostlink-4/` (`pre-p17-20270102-1600`); `--check-config` passed as `ghostlink`.
+Pilot smoke with bridge stopped/daemon active completed P1.5/P1.6 checks (`/status` default
+`pult`, `/new`, aliases, `/resume`, `/mode`, synthetic `PILOT_OK` via durable outbox, bounded
+reverse mirror with signature/no echo/no assistant mirror, switch markers, schema 10/legacy
+attachment decode checks, metadata rows 7 / base64-data-URL 0, active runs 0, outbox pending/sending
+0). Cutover final state: `ghost-linkd.service` enabled+active sole poller, `opencode.service`
+enabled+active on loopback `127.0.0.1:4096`, owner local bridge inactive+disabled, legacy port
+`49374` stopped/decommissioned, owner TUI wrapper routed to `4096` (28 mock routing checks,
+session-list verification), owner TUI session migrated and `/resume` bound to the same session
+(switch marker + `Resumed`, mode `pult`). Fallback safeguards updated/smoked (Issue #132): 16
+loopback mock tests, active-daemon refusal exit 3 with daemon PID/state unchanged, inactive path
+lock/menu-clear/static warning/start, clean stop/restart with 16 commands and no crash notice;
+lock-file check best-effort under OS isolation; fallback script's own OpenCode target still needs
+re-pointing to `4096` or retiring. Reboot smoke: both system services enabled+active, bridge
+inactive+disabled, owner `--mode cutover --skip-db` 5/5 PASS, privileged `--mode cutover
+--skip-bridge --db` all PASS (schema 10, v10 tables, quick_check ok, clean_shutdown consistent,
+active runs 0, outbox 0, metadata rows 7 / base64-data-URL 0); first boot start at 16:45:05 failed
+before network ready, systemd restarted 5 s later (`NRestarts=1`), second start clean (16
+commands, `restart_notices=0`, no crash notice, no WARN/ERROR/leaks, `rejected=0`/`rate_limited=0`).
+Rollback readiness verified (schema-9 pre-v10 backup read-only integrity/quick_check ok; procedure
+and `--expected-schema 9` documented/tested; destructive rollback rehearsal not executed in
+production). Model `opencode-go/deepseek-v4.1-flash`, no `--auto`, 10-rule baseline, and hardening
+unchanged; voice disabled/postponed with no `[voice]`. P1.8 security gate and P2.1–P2.3 remain
+pending; no full production-readiness claim. Report:
+[P1.7 host cutover/reboot report](isolation/2027-01-02-p17-cutover-reboot.md).
 
 Remaining production-readiness items (caveats, not open Phase 1 gates):
 
@@ -1077,10 +1043,10 @@ Remaining production-readiness items (caveats, not open Phase 1 gates):
 - [x] Decided the current test bot token / credentials on 2026-12-31: keep the current bot token
       without rotation (never logged/published) and import the owner's OpenCode Go OAuth credential
       into the agent-owned store (`0600`); documented in [Secrets](secrets.md).
-- [x] Decided unit enablement on 2026-12-31 (hybrid): `opencode.service` is enabled at boot and
-      active; `ghost-linkd.service` remains disabled and inactive for manual starts; the owner's
-      local Telegram TUI bridge is active and owns the bot by default, with the single-poller
-      handoff rule unchanged.
+- [x] Decided unit enablement on 2026-12-31 (historical hybrid): at that time `opencode.service`
+      was enabled at boot and active, `ghost-linkd.service` disabled/inactive for manual starts,
+      and the owner's local Telegram TUI bridge active and owning the bot by default, with the
+      single-poller handoff rule unchanged; superseded by the 2027-01-02 P1.7 cutover (see below).
 - [x] Wrote and updated the "bot is silent"/laptop operations runbook (2026-12-31,
       [runbook](runbook.md); Issue #72), including the current provider/hybrid state, cold-start
       `/models` warm-up, and credential hygiene.
@@ -1116,7 +1082,7 @@ Remaining production-readiness items (caveats, not open Phase 1 gates):
       prompt through the real OpenCode Go provider plus permission Once (metadata-only SQLite,
       0 base64/data URLs in journal), cleaned up to `clean_shutdown=1`/schema v9/outbox 51 rows
       done, and restored the final state `opencode.service` enabled+active,
-      `ghost-linkd.service` disabled+inactive (hybrid manual), local bridge active. Issue #33 is
+      `ghost-linkd.service` disabled+inactive (historical hybrid manual), local bridge active. Issue #33 is
       closed; optional Phase 5 Cloudflare heartbeat remains optional/not implemented; any future
       feature (voice, multi-image albums, etc.) requires a new Issue/ADR and security review, and
       no full production-readiness claim is made. See the
@@ -1136,13 +1102,20 @@ Remaining production-readiness items (caveats, not open Phase 1 gates):
       disabled/not live-verified; cleanup `clean_shutdown=1`, active runs 0, outbox 56 rows done,
       attachment metadata 7 (`image:3`, `pdf:2`, `voice:2`), bad payload/base64/data-URL counts
       `[0,0,0]`, journal payload scan 0 findings, privileged/owner read-only health-check PASS;
-      final state `opencode.service` enabled+active (unauth loopback health 401),
-      `ghost-linkd.service` disabled+inactive (hybrid manual), local bridge active, no host
-      changes left beyond restored pre-media config. Host remains `f5d64a4`/schema v9 while
-      repository main `c957b0c` contains P1.1–P1.6 code/tests pending deploy; P1.5 mirror smoke,
-      P1.6 pilot checklist, P1.7 cutover/deploy, P1.8 security gate, and P2.1–P2.3 remain
+      final state at that step `opencode.service` enabled+active (unauth loopback health 401),
+      `ghost-linkd.service` disabled+inactive (historical hybrid manual), local bridge active, no
+      host changes left beyond restored pre-media config. P1.8 security gate and P2.1–P2.3 remain
       pending; optional Phase 5 not implemented. Report:
       [P0.1 media albums/PDF live report](isolation/2027-01-02-media-albums-pdf-live.md).
+- [x] Completed P1.7 host deploy/migration/pilot/cutover/fallback/reboot on 2027-01-02 (release
+      `d1f1e43`/schema v10; P1.5/P1.6 manual smoke in P1.7 pilot; `ghost-linkd.service`
+      enabled+active sole poller, `opencode.service` enabled+active, owner local bridge
+      inactive+disabled, legacy port `49374` retired, owner TUI routed to `4096`; fallback
+      safeguards Issue #132 and reboot checks PASS; rollback readiness verified, destructive
+      rehearsal not executed; model/no-`--auto`/10-rule/hardening unchanged; voice disabled). See
+      the [P1.7 host cutover/reboot report](isolation/2027-01-02-p17-cutover-reboot.md). P1.8
+      security gate and P2.1–P2.3 remain pending (fallback legacy-target caveat and best-effort
+      lock check documented).
 
 See [Secrets](secrets.md), [Security model](security.md), and [Configuration](configuration.md) for
 the related contracts.
