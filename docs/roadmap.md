@@ -910,3 +910,7 @@ runbook is tested by someone other than its author where possible.
 Voice messages, web dashboard, multi-user support, workspace picker, richer notifications, and other
 ideas are evaluated only after Phase 6 closes. They require new ADRs and a security review before
 implementation.
+
+The owner's non-binding future product ideas are recorded in the
+[future product ideas backlog](backlog.md); inclusion there is not accepted scope and does not
+change this roadmap.

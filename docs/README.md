@@ -11,6 +11,7 @@ language of the maintainer and the orchestrator.
 | --- | --- |
 | [Architecture](architecture.md) | Target components, data flows, persistence, failure semantics, accepted decisions. |
 | [Roadmap](roadmap.md) | Phases, gates, and exit criteria from research to release. |
+| [Future product ideas backlog](backlog.md) | Non-binding, not implemented owner ideas for after the ADR-0007 cutover; no accepted scope. |
 | [Security model](security.md) | Assets, trust boundaries, threat controls, invariants, review triggers. |
 | [Configuration](configuration.md) | TOML schema, validation rules, CLI usage, logging policy, secret separation. |
 | [Isolation](isolation.md) | OS users, filesystem layout, systemd units, ACLs, target-host verification, Gate G1 status. |
